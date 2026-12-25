@@ -8,6 +8,7 @@
 
 use crate::server::{parse_tool_calls, ChatCompletionReq, ChatMessage, CompletionPrompt, CompletionReq, StreamItem, Timings, ToolCall};
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -17,7 +18,7 @@ use fuego_rdma::{RdmaGroup, Topology};
 use serde::Serialize;
 use std::convert::Infallible;
 use std::sync::{mpsc, Arc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokenizers::Tokenizer;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
@@ -30,6 +31,7 @@ const DS_THINK_START: u32 = 128821; // <think>
 const DS_THINK_END: u32 = 128822; // </think>
 
 const DS_MODEL_ID: &str = "deepseek-v4.1-flash";
+const BATCH_MAX_SEQ: usize = 10240;
 
 struct DsJob {
     prompt_ids: Vec<u32>,
@@ -41,6 +43,51 @@ struct DsJob {
     stream_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
     reply_tx: Option<tokio::sync::oneshot::Sender<DsGenOut>>,
     prompt_logprobs_tx: Option<tokio::sync::oneshot::Sender<(Vec<Option<f64>>, u32, f64)>>,
+}
+
+impl DsJob {
+    // Batch decode is greedy and cannot return prompt logprobs. Leave room in the slot.
+    fn needs_exclusive(&self) -> bool {
+        self.temperature > 1e-4
+            || self.prompt_logprobs_tx.is_some()
+            || self.prompt_ids.len().saturating_add(self.max_tokens) > BATCH_MAX_SEQ - 32
+    }
+}
+
+struct DsJobQueue {
+    rx: mpsc::Receiver<DsJob>,
+    // The first exclusive job is the head of the queue. Later arrivals stay
+    // in the channel until this job gets its solo turn.
+    deferred: Option<DsJob>,
+}
+
+impl DsJobQueue {
+    fn new(rx: mpsc::Receiver<DsJob>) -> Self {
+        Self { rx, deferred: None }
+    }
+
+    fn recv(&mut self) -> Result<DsJob, mpsc::RecvError> {
+        match self.deferred.take() {
+            Some(job) => Ok(job),
+            None => self.rx.recv(),
+        }
+    }
+
+    fn recv_batch(&mut self, timeout: Option<Duration>) -> Option<DsJob> {
+        if self.deferred.is_some() {
+            return None;
+        }
+        let job = match timeout {
+            Some(timeout) => self.rx.recv_timeout(timeout).ok(),
+            None => self.rx.try_recv().ok(),
+        }?;
+        if job.needs_exclusive() {
+            self.deferred = Some(job);
+            None
+        } else {
+            Some(job)
+        }
+    }
 }
 
 /// Deterministic xorshift64* PRNG synchronized identically across all TP ranks.
@@ -571,11 +618,10 @@ fn run_ds1214_worker_loop(
         .and_then(|s| s.parse().ok())
         .unwrap_or(7);
     const MAX_BATCH: usize = 16;
-    const BATCH_MAX_SEQ: usize = 10240;
     let mut slot_pool: Vec<DsKvSlot> = (0..MAX_BATCH)
         .map(|_| runner.alloc_kv_slot(BATCH_MAX_SEQ))
         .collect();
-    let mut deferred_jobs: std::collections::VecDeque<DsJob> = std::collections::VecDeque::new();
+    let mut jobs = job_rx.map(DsJobQueue::new);
     let max_t_chunk = runner.scratch.max_t;
     let mh_stride = runner.cfg.dspark_target_layer_ids.len() * runner.cfg.hidden_size * 2;
     let win_size = runner.cfg.sliding_window;
@@ -631,63 +677,41 @@ fn run_ds1214_worker_loop(
         let mut prompt_logprobs_tx = None;
 
         let mut pending_batch: Vec<DsJob> = Vec::new();
+        let mut can_start_batch = false;
 
         if rank == 0 {
-            let next_job = if let Some(dj) = deferred_jobs.pop_front() {
-                Ok(dj)
-            } else {
-                job_rx.as_ref().unwrap().recv()
-            };
-            match next_job {
+            let jobs = jobs.as_mut().unwrap();
+            match jobs.recv() {
                 Ok(job) => {
-                    // Brief arrival coalescing window (1.5 ms): if a 2nd concurrent request arrives,
-                    // drain up to 2.5 ms more so ALL simultaneous users (c=4..16) pack into ONE prefill!
-                    let coal_us: u64 = std::env::var("FUEGO_COALESCE_US")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(1500);
-                    let mut burst: Vec<DsJob> = Vec::new();
-                    if job.prompt_logprobs_tx.is_none() && job.temperature <= 1e-4 && job.prompt_ids.len() + job.max_tokens <= BATCH_MAX_SEQ - 32 && job.max_tokens > 1 {
-                        while let Some(dj) = deferred_jobs.front() {
-                            if burst.len() + 1 < MAX_BATCH && dj.prompt_logprobs_tx.is_none() && dj.temperature <= 1e-4 && dj.prompt_ids.len() + dj.max_tokens <= BATCH_MAX_SEQ - 32 {
-                                burst.push(deferred_jobs.pop_front().unwrap());
-                            } else {
+                    // A one-token lead request does not need to start a batch.
+                    can_start_batch = !job.needs_exclusive() && job.max_tokens > 1;
+                    let second = if can_start_batch {
+                        let coal_us: u64 = std::env::var("FUEGO_COALESCE_US")
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(1500);
+                        if coal_us > 0 {
+                            jobs.recv_batch(Some(Duration::from_micros(coal_us)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some(second) = second {
+                        // The first two requests coalesced; allow up to 2.5 ms to pack more.
+                        pending_batch.push(job);
+                        pending_batch.push(second);
+                        let deadline = Instant::now() + Duration::from_micros(2500);
+                        while pending_batch.len() < MAX_BATCH {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
                                 break;
                             }
+                            let Some(next) = jobs.recv_batch(Some(rem)) else { break };
+                            pending_batch.push(next);
                         }
-                        if burst.is_empty() && coal_us > 0 {
-                            if let Ok(j2) = job_rx.as_ref().unwrap().recv_timeout(std::time::Duration::from_micros(coal_us)) {
-                                if j2.prompt_logprobs_tx.is_none() && j2.temperature <= 1e-4 && j2.prompt_ids.len() + j2.max_tokens <= BATCH_MAX_SEQ - 32 {
-                                    burst.push(j2);
-                                } else {
-                                    deferred_jobs.push_back(j2);
-                                }
-                            }
-                        }
-                        if !burst.is_empty() {
-                            let deadline = Instant::now() + std::time::Duration::from_micros(2500);
-                            while burst.len() + 1 < MAX_BATCH {
-                                let rem = deadline.saturating_duration_since(Instant::now());
-                                if rem.is_zero() {
-                                    break;
-                                }
-                                match job_rx.as_ref().unwrap().recv_timeout(rem) {
-                                    Ok(jn) => {
-                                        if jn.prompt_logprobs_tx.is_none() && jn.temperature <= 1e-4 && jn.prompt_ids.len() + jn.max_tokens <= BATCH_MAX_SEQ - 32 {
-                                            burst.push(jn);
-                                        } else {
-                                            deferred_jobs.push_back(jn);
-                                        }
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                        }
-                    }
-
-                    if !burst.is_empty() {
-                        pending_batch.push(job);
-                        pending_batch.extend(burst);
                         prompt_ids = vec![DS_BOS];
                         max_tokens = 1;
                         use_spec = dspark.is_some();
@@ -889,18 +913,11 @@ fn run_ds1214_worker_loop(
         }
 
         // Check if additional concurrent requests arrived during User 0's prefill -> Continuous Multi-User Batching!
-        if rank == 0 && !is_sampled && first_tok != DS_EOS && max_tokens > 1 && prompt_ids.len() + max_tokens <= BATCH_MAX_SEQ - 32 {
+        if rank == 0 && can_start_batch && first_tok != DS_EOS {
+            let jobs = jobs.as_mut().unwrap();
             while pending_batch.len() + 1 < MAX_BATCH {
-                match job_rx.as_ref().unwrap().try_recv() {
-                    Ok(j) => {
-                        if j.temperature <= 1e-4 && j.prompt_ids.len() + j.max_tokens <= BATCH_MAX_SEQ - 32 {
-                            pending_batch.push(j);
-                        } else {
-                            deferred_jobs.push_back(j);
-                        }
-                    }
-                    Err(_) => break,
-                }
+                let Some(job) = jobs.recv_batch(None) else { break };
+                pending_batch.push(job);
             }
             if !pending_batch.is_empty() {
                 enter_batch = 1;
@@ -996,17 +1013,10 @@ fn run_ds1214_worker_loop(
             loop {
                 // 1. Admit any pending or newly arrived concurrent requests into free slots!
                 if rank == 0 {
-                    while !free_slots.is_empty() && pending_batch.len() < free_slots.len() {
-                        match job_rx.as_ref().unwrap().try_recv() {
-                            Ok(j) => {
-                                if j.prompt_ids.len() + j.max_tokens <= BATCH_MAX_SEQ - 32 {
-                                    pending_batch.push(j);
-                                } else {
-                                    deferred_jobs.push_back(j);
-                                }
-                            }
-                            Err(_) => break,
-                        }
+                    let jobs = jobs.as_mut().unwrap();
+                    while pending_batch.len() < free_slots.len() {
+                        let Some(job) = jobs.recv_batch(None) else { break };
+                        pending_batch.push(job);
                     }
                 }
 
@@ -2178,7 +2188,9 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
         prompt_logprobs_tx: None,
     };
     let _ = st.job_tx.send(job);
-    let out = rrx.await.expect("ds worker dropped");
+    let Ok(out) = rrx.await else {
+        return worker_reply_dropped();
+    };
     let (reasoning_content, text, visible_tokens, reasoning_tokens) =
         parse_ds_tokens(&out.token_ids, enable_thinking, |ids| {
             st.tokenizer.decode(ids, true).unwrap_or_default()
@@ -2222,6 +2234,16 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
     .into_response()
 }
 
+fn worker_reply_dropped() -> Response {
+    let body = serde_json::json!({
+        "error": {
+            "message": "DeepSeek worker dropped the reply",
+            "type": "server_error"
+        }
+    });
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
+}
+
 async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<CompletionReq>) -> Response {
     let CompletionPrompt::Text(prompt_str) = req.prompt else {
         return crate::server::invalid_prompt_response("this model accepts only a string prompt");
@@ -2258,7 +2280,9 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
             prompt_logprobs_tx: Some(lptx),
         };
         let _ = st.job_tx.send(job);
-        let (token_logprobs, first_tok, prefill_ms) = lprx.await.expect("ds worker prompt_logprobs dropped");
+        let Ok((token_logprobs, first_tok, prefill_ms)) = lprx.await else {
+            return worker_reply_dropped();
+        };
         let gen_ids = if req.max_tokens > 0 && first_tok != DS_EOS {
             vec![first_tok]
         } else {
@@ -2411,7 +2435,9 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
         prompt_logprobs_tx: None,
     };
     let _ = st.job_tx.send(job);
-    let out = rrx.await.expect("ds worker dropped");
+    let Ok(out) = rrx.await else {
+        return worker_reply_dropped();
+    };
     let text = st.tokenizer.decode(&out.token_ids, true).unwrap_or_default();
     let usage = Usage {
         prompt_tokens: out.timings.prompt_tokens,
@@ -2550,6 +2576,99 @@ pub fn run_serve_ds1214(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn greedy_job(seed: u64) -> DsJob {
+        DsJob {
+            prompt_ids: vec![DS_BOS],
+            max_tokens: 2,
+            temperature: 0.0,
+            top_p: 1.0,
+            seed,
+            use_spec: true,
+            stream_tx: None,
+            reply_tx: None,
+            prompt_logprobs_tx: None,
+        }
+    }
+
+    #[test]
+    fn ds_batch_eligibility_respects_sampling_scoring_and_slot_limit() {
+        let mut job = greedy_job(0);
+        job.max_tokens = BATCH_MAX_SEQ - 33;
+        job.temperature = 1e-4;
+        assert!(!job.needs_exclusive(), "greedy request at the slot limit");
+
+        job.temperature = 0.7;
+        assert!(job.needs_exclusive(), "sampled request");
+        job.temperature = 0.0;
+
+        job.prompt_logprobs_tx = Some(tokio::sync::oneshot::channel().0);
+        assert!(job.needs_exclusive(), "scoring request");
+        job.prompt_logprobs_tx = None;
+
+        job.max_tokens += 1;
+        assert!(job.needs_exclusive(), "request one token over the slot limit");
+    }
+
+    #[test]
+    fn ds_exclusive_jobs_block_later_batch_arrivals() {
+        let (tx, rx) = mpsc::channel();
+        let mut queue = DsJobQueue::new(rx);
+        let mut sampled = greedy_job(2);
+        sampled.temperature = 0.7;
+        let mut scoring = greedy_job(4);
+        scoring.prompt_logprobs_tx = Some(tokio::sync::oneshot::channel().0);
+        let mut long = greedy_job(6);
+        long.max_tokens = BATCH_MAX_SEQ;
+        for job in [greedy_job(0), greedy_job(1), sampled, greedy_job(3), scoring, greedy_job(5), long, greedy_job(7)] {
+            assert!(tx.send(job).is_ok());
+        }
+        drop(tx);
+
+        assert_eq!(queue.recv().unwrap().seed, 0);
+        assert_eq!(queue.recv_batch(None).unwrap().seed, 1);
+        for (exclusive, later) in [(2, 3), (4, 5), (6, 7)] {
+            assert!(queue.recv_batch(None).is_none());
+            assert!(queue.recv_batch(Some(Duration::ZERO)).is_none());
+            assert_eq!(queue.recv().unwrap().seed, exclusive);
+            assert_eq!(queue.recv_batch(None).unwrap().seed, later);
+        }
+        assert!(queue.recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn ds_dropped_replies_return_internal_server_error() {
+        let (job_tx, job_rx) = mpsc::channel::<DsJob>();
+        let state = DsAppState {
+            job_tx,
+            tokenizer: Arc::new(Tokenizer::new(tokenizers::models::bpe::BPE::default())),
+            topo_label: "switch".to_owned(),
+            max_seq: 1024,
+        };
+        let worker = std::thread::spawn(move || {
+            for job in job_rx {
+                drop(job);
+            }
+        });
+
+        for request in [
+            serde_json::json!({"prompt": "test", "echo": true, "logprobs": 1, "max_tokens": 1}),
+            serde_json::json!({"prompt": "test", "prompt_logprobs": 1, "max_tokens": 1}),
+            serde_json::json!({"prompt": "test", "max_tokens": 1}),
+        ] {
+            let req = serde_json::from_value(request).unwrap();
+            let response = handle_completions(State(state.clone()), Json(req)).await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+
+        let chat = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "test"}],
+            "max_tokens": 1
+        })).unwrap();
+        let response = handle_chat(State(state), Json(chat)).await;
+        worker.join().unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     fn mock_decode(ids: &[u32]) -> String {
         let mut s = String::new();
