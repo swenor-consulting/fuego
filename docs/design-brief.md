@@ -4,7 +4,7 @@ Written by Fleet Main at adoption on 2026-12-25 from the owner's request, the RE
 
 ## Product
 
-Fuego is an opinionated LLM inference engine and benchmark suite in Rust and CUDA C++. It runs only on NVIDIA DGX Spark (GB10, `sm_121a`) with 1, 2, 4 and later 8 Sparks. It picks the best model, quantization, drafter and transport for each number of Sparks and tells the user what to run. Results are published at enfuego.dev, which lives in the companion repository `swenor-consulting/fuego-site` and is not part of this project.
+Fuego is an opinionated LLM inference engine and benchmark suite in Rust and CUDA C++. It runs only on NVIDIA DGX Spark (GB10, `sm_121a`) with 1, 2, 4 and later 8 Sparks. It picks the best model, quantization, drafter and transport for each number of Sparks and tells the user what to run. Results are published at enfuego.dev; the website is not part of this repository.
 
 Users are DGX Spark owners who want one command that works, and power users who override flags. The engine offers an OpenAI-compatible HTTP and SSE API.
 
@@ -18,11 +18,11 @@ Changing one of these needs the owner's approval and a `Gate:` line in the pull 
 2. **Lossless speculative decoding.** Greedy output with speculation equals plain autoregressive output (`exact_match_ar == true`).
 3. **Every published number can be checked.** It belongs to one committed 40-character revision and to checksummed files in `bench/results/`, produced as the testing protocol says. No estimates, no mixed revisions, no skipped suites. Never edit a result by hand to make a check pass.
 4. **DGX Spark only.** No work for other hardware.
-5. **Private until the owner says otherwise.** The repository stays private. Raw prompts, raw answers and private metadata are never committed.
+5. **Public repository, no private data.** The repository is public under Apache-2.0 since 2026-12-25. Secrets, personal hostnames, private addresses, raw prompts, raw answers and private metadata never go into Git, issues or pull requests.
 
 ## Architecture
 
-The README describes the crates and the engine. `DESIGN.md` is an early plan and partly outdated (Pad TASK-4); where they differ, the code decides.
+[DESIGN.md](../DESIGN.md) describes the architecture, the measurement model and the roadmap; the README shows how to run each setup. Where they differ from the code, the code decides. [CONTRIBUTING.md](../CONTRIBUTING.md) holds the rules for all contributors.
 
 ## Toolchain and verification
 
@@ -38,7 +38,7 @@ The machine that runs the Fleet lanes has no CUDA compiler. A change to GPU code
 
 ## Using the Sparks
 
-The Sparks are shared, and benchmark runs need them without any other load. Builders never log in to a Spark, start a GPU job or stop a process there on their own. Main asks Hestia for a named Spark and a time slot for each job and records the answer on the Pad task.
+The Sparks are shared, and benchmark runs need them without any other load. Builders never log in to a Spark, start a GPU job or stop a process there on their own. Main books a named Spark and a time slot with the operator for each job and records the answer on the Pad task.
 
 ## Plan
 
