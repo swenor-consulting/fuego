@@ -11,8 +11,7 @@ Welcome! Fuego is an opinionated LLM inference engine and benchmark suite built 
 
 ### 1. Fast CPU & Registry Checks (automatic on every PR)
 
-- **External / fork PRs** run automatically on public GitHub-hosted `ubuntu-latest` runners (no access to private infrastructure, instant CI feedback on your PR).
-- **Same-repo branches, `main`, and merge queue** run on the maintainer's Muster runner pool before merge.
+These checks run on GitHub-hosted `ubuntu-latest` runners for every PR, for `main` and in the merge queue. For contributors without write access, a maintainer approves each run first. Rust and CUDA checks need a DGX Spark and are not part of this CI; run `scripts/ci_spark.sh` on your own Spark (see below).
 
 Run the exact same checks locally before opening a PR:
 
@@ -26,7 +25,7 @@ python3 -m unittest bench/results/test_validate.py -v
 1. Fork `swenor-consulting/fuego` and open a PR against `main`.
 2. Confirm the public GitHub Actions check (`Registry, Protocol & Harness Checks` on `ubuntu-latest`) passes green.
 3. For any Rust, CUDA, or server change, run `./scripts/ci_spark.sh --url http://127.0.0.1:18080` against your clean PR commit on your own DGX Spark (add `--sparkmodelbench` for kernel, sampling, or serving changes) and paste the generated **Spark CI Proof** block into the PR description.
-4. Once your Spark proof and public CI are green, the maintainer confirms on their Sparks and merges to `main` through the Muster CI gate.
+4. Once your Spark proof and public CI are green, the maintainer reads the diff, confirms it on their Sparks and merges to `main`.
 
 ### 2. Rust Unit Tests & Release Build (on DGX Spark)
 

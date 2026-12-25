@@ -17,9 +17,9 @@ concurrency:
 jobs:
   registry-and-harness:
     name: Registry, Protocol & Harness Checks
-    # External fork PRs run on GitHub-hosted ubuntu-latest (never touching the private Muster pool);
-    # same-repo branches, main, and merge_group run on Muster 1c-4g.
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || '1c-4g' }}
+    # Public repository: GitHub-hosted runners only. A fork PR runs its own copy of this file,
+    # so a condition here cannot keep outside code away from a self-hosted runner.
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
