@@ -3127,11 +3127,6 @@ pub fn run_http_server(
 mod tests {
     use super::*;
 
-    #[test]
-    fn task_3_ci_failure_probe() {
-        panic!("TASK-3: intentional CI test failure probe");
-    }
-
     fn mock_decode(ids: &[u32]) -> String {
         let mut s = String::new();
         for &id in ids {
