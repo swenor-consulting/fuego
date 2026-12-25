@@ -28,6 +28,8 @@ Live Quality Score (FIRE) and Speed Score comparisons against frontier cloud mod
 
 ## Quick Start
 
+**Trusted networks only:** The server has no login or TLS, and the examples below bind its HTTP API to all interfaces (`0.0.0.0`).
+
 Build on a DGX Spark (CUDA 13.0 + Rust):
 
 ```bash
