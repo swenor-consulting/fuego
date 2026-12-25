@@ -1,6 +1,11 @@
 use std::process::Command;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=FUEGO_SKIP_CUDA");
+    if std::env::var("FUEGO_SKIP_CUDA").as_deref() == Ok("1") {
+        return;
+    }
+
     let srcs = [
         "csrc/nvfp4_gemm.cu",
         "csrc/muse_ops.cu",

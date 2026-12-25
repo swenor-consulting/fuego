@@ -4,7 +4,8 @@ Welcome! Fuego is an opinionated LLM inference engine and benchmark suite built 
 
 ## Prerequisites
 
-- **For Rust / CUDA engine development:** An NVIDIA DGX Spark (GB10, `arm64`, CUDA 13+, `nvcc`, `libibverbs-dev`, Rust stable toolchain).
+- **For Rust type checks and pure-logic tests without CUDA:** Linux with the Rust stable toolchain and `libibverbs-dev`.
+- **For CUDA builds and GPU testing:** An NVIDIA DGX Spark (GB10, `arm64`, CUDA 13+, `nvcc`, `libibverbs-dev`, Rust stable toolchain).
 - **For benchmark, validator, and protocol work (CPU-only):** Python 3.12+.
 
 ## Building and Running Tests
@@ -27,7 +28,19 @@ python3 -m unittest bench/results/test_validate.py -v
 3. For any Rust, CUDA, or server change, first measure the speed against the merge base, then run `./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile muse1 --speed-file /tmp/fuego_speed.json` (the profile of the server you started) against your clean PR commit on your own DGX Spark ([section 4](#4-spark-hardware--sparkmodelbench-ci-gate); add `--sparkmodelbench` for kernel, sampling, or serving changes) and paste the generated **Spark CI Proof** block into the PR description.
 4. A pasted proof block is your claim, not independent verification. The maintainer reads the diff and runs their own checks on their Sparks; that run is the gate before merging to `main`.
 
-### 2. Rust Unit Tests & Release Build (on DGX Spark)
+### 2. Rust Unit Tests & Release Build
+
+On Linux with `libibverbs-dev`, the public CI commands check workspace types and test pure Rust logic without CUDA:
+
+```bash
+FUEGO_SKIP_CUDA=1 cargo check --locked --workspace
+FUEGO_SKIP_CUDA=1 RUSTFLAGS="-C link-arg=-Wl,--unresolved-symbols=ignore-all" \
+  cargo test --locked -p fuego -p fuego-model
+```
+
+The test linker flag allows unresolved CUDA symbols. These commands do not build or run GPU code, and do not replace Spark proof. Do not use the flag for an engine build or call CUDA from these tests.
+
+On a DGX Spark, leave `FUEGO_SKIP_CUDA` and the test linker flag unset for the CUDA build and tests:
 
 ```bash
 cargo test -p fuego -p fuego-model

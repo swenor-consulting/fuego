@@ -42,6 +42,21 @@ jobs:
           cargo test --locked -p fuego-spec
           cargo test --locked -p fuego-rdma
 
+      - name: Type-check the Rust workspace without CUDA
+        env:
+          FUEGO_SKIP_CUDA: "1"
+        run: |
+          echo "Rust types only: GPU code is not built or run; the Spark proof is still required where applicable."
+          cargo check --locked --workspace
+
+      - name: Test Fuego and Fuego Model pure Rust logic
+        env:
+          FUEGO_SKIP_CUDA: "1"
+          RUSTFLAGS: "-C link-arg=-Wl,--unresolved-symbols=ignore-all"
+        run: |
+          echo "Pure logic only: tests must not call CUDA; this does not build or run GPU code or replace Spark proof."
+          cargo test --locked -p fuego -p fuego-model
+
       - name: Validate benchmark registries and artifact checksums
         run: |
           python3 bench/results/validate.py
