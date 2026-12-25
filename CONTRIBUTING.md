@@ -4,7 +4,7 @@ Welcome! Fuego is an opinionated LLM inference engine and benchmark suite built 
 
 ## Prerequisites
 
-- **For Rust type checks and pure-logic tests without CUDA:** Linux with the Rust stable toolchain and `libibverbs-dev`.
+- **For Rust type checks and pure-logic tests without CUDA:** Linux with the Rust stable toolchain, `gcc`, `ar`, and `libibverbs-dev`.
 - **For CUDA builds and GPU testing:** An NVIDIA DGX Spark (GB10, `arm64`, CUDA 13+, `nvcc`, `libibverbs-dev`, Rust stable toolchain).
 - **For benchmark, validator, and protocol work (CPU-only):** Python 3.12+.
 
@@ -30,7 +30,7 @@ python3 -m unittest bench/results/test_validate.py -v
 
 ### 2. Rust Unit Tests & Release Build
 
-On Linux with `libibverbs-dev`, the public CI commands check workspace types and test pure Rust logic without CUDA:
+With the Linux prerequisites above, the public CI commands check workspace types and test pure Rust logic without CUDA:
 
 ```bash
 FUEGO_SKIP_CUDA=1 cargo check --locked --workspace

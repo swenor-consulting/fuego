@@ -31,8 +31,8 @@ Changing one of these needs the owner's approval and a `Gate:` line in the pull 
 | Registry, protocol and checksum checks | Anywhere with Python 3.12 | `python3 bench/results/validate.py` and `python3 -m unittest bench/results/test_validate.py -v` |
 | Speculation core | Anywhere with Rust | `cargo test --locked -p fuego-spec` |
 | RDMA transport | Host with libibverbs headers; tests need the network hardware | `cargo build --locked -p fuego-rdma` |
-| Workspace Rust types | Linux with Rust and `libibverbs-dev`, no CUDA | `FUEGO_SKIP_CUDA=1 cargo check --locked --workspace` |
-| Model and engine pure Rust logic | Linux with Rust and `libibverbs-dev`, no CUDA | `FUEGO_SKIP_CUDA=1 RUSTFLAGS="-C link-arg=-Wl,--unresolved-symbols=ignore-all" cargo test --locked -p fuego -p fuego-model` |
+| Workspace Rust types | Linux with Rust, `gcc`, `ar`, and `libibverbs-dev`, no CUDA | `FUEGO_SKIP_CUDA=1 cargo check --locked --workspace` |
+| Model and engine pure Rust logic | Linux with Rust, `gcc`, `ar`, and `libibverbs-dev`, no CUDA | `FUEGO_SKIP_CUDA=1 RUSTFLAGS="-C link-arg=-Wl,--unresolved-symbols=ignore-all" cargo test --locked -p fuego -p fuego-model` |
 | Kernels, model, engine with CUDA | DGX Spark with CUDA 13.0 | `cargo test --locked -p fuego -p fuego-model` |
 | Live HTTP and SSE contract | DGX Spark with a running server | `scripts/ci_spark.sh --url URL` |
 
