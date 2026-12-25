@@ -22,7 +22,7 @@ Fuego is an opinionated, Spark-native LLM inference engine and reproducible benc
 These code paths are not part of any published setup:
 
 - **Dedicated Saguaro drafter Spark:** `saguaro-worker` runs the drafter on a separate node ([`saguaro.rs`](crates/engine/src/saguaro.rs)).
-- **Muse on 3 Sparks:** `run_serve` wires two target ranks and a third Saguaro rank ([`main.rs`](crates/engine/src/main.rs)).
+- **Muse on 3 Sparks:** `run_serve` with `--tp 3` and the `tp3` workers split the target model across all three ranks ([`main.rs`](crates/engine/src/main.rs)); this is separate from the dedicated Saguaro worker.
 - **UniVer tree verification:** The UniVer verifier is exercised only by `bench1`, not by the HTTP server ([`main.rs`](crates/engine/src/main.rs)).
 - **SpecSched planner:** With the Muse drafter loaded, `FUEGO_MUSE_BATCH_SPEC=0` selects the fallback single-drafter planner ([`server.rs`](crates/engine/src/server.rs)).
 - **DeepSeek on 8 Sparks:** The weight layout can split across eight ranks ([`arch.rs`](crates/model/src/arch.rs)), but `serve-ds1214` uses a fixed four-rank transport ([`ds_server.rs`](crates/engine/src/ds_server.rs)).
@@ -33,7 +33,7 @@ These code paths are not part of any published setup:
   - `W4A16_NVFP4` and `MXFP4` / `FP8` GEMMs tuned for GB10's unified memory bandwidth and tensor cores.
   - Fused RMSNorm, SwiGLU, sliding-window RoPE and global NoPE attention, DeepSeek MLA / compressed KV attention, and logit softcapping.
 - **`crates/rdma`**: Zero-NCCL, one-sided `libibverbs` `RDMA_WRITE` collectives with UMA trailing-flag polling:
-  - The host AllReduce selector uses Switch 1-Hop Direct through 45 KiB. DeepSeek's four-rank GPU AllReduce on a switch uses 1-hop below 327,680 elements and switches to a bandwidth-oriented ring at or above that cutoff.
+  - The host AllReduce selector uses Switch 1-Hop Direct through 45 KiB. On a four-rank switch, DeepSeek's generic BF16 GPU helper (`allreduce_bf16_inplace_slot`) uses 1-hop below 327,680 elements and a bandwidth-oriented ring at or above that cutoff. The separate short FFN prefill path can use a 1-hop FP8 exchange instead.
   - Dual-rail 200GbE striping and direct ring fallback for switchless clusters.
 - **`crates/spec`**: Exact lossless speculative verification primitives (`UniVer` tree verification, `Saguaro` async pre-draft cache, continuous batch scheduler).
 - **`crates/model`**: Safetensors weight loaders and GPU forward-pass runners:
