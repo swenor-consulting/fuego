@@ -7,7 +7,7 @@ Fuego is an opinionated, Spark-native LLM inference engine and reproducible benc
 ## 1. Philosophy (The Fuego Constitution)
 
 1. **Opinionated for DGX Sparks ("You can't tame the Fuego").** Pick a supported Spark count (1, 2, or 4) and model, and Fuego gives you the single best tested configuration and copy-paste command out of the box. Advanced knobs exist, but the default setup is the one we actually run.
-2. **Fastest real-world value, not chasing synthetic numbers.** We optimize for usable everyday quality and real problem-solving speed, not inflated short-prompt `tok/s` or artificial output caps. Defaults are usable out of the box (`max_tokens=4096`, clean channel isolation, HTTP 400 on context overflow).
+2. **Fastest real-world value, not chasing synthetic numbers.** We optimize for usable everyday quality and real problem-solving speed, not inflated short-prompt `tok/s` or artificial output caps. Defaults are usable out of the box (`max_tokens=4096`, clean channel isolation, HTTP 400 on context overflow, real `tool_calls` parsing, lossless sampling for a request that runs alone).
 3. **Open, checksummed proof for every score.** Every benchmark artifact in `bench/results/` is pinned by SHA-256 checksum, exact 40-character engine revision, model weights revision, and protocol manifest. Public scores on [enfuego.dev](https://enfuego.dev) are ingested directly from these verified artifacts.
 
 ## 2. Target Hardware & Topologies
@@ -17,7 +17,7 @@ Fuego is an opinionated, Spark-native LLM inference engine and reproducible benc
 | **1 Spark** | 1x DGX Spark (128 GB) | Local | Muse Glimmer 1.5 30B NVFP4 + DFlash2 |
 | **2 Sparks** | 2x DGX Spark (256 GB) | Dual-rail 200GbE ConnectX-7 RoCEv2 | Muse Glimmer 1.5 30B NVFP4 + DFlash2 |
 | **4 Sparks** | 4x DGX Spark (512 GB) | Switch 1-Hop Direct / Direct Ring RoCEv2 | DeepSeek-V4.1-Flash (FP8+MXFP4 + DSpark + Engram), Muse Glimmer 1.5 30B NVFP4 + DFlash2 |
-| **8 Sparks** | 8x DGX Spark (1 TB) | Switch fabric (planned) | Not supported for serving |
+| **8 Sparks** | 8x DGX Spark (1 TB) | Switch fabric (in progress) | Not supported for serving |
 
 These code paths are not part of any published setup:
 
@@ -44,7 +44,7 @@ These code paths are not part of any published setup:
   - **Trusted networks only:** The server has no login or TLS. Do not expose it directly to the internet.
   - Both servers separate reasoning from visible content and report `usage.completion_tokens_details.reasoning_tokens` and `usage.prompt_tokens_details.cached_tokens`. DeepSeek reports zero cached tokens for batched requests. Both reject requests that exceed the configured context with HTTP 400 `context_length_exceeded`.
   - Muse emits structured `tool_calls` in both SSE and non-streaming chat responses. DeepSeek emits structured `tool_calls` only in non-streaming chat responses.
-  - Both servers return prompt logprobs on non-streaming `POST /v1/completions` with `echo: true` and `logprobs` set.
+  - Both servers support prompt logprobs for standalone, non-streaming `POST /v1/completions` requests with `echo: true` and `logprobs` set.
   - Greedy speculative decoding preserves plain autoregressive output. Exact speculative rejection sampling applies when a request runs alone; on both servers, a sampled request that joins an active batch can fall back to greedy decoding.
   - DeepSeek's batch slots hold 10,240 tokens (`BATCH_MAX_SEQ`); admission reserves 32 tokens, leaving up to 10,208 for the prompt plus requested output. The DeepSeek fast paths also have separate limits: GPU top-k uses a cutoff of 40,960 compressed positions, and an SP4 prefill that starts at a nonzero offset must end at or below 40,960 tokens. These are not the server's overall context limit.
 - **`scripts/` & `bench/`**:
