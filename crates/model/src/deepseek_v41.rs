@@ -19,8 +19,6 @@ use fuego_kernels::*;
 use fuego_rdma::RdmaGroup;
 use std::ffi::c_void;
 
-const TASK_3_CI_TYPE_ERROR_PROBE: u32 = "TASK-3: intentional CI type error probe";
-
 /// Slice a row-major 2D byte matrix `[rows, row_bytes]` along rows `[r0 .. r0 + nr]`.
 fn slice_rows(data: &[u8], row_bytes: usize, r0: usize, nr: usize) -> Vec<u8> {
     let start = r0 * row_bytes;
