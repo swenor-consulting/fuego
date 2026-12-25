@@ -1,0 +1,45 @@
+# Fuego design brief
+
+Written by Fleet Main at adoption on 2026-12-25 from the owner's request, the README and the [testing protocol](../bench/TESTING_PROTOCOL.md). The owner may correct it at any time.
+
+## Product
+
+Fuego is an opinionated LLM inference engine and benchmark suite in Rust and CUDA C++. It runs only on NVIDIA DGX Spark (GB10, `sm_121a`) with 1, 2, 4 and later 8 Sparks. It picks the best model, quantization, drafter and transport for each number of Sparks and tells the user what to run. Results are published at enfuego.dev, which lives in the companion repository `swenor-consulting/fuego-site` and is not part of this project.
+
+Users are DGX Spark owners who want one command that works, and power users who override flags. The engine offers an OpenAI-compatible HTTP and SSE API.
+
+Current targets: Muse Glimmer 1.5 30B NVFP4 with DFlash-2, and DeepSeek-V4.1-Flash (FP8 and MXFP4) with DSpark on 4 Sparks.
+
+## Non-negotiables
+
+Changing one of these needs the owner's approval and a `Gate:` line in the pull request.
+
+1. **Real value over synthetic numbers.** Defaults are tuned for answers that are fast, coherent and free of repetition loops.
+2. **Lossless speculative decoding.** Greedy output with speculation equals plain autoregressive output (`exact_match_ar == true`).
+3. **Every published number can be checked.** It belongs to one committed 40-character revision and to checksummed files in `bench/results/`, produced as the testing protocol says. No estimates, no mixed revisions, no skipped suites. Never edit a result by hand to make a check pass.
+4. **DGX Spark only.** No work for other hardware.
+5. **Private until the owner says otherwise.** The repository stays private. Raw prompts, raw answers and private metadata are never committed.
+
+## Architecture
+
+The README describes the crates and the engine. `DESIGN.md` is an early plan and partly outdated (Pad TASK-4); where they differ, the code decides.
+
+## Toolchain and verification
+
+| What | Where it runs | Command |
+|---|---|---|
+| Registry, protocol and checksum checks | Anywhere with Python 3.12 | `python3 bench/results/validate.py` and `python3 -m unittest bench/results/test_validate.py -v` |
+| Speculation core | Anywhere with Rust | `cargo test --locked -p fuego-spec` |
+| RDMA transport | Host with libibverbs headers; tests need the network hardware | `cargo build --locked -p fuego-rdma` |
+| Kernels, model, engine | DGX Spark with CUDA 13.0 | `cargo test --locked -p fuego -p fuego-model` |
+| Live HTTP and SSE contract | DGX Spark with a running server | `scripts/ci_spark.sh --url URL` |
+
+The machine that runs the Fleet lanes has no CUDA compiler. A change to GPU code, the model, the engine or the transport is not verified until it ran on a Spark. Say so in the pull request instead of claiming it, and keep the pull request open until Main has arranged the run.
+
+## Using the Sparks
+
+The Sparks are shared, and benchmark runs need them without any other load. Builders never log in to a Spark, start a GPU job or stop a process there on their own. Main asks Hestia for a named Spark and a time slot for each job and records the answer on the Pad task.
+
+## Plan
+
+Pad `PLAN-1` owns scope, order and open questions.

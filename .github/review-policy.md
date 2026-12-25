@@ -1,0 +1,23 @@
+# Fuego review policy
+
+Apply Fleet's [shared review policy](../.omp/skills/fleet/references/review-policy.md) and the [portable manual publication procedure](../.omp/skills/fleet/references/review-and-publication.md).
+
+## Threat model
+
+- **Trust boundaries:** (1) HTTP and SSE requests to the engine. Any client on the network may send malformed, oversized or many parallel requests. They must be refused or served without a crash, a hang or memory corruption, and no output, reasoning text or cached prefix content of one request may appear in the response to another. The server has no login and no TLS; it belongs on a trusted network, and documentation must not suggest otherwise. (2) Model output that the evaluation scripts run as code. It is untrusted and runs only in separate processes with resource limits. (3) Benchmark claims. Files under `bench/results/` must match their checksums, protocol and engine revision; a change that lets a wrong or incomplete result pass validation breaks core acceptance. (4) Secrets and private data: no credentials, raw prompts, raw answers or private metadata in Git, logs or artifacts.
+- **Trusted infrastructure:** The operator's Sparks and the direct RDMA network between the ranks of one cluster, including the other ranks. The operator's command line and environment. Model weights from the pinned Hugging Face revisions. The CUDA toolkit, crates pinned in `Cargo.lock`, Muster CI runners, GitHub and GitHub Actions.
+- **Out-of-scope compromises:** A compromised Spark, rank, runner, GitHub account or dependency. An attacker inside the cluster network. Deliberately malicious weights. Exposing the server to the internet. Overload by more valid requests than the documented capacity, if the server recovers. Speed and quality judgements that the testing protocol does not define.
+
+## Merge criteria
+
+The target is `main`. Apply the pinned shared review policy: block introduced secret leakage, cross-user exposure, data loss/corruption, broken core acceptance or broken build/CI. P2/P3 and pre-existing notes are advisory; Pad filing is not a publication gate. A severity label or backlog note cannot clear a real blocker or missing evidence.
+
+Changes to the product's non-negotiables in the [design brief](../docs/design-brief.md) require owner approval and a `Gate:` line in the PR recording it. Other review-policy edits are Main decisions. Existing product non-negotiables still bind until the owner approves a change to them.
+
+Keep review and CI independent: fresh unadvised read-only Sol medium review, then verify the required CI for the exact final head. Default accepted verdict is `PASS`; this is manual publication, not authority to arm auto-merge. Main gives exact-head GO after both gates and the live target/head recheck. The builder squash-merges without bypass. No Review Bot is assumed.
+
+## Required CI
+
+`Registry, Protocol & Harness Checks` from `.github/workflows/ci.yml`, on the Muster runner `1c-4g`. It must be green on the exact final head. `main` has no GitHub ruleset yet, so GitHub does not enforce this; Main checks it before every GO.
+
+This check does not build or run GPU code. For a change to `crates/kernels`, `crates/model`, `crates/engine` or `crates/rdma` that affects behavior, the pull request needs evidence from a DGX Spark for the exact final head: the command, the Spark, the result and the revision. Missing evidence is a missing gate, not an advisory note. Changes that cannot affect behavior, such as comments, say why no run is needed.

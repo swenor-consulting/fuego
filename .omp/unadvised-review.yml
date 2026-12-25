@@ -1,0 +1,47 @@
+# Stock omp overlay. Use the applicable recipe from the pinned PR target:
+# Fleet manual review: https://github.com/cswenor/fleet/blob/main/docs/MAIN.md#independent-review
+# Other projects: use the target's policy and .omp/skills/fleet/references/review-and-publication.md.
+# Reviewer contract: .omp/skills/fleet/references/review-policy.md on the pinned target.
+# Severity comes from that policy's Findings and verdicts, not from model settings.
+# No host paths: copy unchanged with the project workflow skill.
+modelRoles:
+  default: openai-codex/gpt-6.2-sol:medium
+  smol: openai-codex/gpt-6.2-sol:medium
+  fast_worker: openai-codex/gpt-6.2-sol:medium
+  good_worker: openai-codex/gpt-6.2-sol:medium
+  task: openai-codex/gpt-6.2-sol:medium
+  review: openai-codex/gpt-6.2-sol:medium
+  designer: openai-codex/gpt-6.2-sol:medium
+  plan: openai-codex/gpt-6.2-sol:medium
+  advisor: openai-codex/gpt-6.2-sol:medium
+  widget: openai-codex/gpt-6.2-sol:medium
+advisor:
+  enabled: false
+retry:
+  modelFallback: false
+  usageAwareFallback: false
+  fallbackChains:
+    openai-codex/gpt-6.2-sol: []
+autoResume: false
+extendedContext: false
+composer:
+  predictions: false
+async:
+  widgets: false
+title:
+  refreshOnReplan: false
+prewalk:
+  enabled: false
+  auto: false
+plan:
+  defaultOnStartup: false
+codexResets:
+  autoRedeem: 'no' # Older omp binaries still honor this legacy switch.
+  autoRedeem5h: 'no'
+  autoRedeemWeekly: 'no'
+  expirySalvage: false
+claudeResets:
+  autoRedeem: 'no' # Older omp binaries still honor this legacy switch.
+  autoRedeem5h: 'no'
+  autoRedeemWeekly: 'no'
+  autoRedeemFable: 'no'

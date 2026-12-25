@@ -1,0 +1,25 @@
+modelRoleStorage: project
+modelRoles:
+  default: anthropic/claude-opus-5-5:high
+  plan: openai-codex/gpt-6.2-sol:medium
+  task: openai-codex/gpt-6.2-sol:medium
+  good_worker: openai-codex/gpt-6.2-sol:medium
+  designer: openai-codex/gpt-6.2-sol:medium
+  review: openai-codex/gpt-6.2-sol:medium
+  smol: anthropic/claude-sonnet-5-5:medium
+  fast_worker: anthropic/claude-sonnet-5-5:medium
+advisor:
+  enabled: false
+composer:
+  predictions: false
+codexResets:
+  autoRedeem: 'no'
+  autoRedeem5h: 'no'
+  autoRedeemWeekly: 'no'
+  autoRedeemFable: 'no'
+  expirySalvage: false
+claudeResets:
+  autoRedeem: 'no'
+  autoRedeem5h: 'no'
+  autoRedeemWeekly: 'no'
+  autoRedeemFable: 'no'
