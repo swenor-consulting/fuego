@@ -201,6 +201,9 @@ pub struct ChatCompletionReq<T = serde_json::Value> {
     pub max_reasoning_tokens: Option<usize>,
     #[serde(default)]
     pub tools: Option<Vec<T>>,
+    /// Read by the Muse server only.
+    #[serde(default)]
+    pub tool_choice: Option<serde_json::Value>,
     #[serde(default)]
     pub priority: Option<String>,
     #[serde(default)]
@@ -342,6 +345,24 @@ fn zero_max_tokens_response() -> Response {
         }
     });
     (StatusCode::BAD_REQUEST, Json(body)).into_response()
+}
+
+fn invalid_reasoning_effort_body(value: &str) -> serde_json::Value {
+    let valid = MUSE_SUPPORTED_REASONING_EFFORTS.join(", ");
+    serde_json::json!({
+        "error": {
+            "message": format!(
+                "Unsupported reasoning_effort '{value}'. Supported values: {valid}, or a non-negative integer."
+            ),
+            "type": "invalid_request_error",
+            "param": "reasoning_effort",
+            "code": "invalid_value"
+        }
+    })
+}
+
+fn invalid_reasoning_effort_response(value: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(invalid_reasoning_effort_body(value))).into_response()
 }
 
 pub fn invalid_prompt_response(message: &str) -> Response {
@@ -1217,14 +1238,36 @@ fn check_token_ids(ids: &[serde_json::Number], vocab_size: usize) -> Option<Vec<
         .collect()
 }
 
-fn normalize_muse_effort(reasoning_effort: Option<&str>) -> &str {
-    match reasoning_effort.unwrap_or("low") {
-        "none" | "0" => "0",
-        "low" => "256",
-        "medium" => "512",
-        "high" => "1024",
-        other => other,
+const MUSE_DEFAULT_REASONING_EFFORT: &str = "medium";
+const MUSE_REASONING_EFFORTS: [(&str, &str); 5] = [
+    ("none", "0"),
+    ("low", "8"),
+    ("medium", "32"),
+    ("high", "256"),
+    ("xhigh", "512"),
+];
+const MUSE_SUPPORTED_REASONING_EFFORTS: [&str; 5] = [
+    MUSE_REASONING_EFFORTS[0].0,
+    MUSE_REASONING_EFFORTS[1].0,
+    MUSE_REASONING_EFFORTS[2].0,
+    MUSE_REASONING_EFFORTS[3].0,
+    MUSE_REASONING_EFFORTS[4].0,
+];
+
+fn resolve_muse_effort(reasoning_effort: Option<&str>) -> Option<&str> {
+    let raw = reasoning_effort.unwrap_or(MUSE_DEFAULT_REASONING_EFFORT);
+    if let Some((_, strength)) = MUSE_REASONING_EFFORTS.iter().find(|&&(name, _)| name == raw) {
+        return Some(strength);
     }
+    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        let trimmed = raw.trim_start_matches('0');
+        return Some(if trimmed.is_empty() { "0" } else { trimmed });
+    }
+    None
+}
+
+fn normalize_muse_effort(reasoning_effort: Option<&str>) -> &str {
+    resolve_muse_effort(reasoning_effort).unwrap_or_else(|| reasoning_effort.unwrap_or("32"))
 }
 
 /// Every Muse special token has the form `<|...|>` and the tokenizer matches them anywhere in the
@@ -1643,8 +1686,9 @@ impl MuseChannelParser {
         }
     }
 
+    /// `length` stays, because the calls before the cut may not be all the model wanted to make.
     fn finish_reason(&self, engine_reason: String) -> String {
-        if self.tool_calls.is_empty() { engine_reason } else { "tool_calls".to_string() }
+        if engine_reason == "stop" && !self.tool_calls.is_empty() { "tool_calls".to_string() } else { engine_reason }
     }
 
     fn finalize<F>(&self, decode: F) -> (Option<String>, String)
@@ -1677,6 +1721,122 @@ where
     parser.finalize(&decode)
 }
 
+/// Whether two values are equal, where 1 equals 1.0. Integers are compared exactly.
+fn same_value(a: &OrderedJson, b: &OrderedJson) -> bool {
+    match (a, b) {
+        (OrderedJson::Number(x), OrderedJson::Number(y)) if x.is_f64() || y.is_f64() => x.as_f64() == y.as_f64(),
+        _ => a == b,
+    }
+}
+
+/// Checks one value against a parameter schema.
+struct SchemaCheck<'a> {
+    value: &'a OrderedJson,
+    /// Also allow a value of the same JSON type as a listed `enum` or `const` value.
+    any_member: bool,
+    /// The function's `parameters`, which hold the `$ref` targets.
+    root: &'a OrderedJson,
+    /// How many more schemas to look at, so that recursive and huge schemas end quickly.
+    left: std::cell::Cell<usize>,
+}
+
+impl SchemaCheck<'_> {
+    /// Judged by `type`, `nullable`, `enum`, `const`, `anyOf`, `oneOf`, `allOf` and local `$ref`.
+    /// `None` if they do not decide it or no schemas are `left`. `depth` is how many references may
+    /// still be nested.
+    fn allows(&self, schema: &OrderedJson, depth: usize) -> Option<bool> {
+        self.left.set(self.left.get().checked_sub(1)?);
+        let is_type = |t: &OrderedJson| match (t.as_str(), self.value) {
+            (Some("string"), OrderedJson::String(_))
+            | (Some("null"), OrderedJson::Null)
+            | (Some("boolean"), OrderedJson::Bool(_))
+            | (Some("number"), OrderedJson::Number(_))
+            | (Some("array"), OrderedJson::Array(_))
+            | (Some("object"), OrderedJson::Object(_)) => true,
+            (Some("integer"), OrderedJson::Number(n)) => n.as_f64().is_some_and(|f| f.fract() == 0.0),
+            _ => false,
+        };
+        let type_allows = schema.get("type").map(|t| is_type(t) || t.items().iter().any(is_type));
+        // Many schemas declare null this way and leave it out of the `enum`.
+        let nullable = type_allows == Some(true) || schema.get("nullable") == Some(&OrderedJson::Bool(true));
+        if *self.value == OrderedJson::Null && nullable {
+            return Some(true);
+        }
+        let is_member = |m: &OrderedJson| {
+            same_value(m, self.value)
+                || self.any_member && std::mem::discriminant(m) == std::mem::discriminant(self.value)
+        };
+        let any_of = |key: &str| {
+            let branches = schema.get(key)?.items().iter().map(|b| self.allows(b, depth));
+            // `Some(true)` wins over an undecided branch, which wins over `Some(false)`.
+            branches.max_by_key(|b| match b {
+                Some(true) => 2,
+                None => 1,
+                Some(false) => 0,
+            })?
+        };
+        let referenced = || {
+            let path = schema.get("$ref")?.as_str()?.strip_prefix("#/")?;
+            let depth = depth.checked_sub(1)?;
+            let target = path
+                .split('/')
+                .try_fold(self.root, |at, key| at.get(&key.replace("~1", "/").replace("~0", "~")))?;
+            self.allows(target, depth)
+        };
+        let all_of = schema.get("allOf").map_or(&[][..], OrderedJson::items);
+        [
+            type_allows,
+            // An empty or malformed `enum` counts as absent.
+            schema.get("enum").map(OrderedJson::items).filter(|e| !e.is_empty()).map(|e| e.iter().any(is_member)),
+            schema.get("const").map(is_member),
+            any_of("anyOf"),
+            any_of("oneOf"),
+            referenced(),
+        ]
+        .into_iter()
+        .chain(all_of.iter().map(|s| self.allows(s, depth)))
+        .flatten()
+        .reduce(|a, b| a && b)
+    }
+}
+
+/// The value of one parameter. Muse writes strings, numbers, booleans and null without quotes, and
+/// lists and objects as JSON, so `5` can be text or a number and only the schema can tell:
+/// 1. `null`, a list or an object is JSON unless the schema forbids it.
+/// 2. Otherwise, text that the schema allows stays text, also when a number or boolean would fit:
+///    that keeps every digit.
+/// 3. Otherwise, any other JSON value that the schema allows is that value.
+/// 4. If nothing fits, the value stays text if the schema allows some string, and is read as JSON
+///    if possible when it does not, or when it says nothing about the type.
+///
+/// With `"type": "string"` the value is always text, whatever the rest of the schema says, except
+/// for a `null` that the schema allows.
+fn muse_argument(raw: &str, schema: &OrderedJson, root: &OrderedJson) -> OrderedJson {
+    let text = OrderedJson::String(raw.to_string());
+    let Ok(json) = serde_json::from_str::<OrderedJson>(raw) else { return text };
+    let allows = |value: &OrderedJson, any_member| {
+        SchemaCheck { value, any_member, root, left: 1000.into() }.allows(schema, 4)
+    };
+    let json_allowed = allows(&json, false);
+    if schema.get("type").and_then(OrderedJson::as_str) == Some("string") {
+        return if raw == "null" && json_allowed == Some(true) { json } else { text };
+    }
+    let distinct = match json {
+        OrderedJson::Null => raw == "null",
+        OrderedJson::Array(_) | OrderedJson::Object(_) => true,
+        _ => false,
+    };
+    if distinct && json_allowed != Some(false) {
+        json
+    } else if allows(&text, false) == Some(true)
+        || (json_allowed != Some(true) && allows(&text, true) == Some(true))
+    {
+        text
+    } else {
+        json
+    }
+}
+
 /// Reads the `<atem:invoke>` calls of one message addressed to a tool. Returns `None` unless every
 /// call is complete and names a function in `tools`.
 fn parse_muse_tool_message(body: &str, tools: &[OrderedJson], first_index: usize) -> Option<Vec<ToolCall>> {
@@ -1687,20 +1847,14 @@ fn parse_muse_tool_message(body: &str, tools: &[OrderedJson], first_index: usize
         let (name, mut inner) = invoke.split_once("\">")?;
         let name = unesc_attr(name);
         let tool = tools.iter().find(|t| function_name(t) == name)?;
-        let properties = tool_function(tool).get("parameters").and_then(|p| p.get("properties"));
+        let parameters = tool_function(tool).get("parameters").unwrap_or(&OrderedJson::Null);
         let mut args = Vec::new();
         while let Some(param) = inner.trim_start().strip_prefix("<atem:parameter name=\"") {
             let (key, after) = param.split_once("\">")?;
             let (value, next) = after.split_once("</atem:parameter>")?;
             let key = unesc_attr(key);
-            let kind = properties.and_then(|p| p.get(&key)).and_then(|p| p.get("type"));
-            let text = || OrderedJson::String(value.to_string());
-            let value = if kind.and_then(OrderedJson::as_str) == Some("string") {
-                text()
-            } else {
-                serde_json::from_str(value).unwrap_or_else(|_| text())
-            };
-            args.push((key, value));
+            let schema = parameters.get("properties").and_then(|p| p.get(&key)).unwrap_or(&OrderedJson::Null);
+            args.push((key, muse_argument(value, schema, parameters)));
             inner = next;
         }
         rest = inner.trim_start().strip_prefix("</atem:invoke>")?;
@@ -1855,8 +2009,8 @@ async fn handle_health(State(st): State<AppState>) -> Json<serde_json::Value> {
         "model": "muse-glimmer-1.5-30b-nvfp4",
         "tp_size": st.tp_size,
         "max_model_len": st.max_seq,
-        "default_reasoning_effort": "low",
-        "supported_reasoning_efforts": ["none", "low", "medium", "high"],
+        "default_reasoning_effort": MUSE_DEFAULT_REASONING_EFFORT,
+        "supported_reasoning_efforts": MUSE_SUPPORTED_REASONING_EFFORTS,
         "saguaro": st.has_saguaro,
         "features": ["sse_stream", "prefix_kv_cache", "tool_calls", "nvfp4_global_kv", "swa_ring_64k", "specsched_batching", "reasoning_telemetry"]
     }))
@@ -1870,8 +2024,8 @@ async fn handle_models(State(st): State<AppState>) -> Json<serde_json::Value> {
             "object": "model",
             "owned_by": "fuego",
             "max_model_len": st.max_seq,
-            "default_reasoning_effort": "low",
-            "supported_reasoning_efforts": ["none", "low", "medium", "high"]
+            "default_reasoning_effort": MUSE_DEFAULT_REASONING_EFFORT,
+            "supported_reasoning_efforts": MUSE_SUPPORTED_REASONING_EFFORTS
         }]
     }))
 }
@@ -1897,17 +2051,51 @@ async fn handle_tokenize(State(st): State<AppState>, Json(req): Json<TokenizeReq
     .into_response()
 }
 
+/// The tools to offer for this `tool_choice`, or the message of an HTTP 400. The server cannot make
+/// the model call a tool, so a choice that asks for that works like `auto`: clients such as
+/// smolagents send `required` by default.
+fn offered_tools(choice: Option<&serde_json::Value>, tools: Option<Vec<OrderedJson>>) -> Result<Vec<OrderedJson>, String> {
+    let known = match choice {
+        None => Some("auto"),
+        Some(serde_json::Value::String(s)) => Some(s.as_str()).filter(|s| ["none", "auto", "required", "any"].contains(s)),
+        Some(c) => c["type"].as_str(),
+    };
+    match known {
+        Some("none") => Ok(Vec::new()),
+        Some(_) => Ok(tools.unwrap_or_default()),
+        None => Err("tool_choice must be \"none\", \"auto\", \"required\", \"any\" or an object with a \"type\".".into()),
+    }
+}
+
+fn invalid_tool_choice_response(message: &str) -> Response {
+    let body = serde_json::json!({
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "param": "tool_choice",
+            "code": "invalid_value"
+        }
+    });
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
+}
+
 async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionReq<OrderedJson>>) -> Response {
     if req.max_tokens == 0 {
         return zero_max_tokens_response();
     }
+    let tools = match offered_tools(req.tool_choice.as_ref(), req.tools) {
+        Ok(tools) => tools,
+        Err(message) => return invalid_tool_choice_response(&message),
+    };
     let model_name = req.model.unwrap_or_else(|| "muse-glimmer-1.5-30b-nvfp4".into());
-    let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+    let has_tools = !tools.is_empty();
     let requested = requested_effort(req.reasoning_effort.as_deref(), req.chat_template_kwargs.as_ref());
-    let effort = normalize_muse_effort(requested);
+    let Some(effort) = resolve_muse_effort(requested) else {
+        return invalid_reasoning_effort_response(requested.unwrap_or(""));
+    };
     let started_in_user = effort == "0" && !has_tools;
-    let prompt_text = format_muse_chat(&req.messages, requested, req.tools.as_deref());
-    let mut parser = MuseChannelParser::new(started_in_user, req.tools.unwrap_or_default());
+    let prompt_text = format_muse_chat(&req.messages, Some(effort), Some(&tools));
+    let mut parser = MuseChannelParser::new(started_in_user, tools);
     let enc = st.tokenizer.encode(prompt_text, false).expect("tokenize chat");
     let prompt_ids: Vec<u32> = enc.get_ids().to_vec();
 
@@ -3234,12 +3422,53 @@ mod tests {
         assert!(off.ends_with("<|start|>assistant to=user<|message|>"));
 
         let def = format_muse_chat(&msgs, None, None);
-        assert!(def.contains("Reasoning strength: 256."));
+        assert!(def.contains("Reasoning strength: 32."));
         assert!(def.ends_with("<|start|>assistant"));
 
+        let low = format_muse_chat(&msgs, Some("low"), None);
+        assert!(low.contains("Reasoning strength: 8."));
+        assert!(low.ends_with("<|start|>assistant"));
+
+        let med = format_muse_chat(&msgs, Some("medium"), None);
+        assert!(med.contains("Reasoning strength: 32."));
+        assert!(med.ends_with("<|start|>assistant"));
+
         let high = format_muse_chat(&msgs, Some("high"), None);
-        assert!(high.contains("Reasoning strength: 1024."));
+        assert!(high.contains("Reasoning strength: 256."));
         assert!(high.ends_with("<|start|>assistant"));
+
+        let xhigh = format_muse_chat(&msgs, Some("xhigh"), None);
+        assert!(xhigh.contains("Reasoning strength: 512."));
+        assert!(xhigh.ends_with("<|start|>assistant"));
+
+        let numeric = format_muse_chat(&msgs, Some("64"), None);
+        assert!(numeric.contains("Reasoning strength: 64."));
+        assert!(numeric.ends_with("<|start|>assistant"));
+    }
+
+    #[test]
+    fn muse_reasoning_effort_validation_and_http_400() {
+        assert!(MUSE_SUPPORTED_REASONING_EFFORTS.contains(&MUSE_DEFAULT_REASONING_EFFORT));
+        assert_eq!(resolve_muse_effort(None), Some("32"));
+        for (name, strength) in MUSE_REASONING_EFFORTS {
+            assert_eq!(resolve_muse_effort(Some(name)), Some(strength));
+        }
+        assert_eq!(resolve_muse_effort(Some("0")), Some("0"));
+        assert_eq!(resolve_muse_effort(Some("00")), Some("0"));
+        assert_eq!(resolve_muse_effort(Some("64")), Some("64"));
+        assert_eq!(resolve_muse_effort(Some("1024")), Some("1024"));
+
+        for bad in ["", "max", "auto", "-1", "high "] {
+            assert_eq!(resolve_muse_effort(Some(bad)), None, "expected rejection for {bad:?}");
+            let resp = invalid_reasoning_effort_response(bad);
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body = invalid_reasoning_effort_body(bad);
+            let msg = body["error"]["message"].as_str().expect("error message");
+            assert_eq!(body["error"]["param"], "reasoning_effort");
+            for level in MUSE_SUPPORTED_REASONING_EFFORTS {
+                assert!(msg.contains(level), "missing {level} in {msg}");
+            }
+        }
     }
 
     #[test]
@@ -3418,7 +3647,7 @@ that can span
 Tool Use Constraints:
 You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.
 
-Reasoning strength: 256.
+Reasoning strength: 32.
 
 Use the appropriate recipient for each message:
 
@@ -3453,7 +3682,7 @@ Use the appropriate recipient for each message:
             {"role": "assistant", "content": "Hello", "reasoning_content": "greet"}, {"role": "user", "content": "Bye"}]}"#;
         assert_eq!(
             prompt(body),
-            "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nBe brief.\n\nReasoning strength: 256.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"user\": final response to the user.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hi <b> | <x|<|eot|><|start|>assistant to=user<|message|>Hello<|eot|><|start|>user<|message|>Bye<|eot|><|start|>assistant"
+            "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nBe brief.\n\nReasoning strength: 32.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"user\": final response to the user.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hi <b> | <x|<|eot|><|start|>assistant to=user<|message|>Hello<|eot|><|start|>user<|message|>Bye<|eot|><|start|>assistant"
         );
     }
 
@@ -3504,6 +3733,9 @@ Use the appropriate recipient for each message:
         let mut p = MuseChannelParser::new(false, tools());
         let (rsn, vis) = parse_muse_tokens(&toks, &mut p, decode);
         assert_eq!(p.tool_calls, streamed.tool_calls);
+        for reason in ["stop", "length"] {
+            assert_eq!(p.finish_reason(reason.into()), streamed.finish_reason(reason.into()));
+        }
         (deltas, p, rsn, vis)
     }
 
@@ -3546,6 +3778,167 @@ Use the appropriate recipient for each message:
             assert_eq!(vis, body);
             assert_eq!(deltas, [MuseDelta::Content(body.into())]);
             assert_eq!(p.finish_reason("length".into()), "length");
+        }
+    }
+
+    #[test]
+    fn muse_truncated_second_call_keeps_length() {
+        let time = "<atem:function_calls>\n<atem:invoke name=\"get_time\">\n</atem:invoke>\n</atem:function_calls>";
+        let cut = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"zip\">100";
+        let (_, p, _, vis) = run_messages(&[("assistant to=get_time", time), ("assistant to=get_weather", cut)]);
+        assert_eq!(p.tool_calls.len(), 1);
+        assert_eq!(vis, cut);
+        assert_eq!(p.finish_reason("length".into()), "length");
+        assert_eq!(p.finish_reason("stop".into()), "tool_calls");
+    }
+
+    /// The arguments the client gets when the model writes `text` for a parameter with this schema.
+    fn argument(schema: &str, text: &str) -> String {
+        let tools = format!(
+            r##"[{{"function": {{"name": "f", "parameters": {{"properties": {{"v": {schema}}}, "$defs": {{
+                "Name": {{"type": "string"}}, "Size": {{"enum": ["1", "2"]}}, "Alias": {{"$ref": "#/$defs/Name"}},
+                "a/b~c": {{"type": "string"}}, "Loop": {{"anyOf": [{{"$ref": "#/$defs/Loop"}}, {{"$ref": "#/$defs/Loop"}}]}},
+                "Shape": {{"anyOf": [{{"$ref": "#/$defs/Round"}}, {{"$ref": "#/$defs/Loop"}}]}},
+                "Round": {{"type": "object"}}}}}}}}}}]"##
+        );
+        let body = format!("<atem:invoke name=\"f\">\n<atem:parameter name=\"v\">{text}</atem:parameter>\n</atem:invoke>");
+        let calls = parse_muse_tool_message(&body, &serde_json::from_str::<Vec<_>>(&tools).unwrap(), 0).unwrap();
+        let args = &calls[0].function.arguments;
+        args.strip_prefix("{\"v\": ").and_then(|a| a.strip_suffix('}')).unwrap().to_string()
+    }
+
+    #[test]
+    fn muse_string_parameters_stay_text() {
+        for schema in [
+            r#"{"type": "string"}"#,
+            r#"{"type": ["string", "null"]}"#,
+            r#"{"anyOf": [{"type": "string"}, {"type": "null"}]}"#,
+            r#"{"oneOf": [{"type": "null"}, {"type": "string"}]}"#,
+            r#"{"allOf": [{"type": "string"}]}"#,
+            r#"{"enum": ["94107", "true", "1e5", "12345678901234567890123", "[1]"]}"#,
+            r#"{"enum": ["a", "b"]}"#,
+            r##"{"$ref": "#/$defs/Name"}"##,
+            r##"{"anyOf": [{"$ref": "#/$defs/Name"}, {"type": "null"}]}"##,
+            r##"{"$ref": "#/$defs/Alias"}"##,
+            r##"{"$ref": "#/$defs/a~1b~0c"}"##,
+            r#"{"type": "string", "enum": []}"#,
+            r#"{"type": "string", "enum": null}"#,
+            r#"{"type": "string", "const": null}"#,
+            r#"{"type": "string", "enum": [2024, 2025]}"#,
+            r#"{"type": ["string", "null"], "enum": []}"#,
+            r#"{"type": ["string", "null"], "enum": null}"#,
+            r#"{"type": ["string", "integer", "boolean"]}"#,
+            r#"{"anyOf": [{"type": "number"}, {"type": "string"}]}"#,
+        ] {
+            for text in ["94107", "true", "1e5", "12345678901234567890123", "[1]"] {
+                assert_eq!(argument(schema, text), format!("\"{text}\""), "{schema}");
+            }
+        }
+    }
+
+    #[test]
+    fn muse_null_needs_a_schema_that_allows_it() {
+        for schema in [
+            r#"{"type": ["string", "null"]}"#,
+            r#"{"anyOf": [{"type": "string"}, {"type": "null"}]}"#,
+            r#"{"enum": ["a", null]}"#,
+            r#"{"type": ["string", "null"], "enum": ["a", "b"]}"#,
+            r#"{"enum": ["a", "b"], "nullable": true}"#,
+            r#"{"type": "string", "nullable": true}"#,
+            r#"{"anyOf": [{"type": "string"}, {}]}"#,
+            r#"{"anyOf": [{"type": "string"}, true]}"#,
+            r#"{"anyOf": [{"type": ["string", "null"], "enum": ["a"]}, {"type": "integer"}]}"#,
+            r##"{"anyOf": [{"$ref": "#/$defs/Size"}, {"type": "null"}]}"##,
+        ] {
+            assert_eq!(argument(schema, "null"), "null", "{schema}");
+        }
+        assert_eq!(argument(r#"{"type": ["string", "null"]}"#, " null"), "\" null\"");
+        for schema in [r#"{"type": "string", "nullable": false}"#, r#"{"enum": ["a", "b"]}"#, r#"{"type": ["string", "integer"]}"#] {
+            assert_eq!(argument(schema, "null"), "\"null\"", "{schema}");
+        }
+    }
+
+    #[test]
+    fn muse_other_parameters_are_json() {
+        for (schema, text, want) in [
+            (r#"{"type": "integer"}"#, "5", "5"),
+            (r#"{"type": ["integer", "null"]}"#, "5", "5"),
+            (r#"{"type": "boolean"}"#, "true", "true"),
+            (r#"{"type": "array"}"#, "[1, 2]", "[1, 2]"),
+            (r#"{}"#, "5", "5"),
+            (r#"{"type": "integer"}"#, "many", "\"many\""),
+            // Lists and objects are written as JSON, so they are told apart from text.
+            (r#"{"anyOf": [{"type": "string"}, {"type": "array"}]}"#, "[\"a\"]", "[\"a\"]"),
+            (r#"{"type": ["string", "object"]}"#, "{\"a\": 1}", "{\"a\": 1}"),
+            // The text is not one of the allowed strings, but the number is allowed.
+            (r#"{"anyOf": [{"enum": ["auto"]}, {"type": "integer"}]}"#, "5", "5"),
+            (r#"{"anyOf": [{"const": "auto"}, {"type": "integer"}]}"#, "auto", "\"auto\""),
+            (r#"{"enum": [1, 2]}"#, "2", "2"),
+            // Numbers are compared by value, and large integers exactly.
+            (r#"{"enum": ["auto", 1.0]}"#, "1", "1"),
+            (r#"{"anyOf": [{"const": 1}, {"enum": ["auto"]}]}"#, "1.0", "1.0"),
+            (r#"{"enum": ["auto", 9007199254740993]}"#, "9007199254740992", "\"9007199254740992\""),
+            // A reference that never ends says nothing.
+            (r##"{"$ref": "#/$defs/Loop"}"##, "5", "5"),
+        ] {
+            assert_eq!(argument(schema, text), want, "{schema}");
+        }
+    }
+
+    #[test]
+    fn muse_lists_and_objects_are_json_unless_forbidden() {
+        for other in [
+            r##"{"$ref": "#/$defs/Shape"}"##,
+            r##"{"$ref": "#/$defs/Loop"}"##,
+            r##"{"$ref": "#/$defs/Missing"}"##,
+            r#"{"properties": {"k": {"type": "string"}}}"#,
+            r#"{"items": {"type": "string"}}"#,
+        ] {
+            let schema = format!(r#"{{"anyOf": [{{"type": "string"}}, {other}]}}"#);
+            assert_eq!(argument(&schema, r#"{"k": "x"}"#), r#"{"k": "x"}"#, "{schema}");
+            assert_eq!(argument(&schema, "94107"), "\"94107\"", "{schema}");
+        }
+        let list = r#"{"anyOf": [{"type": "string"}, {"items": {"type": "string"}}]}"#;
+        assert_eq!(argument(list, "[\"a\"]"), "[\"a\"]");
+        for schema in [r#"{"type": "string"}"#, r#"{"type": ["string", "null"]}"#, r#"{"enum": ["a"]}"#] {
+            assert_eq!(argument(schema, r#"{"k": "x"}"#), r#""{\"k\": \"x\"}""#, "{schema}");
+        }
+    }
+
+    #[test]
+    fn muse_schema_too_large_to_check_is_undecided() {
+        let schema = |n| format!(r#"{{"anyOf": [{}{{"type": "string"}}]}}"#, r#"{"type": "null"}, "#.repeat(n));
+        assert_eq!(argument(&schema(100), "5"), "\"5\"");
+        assert_eq!(argument(&schema(5000), "5"), "5");
+    }
+
+    #[test]
+    fn muse_tool_choice_offers_drops_or_rejects_tools() {
+        let offered = |choice: &str| {
+            let req = chat(&format!(r#"{{"messages": [], "tools": {TOOLS}{choice}}}"#));
+            offered_tools(req.tool_choice.as_ref(), req.tools)
+        };
+        let all: Vec<OrderedJson> = serde_json::from_str(TOOLS).unwrap();
+        assert_eq!(offered(""), Ok(all.clone()));
+        // Forced choices are not enforced: they work like "auto".
+        for choice in [
+            "null",
+            r#""auto""#,
+            r#""required""#,
+            r#""any""#,
+            r#"{"type": "function", "function": {"name": "get_time"}}"#,
+            r#"{"type": "function"}"#,
+            r#"{"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": []}}"#,
+            r#"{"type": "other"}"#,
+        ] {
+            assert_eq!(offered(&format!(r#", "tool_choice": {choice}"#)).as_ref(), Ok(&all), "{choice}");
+        }
+        for choice in [r#""none""#, r#"{"type": "none"}"#] {
+            assert_eq!(offered(&format!(r#", "tool_choice": {choice}"#)), Ok(vec![]), "{choice}");
+        }
+        for choice in [r#""unknown""#, "1", "true", "[]", "{}", r#"{"type": 1}"#] {
+            let message = offered(&format!(r#", "tool_choice": {choice}"#)).unwrap_err();
+            assert!(message.contains("tool_choice"), "{message}");
         }
     }
 }

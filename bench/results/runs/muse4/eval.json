@@ -1,7 +1,8 @@
 {
-  "label": "muse4-switch-fire-v1",
+  "label": "muse4-v14-off",
   "model": "muse-glimmer-1.5-30b-nvfp4",
   "mode": "tp4-dflash2",
+  "reasoning_effort": "none",
   "scores": {
     "gpqa": [
       37,
@@ -12,11 +13,11 @@
       60
     ],
     "ifeval": [
-      41,
+      50,
       60
     ],
     "livecodebench": [
-      33,
+      37,
       60
     ],
     "gsm8k": [
@@ -28,12 +29,48 @@
       20
     ]
   },
+  "truncated_count": {
+    "gpqa": 0,
+    "mmlu_pro": 0,
+    "ifeval": 3,
+    "livecodebench": 3
+  },
+  "reasoning_usage": {
+    "requests": 240,
+    "reported": 240,
+    "nonzero": 0,
+    "total_tokens": 0,
+    "max_tokens": 0
+  },
+  "token_usage": {
+    "requests": 240,
+    "reported": 240,
+    "input_tokens": 73601,
+    "output_tokens": 90417,
+    "max_input_tokens": 1262
+  },
   "task_ids_sha256": {
     "gpqa": "d572f7b362f38d327facbfc450323d7d5c0dde9d7f35338bb6929e8330cac611",
     "mmlu_pro": "3319489cb323aa94893996637ff04e59da0d92fced7f28792a7d2ff32b038884",
     "ifeval": "46c84837737bdd42ffb8de169f464dff8e5a1e9db10e1899430a1709eeabd613",
     "livecodebench": "3dad33ce830fb3944414d6bb65c09feaf54632002760db05a06e0776153ac651"
   },
+  "solve_time": {
+    "clock": "http_submit_to_body",
+    "requests": 240,
+    "reported": 240,
+    "total_ms": 1232898.435,
+    "mean_ms": 5137.077,
+    "median_ms": 1768.065,
+    "p90_ms": 11591.167,
+    "by_suite_mean_ms": {
+      "gpqa": 1361.936,
+      "mmlu_pro": 1267.672,
+      "ifeval": 8299.128,
+      "livecodebench": 9619.572
+    }
+  },
+  "protocol_sha256": "1a31e5954d7c881b5e199c60938b4b38da2927032b797757e8341ab61d5dc3d8",
   "topology": "switch",
   "gsm8k_correct": 39,
   "gsm8k_total": 40,
@@ -43,7 +80,7 @@
   "parity_matched": 5,
   "parity_total": 5,
   "index_v1": {
-    "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
+    "protocol_sha256": "1a31e5954d7c881b5e199c60938b4b38da2927032b797757e8341ab61d5dc3d8",
     "weights_revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
     "quantization": "NVFP4"
   }
