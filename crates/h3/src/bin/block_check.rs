@@ -1,8 +1,8 @@
 use fuego_bundle::{Dtype, MemoryBudget};
 use fuego_h3::{
-    bundle::Recipe,
+    case::Case,
     cuda::{bf16_values, Input, Job},
-    fixture::{rope_pairs, route_rows, Fixture},
+    fixture::{rope_pairs, route_rows, Fixture, FIXTURE_HEADER_BUDGET},
     metrics::Difference,
 };
 use std::{env, path::Path, process::ExitCode};
@@ -20,39 +20,40 @@ fn f32_values(raw: &[u8]) -> impl Iterator<Item = f32> + '_ {
 }
 
 fn run(args: &[String]) -> Result<bool, String> {
-    let [variant, block, bundle, fixture, fp32, bf16, routes, mib, runs] = args else {
+    let [case, case_sha256, bundle, fixture, fp32, bf16, mib, runs] = args else {
         return Err(
-            "usage: h3-block-check RECIPE BLOCK BUNDLE FIXTURE FP32 BF16 ROW-RUNS BUDGET-MiB RUNS"
+            "usage: h3-block-check CASE CASE-SHA256 BUNDLE FIXTURE FP32 BF16 BUDGET-MiB RUNS"
                 .into(),
         );
     };
-    let recipe = match variant.as_str() {
-        "fl2va" => Recipe::Fl2va,
-        "singularity" => Recipe::Singularity,
-        _ => return Err("recipe must be fl2va or singularity".into()),
-    };
-    let index = block.parse::<u8>().map_err(|_| "invalid block index")?;
-    if index >= 50 {
-        return Err("H3 block index must be in 0..50".into());
-    }
-    let in_name = format!("b{index}.in");
-    let out_name = format!("b{index}.out");
-    let mut fixture = Fixture::open(Path::new(fixture))?;
-    const WIDTH: usize = 5376;
-    let rows = fixture.rows(&in_name, WIDTH)?;
     let bytes = mib
         .parse::<u64>()
         .ok()
         .and_then(|n| n.checked_mul(1 << 20))
         .ok_or("invalid memory budget")?;
+    let budget = MemoryBudget::system(bytes)?;
+    budget.admit(fuego_bundle::Reservation {
+        load_peak_bytes: FIXTURE_HEADER_BUDGET,
+        peak_bytes: FIXTURE_HEADER_BUDGET,
+    })?;
+    let case = Case::open(Path::new(case), case_sha256)?;
+    let index = case.block;
+    let in_name = format!("b{index}.in");
+    let out_name = format!("b{index}.out");
+    let mut fixture = Fixture::open(Path::new(fixture), &case.fixture_sha256, "H3 input fixture")?;
+    const WIDTH: usize = 5376;
+    let rows = fixture.rows(&in_name, WIDTH)?;
     // Refuse the bounded host fixture reads before allocating their payloads.
-    let (mod_dtype, mod_width) = recipe.modulation_input();
-    let host_peak = rows as u64 * (12 * WIDTH as u64 + 48 * 12 + 1) + (mod_width as u64) * 8 + 12;
-    MemoryBudget::system(bytes)?.admit(fuego_bundle::Reservation {
+    let (mod_dtype, mod_width) = case.recipe.modulation_input();
+    let host_peak = FIXTURE_HEADER_BUDGET
+        + rows as u64 * (12 * WIDTH as u64 + 48 * 12 + 1)
+        + (mod_width as u64) * 8
+        + 12;
+    budget.admit(fuego_bundle::Reservation {
         load_peak_bytes: host_peak,
         peak_bytes: host_peak,
     })?;
-    let tags = route_rows(routes, rows)?;
+    let tags = route_rows(&case.row_runs, rows)?;
     let shape = [rows, WIDTH];
     let hidden = fixture.read(&in_name, "BF16", &shape)?;
     let modulation = fixture.read(
@@ -73,14 +74,20 @@ fn run(args: &[String]) -> Result<bool, String> {
         [levels.next().unwrap(), levels.next().unwrap()]
     };
     let rope = rope_pairs(fixture.read("positions", "BF16", &[1, rows, 1, 48, 2, 2])?)?;
-    let truth: Vec<_> =
-        f32_values(&Fixture::open(Path::new(fp32))?.read(&out_name, "F32", &shape)?).collect();
-    let baseline: Vec<_> =
-        bf16_values(&Fixture::open(Path::new(bf16))?.read(&out_name, "BF16", &shape)?).collect();
+    drop(fixture);
+    let truth: Vec<_> = f32_values(
+        &Fixture::open(Path::new(fp32), &case.fp32_sha256, "H3 FP32 reference")?
+            .read(&out_name, "F32", &shape)?,
+    )
+    .collect();
+    let baseline: Vec<_> = bf16_values(
+        &Fixture::open(Path::new(bf16), &case.bf16_sha256, "H3 BF16 reference")?
+            .read(&out_name, "BF16", &shape)?,
+    )
+    .collect();
     let report = Job {
         root: Path::new(bundle),
-        recipe,
-        index,
+        case: &case,
         input: Input {
             hidden: &hidden,
             modulation: &modulation,
@@ -96,6 +103,7 @@ fn run(args: &[String]) -> Result<bool, String> {
     }
     .run()?;
     let passed = report.parity.passes();
+    println!("{case_sha256}");
     print_difference(report.parity.candidate);
     print_difference(report.parity.baseline);
     print_difference(report.parity.update);

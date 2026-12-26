@@ -1,5 +1,6 @@
 use crate::{
     bundle::{self, Recipe, WIDTH},
+    case::Case,
     metrics::{difference, original_differences, Difference},
 };
 use fuego_bundle::{Dtype, MemoryBudget, Upload, STAGING_BYTES};
@@ -250,8 +251,7 @@ pub fn bf16_values(data: &[u8]) -> impl Iterator<Item = f32> + '_ {
 /// inputs plus the H3/CUDA buffers; OS and driver headroom are operator-owned.
 pub struct Job<'a> {
     pub root: &'a Path,
-    pub recipe: Recipe,
-    pub index: u8,
+    pub case: &'a Case,
     pub input: Input<'a>,
     pub fp32: &'a [f32],
     pub original_bf16: &'a [f32],
@@ -261,7 +261,7 @@ pub struct Job<'a> {
 
 impl Job<'_> {
     pub fn run(self) -> Result<Report, String> {
-        let rows = self.input.check(self.recipe)?;
+        let rows = self.input.check(self.case.recipe)?;
         if !(5..=1000).contains(&self.runs)
             || self.fp32.len() != rows * WIDTH
             || self.original_bf16.len() != rows * WIDTH
@@ -293,8 +293,7 @@ impl Job<'_> {
         let mut backend = CudaUpload;
         let weights = bundle::load(
             self.root,
-            self.recipe,
-            self.index,
+            self.case,
             &mut backend,
             budget,
             (device_run_bytes + host_bytes - already_live) as u64,

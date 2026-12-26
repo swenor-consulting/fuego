@@ -112,12 +112,36 @@ pub struct PreparedBundle {
 }
 
 impl PreparedBundle {
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
     /// Metadata only. File contents have not yet been checked against the manifest.
     pub fn tensors(&self) -> impl Iterator<Item = &Tensor> {
         self.files.values().flat_map(|file| &file.tensors)
     }
 
     pub fn open(root: &Path, recipe: &str, variant: &str) -> Result<Self, String> {
+        Self::open_inner(root, recipe, variant, None)
+    }
+
+    /// Check the exact bytes that are parsed against a trusted manifest digest.
+    pub fn open_pinned(
+        root: &Path,
+        recipe: &str,
+        variant: &str,
+        sha256: &str,
+    ) -> Result<Self, String> {
+        Self::open_inner(root, recipe, variant, Some(sha256))
+    }
+
+    fn open_inner(
+        root: &Path,
+        recipe: &str,
+        variant: &str,
+        sha256: Option<&str>,
+    ) -> Result<Self, String> {
+        use sha2::{Digest, Sha256};
         let root = open_path(libc::AT_FDCWD, root, true, false)
             .map_err(|e| format!("bundle directory {}: {e}", root.display()))?;
         let handle = open_member(&root, MANIFEST, false)?;
@@ -128,6 +152,11 @@ impl PreparedBundle {
             .map_err(|e| format!("{MANIFEST}: {e}"))?;
         if bytes.len() as u64 > MAX_MANIFEST_BYTES {
             return Err(format!("{MANIFEST} exceeds {MAX_MANIFEST_BYTES} bytes"));
+        }
+        if let Some(expected) = sha256 {
+            if crate::digest_hex(Sha256::digest(&bytes).as_ref()) != expected.as_bytes() {
+                return Err(format!("{MANIFEST}: SHA-256 mismatch"));
+            }
         }
         let Manifest {
             version,

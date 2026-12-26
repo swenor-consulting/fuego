@@ -39,7 +39,7 @@ impl Fixture {
         ];
         let files: Vec<_> = components.into_iter().map(|(path, bytes, config)| {
             fs::write(root.join(path), bytes).unwrap();
-            let hash = digest_hex(&Sha256::digest(bytes)[..]);
+            let hash = digest_hex(Sha256::digest(bytes).as_ref());
             json!({"path":path,"size":bytes.len(),"sha256":std::str::from_utf8(&hash).unwrap(),"config":config})
         }).collect();
         let manifest = json!({
@@ -82,6 +82,22 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.root).unwrap();
     }
+}
+
+#[test]
+fn pinned_manifest_rejects_structurally_valid_manifest_from_another_case() {
+    let mut f = Fixture::new();
+    let raw = fs::read(f.root.join("bundle.json")).unwrap();
+    let expected = digest_hex(Sha256::digest(&raw).as_ref());
+    let expected = std::str::from_utf8(&expected).unwrap();
+    PreparedBundle::open_pinned(&f.root, "example", "a", expected).unwrap();
+    f.manifest["identity"]["upstream_revision"] = json!("c".repeat(40));
+    f.write_manifest();
+    f.open().unwrap();
+    let err = PreparedBundle::open_pinned(&f.root, "example", "a", expected)
+        .err()
+        .unwrap();
+    assert_eq!(err, "bundle.json: SHA-256 mismatch");
 }
 
 #[derive(Default)]
@@ -171,7 +187,7 @@ fn preflight_requires_a_config_even_when_inventory_matches() {
 fn rejects_empty_component(index: usize, path: &str, message: &str) {
     let mut f = Fixture::new();
     fs::write(f.root.join(path), []).unwrap();
-    let hash = digest_hex(&Sha256::digest([])[..]);
+    let hash = digest_hex(Sha256::digest([]).as_ref());
     f.manifest["files"][index]["size"] = json!(0);
     f.manifest["files"][index]["sha256"] = json!(std::str::from_utf8(&hash).unwrap());
     f.write_manifest();
@@ -309,7 +325,7 @@ fn config_reports_parse_errors_from_verified_bytes() {
     let path = "config.json";
     let malformed: [&[u8]; 3] = [br#"{"example":}"#, br#"{"label":"\uDEAD"}"#, b"\"\xff\""];
     for config in malformed {
-        let hash = digest_hex(&Sha256::digest(config)[..]);
+        let hash = digest_hex(Sha256::digest(config).as_ref());
         fs::write(f.root.join(path), config).unwrap();
         f.manifest["files"][1]["size"] = json!(config.len());
         f.manifest["files"][1]["sha256"] = json!(std::str::from_utf8(&hash).unwrap());

@@ -90,6 +90,9 @@ pub(crate) fn reference(
     input: &[f64],
     coefficients: &[&[[f64; 2]]],
     modulation: &[[&[f64]; 6]],
+    // Synthetic equal rows may be represented once, with their multiplicity
+    // scaling the same softmax mass they would contribute as separate keys.
+    multiplicities: &[usize],
 ) -> Vec<f64> {
     let rows = input.len() / g.width;
     let a = g.heads * g.head_dim;
@@ -127,8 +130,8 @@ pub(crate) fn reference(
                 *s = dot(query, &keys[start..start + g.head_dim]) / (g.head_dim as f64).sqrt();
             }
             let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            for s in &mut scores {
-                *s = (*s - max).exp();
+            for (s, &count) in scores.iter_mut().zip(multiplicities) {
+                *s = (*s - max).exp() * count as f64;
             }
             let denominator: f64 = scores.iter().sum();
             for (&score, values) in scores.iter().zip(v.chunks_exact(a)) {
@@ -193,6 +196,7 @@ mod tests {
                 [&bias, &bias, &[0.5, 1.], &bias, &bias, &one],
                 [&bias, &bias, &[1., 0.5], &bias, &bias, &bias],
             ],
+            &[1, 1],
         );
         // Both Q/K rows become [sqrt(2),0], so each row attends half to
         // each V, irrespective of how large either query is before norm.

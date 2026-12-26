@@ -1,5 +1,7 @@
 //! Read only the maintainer-selected tensors from local safetensors fixtures.
+use crate::case::check_digest;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -8,6 +10,9 @@ use std::{
 };
 
 pub const MAX_ROWS: usize = 4096;
+const MAX_HEADER_BYTES: u64 = 8192;
+// One fixture header at a time: raw JSON, decoded entries and parser/hash scratch.
+pub const FIXTURE_HEADER_BUDGET: u64 = 256 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,17 +30,37 @@ pub struct Fixture {
 }
 
 impl Fixture {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let mut file = File::open(path).map_err(|e| e.to_string())?;
+    pub fn open(path: &Path, sha256: &str, label: &str) -> Result<Self, String> {
+        let file = File::open(path).map_err(|e| format!("{label}: {e}"))?;
+        Self::open_checked(file, sha256).map_err(|e| format!("{label}: {e}"))
+    }
+
+    fn open_checked(mut file: File, sha256: &str) -> Result<Self, String> {
         let bytes = file.metadata().map_err(|e| e.to_string())?.len();
         let mut length = [0; 8];
         file.read_exact(&mut length).map_err(|e| e.to_string())?;
         let length = u64::from_le_bytes(length);
-        if !(2..=1 << 20).contains(&length) || length + 8 > bytes {
+        if !(2..=MAX_HEADER_BYTES).contains(&length) || length + 8 > bytes {
             return Err("invalid safetensors header length".into());
         }
         let mut header = vec![0; length as usize];
         file.read_exact(&mut header).map_err(|e| e.to_string())?;
+        let mut hash = Sha256::new();
+        hash.update(length.to_le_bytes());
+        hash.update(&header);
+        let mut chunk = [0; 8192];
+        let mut rest = bytes - length - 8;
+        while rest != 0 {
+            let count = rest.min(chunk.len() as u64) as usize;
+            file.read_exact(&mut chunk[..count])
+                .map_err(|e| e.to_string())?;
+            hash.update(&chunk[..count]);
+            rest -= count as u64;
+        }
+        if file.read(&mut chunk[..1]).map_err(|e| e.to_string())? != 0 {
+            return Err("safetensors file size changed during hashing".into());
+        }
+        check_digest(hash, sha256, "safetensors file")?;
         let entries = serde_json::from_slice(&header).map_err(|e| e.to_string())?;
         Ok(Self {
             file,
@@ -134,6 +159,67 @@ pub fn rope_pairs(data: Vec<u8>) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    struct LocalFile(PathBuf);
+    impl LocalFile {
+        fn safetensors(header: &[u8]) -> (Self, String) {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "fuego-h3-fixture-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&dir).unwrap();
+            let file = Self(dir);
+            let mut raw = (header.len() as u64).to_le_bytes().to_vec();
+            raw.extend_from_slice(header);
+            raw.extend_from_slice(&[0x80, 0x3f]);
+            fs::write(file.path(), &raw).unwrap();
+            let digest = fuego_bundle::digest_hex(Sha256::digest(&raw).as_ref());
+            (file, String::from_utf8(digest.to_vec()).unwrap())
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.join("fixture.safetensors")
+        }
+    }
+    impl Drop for LocalFile {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_wrong_input_and_reference_file_digests() {
+        let (file, hash) = LocalFile::safetensors(
+            br#"{"tensor":{"dtype":"BF16","shape":[1,1],"data_offsets":[0,2]}}"#,
+        );
+        for label in ["H3 input fixture", "H3 FP32 reference", "H3 BF16 reference"] {
+            let err = Fixture::open(&file.path(), &"0".repeat(64), label)
+                .err()
+                .unwrap();
+            assert_eq!(err, format!("{label}: safetensors file: SHA-256 mismatch"));
+        }
+        let mut verified = Fixture::open(&file.path(), &hash, "H3 input fixture").unwrap();
+        assert_eq!(
+            verified.read("tensor", "BF16", &[1, 1]).unwrap(),
+            [0x80, 0x3f]
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_safetensors_header_even_with_matching_digest() {
+        let (file, hash) = LocalFile::safetensors(&vec![b' '; MAX_HEADER_BYTES as usize + 1]);
+        let err = Fixture::open(&file.path(), &hash, "H3 input fixture")
+            .err()
+            .unwrap();
+        assert!(err.contains("invalid safetensors header length"));
+    }
 
     #[test]
     fn row_tags_cover_each_input_row_once() {

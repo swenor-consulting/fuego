@@ -12,7 +12,8 @@ pub(crate) const QKV: usize = HEADS * HEAD_DIM;
 pub(crate) const FF: usize = 14336;
 pub(crate) const AFFINE: usize = 6 * WIDTH * 3;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
 pub enum Recipe {
     Fl2va,
     Singularity,
@@ -122,16 +123,17 @@ pub struct LoadedBlock<W> {
 /// `run_bytes` before opening the bundle; the load and run peaks do not overlap.
 pub fn load<U: Upload>(
     root: &Path,
-    recipe: Recipe,
-    expected_index: u8,
+    case: &crate::case::Case,
     backend: &mut U,
     budget: MemoryBudget,
     run_bytes: u64,
 ) -> Result<LoadedBlock<U::Weight>, String> {
-    if expected_index >= 50 {
-        return Err("H3 block index must be in 0..50".into());
+    let recipe = case.recipe;
+    let prepared = PreparedBundle::open_pinned(root, "h3", recipe.variant(), &case.bundle_sha256)?;
+    if prepared.identity().upstream_revision != case.source_revision {
+        return Err("bundle upstream revision does not match H3 case".into());
     }
-    let prepared = PreparedBundle::open(root, "h3", recipe.variant())?;
+    check_block(prepared.config("block.json")?, case.block)?;
     check_tensors(recipe, prepared.tensors())?;
     let mut reservation = prepared.reservation(&[])?;
     let resident = reservation.load_peak_bytes - fuego_bundle::STAGING_BYTES as u64;
@@ -142,23 +144,26 @@ pub fn load<U: Upload>(
     );
     budget.admit(reservation)?;
     let mut verified = prepared.load(backend, budget)?;
-    let config: Config = verified.config("block.json")?;
-    if config.block != expected_index {
-        return Err(format!(
-            "requested block {expected_index}, bundle contains block {}",
-            config.block
-        ));
-    }
     let weights = schema(recipe).map(|(name, _, _)| {
         // Preflight required every name, and load preserves the checked index.
         verified.weights.remove(name).unwrap().1
     });
     Ok(LoadedBlock {
-        index: config.block,
+        index: case.block,
         recipe,
         resident_bytes: resident,
         weights,
     })
+}
+
+fn check_block(config: Config, expected_index: u8) -> Result<(), String> {
+    if config.block != expected_index {
+        return Err(format!(
+            "H3 case requests block {expected_index}, bundle contains block {}",
+            config.block
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -176,6 +181,15 @@ mod tests {
                 size: shape.iter().product::<usize>() * 2,
             })
             .collect()
+    }
+
+    #[test]
+    fn refuses_a_bundle_config_for_another_block() {
+        let config = serde_json::from_str(r#"{"block":1}"#).unwrap();
+        assert_eq!(
+            check_block(config, 0).unwrap_err(),
+            "H3 case requests block 0, bundle contains block 1"
+        );
     }
 
     #[test]

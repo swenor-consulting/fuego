@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod block;
 pub mod bundle;
+pub mod case;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod fixture;

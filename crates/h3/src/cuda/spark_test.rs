@@ -3,7 +3,9 @@ use crate::block::{reference, silu, Geometry, Matrix, Weights};
 use crate::bundle::{AFFINE, FF, HEADS, HEAD_DIM, QKV};
 use std::time::Instant;
 
-const ROWS: usize = 32;
+const FIRST_SLAB: usize = 512;
+const ROWS: usize = FIRST_SLAB + 17;
+const PATTERNS: usize = 18;
 type Entry = (usize, usize, f64);
 
 fn bf16(x: f64) -> u16 {
@@ -59,22 +61,41 @@ fn synthetic(recipe: Recipe) {
     let q = taps(QKV, WIDTH, 1, 0, 0.75);
     let k = taps(QKV, WIDTH, 1, 5, 0.625);
     let v = taps(QKV, WIDTH, 3, 11, 0.5);
-    let out = taps(WIDTH, QKV, 1, 19, 1.0);
+    let mut out = taps(WIDTH, QKV, 1, 0, 0.75);
+    out.extend(taps(WIDTH, QKV, 1, WIDTH, 0.5));
     let mut up = taps(FF, WIDTH, 1, 29, 1.0);
     up.extend(
         taps(FF, WIDTH, 1, 73, 0.375)
             .into_iter()
             .map(|(r, c, x)| (FF + r, c, x)),
     );
-    let down = taps(WIDTH, FF, 1, 137, 1.0);
+    let mut down = taps(WIDTH, FF, 1, 0, 0.75);
+    down.extend(taps(WIDTH, FF, 1, WIDTH, 0.5));
+    down.extend(taps(WIDTH, FF, 1, 2 * WIDTH, 0.375));
+    // Give the last FFN channel enough fan-out to detect its loss even
+    // under the whole-block acceptance threshold.
+    down.extend((0..256).map(|r| (r, FF - 1, 1.0)));
     let norm1 = vec![1.0; WIDTH];
     let norm2 = vec![0.875; WIDTH];
     let norm_q: Vec<_> = (0..HEAD_DIM).map(|i| 0.75 + (i % 5) as f64 / 8.0).collect();
     let norm_k: Vec<_> = (0..HEAD_DIM).map(|i| 1.25 - (i % 7) as f64 / 8.0).collect();
-    let hidden: Vec<_> = (0..ROWS * WIDTH)
+    let row_patterns: Vec<_> = (0..ROWS)
+        .map(|r| {
+            if r < FIRST_SLAB {
+                r % 12
+            } else {
+                12 + (r - FIRST_SLAB) % 6
+            }
+        })
+        .collect();
+    let mut multiplicities = [0; PATTERNS];
+    for &p in &row_patterns {
+        multiplicities[p] += 1;
+    }
+    let hidden: Vec<_> = (0..PATTERNS * WIDTH)
         .map(|i| (((i.wrapping_mul(2654435761) ^ (i >> 5)) >> 24) % 31) as f64 / 32.0 - 0.375)
         .collect();
-    let rotations: Vec<Vec<_>> = (0..ROWS)
+    let rotations: Vec<Vec<_>> = (0..PATTERNS)
         .map(|row| {
             (0..ROPE_PAIRS)
                 .map(|p| {
@@ -84,7 +105,7 @@ fn synthetic(recipe: Recipe) {
                 .collect()
         })
         .collect();
-    let tags: Vec<_> = (0..ROWS).map(|r| (r % 6) as u8).collect();
+    let tags: Vec<_> = (0..PATTERNS).map(|r| (r % 6) as u8).collect();
     let (_, dim) = recipe.modulation_input();
     let coords: Vec<_> = (0..2 * dim)
         .map(|i| (i / dim) as f64 * 1.5 + (i % 7) as f64 / 8.0 - 0.75)
@@ -151,6 +172,7 @@ fn synthetic(recipe: Recipe) {
         &hidden,
         &rotation_refs,
         &mod_rows,
+        &multiplicities,
     )
     .into_iter()
     .map(|x| x as f32)
@@ -185,10 +207,14 @@ fn synthetic(recipe: Recipe) {
         ),
         vector(&mut backend, &bias, mod_dtype),
     ];
-    let hidden: Vec<_> = hidden.iter().flat_map(|&x| bf16(x).to_le_bytes()).collect();
-    let rope: Vec<_> = rotations
+    let hidden: Vec<_> = row_patterns
         .iter()
-        .flatten()
+        .flat_map(|&p| &hidden[p * WIDTH..(p + 1) * WIDTH])
+        .flat_map(|&x| bf16(x).to_le_bytes())
+        .collect();
+    let rope: Vec<_> = row_patterns
+        .iter()
+        .flat_map(|&p| &rotations[p])
         .flat_map(|&pair| pair)
         .flat_map(|x| bf16(x).to_le_bytes())
         .collect();
@@ -199,6 +225,11 @@ fn synthetic(recipe: Recipe) {
             .collect(),
         Recipe::Singularity => coords.iter().flat_map(|&x| bf16(x).to_le_bytes()).collect(),
     };
+    let tags: Vec<_> = row_patterns.iter().map(|&p| tags[p]).collect();
+    let expected: Vec<_> = row_patterns
+        .iter()
+        .flat_map(|&p| expected[p * WIDTH..(p + 1) * WIDTH].iter().copied())
+        .collect();
     let input = Input {
         hidden: &hidden,
         modulation: &modulation,
@@ -213,11 +244,14 @@ fn synthetic(recipe: Recipe) {
     })
     .unwrap();
     device.forward().unwrap();
-    let delta = difference(&device.readback().unwrap(), &expected, None).unwrap();
-    assert!(
-        delta.passes_output(0.015, 0.9998),
-        "{recipe:?} disagrees with FP64 oracle: {delta:?}"
-    );
+    let actual = device.readback().unwrap();
+    for (name, start) in [("whole block", 0), ("second slab", FIRST_SLAB * WIDTH)] {
+        let delta = difference(&actual[start..], &expected[start..], None).unwrap();
+        assert!(
+            delta.passes_output(0.015, 0.9998),
+            "{recipe:?} {name} disagrees with FP64 oracle: {delta:?}"
+        );
+    }
     eprintln!("{recipe:?} synthetic H3 block: {:.2?}", started.elapsed());
 }
 
