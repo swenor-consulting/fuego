@@ -2250,10 +2250,6 @@ struct FuegoMoeWorkItem {
     int32_t hot;
 };
 
-static FuegoMoeWorkItem* g_moe_wl = nullptr;
-static size_t            g_moe_wl_cap = 0;
-static int32_t*          g_moe_wcnt = nullptr;
-
 static int32_t*          g_moe_uniq = nullptr;
 static int32_t*          g_moe_nuniq = nullptr;
 
@@ -3253,7 +3249,7 @@ __global__ void __launch_bounds__(128) fuego_moe_prefill_wnat_w2_v3_kernel(
     const uint8_t* __restrict__ M4, const uint8_t* __restrict__ MS,
     const int32_t* __restrict__ gtki,
     const FuegoMoeWorkItem* __restrict__ wl, const int32_t* __restrict__ wcnt,
-    __nv_bfloat16* __restrict__ Out_bf16, int top_k, int M, int K, int m_start_blk
+    __nv_bfloat16* __restrict__ Out_tk, int M, int K, int m_start_blk
 ) {
     int wi = blockIdx.x;
     if (wi >= *wcnt) return;
@@ -3307,7 +3303,7 @@ __global__ void __launch_bounds__(128) fuego_moe_prefill_wnat_w2_v3_kernel(
                 }
             }
         }
-        if (tid < cnt) s_tok[tid] = __ldg(&gtki[g0 + tid]) / top_k;
+        if (tid < cnt) s_tok[tid] = __ldg(&gtki[g0 + tid]);
         int t0 = ti << 1, t1 = t0 + 1;
         if (m16 * 16 < M) {
             if (t0 < cnt) { sm.sOut[t0][lm0] = c0; sm.sOut[t0][lm1] = c2; }
@@ -3316,7 +3312,7 @@ __global__ void __launch_bounds__(128) fuego_moe_prefill_wnat_w2_v3_kernel(
         __syncthreads();
         int col8 = tid & 7, gm = m_blk + (col8 << 3), lt = tid >> 3;
         if (lt < cnt && gm + 7 < M) {
-            int tok = s_tok[lt];
+            int tk = s_tok[lt];
             int c0 = col8 << 3;
             __nv_bfloat162 p0 = __floats2bfloat162_rn(sm.sOut[lt][c0],     sm.sOut[lt][c0 + 1]);
             __nv_bfloat162 p1 = __floats2bfloat162_rn(sm.sOut[lt][c0 + 2], sm.sOut[lt][c0 + 3]);
@@ -3324,7 +3320,7 @@ __global__ void __launch_bounds__(128) fuego_moe_prefill_wnat_w2_v3_kernel(
             __nv_bfloat162 p3 = __floats2bfloat162_rn(sm.sOut[lt][c0 + 6], sm.sOut[lt][c0 + 7]);
             uint4 v4 = make_uint4(*reinterpret_cast<uint32_t*>(&p0), *reinterpret_cast<uint32_t*>(&p1),
                                   *reinterpret_cast<uint32_t*>(&p2), *reinterpret_cast<uint32_t*>(&p3));
-            fuego_red_add_bf16x8(Out_bf16 + (size_t)tok * M + gm, v4);
+            *reinterpret_cast<uint4*>(Out_tk + (size_t)tk * M + gm) = v4;
         }
         return;
     }
@@ -3332,7 +3328,7 @@ __global__ void __launch_bounds__(128) fuego_moe_prefill_wnat_w2_v3_kernel(
     int u4_row = halfK >> 4;
     for (int gb = g0; gb < g1; gb += 64) {
         int n_cur = min(64, g1 - gb);
-        if (tid < 64) s_tok[tid] = (tid < n_cur) ? (gtki[gb + tid] / top_k) : -1;
+        if (tid < n_cur) s_tok[tid] = gtki[gb + tid];
         int tot_u4 = n_cur * u4_row;
         for (int idx = tid; idx < tot_u4; idx += 128) {
             int tr = idx / u4_row, u4 = idx - tr * u4_row, tk = gtki[gb + tr];
@@ -3381,14 +3377,14 @@ __global__ void __launch_bounds__(128) fuego_moe_prefill_wnat_w2_v3_kernel(
         if (gm + 7 < M) {
             int c_off = col8 << 3;
             for (int lt = lt_base; lt < n_cur; lt += 16) {
-                int tok = s_tok[lt];
+                int tk = s_tok[lt];
                 __nv_bfloat162 p0 = __floats2bfloat162_rn(sm.sOut[lt][c_off],     sm.sOut[lt][c_off + 1]);
                 __nv_bfloat162 p1 = __floats2bfloat162_rn(sm.sOut[lt][c_off + 2], sm.sOut[lt][c_off + 3]);
                 __nv_bfloat162 p2 = __floats2bfloat162_rn(sm.sOut[lt][c_off + 4], sm.sOut[lt][c_off + 5]);
                 __nv_bfloat162 p3 = __floats2bfloat162_rn(sm.sOut[lt][c_off + 6], sm.sOut[lt][c_off + 7]);
                 uint4 v4 = make_uint4(*reinterpret_cast<uint32_t*>(&p0), *reinterpret_cast<uint32_t*>(&p1),
                                       *reinterpret_cast<uint32_t*>(&p2), *reinterpret_cast<uint32_t*>(&p3));
-                fuego_red_add_bf16x8(Out_bf16 + (size_t)tok * M + gm, v4);
+                *reinterpret_cast<uint4*>(Out_tk + (size_t)tk * M + gm) = v4;
             }
         }
         if (gb + 64 < g1) __syncthreads();
@@ -3871,160 +3867,6 @@ static size_t            g_moe_w2_wl_cap = 0;
 static int32_t*          g_moe_w2_wcnt   = nullptr;
 static int               g_moe_w2_max_wl = 0;
 
-// L2-Localized Register-Lean W2 (dim3(n_m64, n_experts) keeps expert M4 hot in L2 + fast direct path for cnt <= 8!)
-__global__ void __launch_bounds__(128) fuego_moe_prefill_wnat_w2_v2_kernel(
-    const uint4* __restrict__ W2_nat, const uint16_t* __restrict__ S2_nat,
-    const uint8_t* __restrict__ M4, const uint8_t* __restrict__ MS,
-    const int32_t* __restrict__ offs, const int32_t* __restrict__ gtki,
-    const int32_t* __restrict__ uniq, const int32_t* __restrict__ nuniq,
-    __nv_bfloat16* __restrict__ Out_bf16, int top_k, int M, int K
-) {
-    int ui = blockIdx.y;
-    if (ui >= *nuniq) return;
-    int e = uniq[ui];
-    int g0 = offs[e], g1 = offs[e + 1];
-    int cnt = g1 - g0;
-    if (cnt <= 0) return;
-
-    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31, g = lane >> 2, ti = lane & 3;
-    int m_blk = blockIdx.x * 64;
-    int m16 = (m_blk >> 4) + wid;
-    if (m_blk >= M) return;
-
-    int kb64 = K >> 6, kb32 = K >> 5, halfK = K >> 1;
-    size_t exp_tiles = (size_t)(M >> 4) * kb64;
-    size_t row_base = (size_t)e * exp_tiles + (size_t)m16 * kb64;
-    int sc_lane_idx = (g << 1) + ti;
-
-    if (cnt <= 8) {
-        int tk = (g < cnt) ? __ldg(&gtki[g0 + g]) : -1;
-        float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
-        if (m16 * 16 < M) {
-            #pragma unroll
-            for (int k64 = 0; k64 < 9; ++k64) {
-                if (k64 < kb64) {
-                    size_t t_idx = row_base + k64;
-                    uint4 a = fuego_ld_cs_u4(&W2_nat[t_idx * 32 + lane]);
-                    uint32_t sA = (ti < 2) ? (uint32_t)__ldg(&S2_nat[t_idx * 16 + sc_lane_idx]) : 0u;
-                    uint32_t b0 = 0u, b1 = 0u, sB = 0u;
-                    if (tk >= 0) {
-                        const uint8_t* xr = M4 + (size_t)tk * halfK + (k64 << 5);
-                        b0 = __ldg(reinterpret_cast<const uint32_t*>(xr + (ti << 2)));
-                        b1 = __ldg(reinterpret_cast<const uint32_t*>(xr + 16 + (ti << 2)));
-                        if (ti == 0) sB = (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(MS + (size_t)tk * kb32 + (k64 << 1)));
-                    }
-                    fuego_mma_m16n8k64_mxf4(c0, c1, c2, c3, a.x, a.y, a.z, a.w, b0, b1, sA, sB);
-                }
-            }
-        }
-        __shared__ float sOut8[8][64];
-        __shared__ int32_t s_tok8[8];
-        if (tid < cnt) s_tok8[tid] = __ldg(&gtki[g0 + tid]) / top_k;
-        int lm0 = wid * 16 + g, lm1 = lm0 + 8;
-        int t0 = ti << 1, t1 = t0 + 1;
-        if (m16 * 16 < M) {
-            if (t0 < cnt) { sOut8[t0][lm0] = c0; sOut8[t0][lm1] = c2; }
-            if (t1 < cnt) { sOut8[t1][lm0] = c1; sOut8[t1][lm1] = c3; }
-        }
-        __syncthreads();
-        int col2 = tid & 31, gm = m_blk + (col2 << 1), t_sub = tid >> 5;
-        if (gm + 1 < M) {
-            for (int lt = t_sub; lt < cnt; lt += 4) {
-                int tok = s_tok8[lt];
-                __nv_bfloat162 pair = __floats2bfloat162_rn(sOut8[lt][col2 << 1], sOut8[lt][(col2 << 1) + 1]);
-                fuego_red_add_bf16x2(reinterpret_cast<__nv_bfloat162*>(Out_bf16 + (size_t)tok * M + gm), pair);
-            }
-        }
-        return;
-    }
-
-    uint4 w_reg[9];
-    uint32_t s_reg[9];
-    if (m16 * 16 < M) {
-        #pragma unroll
-        for (int k64 = 0; k64 < 9; ++k64) {
-            if (k64 < kb64) {
-                size_t t_idx = row_base + k64;
-                w_reg[k64] = fuego_ld_cs_u4(&W2_nat[t_idx * 32 + lane]);
-                s_reg[k64] = (ti < 2) ? (uint32_t)__ldg(&S2_nat[t_idx * 16 + sc_lane_idx]) : 0u;
-            }
-        }
-    }
-
-    __shared__ int32_t  s_tok[64];
-    __shared__ uint8_t  sX[64][288];
-    __shared__ uint16_t sXS[64][9];
-    __shared__ float    sOut[16][64];
-
-    int lm0 = wid * 16 + g, lm1 = lm0 + 8;
-    int u4_row = halfK >> 4;
-    for (int gb = g0; gb < g1; gb += 64) {
-        int n_cur = min(64, g1 - gb);
-        if (tid < 64) s_tok[tid] = (tid < n_cur) ? (gtki[gb + tid] / top_k) : -1;
-        int tot_u4 = n_cur * u4_row;
-        for (int idx = tid; idx < tot_u4; idx += 128) {
-            int tr = idx / u4_row, u4 = idx - tr * u4_row, tk = gtki[gb + tr];
-            *reinterpret_cast<uint4*>(&sX[tr][u4 << 4]) = __ldg(reinterpret_cast<const uint4*>(M4 + (size_t)tk * halfK) + u4);
-        }
-        int tot_sc = n_cur * kb64;
-        for (int idx = tid; idx < tot_sc; idx += 128) {
-            int tr = idx / kb64, sub = idx - tr * kb64, tk = gtki[gb + tr];
-            sXS[tr][sub] = __ldg(reinterpret_cast<const uint16_t*>(MS + (size_t)tk * kb32 + (sub << 1)));
-        }
-        __syncthreads();
-        int n_nt = (n_cur + 7) >> 3;
-        float c0[8]={0}, c1[8]={0}, c2[8]={0}, c3[8]={0};
-        if (m16 * 16 < M) {
-            #pragma unroll
-            for (int k64 = 0; k64 < 9; ++k64) {
-                if (k64 < kb64) {
-                    int xo = k64 << 5;
-                    #pragma unroll
-                    for (int nt = 0; nt < 8; ++nt) {
-                        if (nt < n_nt) {
-                            int tok = (nt << 3) + g;
-                            uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sX[tok][xo + (ti << 2)]);
-                            uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sX[tok][xo + 16 + (ti << 2)]);
-                            uint32_t sB = (ti == 0) ? (uint32_t)sXS[tok][k64] : 0u;
-                            fuego_mma_m16n8k64_mxf4(c0[nt], c1[nt], c2[nt], c3[nt],
-                                w_reg[k64].x, w_reg[k64].y, w_reg[k64].z, w_reg[k64].w, b0, b1, s_reg[k64], sB);
-                        }
-                    }
-                }
-            }
-        }
-        for (int c_blk = 0; c_blk < n_cur; c_blk += 16) {
-            int c_cur = min(16, n_cur - c_blk);
-            int nt_base = c_blk >> 3;
-            if (m16 * 16 < M) {
-                #pragma unroll
-                for (int d = 0; d < 2; ++d) {
-                    int nt = nt_base + d;
-                    if (nt < n_nt) {
-                        int lt0 = (d << 3) + (ti << 1), lt1 = lt0 + 1;
-                        if (lt0 < c_cur) { sOut[lt0][lm0] = c0[nt]; sOut[lt0][lm1] = c2[nt]; }
-                        if (lt1 < c_cur) { sOut[lt1][lm0] = c1[nt]; sOut[lt1][lm1] = c3[nt]; }
-                    }
-                }
-            }
-            __syncthreads();
-            int col8 = tid & 7, gm = m_blk + (col8 << 3), lt = tid >> 3;
-            if (lt < c_cur && gm + 7 < M) {
-                int tok = s_tok[c_blk + lt];
-                int c0 = col8 << 3;
-                __nv_bfloat162 p0 = __floats2bfloat162_rn(sOut[lt][c0],     sOut[lt][c0 + 1]);
-                __nv_bfloat162 p1 = __floats2bfloat162_rn(sOut[lt][c0 + 2], sOut[lt][c0 + 3]);
-                __nv_bfloat162 p2 = __floats2bfloat162_rn(sOut[lt][c0 + 4], sOut[lt][c0 + 5]);
-                __nv_bfloat162 p3 = __floats2bfloat162_rn(sOut[lt][c0 + 6], sOut[lt][c0 + 7]);
-                uint4 v4 = make_uint4(*reinterpret_cast<uint32_t*>(&p0), *reinterpret_cast<uint32_t*>(&p1),
-                                      *reinterpret_cast<uint32_t*>(&p2), *reinterpret_cast<uint32_t*>(&p3));
-                fuego_red_add_bf16x8(Out_bf16 + (size_t)tok * M + gm, v4);
-            }
-            __syncthreads();
-        }
-    }
-}
-
 // Vectorized FP32 -> BF16 convert/add epilogue for deterministic FP32 MoE W2 (T <= 128, L2-resident!)
 __global__ void __launch_bounds__(256) fuego_moe_f32_to_bf16_kernel(
     const float* __restrict__ src_f32, __nv_bfloat16* __restrict__ dst_bf16, int n_elems, int accum
@@ -4093,6 +3935,35 @@ __global__ void __launch_bounds__(256) fuego_moe_sum_tk_f32_to_bf16_kernel(
     }
 }
 
+// Each W2 producer owns a disjoint set of (original route slot, column) pairs.
+// The epilogue may run on just the columns finished by one SP4 slice.
+__global__ void __launch_bounds__(256) fuego_moe_sum_tk_bf16_kernel(
+    const __nv_bfloat16* __restrict__ slots, __nv_bfloat16* __restrict__ dst,
+    const int32_t* __restrict__ ids, int n_experts,
+    int T, int top_k, int hidden, int col_start, int cols, bool accum
+) {
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i >= T * cols) return;
+    int t = i / cols;
+    int col = col_start + i % cols;
+    size_t dst_idx = (size_t)t * hidden + col;
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int k = 0; k < top_k; ++k) {
+        int tk = t * top_k + k;
+        if ((unsigned)ids[tk] >= (unsigned)n_experts) continue;
+        const auto* row = reinterpret_cast<const __nv_bfloat162*>(slots + (size_t)tk * hidden + col);
+        float2 a = __bfloat1622float2(row[0]), b = __bfloat1622float2(row[1]);
+        sum.x += a.x; sum.y += a.y; sum.z += b.x; sum.w += b.y;
+    }
+    auto* out = reinterpret_cast<__nv_bfloat162*>(dst + dst_idx);
+    if (accum) {
+        float2 a = __bfloat1622float2(out[0]), b = __bfloat1622float2(out[1]);
+        sum.x += a.x; sum.y += a.y; sum.z += b.x; sum.w += b.y;
+    }
+    out[0] = __floats2bfloat162_rn(sum.x, sum.y);
+    out[1] = __floats2bfloat162_rn(sum.z, sum.w);
+}
+
 // Fused SMEM Cold-MoE v1 (cnt <= 8, 1 CTA/expert, 8 warps = 256 threads, ~6.7 KB SMEM):
 // Computes W1 + W3 -> SwiGLU -> MXFP4 Quant directly into SMEM (sM4/sMS), then streams W2 from SMEM!
 // Zero M4/MS DRAM writes/reads, zero second kernel launch, bit-exact Out_tk_f32 for T <= 64!
@@ -4105,7 +3976,7 @@ __global__ void __launch_bounds__(256, 3) fuego_moe_fused_cold_v1_kernel(
     const int32_t* __restrict__ gtki,
     const FuegoMoeWorkItem* __restrict__ wl_cold, const int32_t* __restrict__ wcnt_cold,
     float* __restrict__ Out_tk_f32,
-    __nv_bfloat16* __restrict__ Out_bf16,
+    __nv_bfloat16* __restrict__ Out_tk_bf16,
     int top_k, int inter, int hidden, float swiglu_limit
 ) {
     int wi = blockIdx.x;
@@ -4291,7 +4162,6 @@ __global__ void __launch_bounds__(256, 3) fuego_moe_fused_cold_v1_kernel(
         } else {
             int col8 = tid & 15, gm = m_blk + (col8 << 3), lt = tid >> 4;
             if (lt < n_cur && gm + 7 < hidden) {
-                int tok = s_tok[lt];
                 int c0i = col8 << 3;
                 __nv_bfloat162 p0 = __floats2bfloat162_rn(sBuf[lt][c0i],     sBuf[lt][c0i + 1]);
                 __nv_bfloat162 p1 = __floats2bfloat162_rn(sBuf[lt][c0i + 2], sBuf[lt][c0i + 3]);
@@ -4299,7 +4169,7 @@ __global__ void __launch_bounds__(256, 3) fuego_moe_fused_cold_v1_kernel(
                 __nv_bfloat162 p3 = __floats2bfloat162_rn(sBuf[lt][c0i + 6], sBuf[lt][c0i + 7]);
                 uint4 v4 = make_uint4(*reinterpret_cast<uint32_t*>(&p0), *reinterpret_cast<uint32_t*>(&p1),
                                       *reinterpret_cast<uint32_t*>(&p2), *reinterpret_cast<uint32_t*>(&p3));
-                fuego_red_add_bf16x8(Out_bf16 + (size_t)tok * hidden + gm, v4);
+                *reinterpret_cast<uint4*>(Out_tk_bf16 + (size_t)s_tk[lt] * hidden + gm) = v4;
             }
         }
         __syncthreads();
@@ -4650,29 +4520,46 @@ __global__ void __launch_bounds__(256) fuego_moe_hot_swiglu_nvfp4_swizz_kernel(
     if (side == 0) S_swizz[fuego_sf_swizzle_idx(t, kb16, kb16_tiles)] = sc_fp8.__x;
 }
 
-// Vectorized 128-bit Blackwell bf16x8 atomic scatter-add from L2-Hot Y [c, hidden] -> Out_bf16[tok, hidden]!
-__global__ void __launch_bounds__(256) fuego_moe_hot_scatter_add_bf16_kernel(
+// Keep each hot Lt expert's input rows stable even if the selected GEMM
+// assigns different arithmetic to different matrix tiles.
+__global__ void fuego_moe_group_hot_stable_kernel(
+    const int32_t* __restrict__ ids, int n_tk,
+    const int32_t* __restrict__ offs, int hot_min, int32_t* __restrict__ gtki
+) {
+    int e = blockIdx.x, lane = threadIdx.x;
+    int pos = offs[e];
+    if (offs[e + 1] - pos < hot_min) return;
+    for (int start = 0; start < n_tk; start += 32) {
+        int tk = start + lane;
+        bool match = tk < n_tk && ids[tk] == e;
+        unsigned mask = __ballot_sync(0xffffffffu, match);
+        if (match) gtki[pos + __popc(mask & ((1u << lane) - 1))] = tk;
+        pos += __popc(mask);
+    }
+}
+
+__global__ void __launch_bounds__(256) fuego_moe_hot_scatter_bf16_kernel(
     const __nv_bfloat16* __restrict__ Y_hot,
-    const int32_t* __restrict__ gtki, int g0, int c, int top_k, int hidden,
-    __nv_bfloat16* __restrict__ Out_bf16
+    const int32_t* __restrict__ gtki, int g0, int c, int hidden,
+    __nv_bfloat16* __restrict__ Out_tk
 ) {
     int col8 = (blockIdx.x * blockDim.x + threadIdx.x) << 3;
     int row = blockIdx.y;
     if (row >= c || col8 + 7 >= hidden) return;
-    int tok = __ldg(&gtki[g0 + row]) / top_k;
+    int tk = __ldg(&gtki[g0 + row]);
     uint4 v4 = __ldg(reinterpret_cast<const uint4*>(Y_hot + (size_t)row * hidden + col8));
-    fuego_red_add_bf16x8(Out_bf16 + (size_t)tok * hidden + col8, v4);
+    *reinterpret_cast<uint4*>(Out_tk + (size_t)tk * hidden + col8) = v4;
 }
 
 // L2-Hot 8-Warp (128 cols/CTA) Sliceable W2 v5: dim3(m_blks_128, max_w2_wl)!
-// Schedules all 40 m128 CTAs of each work item together -> 100% L2 M4 hit (kills 25 GB DRAM re-reads of w2_v3!),
+// Schedules all 40 m128 CTAs of each work item together to reuse M4 in L2,
 // fast direct path for cnt <= 8, SMEM-unioned 19.8 KB footprint, and full SP4_W2_PIPE2 column-slice support!
 __global__ void __launch_bounds__(256) fuego_moe_prefill_wnat_w2_v5_kernel(
     const uint4* __restrict__ W2_nat, const uint16_t* __restrict__ S2_nat,
     const uint8_t* __restrict__ M4, const uint8_t* __restrict__ MS,
     const int32_t* __restrict__ gtki,
     const FuegoMoeWorkItem* __restrict__ wl, const int32_t* __restrict__ wcnt,
-    __nv_bfloat16* __restrict__ Out_bf16, int top_k, int M, int K, int m_start_128
+    __nv_bfloat16* __restrict__ Out_tk, int M, int K, int m_start_128
 ) {
     int m_blk = (m_start_128 + blockIdx.x) * 128;
     int wi = blockIdx.y;
@@ -4718,7 +4605,7 @@ __global__ void __launch_bounds__(256) fuego_moe_prefill_wnat_w2_v5_kernel(
                 }
             }
         }
-        if (tid < cnt) s_tok[tid] = __ldg(&gtki[g0 + tid]) / top_k;
+        if (tid < cnt) s_tok[tid] = __ldg(&gtki[g0 + tid]);
         int t0 = ti << 1, t1 = t0 + 1;
         if (m16 * 16 < M) {
             if (t0 < cnt) { sm.sOut[t0][lm0] = c0; sm.sOut[t0][lm1] = c2; }
@@ -4727,7 +4614,7 @@ __global__ void __launch_bounds__(256) fuego_moe_prefill_wnat_w2_v5_kernel(
         __syncthreads();
         int col8 = tid & 15, gm = m_blk + (col8 << 3), lt = tid >> 4;
         if (lt < cnt && gm + 7 < M) {
-            int tok = s_tok[lt];
+            int tk = s_tok[lt];
             int c0 = col8 << 3;
             __nv_bfloat162 p0 = __floats2bfloat162_rn(sm.sOut[lt][c0],     sm.sOut[lt][c0 + 1]);
             __nv_bfloat162 p1 = __floats2bfloat162_rn(sm.sOut[lt][c0 + 2], sm.sOut[lt][c0 + 3]);
@@ -4735,7 +4622,7 @@ __global__ void __launch_bounds__(256) fuego_moe_prefill_wnat_w2_v5_kernel(
             __nv_bfloat162 p3 = __floats2bfloat162_rn(sm.sOut[lt][c0 + 6], sm.sOut[lt][c0 + 7]);
             uint4 v4 = make_uint4(*reinterpret_cast<uint32_t*>(&p0), *reinterpret_cast<uint32_t*>(&p1),
                                   *reinterpret_cast<uint32_t*>(&p2), *reinterpret_cast<uint32_t*>(&p3));
-            fuego_red_add_bf16x8(Out_bf16 + (size_t)tok * M + gm, v4);
+            *reinterpret_cast<uint4*>(Out_tk + (size_t)tk * M + gm) = v4;
         }
         return;
     }
@@ -4755,7 +4642,7 @@ __global__ void __launch_bounds__(256) fuego_moe_prefill_wnat_w2_v5_kernel(
     int u4_row = halfK >> 4;
     for (int gb = g0; gb < g1; gb += 64) {
         int n_cur = min(64, g1 - gb);
-        if (tid < 64) s_tok[tid] = (tid < n_cur) ? (gtki[gb + tid] / top_k) : -1;
+        if (tid < n_cur) s_tok[tid] = gtki[gb + tid];
         int tot_u4 = n_cur * u4_row;
         for (int idx = tid; idx < tot_u4; idx += 256) {
             int tr = idx / u4_row, u4 = idx - tr * u4_row, tk = gtki[gb + tr];
@@ -4806,7 +4693,7 @@ __global__ void __launch_bounds__(256) fuego_moe_prefill_wnat_w2_v5_kernel(
             __syncthreads();
             int col8 = tid & 15, gm = m_blk + (col8 << 3), lt = tid >> 4;
             if (lt < c_cur && gm + 7 < M) {
-                int tok = s_tok[c_blk + lt];
+                int tk = s_tok[c_blk + lt];
                 int c0 = col8 << 3;
                 __nv_bfloat162 p0 = __floats2bfloat162_rn(sm.sOut[lt][c0],     sm.sOut[lt][c0 + 1]);
                 __nv_bfloat162 p1 = __floats2bfloat162_rn(sm.sOut[lt][c0 + 2], sm.sOut[lt][c0 + 3]);
@@ -4814,11 +4701,45 @@ __global__ void __launch_bounds__(256) fuego_moe_prefill_wnat_w2_v5_kernel(
                 __nv_bfloat162 p3 = __floats2bfloat162_rn(sm.sOut[lt][c0 + 6], sm.sOut[lt][c0 + 7]);
                 uint4 v4 = make_uint4(*reinterpret_cast<uint32_t*>(&p0), *reinterpret_cast<uint32_t*>(&p1),
                                       *reinterpret_cast<uint32_t*>(&p2), *reinterpret_cast<uint32_t*>(&p3));
-                fuego_red_add_bf16x8(Out_bf16 + (size_t)tok * M + gm, v4);
+                *reinterpret_cast<uint4*>(Out_tk + (size_t)tk * M + gm) = v4;
             }
             __syncthreads();
         }
     }
+}
+
+static void fuego_moe_wnat_w2_columns(
+    const void* W2_nat, const void* S2_nat, __nv_bfloat16* slots,
+    int hidden, int inter_local, int start, int blocks, cudaStream_t stream
+) {
+    static const bool use_v5 = [] {
+        const char* e = getenv("FUEGO_MOE_W2_V5");
+        return !e || e[0] != '0';
+    }();
+    const auto* w = reinterpret_cast<const uint4*>(W2_nat);
+    const auto* s = reinterpret_cast<const uint16_t*>(S2_nat);
+    if (use_v5 && (hidden & 127) == 0 && ((start | blocks) & 1) == 0) {
+        fuego_moe_prefill_wnat_w2_v5_kernel<<<dim3(blocks / 2, g_moe_w2_max_wl), 256, 0, stream>>>(
+            w, s, g_moe_mfp8, g_moe_ms, g_moe_tki, g_moe_w2_wl, g_moe_w2_wcnt,
+            slots, hidden, inter_local, start / 2
+        );
+    } else {
+        fuego_moe_prefill_wnat_w2_v3_kernel<<<dim3(g_moe_w2_max_wl, blocks), 128, 0, stream>>>(
+            w, s, g_moe_mfp8, g_moe_ms, g_moe_tki, g_moe_w2_wl, g_moe_w2_wcnt,
+            slots, hidden, inter_local, start
+        );
+    }
+}
+
+static void fuego_moe_wnat_sum_columns(
+    const __nv_bfloat16* slots, void* out_bf16, const int32_t* ids, int n_experts,
+    int T, int top_k, int hidden, int start, int blocks, bool accum, cudaStream_t stream
+) {
+    int cols = blocks * 64;
+    fuego_moe_sum_tk_bf16_kernel<<<(T * cols + 1023) / 1024, 256, 0, stream>>>(
+        slots, reinterpret_cast<__nv_bfloat16*>(out_bf16), ids, n_experts,
+        T, top_k, hidden, start * 64, cols, accum
+    );
 }
 
 static int fuego_moe_wnat_prefill_dispatch(
@@ -4826,10 +4747,14 @@ static int fuego_moe_wnat_prefill_dispatch(
     const void* W3_nat, const void* S3_nat,
     const void* W2_nat, const void* S2_nat,
     const void* X_bf16, const void* X_packed_mxf4, const int32_t* topk_ids, const float* topk_weights,
-    void* out_bf16,
+    void* out_bf16, void* slot_scratch,
     int T, int n_experts, int top_k, int hidden, int inter_local, float swiglu_limit, int skip_memset, cudaStream_t stream
 ) {
     if (T < 9 || (inter_local & 63) != 0 || (hidden & 63) != 0 || inter_local > 576 || n_experts > 512) return 0;
+    bool gu_only = skip_memset == 2;
+    bool use_f32_w2 = T <= 80;
+    if (gu_only && use_f32_w2) return 0;
+    auto* slots = reinterpret_cast<__nv_bfloat16*>(slot_scratch);
     int n_tk = T * top_k;
     if (!g_moe_offs) cudaMalloc(&g_moe_offs, 513 * sizeof(int32_t));
     if (!g_moe_uniq) cudaMalloc(&g_moe_uniq, 512 * sizeof(int32_t));
@@ -4848,17 +4773,12 @@ static int fuego_moe_wnat_prefill_dispatch(
     size_t out_elems = (size_t)T * hidden;
 
     fuego_moe_prefill_group_kernel<<<1, 256, 0, stream>>>(topk_ids, n_tk, n_experts, g_moe_offs, g_moe_tki);
-    // Tight 2-Tier + Direct BF16 W2 v3 across ALL T >= 9 (eliminates Out_f32 memset, f32_to_bf16,
-    // 25k wasted empty CTAs at T=16..64, AND ld_cs DRAM re-reads on c=9..32 experts!)
+    // Counts choose the native GU/W2 tiers. Each MMA N lane computes one
+    // route independently in K order; gtki only permutes those lanes.
     static int s_use_gu_n128 = -1;
     if (s_use_gu_n128 < 0) {
         const char* e = getenv("FUEGO_MOE_GU_N128");
         s_use_gu_n128 = (e && e[0] == '0') ? 0 : 1;
-    }
-    static int s_use_w2_v5 = -1;
-    if (s_use_w2_v5 < 0) {
-        const char* e = getenv("FUEGO_MOE_W2_V5");
-        s_use_w2_v5 = (e && e[0] == '0') ? 0 : 1;
     }
     static int s_use_gu_v6 = -1;
     if (s_use_gu_v6 < 0) {
@@ -4870,10 +4790,6 @@ static int fuego_moe_wnat_prefill_dispatch(
         const char* e = getenv("FUEGO_MOE_GU_V7");
         s_use_gu_v7 = (e && e[0] == '1') ? 1 : 0;
     }
-    bool gu_only      = (out_bf16 == nullptr) || (skip_memset == 2);
-    bool do_memset    = (skip_memset == 0);
-    bool use_smallcnt = false;
-    bool use_f32_w2   = (!gu_only && out_bf16 != nullptr && T <= 80);
     int max_cold = min(n_experts, n_tk);
     bool split_hot = (s_use_gu_n128 || s_use_gu_v6 || s_use_gu_v7);
     int max_mid  = min(n_experts, n_tk / 9 + 1) + (split_hot ? 0 : ((n_tk + 63) / 64 + 1));
@@ -4906,13 +4822,11 @@ static int fuego_moe_wnat_prefill_dispatch(
         const char* e = getenv("FUEGO_MOE_GU_V8");
         s_use_gu_v8 = (e && e[0] == '0') ? 0 : 1;
     }
-    bool use_hot_lt = (s_moe_hot_lt != 0) && (out_bf16 != nullptr) && (T >= 1024) && (n_experts <= 512)
-        && ((inter_local & 15) == 0) && ((hidden & 63) == 0);
-    bool use_fused_cold = (s_moe_fused_cold != 0) && (out_bf16 != nullptr) && !use_smallcnt
-        && (inter_local <= 576) && ((hidden & 127) == 0);
-    bool use_gu_v8 = (s_use_gu_v8 != 0) && !use_smallcnt && ((inter_local & 31) == 0);
+    bool use_hot_lt = (s_moe_hot_lt != 0) && T >= 1024;
+    bool use_fused_cold = (s_moe_fused_cold != 0) && ((hidden & 127) == 0);
+    bool use_gu_v8 = (s_use_gu_v8 != 0);
     int max_mid32 = min(n_experts, n_tk / 9 + 1);
-    int hot_lt_min = use_hot_lt ? s_moe_hot_min : (1 << 30);
+    int hot_lt_min = use_hot_lt ? max(1, s_moe_hot_min) : (1 << 30);
     static int32_t* g_hot_offs_host = nullptr;
     static cudaEvent_t g_hot_offs_ev = nullptr;
     {
@@ -4956,14 +4870,13 @@ static int fuego_moe_wnat_prefill_dispatch(
             g_moe_uniq, g_moe_nuniq, hot_lt_min, use_fused_cold ? 1 : 0, use_gu_v8 ? 1 : 0
         );
         g_moe_w2_max_wl = w2_max_wl;
-        // Copy small g_moe_offs (1.5 KB) asynchronously and tag with event so hot cuBLASLt loop has zero GPU stalls!
-        if (use_hot_lt && !g_hot_offs_host) {
-            cudaHostAlloc(&g_hot_offs_host, 516 * sizeof(int32_t), cudaHostAllocDefault);
-        }
-        if (use_hot_lt && !g_hot_offs_ev) {
-            cudaEventCreateWithFlags(&g_hot_offs_ev, cudaEventDisableTiming);
-        }
+        // Copy expert offsets while the native experts execute.
         if (use_hot_lt) {
+            if (!g_hot_offs_host && cudaHostAlloc(&g_hot_offs_host, 516 * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) return 0;
+            if (!g_hot_offs_ev && cudaEventCreateWithFlags(&g_hot_offs_ev, cudaEventDisableTiming) != cudaSuccess) return 0;
+            fuego_moe_group_hot_stable_kernel<<<n_experts, 32, 0, stream>>>(
+                topk_ids, n_tk, g_moe_offs, hot_lt_min, g_moe_tki
+            );
             cudaMemcpyAsync(g_hot_offs_host, g_moe_offs, (size_t)(n_experts + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
             cudaEventRecord(g_hot_offs_ev, stream);
         }
@@ -4997,8 +4910,6 @@ static int fuego_moe_wnat_prefill_dispatch(
             }
         }
     }
-    int max_wl = 0; (void)max_wl;
-
     if (X_packed_mxf4 == reinterpret_cast<const void*>(1)) {
         // Already unpacked into (dX4, dXs) by fuego_cublaslt_mxfp4_shared_mlp_packed!
     } else if (X_packed_mxf4) {
@@ -5019,14 +4930,7 @@ static int fuego_moe_wnat_prefill_dispatch(
     static cudaEvent_t  g_moe_ev_cold_done = nullptr;
     static cudaEvent_t  g_moe_ev_mid_done  = nullptr;
     bool cold_event_pending = false;
-    if (use_smallcnt) {
-        fuego_moe_gu_smallcnt_v2_kernel<<<dim3(mt, max_wl), 128, 0, stream>>>(
-            reinterpret_cast<const uint4*>(W1_nat), reinterpret_cast<const uint16_t*>(S1_nat),
-            reinterpret_cast<const uint4*>(W3_nat), reinterpret_cast<const uint16_t*>(S3_nat),
-            dX4, dXs, topk_weights, g_moe_tki, g_moe_wl, g_moe_wcnt,
-            dM4, dMs, top_k, inter_local, hidden, swiglu_limit
-        );
-    } else {
+    {
         static int s_moe_subprof = -1;
         if (s_moe_subprof < 0) {
             const char* e = getenv("FUEGO_SP4_SUBPROF");
@@ -5054,17 +4958,12 @@ static int fuego_moe_wnat_prefill_dispatch(
             cudaEventCreateWithFlags(&g_moe_ev_mid_done,  cudaEventDisableTiming);
         }
 
-        // Ensure output buffer is ready before fused cold MoE writes directly into it!
-        if (use_fused_cold) {
-            if (use_f32_w2) {
-                size_t tk_elems = (size_t)n_tk * hidden;
-                if (tk_elems > g_moe_out_f32_cap) {
-                    if (g_moe_out_f32) cudaFree(g_moe_out_f32);
-                    g_moe_out_f32_cap = tk_elems + 65536;
-                    cudaMalloc(&g_moe_out_f32, g_moe_out_f32_cap * sizeof(float));
-                }
-            } else if (do_memset) {
-                cudaMemsetAsync(out_bf16, 0, out_elems * sizeof(__nv_bfloat16), stream);
+        if (use_fused_cold && use_f32_w2) {
+            size_t tk_elems = (size_t)n_tk * hidden;
+            if (tk_elems > g_moe_out_f32_cap) {
+                if (g_moe_out_f32) cudaFree(g_moe_out_f32);
+                g_moe_out_f32_cap = tk_elems + 65536;
+                cudaMalloc(&g_moe_out_f32, g_moe_out_f32_cap * sizeof(float));
             }
         }
         cudaStream_t st_cold = stream;
@@ -5083,7 +4982,7 @@ static int fuego_moe_wnat_prefill_dispatch(
                 reinterpret_cast<const uint4*>(W2_nat), reinterpret_cast<const uint16_t*>(S2_nat),
                 dX4, dXs, topk_weights, g_moe_tki, g_moe_wl_cold, g_moe_wcnt_cold,
                 use_f32_w2 ? g_moe_out_f32 : nullptr,
-                use_f32_w2 ? nullptr : reinterpret_cast<__nv_bfloat16*>(out_bf16),
+                use_f32_w2 ? nullptr : slots,
                 top_k, inter_local, hidden, swiglu_limit
             );
         } else {
@@ -5162,11 +5061,7 @@ static int fuego_moe_wnat_prefill_dispatch(
             cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2); cudaEventDestroy(ev3);
         }
     }
-    if (use_hot_lt && g_hot_offs_host && g_hot_offs_ev) {
-        if (do_memset && !use_fused_cold) {
-            cudaMemsetAsync(out_bf16, 0, out_elems * sizeof(__nv_bfloat16), stream);
-            do_memset = false;
-        }
+    if (use_hot_lt) {
         cudaEventSynchronize(g_hot_offs_ev);
         int max_c_hot = 0, n_hot_e = 0;
         for (int e = 0; e < n_experts; ++e) {
@@ -5258,25 +5153,30 @@ static int fuego_moe_wnat_prefill_dispatch(
             const uint4* W2u = reinterpret_cast<const uint4*>(W2_nat);
             const uint16_t* S2u = reinterpret_cast<const uint16_t*>(S2_nat);
 
+            // Keep the plan independent of other NVFP4 descriptors that ran
+            // earlier. These matmuls use explicit workspace on the compute stream.
             auto get_algo = [&](int M, int N, int K, cublasLtMatmulDesc_t dsc, cublasLtMatrixLayout_t lA, cublasLtMatrixLayout_t lB, cublasLtMatrixLayout_t lC) -> FuegoLtAlgo {
+                static std::unordered_map<uint64_t, FuegoLtAlgo> hot_algos;
                 uint64_t key = algo_key(3, M, N, K, (int)CUDA_R_16BF);
-                auto it = g_algo_cache.find(key);
-                if (it != g_algo_cache.end()) return it->second;
+                auto it = hot_algos.find(key);
+                if (it != hot_algos.end()) return it->second;
                 cublasLtMatmulPreference_t pref; cublasLtMatmulPreferenceCreate(&pref);
                 size_t wsb = FUEGO_LT_WS_BYTES;
                 cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsb, sizeof(wsb));
                 cublasLtMatmulHeuristicResult_t res; int ret = 0;
                 cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(g_fuego_lt, dsc, lA, lB, lC, lC, pref, 1, &res, &ret);
                 cublasLtMatmulPreferenceDestroy(pref);
-                FuegoLtAlgo ent{}; ent.ok = (st == CUBLAS_STATUS_SUCCESS && ret > 0);
+                FuegoLtAlgo ent{};
+                ent.ok = st == CUBLAS_STATUS_SUCCESS && ret > 0;
                 if (ent.ok) ent.algo = res.algo;
-                g_algo_cache[key] = ent;
+                hot_algos[key] = ent;
                 return ent;
             };
 
             float alpha_gu = 1.0f / 4096.0f, alpha_w2 = 1.0f / 256.0f, beta0 = 0.0f;
             int gather_x = max(hidden >> 5, gu_kb16_tiles * 4);
-            for (int e = 0; e < n_experts; ++e) {
+            bool hot_ok = true;
+            for (int e = 0; e < n_experts && hot_ok; ++e) {
                 int g0 = g_hot_offs_host[e], g1 = g_hot_offs_host[e + 1], c = g1 - g0;
                 if (c < hot_lt_min) continue;
                 int c_pad = bucket_c(c);
@@ -5294,62 +5194,62 @@ static int fuego_moe_wnat_prefill_dispatch(
 
                 FuegoLtAlgo algo_gu = get_algo(inter_local, c_pad, hidden, desc_gu, lA_gu, lB_gu, lC_gu);
                 FuegoLtAlgo algo_w2 = get_algo(hidden, c_pad, inter_local, desc_w2, lA_w2, lB_w2, lC_w2);
-                if (!algo_gu.ok || !algo_w2.ok) {
-                    static bool s_warned_hot_lt = false;
-                    if (!s_warned_hot_lt) {
-                        s_warned_hot_lt = true;
-                        fprintf(stderr, "[MOE-HOT-LT WARN] heuristic failed for c=%d c_pad=%d gu=%d w2=%d\n",
-                            c, c_pad, (int)algo_gu.ok, (int)algo_w2.ok);
-                    }
-                }
+                hot_ok = algo_gu.ok && algo_w2.ok;
 
                 fuego_unpack_wnat_expert_to_row_swizz_kernel<<<(n_tiles_gu + 3) / 4, 128, 0, stream>>>(
                     W1u + (size_t)e * exp_tiles_gu * 32, S1u + (size_t)e * exp_tiles_gu * 16,
                     dHW, dHSA_gu, inter_local, hidden, gu_kb16_tiles
                 );
-                if (algo_gu.ok) {
-                    cublasLtMatmul(g_fuego_lt, desc_gu, &alpha_gu, dHW, lA_gu, dHX4, lB_gu, &beta0,
-                                   g_hot_g, lC_gu, g_hot_g, lC_gu, &algo_gu.algo, g_fuego_lt_ws, FUEGO_LT_WS_BYTES, stream);
+                if (hot_ok) {
+                    hot_ok = cublasLtMatmul(g_fuego_lt, desc_gu, &alpha_gu, dHW, lA_gu, dHX4, lB_gu, &beta0,
+                                   g_hot_g, lC_gu, g_hot_g, lC_gu, &algo_gu.algo, g_fuego_lt_ws, FUEGO_LT_WS_BYTES, stream) == CUBLAS_STATUS_SUCCESS;
                 }
                 fuego_unpack_wnat_expert_to_row_swizz_kernel<<<(n_tiles_gu + 3) / 4, 128, 0, stream>>>(
                     W3u + (size_t)e * exp_tiles_gu * 32, S3u + (size_t)e * exp_tiles_gu * 16,
                     dHW, dHSA_gu, inter_local, hidden, gu_kb16_tiles
                 );
-                if (algo_gu.ok) {
-                    cublasLtMatmul(g_fuego_lt, desc_gu, &alpha_gu, dHW, lA_gu, dHX4, lB_gu, &beta0,
-                                   g_hot_u, lC_gu, g_hot_u, lC_gu, &algo_gu.algo, g_fuego_lt_ws, FUEGO_LT_WS_BYTES, stream);
+                if (hot_ok) {
+                    hot_ok = cublasLtMatmul(g_fuego_lt, desc_gu, &alpha_gu, dHW, lA_gu, dHX4, lB_gu, &beta0,
+                                   g_hot_u, lC_gu, g_hot_u, lC_gu, &algo_gu.algo, g_fuego_lt_ws, FUEGO_LT_WS_BYTES, stream) == CUBLAS_STATUS_SUCCESS;
                 }
-                int tot_hw = c_spad * (w2_kb16_tiles * 4);
-                fuego_moe_hot_swiglu_nvfp4_swizz_kernel<<<(tot_hw + 127) / 128, 256, 0, stream>>>(
-                    g_hot_g, g_hot_u, topk_weights, g_moe_tki, g0, dHM4, dHMS,
-                    c, c_pad, c_spad, inter_local, w2_kb16_tiles, swiglu_limit
-                );
-                fuego_unpack_wnat_expert_to_row_swizz_kernel<<<(n_tiles_w2 + 3) / 4, 128, 0, stream>>>(
-                    W2u + (size_t)e * exp_tiles_w2 * 32, S2u + (size_t)e * exp_tiles_w2 * 16,
-                    dHW, dHSA_w2, hidden, inter_local, w2_kb16_tiles
-                );
-                if (algo_w2.ok) {
-                    cublasLtMatmul(g_fuego_lt, desc_w2, &alpha_w2, dHW, lA_w2, dHM4, lB_w2, &beta0,
-                                   g_hot_y, lC_w2, g_hot_y, lC_w2, &algo_w2.algo, g_fuego_lt_ws, FUEGO_LT_WS_BYTES, stream);
+                if (hot_ok) {
+                    int tot_hw = c_spad * (w2_kb16_tiles * 4);
+                    fuego_moe_hot_swiglu_nvfp4_swizz_kernel<<<(tot_hw + 127) / 128, 256, 0, stream>>>(
+                        g_hot_g, g_hot_u, topk_weights, g_moe_tki, g0, dHM4, dHMS,
+                        c, c_pad, c_spad, inter_local, w2_kb16_tiles, swiglu_limit
+                    );
+                    fuego_unpack_wnat_expert_to_row_swizz_kernel<<<(n_tiles_w2 + 3) / 4, 128, 0, stream>>>(
+                        W2u + (size_t)e * exp_tiles_w2 * 32, S2u + (size_t)e * exp_tiles_w2 * 16,
+                        dHW, dHSA_w2, hidden, inter_local, w2_kb16_tiles
+                    );
+                    hot_ok = cublasLtMatmul(g_fuego_lt, desc_w2, &alpha_w2, dHW, lA_w2, dHM4, lB_w2, &beta0,
+                                   g_hot_y, lC_w2, g_hot_y, lC_w2, &algo_w2.algo, g_fuego_lt_ws, FUEGO_LT_WS_BYTES, stream) == CUBLAS_STATUS_SUCCESS;
                 }
-                fuego_moe_hot_scatter_add_bf16_kernel<<<dim3(((hidden >> 3) + 255) / 256, c), 256, 0, stream>>>(
-                    g_hot_y, g_moe_tki, g0, c, top_k, hidden, reinterpret_cast<__nv_bfloat16*>(out_bf16)
-                );
+                if (hot_ok) {
+                    fuego_moe_hot_scatter_bf16_kernel<<<dim3(((hidden >> 3) + 255) / 256, c), 256, 0, stream>>>(
+                        g_hot_y, g_moe_tki, g0, c, hidden, slots
+                    );
+                }
 
                 cublasLtMatrixLayoutDestroy(lB_gu); cublasLtMatrixLayoutDestroy(lC_gu);
                 cublasLtMatrixLayoutDestroy(lB_w2); cublasLtMatrixLayoutDestroy(lC_w2);
             }
             cublasLtMatrixLayoutDestroy(lA_gu); cublasLtMatrixLayoutDestroy(lA_w2);
             cublasLtMatmulDescDestroy(desc_gu); cublasLtMatmulDescDestroy(desc_w2);
+            if (!hot_ok) {
+                if (cold_event_pending) cudaStreamWaitEvent(stream, g_moe_ev_cold_done, 0);
+                fprintf(stderr, "[MOE-HOT-LT] Expert matmul failed for T=%d\n", T);
+                return 0;
+            }
         }
     }
     if (gu_only) {
-        // GU-only mode (plus fused_cold and hot_lt already accumulated into out_bf16): caller launches 4-slice W2!
+        // Cold and hot contributions are in slots; the caller completes W2 by column slice.
         return 1;
     }
     int n_m64 = (hidden + 63) / 64;
     if (use_f32_w2) {
-        // Zero-atomic per-tk FP32 W2 + fixed-order sum (T <= 64 -> 7.8 MB) -> 100% bit-exact EXACT_MATCH_AR!
+        // Preserve the short-pass FP32 W2 and its existing reduction exactly.
         if (!use_fused_cold) {
             size_t tk_elems = (size_t)n_tk * hidden;
             if (tk_elems > g_moe_out_f32_cap) {
@@ -5372,68 +5272,25 @@ static int fuego_moe_wnat_prefill_dispatch(
         fuego_moe_sum_tk_f32_to_bf16_kernel<<<(n4 + 255) / 256, 256, 0, stream>>>(
             g_moe_out_f32, reinterpret_cast<__nv_bfloat16*>(out_bf16), T, top_k, hidden, skip_memset
         );
-    } else if (use_smallcnt) {
-        if (!skip_memset) {
-            cudaMemsetAsync(out_bf16, 0, out_elems * sizeof(__nv_bfloat16), stream);
-        }
-        fuego_moe_prefill_wnat_w2_v2_kernel<<<dim3(n_m64, n_experts), 128, 0, stream>>>(
-            reinterpret_cast<const uint4*>(W2_nat), reinterpret_cast<const uint16_t*>(S2_nat),
-            dM4, dMs, g_moe_offs, g_moe_tki, g_moe_uniq, g_moe_nuniq,
-            reinterpret_cast<__nv_bfloat16*>(out_bf16), top_k, hidden, inter_local
-        );
     } else {
-        if (do_memset && !use_fused_cold) {
-            cudaMemsetAsync(out_bf16, 0, out_elems * sizeof(__nv_bfloat16), stream);
-        }
-        if (s_use_w2_v5 && (hidden & 127) == 0) {
-            // L2-Hot 8-Warp (128 cols/CTA) W2 v5 + Blackwell 128-bit v4.bf16x2 atomics (w2_chunk=4096)!
-            // Schedules all 40 m128 CTAs of each expert together -> 100% L2 M4 hit + zero W2 weight re-reads!
-            int n_m128 = hidden / 128;
-            fuego_moe_prefill_wnat_w2_v5_kernel<<<dim3(n_m128, g_moe_w2_max_wl), 256, 0, stream>>>(
-                reinterpret_cast<const uint4*>(W2_nat), reinterpret_cast<const uint16_t*>(S2_nat),
-                dM4, dMs, g_moe_tki, g_moe_w2_wl, g_moe_w2_wcnt,
-                reinterpret_cast<__nv_bfloat16*>(out_bf16), top_k, hidden, inter_local, 0
-            );
-        } else {
-            // L2-Out Localized W2 v3 (dim3(w2_max_wl, n_m64), w2_chunk=2048) + Blackwell 128-bit v4.bf16x2 atomics!
-            fuego_moe_prefill_wnat_w2_v3_kernel<<<dim3(g_moe_w2_max_wl, n_m64), 128, 0, stream>>>(
-                reinterpret_cast<const uint4*>(W2_nat), reinterpret_cast<const uint16_t*>(S2_nat),
-                dM4, dMs, g_moe_tki, g_moe_w2_wl, g_moe_w2_wcnt,
-                reinterpret_cast<__nv_bfloat16*>(out_bf16), top_k, hidden, inter_local, 0
-            );
-        }
-        if (cold_event_pending) {
-            cudaStreamWaitEvent(stream, g_moe_ev_cold_done, 0);
-            cold_event_pending = false;
-        }
+        fuego_moe_wnat_w2_columns(W2_nat, S2_nat, slots, hidden, inter_local, 0, n_m64, stream);
+        if (cold_event_pending) cudaStreamWaitEvent(stream, g_moe_ev_cold_done, 0);
+        fuego_moe_wnat_sum_columns(slots, out_bf16, topk_ids, n_experts,
+                                  T, top_k, hidden, 0, n_m64, skip_memset != 0, stream);
     }
     return 1;
 }
 
 extern "C" int fuego_launch_ds_mxfp4_moe_wnat_prefill_w2_slice(
     const void* W2_nat, const void* S2_nat,
-    void* out_bf16,
-    int top_k, int hidden, int inter_local, int m_start_blk, int m_blks, cudaStream_t stream
+    void* out_bf16, void* slot_scratch, const int32_t* topk_ids,
+    int T, int n_experts, int top_k, int hidden, int inter_local, int m_start_blk, int m_blks, cudaStream_t stream
 ) {
     if (!g_moe_w2_wl || !g_moe_w2_wcnt || g_moe_w2_max_wl <= 0) return 0;
-    static int s_use_w2_v5_sl = -1;
-    if (s_use_w2_v5_sl < 0) {
-        const char* e = getenv("FUEGO_MOE_W2_V5");
-        s_use_w2_v5_sl = (e && e[0] == '0') ? 0 : 1;
-    }
-    if (s_use_w2_v5_sl && (hidden & 127) == 0 && (m_start_blk & 1) == 0 && (m_blks & 1) == 0) {
-        fuego_moe_prefill_wnat_w2_v5_kernel<<<dim3(m_blks >> 1, g_moe_w2_max_wl), 256, 0, stream>>>(
-            reinterpret_cast<const uint4*>(W2_nat), reinterpret_cast<const uint16_t*>(S2_nat),
-            g_moe_mfp8, g_moe_ms, g_moe_tki, g_moe_w2_wl, g_moe_w2_wcnt,
-            reinterpret_cast<__nv_bfloat16*>(out_bf16), top_k, hidden, inter_local, m_start_blk >> 1
-        );
-    } else {
-        fuego_moe_prefill_wnat_w2_v3_kernel<<<dim3(g_moe_w2_max_wl, m_blks), 128, 0, stream>>>(
-            reinterpret_cast<const uint4*>(W2_nat), reinterpret_cast<const uint16_t*>(S2_nat),
-            g_moe_mfp8, g_moe_ms, g_moe_tki, g_moe_w2_wl, g_moe_w2_wcnt,
-            reinterpret_cast<__nv_bfloat16*>(out_bf16), top_k, hidden, inter_local, m_start_blk
-        );
-    }
+    auto* slots = reinterpret_cast<__nv_bfloat16*>(slot_scratch);
+    fuego_moe_wnat_w2_columns(W2_nat, S2_nat, slots, hidden, inter_local, m_start_blk, m_blks, stream);
+    fuego_moe_wnat_sum_columns(slots, out_bf16, topk_ids, n_experts,
+                              T, top_k, hidden, m_start_blk, m_blks, true, stream);
     return 1;
 }
 
@@ -5442,12 +5299,12 @@ extern "C" int fuego_launch_ds_mxfp4_moe_wnat_prefill_ex(
     const void* W3_nat, const void* S3_nat,
     const void* W2_nat, const void* S2_nat,
     const void* X_bf16, const int32_t* topk_ids, const float* topk_weights,
-    void* out_bf16,
+    void* out_bf16, void* slot_scratch,
     int T, int n_experts, int top_k, int hidden, int inter_local, float swiglu_limit, int skip_memset, cudaStream_t stream
 ) {
     return fuego_moe_wnat_prefill_dispatch(
         W1_nat, S1_nat, W3_nat, S3_nat, W2_nat, S2_nat,
-        X_bf16, nullptr, topk_ids, topk_weights, out_bf16,
+        X_bf16, nullptr, topk_ids, topk_weights, out_bf16, slot_scratch,
         T, n_experts, top_k, hidden, inter_local, swiglu_limit, skip_memset, stream
     );
 }
@@ -5457,28 +5314,13 @@ extern "C" int fuego_launch_ds_mxfp4_moe_wnat_prefill_packed(
     const void* W3_nat, const void* S3_nat,
     const void* W2_nat, const void* S2_nat,
     const void* X_packed_mxf4, const int32_t* topk_ids, const float* topk_weights,
-    void* out_bf16,
+    void* out_bf16, void* slot_scratch,
     int T, int n_experts, int top_k, int hidden, int inter_local, float swiglu_limit, int skip_memset, cudaStream_t stream
 ) {
     return fuego_moe_wnat_prefill_dispatch(
         W1_nat, S1_nat, W3_nat, S3_nat, W2_nat, S2_nat,
-        nullptr, X_packed_mxf4, topk_ids, topk_weights, out_bf16,
+        nullptr, X_packed_mxf4, topk_ids, topk_weights, out_bf16, slot_scratch,
         T, n_experts, top_k, hidden, inter_local, swiglu_limit, skip_memset, stream
-    );
-}
-
-extern "C" int fuego_launch_ds_mxfp4_moe_wnat_prefill(
-    const void* W1_nat, const void* S1_nat,
-    const void* W3_nat, const void* S3_nat,
-    const void* W2_nat, const void* S2_nat,
-    const void* X_bf16, const int32_t* topk_ids, const float* topk_weights,
-    void* out_bf16,
-    int T, int n_experts, int top_k, int hidden, int inter_local, float swiglu_limit, cudaStream_t stream
-) {
-    return fuego_launch_ds_mxfp4_moe_wnat_prefill_ex(
-        W1_nat, S1_nat, W3_nat, S3_nat, W2_nat, S2_nat,
-        X_bf16, topk_ids, topk_weights, out_bf16,
-        T, n_experts, top_k, hidden, inter_local, swiglu_limit, 0, stream
     );
 }
 

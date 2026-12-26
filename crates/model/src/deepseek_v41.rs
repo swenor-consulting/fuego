@@ -1007,7 +1007,7 @@ impl DsLayerWeights {
             )
         };
 
-        let moe_is_wnat = (cfg.hidden_size & 63) == 0 && (layout.inter_local & 63) == 0 && layout.inter_local <= 576;
+        let moe_is_wnat = moe_uses_wnat(cfg.hidden_size, layout.inter_local);
         if moe_is_wnat {
             unsafe {
                 fuego_pack_mxfp4_wnat_inplace(w1_all.ptr, s1_all.ptr, n_routed_experts as i32, layout.inter_local as i32, cfg.hidden_size as i32, qstream);
@@ -1092,7 +1092,7 @@ impl DsLayerWeights {
                 self.w1_all.ptr, self.s1_all.ptr,
                 self.w3_all.ptr, self.s3_all.ptr,
                 self.w2_all.ptr, self.s2_all.ptr,
-                x_bf16, moe_ids, moe_weights, out_bf16,
+                x_bf16, moe_ids, moe_weights, out_bf16, moe_mid,
                 t as i32, self.n_routed_experts as i32, self.top_k as i32,
                 hidden as i32, inter_local as i32, swiglu_limit, if skip_memset { 1 } else { 0 }, stream,
             );
@@ -1159,15 +1159,15 @@ impl DsLayerWeights {
                 debug_assert_eq!(ok, 1);
                 return;
             }
-            let ok = fuego_launch_ds_mxfp4_moe_wnat_prefill(
+            let ok = fuego_launch_ds_mxfp4_moe_wnat_prefill_ex(
                 self.w1_all.ptr, self.s1_all.ptr,
                 self.w3_all.ptr, self.s3_all.ptr,
                 self.w2_all.ptr, self.s2_all.ptr,
-                x_bf16, moe_ids, moe_weights, out_bf16,
+                x_bf16, moe_ids, moe_weights, out_bf16, moe_mid,
                 t as i32, self.n_routed_experts as i32, self.top_k as i32,
-                hidden as i32, inter_local as i32, swiglu_limit, stream,
+                hidden as i32, inter_local as i32, swiglu_limit, 0, stream,
             );
-            debug_assert_eq!(ok, 1);
+            assert_eq!(ok, 1, "moe_wnat_prefill_ex failed for t={}", t);
             return;
         }
         if use_f16_in && !x_f16.is_null() {
@@ -1367,7 +1367,7 @@ pub struct DsScratch {
     pub gate_scores: DeviceBuf,        // [max_t, 384] F32
     pub moe_ids: DeviceBuf,        // [max_t, 6] i32
     pub moe_weights: DeviceBuf,    // [max_t, 6] F32
-    pub moe_mid: DeviceBuf,        // [max_t, 6, inter_local] BF16
+    pub moe_mid: DeviceBuf,        // Per-route W2 output for long Wnat passes; otherwise legacy gate/up intermediate
     pub sh_gate: DeviceBuf,        // [max_t, inter_local] BF16
     pub sh_up: DeviceBuf,          // [max_t, inter_local] BF16
     pub comp_kv_f32: DeviceBuf,    // [max_t, 512] F32
@@ -1412,6 +1412,10 @@ impl Drop for DsScratch {
     }
 }
 
+fn moe_uses_wnat(hidden: usize, inter_local: usize) -> bool {
+    hidden % 64 == 0 && inter_local % 64 == 0 && inter_local <= 576
+}
+
 impl DsScratch {
     #[inline]
     pub fn mapped_ids_ptr(&self) -> *mut i32 { self.mapped_host as *mut i32 }
@@ -1433,6 +1437,14 @@ impl DsScratch {
     pub fn new(cfg: &DeepSeekV41TextConfig, layout: &Ds1214TpLayout, max_t: usize, max_seq: usize) -> Self {
         let h = cfg.hidden_size;
         let n_idx_local = cfg.index_n_heads / layout.tp_size;
+        // The backbone and DSpark share this startup allocation. Each rank runs
+        // one MoE pass on the compute stream at a time (including varlen batches).
+        let routes = max_t * cfg.num_experts_per_tok;
+        let moe_mid = if max_t > 80 && moe_uses_wnat(h, layout.inter_local) {
+            DeviceBuf::alloc(routes * h * 2)
+        } else {
+            DeviceBuf::alloc_zeroed(routes * layout.inter_local * 2)
+        };
         Self {
             max_t,
             h_stream: DeviceBuf::alloc_zeroed(max_t * cfg.hc_mult * h * 2),
@@ -1457,7 +1469,7 @@ impl DsScratch {
             gate_scores: DeviceBuf::alloc_zeroed(max_t * cfg.n_routed_experts * 4),
             moe_ids: DeviceBuf::alloc_zeroed(max_t * cfg.num_experts_per_tok * 4),
             moe_weights: DeviceBuf::alloc_zeroed(max_t * cfg.num_experts_per_tok * 4),
-            moe_mid: DeviceBuf::alloc_zeroed(max_t * cfg.num_experts_per_tok * layout.inter_local * 2),
+            moe_mid,
             sh_gate: DeviceBuf::alloc_zeroed(max_t * layout.inter_local * 2),
             sh_up: DeviceBuf::alloc_zeroed(max_t * layout.inter_local * 2),
             comp_kv_f32: DeviceBuf::alloc_zeroed(max_t * cfg.head_dim * 4),
@@ -3651,7 +3663,7 @@ impl DeepSeekV41Runner {
                                 1usize as *const c_void,
                                 self.scratch.moe_ids.ptr as *const i32,
                                 self.scratch.moe_weights.ptr as *const f32,
-                                self.scratch.sub_out.ptr,
+                                self.scratch.sub_out.ptr, self.scratch.moe_mid.ptr,
                                 t as i32, layer.n_routed_experts as i32, layer.top_k as i32,
                                 h_dim as i32, self.layout.inter_local as i32, self.cfg.swiglu_limit, 1, stream,
                             )
@@ -5408,7 +5420,7 @@ impl DeepSeekV41Runner {
                 if use_w2_pipe {
                     let rdma_s = self.rdma_stream;
                     let evs = self.ev_pipe;
-                    let (w2_ptr, s2_ptr, top_k_i) = {
+                    let (w2_ptr, s2_ptr, experts, top_k_i) = {
                         let layer = &self.layers[idx];
                         if let (
                             DsDenseWeight::Mxfp4 { w: w1, s: s1, .. },
@@ -5425,8 +5437,8 @@ impl DeepSeekV41Runner {
                                     self.layout.inter_local as i32, h_dim as i32, t as i32, self.cfg.swiglu_limit, stream,
                                 );
                                 debug_assert_eq!(ok_sh, 1);
-                                // GU-only + fused_cold pass (skip_memset = 2): writes cold experts into sub_out
-                                // while keeping dM4, dMs, g_moe_w2_wl hot for 4-slice W2 overlapped with RDMA!
+                                // GU-only + fused cold W2 (skip_memset = 2): stage slots, leaving the
+                                // shared MLP result in sub_out until the per-slice reduction.
                                 let ok_gu = fuego_launch_ds_mxfp4_moe_wnat_prefill_packed(
                                     layer.w1_all.ptr, layer.s1_all.ptr,
                                     layer.w3_all.ptr, layer.s3_all.ptr,
@@ -5434,13 +5446,13 @@ impl DeepSeekV41Runner {
                                     1usize as *const c_void,
                                     self.scratch.moe_ids.ptr as *const i32,
                                     self.scratch.moe_weights.ptr as *const f32,
-                                    self.scratch.sub_out.ptr,
+                                    self.scratch.sub_out.ptr, self.scratch.moe_mid.ptr,
                                     t as i32, layer.n_routed_experts as i32, layer.top_k as i32,
                                     h_dim as i32, self.layout.inter_local as i32, self.cfg.swiglu_limit, 2, stream,
                                 );
-                                debug_assert_eq!(ok_gu, 1);
+                                assert_eq!(ok_gu, 1, "MoE slice preparation failed for t={t}");
                             }
-                            (layer.w2_all.ptr, layer.s2_all.ptr, layer.top_k as i32)
+                            (layer.w2_all.ptr, layer.s2_all.ptr, layer.n_routed_experts as i32, layer.top_k as i32)
                         } else {
                             unreachable!()
                         }
@@ -5450,10 +5462,11 @@ impl DeepSeekV41Runner {
                         for s_idx in 0..4usize {
                             let ok_s = fuego_launch_ds_mxfp4_moe_wnat_prefill_w2_slice(
                                 w2_ptr, s2_ptr, self.scratch.sub_out.ptr,
-                                top_k_i, h_dim as i32, self.layout.inter_local as i32,
+                                self.scratch.moe_mid.ptr, self.scratch.moe_ids.ptr as *const i32,
+                                t as i32, experts, top_k_i, h_dim as i32, self.layout.inter_local as i32,
                                 (s_idx * 20) as i32, 20, stream,
                             );
-                            debug_assert_eq!(ok_s, 1);
+                            assert_eq!(ok_s, 1, "MoE W2 slice {s_idx} failed for t={t}");
                             spark_cuda_event_record(evs[s_idx], stream);
                         }
                     }
@@ -5496,11 +5509,11 @@ impl DeepSeekV41Runner {
                                 1usize as *const c_void, // already unpacked into (dX4, dXs) by shared_mlp_packed!
                                 self.scratch.moe_ids.ptr as *const i32,
                                 self.scratch.moe_weights.ptr as *const f32,
-                                self.scratch.sub_out.ptr,
+                                self.scratch.sub_out.ptr, self.scratch.moe_mid.ptr,
                                 t as i32, layer.n_routed_experts as i32, layer.top_k as i32,
                                 h_dim as i32, self.layout.inter_local as i32, self.cfg.swiglu_limit, 1, stream,
                             );
-                            debug_assert_eq!(ok_moe, 1);
+                            assert_eq!(ok_moe, 1, "Packed MoE prefill failed for t={t}");
                         }
                         prof_lap!(8);
                     }
@@ -7628,7 +7641,7 @@ impl DeepSeekV41Runner {
                                     1usize as *const c_void,
                                     self.scratch.moe_ids.ptr as *const i32,
                                     self.scratch.moe_weights.ptr as *const f32,
-                                    self.scratch.sub_out.ptr,
+                                    self.scratch.sub_out.ptr, self.scratch.moe_mid.ptr,
                                     t as i32, layer.n_routed_experts as i32, layer.top_k as i32,
                                     h_dim as i32, self.layout.inter_local as i32, self.cfg.swiglu_limit, 1, stream,
                                 )
