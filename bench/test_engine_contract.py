@@ -11,11 +11,12 @@ Catches engine and telemetry bugs before trusting any benchmark run:
 7. Multi-turn prefix cache reuse and A/B/A isolation correctness.
 8. No reuse of a cached prefix whose KV has been overwritten, by other requests or by a longer chat.
 9. max_tokens=0 does not stop the server from answering later requests.
-10. SparkModelBench prefill and c4 request fields (Muse only): /tokenize, token-ID prompts, ignore_eos, thinking switches, cache_salt.
+10. SparkModelBench prefill and c4 request fields: /tokenize, token-ID prompts, ignore_eos, thinking switches, cache_salt.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import re
 import sys
 import threading
 import time
@@ -571,8 +572,7 @@ def run_suite(url: str, skip_batch: bool = False):
     )
     check("tool_calls_parsed", tc_ok, f"finish={tc_ch.get('finish_reason')} tc={tc_list!r} content={(tc_ch.get('message') or {}).get('content')!r}")
 
-    # Muse follows its own chat template for tools. DeepSeek uses a different tool format.
-    if "muse" in model_id.lower():
+    if muse or deepseek:
         tools = [
             {
                 "type": "function",
@@ -592,21 +592,21 @@ def run_suite(url: str, skip_batch: bool = False):
             )
         ]
 
-        def tool_chat(messages, effort):
-            st, resp = http_json(
-                url,
-                "/v1/chat/completions",
-                {
-                    "model": model_id,
-                    "messages": messages,
-                    "tools": tools,
-                    "max_tokens": 1024,
-                    "temperature": 0.0,
-                    "reasoning_effort": effort,
-                },
-            )
+        def tool_request(messages, effort, **kwargs):
+            return {
+                "model": model_id,
+                "messages": messages,
+                "tools": tools,
+                "max_tokens": 1024,
+                "temperature": 0.0,
+                "reasoning_effort": effort,
+                **kwargs,
+            }
+
+        def tool_chat(messages, effort, **kwargs):
+            st, resp = http_json(url, "/v1/chat/completions", tool_request(messages, effort, **kwargs))
             ch = (resp.get("choices") or [{}])[0]
-            return st, ch.get("message") or {}, ch.get("finish_reason")
+            return st, ch.get("message") or {}, ch.get("finish_reason"), resp.get("usage") or {}
 
         def call_list(msg):
             return [
@@ -614,9 +614,11 @@ def run_suite(url: str, skip_batch: bool = False):
                 for c in msg.get("tool_calls") or []
             ]
 
-        for effort in ("none", "high"):
+        efforts = ("none", "enabled" if deepseek else "high")
+        for effort in efforts:
             ask = [{"role": "user", "content": "What is the weather in Dorado, and what time is it there?"}]
-            st_a, msg_a, fin_a = tool_chat(ask, effort)
+            salt = uuid.uuid4().hex
+            st_a, msg_a, fin_a, usage_a = tool_chat(ask, effort, cache_salt=salt)
             calls = call_list(msg_a)
             check(
                 f"tool_calls_parallel_{effort}",
@@ -631,72 +633,99 @@ def run_suite(url: str, skip_batch: bool = False):
                 {"role": "tool", "tool_call_id": c["id"], "content": results.get(c["function"]["name"], "")}
                 for c in msg_a.get("tool_calls") or []
             ]
-            st_b2, msg_b, fin_b = tool_chat(history, effort)
+            st_b2, msg_b, fin_b, usage_b = tool_chat(history, effort, cache_salt=salt)
             answer = msg_b.get("content") or ""
+            # Accept either 24-hour time or 12-hour time with the correct meridiem.
+            used_time = re.search(r"\b(?:14:05|2:05\s*p\.?m)\b", answer, re.IGNORECASE)
             check(
                 f"tool_results_used_{effort}",
-                st_b2 == 200 and fin_b == "stop" and not msg_b.get("tool_calls") and "31" in answer,
+                st_b2 == 200 and fin_b == "stop" and not msg_b.get("tool_calls") and "31" in answer
+                and (not deepseek or bool(used_time)),
                 f"finish={fin_b} calls={call_list(msg_b)} content={answer!r}",
             )
 
-            st_c, msg_c, fin_c = tool_chat([{"role": "user", "content": "What is 2 + 2?"}], effort)
+            if deepseek:
+                prompt_tokens = usage_a.get("prompt_tokens", 0)
+                cached_tokens = (usage_b.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+                # The ratio-2 compressor only reuses an even prefix.
+                check(
+                    f"tool_turn_reuses_prompt_{effort}",
+                    st_a == st_b2 == 200 and prompt_tokens > 0 and cached_tokens >= prompt_tokens // 2 * 2,
+                    f"first_prompt={prompt_tokens} follow_up_cached={cached_tokens}",
+                )
+
+            st_c, msg_c, fin_c, _ = tool_chat([{"role": "user", "content": "What is 2 + 2?"}], effort)
             check(
                 f"tools_offered_not_needed_{effort}",
                 st_c == 200 and fin_c == "stop" and not msg_c.get("tool_calls") and "4" in (msg_c.get("content") or ""),
                 f"finish={fin_c} calls={call_list(msg_c)} content={msg_c.get('content')!r}",
             )
 
-        sse_tc = http_sse(
-            url,
-            "/v1/chat/completions",
-            {
-                "model": model_id,
-                "messages": [{"role": "user", "content": "What is the weather in Dorado?"}],
-                "tools": tools,
-                "max_tokens": 1024,
-                "temperature": 0.0,
-                "reasoning_effort": "high",
-            },
-        )
-        names = [c["function"]["name"] for c in sse_tc["tool_calls"]]
-        check(
-            "tool_calls_streamed",
-            sse_tc["finish_reason"] == "tool_calls" and names == ["get_weather"],
-            f"finish={sse_tc['finish_reason']} calls={sse_tc['tool_calls']}",
-        )
-
-        # tool_choice: "none" gives no calls, "required" works like "auto", and an unknown value is refused.
-        choices = {}
-        for choice in ("none", "required", "unknown"):
-            st, resp = http_json(
-                url,
-                "/v1/chat/completions",
-                {
-                    "model": model_id,
-                    "messages": [{"role": "user", "content": "What is the weather in Dorado?"}],
-                    "tools": tools,
-                    "tool_choice": choice,
-                    "max_tokens": 1024,
-                    "temperature": 0.0,
-                    "reasoning_effort": "none",
-                },
+        for effort in efforts if deepseek else ("high",):
+            messages = [{"role": "user", "content": "What is the weather in Dorado?"}]
+            sse_tc = http_sse(url, "/v1/chat/completions", tool_request(messages, effort))
+            calls = {}
+            valid_deltas = True
+            for delta in sse_tc["tool_calls"]:
+                index = delta["index"]
+                fn = delta["function"]
+                if index not in calls:
+                    valid_deltas &= bool(delta.get("id") and delta.get("type") == "function" and fn.get("name"))
+                    valid_deltas &= not deepseek or not fn.get("arguments")
+                    calls[index] = {"function": {"name": fn.get("name"), "arguments": ""}}
+                else:
+                    valid_deltas &= not (delta.get("id") or delta.get("type") or fn.get("name"))
+                calls[index]["function"]["arguments"] += fn.get("arguments", "")
+            stream_ok = (
+                sse_tc["saw_done"] and sse_tc["finish_reason"] == "tool_calls" and valid_deltas
+                and list(calls) == [0] and calls[0]["function"]["name"] == "get_weather"
             )
-            choices[choice] = st, resp
-        st_none, none_resp = choices["none"]
-        none_ch = (none_resp.get("choices") or [{}])[0]
-        none_msg = none_ch.get("message") or {}
-        st_req, req_resp = choices["required"]
-        req_ch = (req_resp.get("choices") or [{}])[0]
-        st_bad, bad_resp = choices["unknown"]
-        check(
-            "tool_choice",
-            st_none == 200 and none_ch.get("finish_reason") == "stop"
-            and none_msg.get("content") and not none_msg.get("tool_calls")
-            and st_req == 200 and req_ch.get("finish_reason") == "tool_calls"
-            and [n for n, _ in call_list(req_ch.get("message") or {})] == ["get_weather"]
-            and st_bad == 400 and (bad_resp.get("error") or {}).get("param") == "tool_choice",
-            f"none={st_none} {none_ch} required={st_req} {req_ch} unknown={st_bad} {bad_resp}",
-        )
+            if deepseek and stream_ok:
+                st, msg, finish, usage = tool_chat(messages, effort)
+                stream_ok = (
+                    st == 200 and finish == "tool_calls" and call_list({"tool_calls": list(calls.values())}) == call_list(msg)
+                    and sse_tc["content"] == (msg.get("content") or "")
+                    and sse_tc["reasoning_content"] == msg.get("reasoning_content")
+                    and sse_tc["usage"].get("completion_tokens") == usage.get("completion_tokens")
+                )
+            check(
+                f"tool_calls_streamed_{effort}" if deepseek else "tool_calls_streamed",
+                stream_ok,
+                f"finish={sse_tc['finish_reason']} calls={calls}",
+            )
+
+        # "none" gives no calls; "required", "any", and named choices work like "auto".
+        for effort in efforts if deepseek else ("none",):
+            choices = {}
+            named = {"type": "function", "function": {"name": "get_weather"}}
+            for choice in ("none", "required", "any", named, "unknown"):
+                st, resp = http_json(
+                    url,
+                    "/v1/chat/completions",
+                    tool_request([{"role": "user", "content": "What is the weather in Dorado?"}], effort, tool_choice=choice),
+                )
+                choices[choice if isinstance(choice, str) else "named"] = st, resp
+            st_none, none_resp = choices["none"]
+            none_ch = (none_resp.get("choices") or [{}])[0]
+            none_msg = none_ch.get("message") or {}
+
+            def offered(choice):
+                status, resp = choices[choice]
+                ch = (resp.get("choices") or [{}])[0]
+                return (
+                    status == 200 and ch.get("finish_reason") == "tool_calls"
+                    and [n for n, _ in call_list(ch.get("message") or {})] == ["get_weather"]
+                )
+
+            st_bad, bad_resp = choices["unknown"]
+            check(
+                f"tool_choice_{effort}" if deepseek else "tool_choice",
+                st_none == 200 and none_ch.get("finish_reason") == "stop"
+                and none_msg.get("content") and not none_msg.get("tool_calls")
+                and all(offered(choice) for choice in ("required", "any", "named"))
+                and st_bad == 400 and (bad_resp.get("error") or {}).get("param") == "tool_choice",
+                f"choices={choices}",
+            )
 
     # 9. Real-world usability: 8K long-context needle retrieval accuracy
     filler = (
@@ -768,15 +797,12 @@ def run_suite(url: str, skip_batch: bool = False):
             ready = threading.Barrier(2)
 
             def background(i: int):
-                # Counting has a known long answer even on DeepSeek, which cannot ignore EOS.
                 body = {"model": model_id, "max_tokens": 512, "temperature": 0.0, "reasoning_effort": "none",
-                        "messages": [{"role": "user", "content":
+                        "ignore_eos": True, "messages": [{"role": "user", "content":
                             f"List every integer from {1 + i} through {2000 + i}, one per line. Do not skip any."}]}
-                if muse:
-                    body["ignore_eos"] = True
                 ready.wait(timeout=30)
                 response = http_sse(url, chat_path, body, started=started)
-                load.append(response["status"] if response["saw_done"] else "no DONE")
+                load.append((response["status"], response["saw_done"], response["usage"].get("completion_tokens")))
 
             busy = [threading.Thread(target=background, args=(i,)) for i in range(2)]
             for t in busy:
@@ -788,31 +814,43 @@ def run_suite(url: str, skip_batch: bool = False):
                 result = repr(exc)
             for t in busy:
                 t.join()
-            return result if started_busy and load == [200, 200] else f"background load did not run: {load}"
+            return result if started_busy and load == [(200, True, 512)] * 2 else f"background load did not run: {load}"
+
+        def with_seed(seed):
+            status, response = http_json(
+                url,
+                chat_path,
+                {
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "Write two sentences about an invented animal."}],
+                    "max_tokens": 48,
+                    "temperature": 1.0,
+                    "seed": seed,
+                    "reasoning_effort": "none",
+                    # Compare cold prefills: Muse can sample differently from a reused prefix.
+                    "cache_salt": str(uuid.uuid4()),
+                },
+            )
+            choice = (response.get("choices") or [{}])[0]
+            return status, (choice.get("message") or {}).get("content"), choice.get("finish_reason")
 
         def two_seeds():
-            replies = []
-            for seed in (1, 2):
-                _, r = http_json(
-                    url,
-                    "/v1/chat/completions",
-                    {
-                        "model": model_id,
-                        "messages": [{"role": "user", "content": "Write two sentences about an invented animal."}],
-                        "max_tokens": 48,
-                        "temperature": 1.0,
-                        "seed": seed,
-                        "reasoning_effort": "none",
-                    },
-                )
-                replies.append(((r.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
-            return replies
+            ready = threading.Barrier(2)
 
+            def send(seed):
+                ready.wait(timeout=30)
+                return with_seed(seed)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                return list(pool.map(send, (1, 2)))
+
+        solo = [with_seed(seed) for seed in (1, 2)]
         seeded = while_busy(two_seeds)
         check(
             "sampling_honored_under_load",
-            isinstance(seeded, list) and all(seeded) and seeded[0] != seeded[1],
-            f"replies={seeded!r}",
+            all(status == 200 and text for status, text, _ in solo)
+            and solo[0][1] != solo[1][1] and seeded == solo,
+            f"solo={solo!r} loaded={seeded!r}",
         )
         busy_lp = while_busy(
             lambda: http_json(
@@ -834,10 +872,8 @@ def run_suite(url: str, skip_batch: bool = False):
         def abandon():
             """Close an exclusive sampled request before its first token."""
             body = {"model": model_id, "max_tokens": 2048, "temperature": 0.7, "seed": 7,
-                    "reasoning_effort": "none", "messages": [{"role": "user", "content":
+                    "reasoning_effort": "none", "ignore_eos": True, "messages": [{"role": "user", "content":
                         "List every integer from 1 through 20000, one per line. Do not skip any."}]}
-            if muse:
-                body["ignore_eos"] = True
             try:
                 with open_sse(url, chat_path, body, timeout=1.0) as response:
                     return "started" if any(line.startswith(b"data:") for line in response) else "no data"
@@ -865,8 +901,8 @@ def run_suite(url: str, skip_batch: bool = False):
             outcome = repr(exc)
         check("abandoned_request_does_not_block", outcome == expected, f"outcome={outcome}")
 
-    # 11. SparkModelBench prefill and c4 compatibility (Muse only)
-    if muse:
+    # 11. SparkModelBench prefill and c4 compatibility
+    if muse or deepseek:
         cmpl = {"model": model_id, "temperature": 0.0, "max_tokens": 16}
         text = "Remote direct memory access moves data between nodes without copying it through the kernel. " * 8
         st_t, tok = http_json(url, "/tokenize", {"model": model_id, "prompt": text, "add_special_tokens": False})
@@ -876,14 +912,15 @@ def run_suite(url: str, skip_batch: bool = False):
             "tokenize_shape",
             st_t == 200 and len(ids) > 64 and all(type(t) is int for t in ids)
             and tok.get("count") == len(ids) and tok.get("max_model_len") == max_seq
-            and (tok_bos.get("tokens") or [])[1:] == ids,
+            and (tok_bos.get("tokens") or [])[1:] == ids
+            and (not deepseek or tok_bos["tokens"][0] == 0),
             f"status={st_t} count={tok.get('count')} n={len(ids)}",
         )
-        _, by_text = http_json(url, "/v1/completions", dict(cmpl, prompt=text, use_spec=False))
+        st_text, by_text = http_json(url, "/v1/completions", dict(cmpl, prompt=text, use_spec=False))
         st_i, by_ids = http_json(url, "/v1/completions", dict(cmpl, prompt=tok_bos.get("tokens"), use_spec=False))
         check(
             "token_id_prompt_equals_text_prompt",
-            st_i == 200 and by_ids["choices"][0]["text"] == by_text["choices"][0]["text"]
+            st_i == st_text == 200 and by_ids["choices"][0]["text"] == by_text["choices"][0]["text"]
             and by_ids["usage"]["prompt_tokens"] == tok_bos["count"],
             f"status={st_i} ids={by_ids} text={by_text}",
         )
@@ -900,12 +937,16 @@ def run_suite(url: str, skip_batch: bool = False):
             "chat_template_kwargs": {"enable_thinking": False},
         }
         plain = http_sse(url, "/v1/chat/completions", short)
-        effort_wins = http_sse(url, "/v1/chat/completions", dict(short, reasoning_effort="low"))
+        effort_wins = http_sse(url, chat_path, dict(short, reasoning_effort=think_effort))
+        enabled = (
+            (effort_wins["usage"].get("completion_tokens_details") or {}).get("reasoning_tokens", 0) > 0
+            if deepseek else effort_wins["usage"].get("prompt_tokens") != plain["usage"].get("prompt_tokens")
+        )
         check(
             "thinking_switch_maps_to_effort",
             plain["finish_reason"] == "stop" and "391" in plain["content"] and plain["reasoning_content"] is None
-            and effort_wins["usage"]["prompt_tokens"] != plain["usage"]["prompt_tokens"],
-            f"off={plain} low={effort_wins}",
+            and enabled,
+            f"off={plain} explicit={effort_wins}",
         )
         forced = dict(short, ignore_eos=True)
         runs = {
@@ -913,24 +954,39 @@ def run_suite(url: str, skip_batch: bool = False):
             "plain": http_sse(url, "/v1/chat/completions", dict(forced, use_spec=False)),
             "sampled": http_sse(url, "/v1/chat/completions", dict(forced, temperature=0.8, seed=7)),
         }
-        slots = [None] * 4
+        status, buffered = http_json(url, chat_path, forced)
+        ready = threading.Barrier(4 if deepseek else 5)
+        forced_started = threading.Event()
 
-        def forced_worker(i: int):
-            slots[i] = http_sse(url, "/v1/chat/completions", dict(forced, max_tokens=want + i))
+        def mixed_worker(i: int):
+            if deepseek and i == 4:
+                # Send the stopping request into active forced generation, not after it.
+                if not forced_started.wait(timeout=30):
+                    return None
+            else:
+                ready.wait(timeout=30)
+            return http_sse(
+                url, chat_path, dict(forced, max_tokens=want + i, ignore_eos=i < 4),
+                started=forced_started if deepseek and i < 4 else None,
+            )
 
-        threads = [threading.Thread(target=forced_worker, args=(i,)) for i in range(4)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            *slots, natural = pool.map(mixed_worker, range(5))
         counts = {k: r["usage"].get("completion_tokens") for k, r in runs.items()}
-        counts["batched"] = [r and r["usage"].get("completion_tokens") for r in slots]
+        counts["batched"] = [r["usage"].get("completion_tokens") for r in slots]
         greedy = [runs["speculative"], runs["plain"], *slots]
         check(
             "ignore_eos_runs_to_max_tokens",
             counts == {"speculative": want, "plain": want, "sampled": want, "batched": [want + i for i in range(4)]}
-            and all(r["finish_reason"] == "length" and r["content"].startswith(plain["content"]) for r in greedy),
-            f"counts={counts} greedy={[r and r['content'][:20] for r in greedy]}",
+            and all(r["finish_reason"] == "length" and r["saw_done"] for r in [*runs.values(), *slots])
+            and all(r["content"].startswith(plain["content"]) for r in greedy)
+            and status == 200 and buffered["usage"]["completion_tokens"] == want
+            and buffered["choices"][0]["finish_reason"] == "length"
+            and natural is not None and natural["saw_done"]
+            and natural["finish_reason"] == "stop" and natural["content"] == plain["content"]
+            and (not deepseek or (in_ds_batch(natural) and any(in_ds_batch(r) for r in slots))),
+            f"counts={counts} forced_modes={[r['timings'].get('mode') for r in slots]} "
+            f"natural={None if natural is None else (natural['finish_reason'], natural['timings'].get('mode'))}",
         )
 
         def cached(salt):
@@ -940,6 +996,8 @@ def run_suite(url: str, skip_batch: bool = False):
 
         hits = [cached(s) for s in ("a", "a", "b", "b", None, None, "a")]
         reused = len(ids) - 1
+        if deepseek:
+            reused &= ~1  # DeepSeek resumes at an even token boundary.
         check("cache_salt_isolates_prefix", hits == [0, reused, 0, reused, 0, reused, 0], f"cached={hits} want_reuse={reused}")
 
     # 12. max_tokens=0 must not take the engine down. Last, because a server that fails it answers nothing afterwards.

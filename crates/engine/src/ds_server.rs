@@ -1,19 +1,28 @@
 //! Production OpenAI-compatible HTTP/SSE server for DeepSeek-V4.1-Flash (DS1214) on 4 DGX Sparks
 //! (Switch 1-Hop Direct AND Switchless Ring 2-Hop):
-//! - `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`
+//! - `GET /health`, `GET /v1/models`, `POST /tokenize`, `POST /v1/chat/completions`, `POST /v1/completions`
 //! - True token-by-token SSE streaming (`stream: true`) + full JSON mode (`stream: false`)
 //! - Exact multi-turn Prefix KV Cache reuse (aligned to even ratio-2 Compressor boundary!)
-//! - Official DS1214 chat template + optional `<think>` mode + OpenAI `tools` prompt injection
+//! - DeepSeek V4.1 tool prompts, replayed tool history, and structured JSON/SSE tool calls
 //! - DSpark 3-layer block-diffusion speculative decode with raw-logit confidence gating + copy-window
 
-use crate::server::{parse_tool_calls, ChatCompletionReq, ChatMessage, CompletionPrompt, CompletionReq, StreamItem, Timings, ToolCall};
+mod tools;
+
+use crate::server::{
+    chat_token_usage, check_token_ids, invalid_prompt_response, invalid_tool_choice_response,
+    offered_tools, requested_effort, zero_max_tokens_response, ChatCompletionReq, ChatMessage,
+    CompletionPrompt, CompletionReq, GenerateOut, OrderedJson, StreamItem, Timings, TokenizeReq,
+    ToolCall,
+};
+use deepseek_recipe_encoding::{dsv41::DeepseekV41Encoding, PromptTokenizer};
+use tools::{ToolOutput, ToolPrompt};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use fuego_model::deepseek_v41::{DSparkDrafter, DeepSeekV41Runner, DsKvSlot};
+use fuego_model::deepseek_v41::{DSparkDrafter, DeepSeekV41Runner, DsKvSlot, VARLEN_BATCH_MAX_SEQ};
 use fuego_rdma::{RdmaGroup, Topology};
 use serde::Serialize;
 use std::convert::Infallible;
@@ -31,7 +40,12 @@ const DS_THINK_START: u32 = 128821; // <think>
 const DS_THINK_END: u32 = 128822; // </think>
 
 const DS_MODEL_ID: &str = "deepseek-v4.1-flash";
-const BATCH_MAX_SEQ: usize = 10240;
+const BATCH_MAX_SEQ: usize = 16_384;
+const _: () = assert!(BATCH_MAX_SEQ <= VARLEN_BATCH_MAX_SEQ);
+
+fn is_stop(token: u32, ignore_eos: bool) -> bool {
+    token == DS_EOS && !ignore_eos
+}
 
 struct DsJob {
     prompt_ids: Vec<u32>,
@@ -40,6 +54,8 @@ struct DsJob {
     top_p: f32,
     seed: u64,
     use_spec: bool,
+    ignore_eos: bool,
+    cache_salt: Option<String>,
     stream_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
     reply_tx: Option<tokio::sync::oneshot::Sender<DsGenOut>>,
     prompt_logprobs_tx: Option<tokio::sync::oneshot::Sender<(Vec<Option<f64>>, u32, f64)>>,
@@ -230,6 +246,7 @@ struct BatchReq {
     prompt_tokens: usize,
     cached_prefix_tokens: usize,
     max_tokens: usize,
+    ignore_eos: bool,
     kv_len: usize,
     cur_tok: u32,
     out_ids: Vec<u32>,
@@ -286,8 +303,30 @@ impl BatchReq {
 struct DsAppState {
     job_tx: mpsc::Sender<DsJob>,
     tokenizer: Arc<Tokenizer>,
+    tool_encoding: DeepseekV41Encoding,
     topo_label: String,
     max_seq: usize,
+    vocab_size: usize,
+}
+
+fn tool_encoding(tok: &Tokenizer) -> DeepseekV41Encoding {
+    DeepseekV41Encoding::new().with_tokenizer(PromptTokenizer::new(tok))
+}
+
+/// Which usage channel owns a generated token; EOS belongs to neither.
+fn thinking_token(in_think: &mut bool, id: u32) -> Option<bool> {
+    match id {
+        DS_EOS => None,
+        DS_THINK_START => {
+            *in_think = true;
+            Some(true)
+        }
+        DS_THINK_END if *in_think => {
+            *in_think = false;
+            Some(true)
+        }
+        _ => Some(*in_think),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,17 +377,8 @@ impl DsThinkParser {
     where
         F: Fn(&[u32]) -> String,
     {
-        if id == DS_EOS {
+        let Some(is_think_tok) = thinking_token(&mut self.in_think, id) else {
             return DsDelta::None;
-        }
-        let is_think_tok = if id == DS_THINK_START {
-            self.in_think = true;
-            true
-        } else if id == DS_THINK_END && self.in_think {
-            self.in_think = false;
-            true
-        } else {
-            self.in_think
         };
         if is_think_tok {
             self.reasoning_tokens += 1;
@@ -420,6 +450,19 @@ struct Usage {
     completion_tokens_details: CompletionTokensDetails,
 }
 
+impl Usage {
+    fn from_output(timings: &Timings, visible: usize, reasoning_tokens: usize, ignore_eos: bool) -> Self {
+        let (completion_tokens, total_tokens) = chat_token_usage(timings, visible, reasoning_tokens, ignore_eos);
+        Self {
+            prompt_tokens: timings.prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            prompt_tokens_details: PromptTokensDetails { cached_tokens: timings.cached_prefix_tokens },
+            completion_tokens_details: CompletionTokensDetails { reasoning_tokens },
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct ChatChoiceMsg {
     role: String,
@@ -467,12 +510,7 @@ struct CompletionResp {
     timings: Timings,
 }
 
-fn format_ds1214_chat(
-    tok: &Tokenizer,
-    messages: &[ChatMessage],
-    tools: &Option<Vec<serde_json::Value>>,
-    enable_thinking: bool,
-) -> Vec<u32> {
+fn format_ds1214_chat(tok: &Tokenizer, messages: &[ChatMessage], enable_thinking: bool) -> Vec<u32> {
     let mut ids = Vec::with_capacity(256);
     ids.push(DS_BOS);
 
@@ -484,15 +522,6 @@ fn format_ds1214_chat(
                     sys_parts.push(c.clone());
                 }
             }
-        }
-    }
-    if let Some(ref tlist) = tools {
-        if !tlist.is_empty() {
-            let tools_json = serde_json::to_string(tlist).unwrap_or_default();
-            sys_parts.push(format!(
-                "You have access to the following tools (JSON schema):\n{}\nWhen calling a tool, respond with a JSON object {{\"name\": ..., \"arguments\": ...}}.",
-                tools_json
-            ));
         }
     }
     if !sys_parts.is_empty() {
@@ -557,40 +586,80 @@ fn rdma_bcast_bytes(grp: &mut RdmaGroup, data: &mut [u8], slot: usize) {
     }
 }
 
-/// Broadcast `(prompt_len, max_tokens, use_spec, reuse_len, temperature, top_p, seed)` + `prompt_ids` from rank 0 to ranks 1..3.
-fn sync_job_header(
-    rdma: &mut RdmaGroup,
-    rank: usize,
-    prompt_ids: &mut Vec<u32>,
-    max_tokens: &mut usize,
-    use_spec: &mut bool,
-    reuse_len: &mut usize,
-    temperature: &mut f32,
-    top_p: &mut f32,
-    seed: &mut u64,
-) -> bool {
-    let mut hdr = [0u8; 32];
-    if rank == 0 {
-        hdr[0..4].copy_from_slice(&(prompt_ids.len() as u32).to_le_bytes());
-        hdr[4..8].copy_from_slice(&(*max_tokens as u32).to_le_bytes());
-        hdr[8..12].copy_from_slice(&(if *use_spec { 1u32 } else { 0u32 }).to_le_bytes());
-        hdr[12..16].copy_from_slice(&(*reuse_len as u32).to_le_bytes());
-        hdr[16..20].copy_from_slice(&temperature.to_bits().to_le_bytes());
-        hdr[20..24].copy_from_slice(&top_p.to_bits().to_le_bytes());
-        hdr[24..32].copy_from_slice(&seed.to_le_bytes());
+#[derive(Debug, Default, PartialEq)]
+struct JobHeader {
+    prompt_len: usize,
+    max_tokens: usize,
+    reuse_len: usize,
+    temperature: f32,
+    top_p: f32,
+    seed: u64,
+    use_spec: bool,
+    want_prompt_lp: bool,
+    direct_batch: bool,
+    restore_snap: bool,
+    ignore_eos: bool,
+}
+
+impl JobHeader {
+    fn encode(&self) -> [u8; 32] {
+        let flags = u32::from(self.use_spec)
+            | (u32::from(self.want_prompt_lp) << 1)
+            | (u32::from(self.direct_batch) << 2)
+            | (u32::from(self.restore_snap) << 3)
+            | (u32::from(self.ignore_eos) << 4);
+        let mut bytes = [0; 32];
+        bytes[..4].copy_from_slice(&(self.prompt_len as u32).to_le_bytes());
+        bytes[4..8].copy_from_slice(&(self.max_tokens as u32).to_le_bytes());
+        bytes[8..12].copy_from_slice(&flags.to_le_bytes());
+        bytes[12..16].copy_from_slice(&(self.reuse_len as u32).to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.temperature.to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.top_p.to_le_bytes());
+        bytes[24..].copy_from_slice(&self.seed.to_le_bytes());
+        bytes
     }
-    rdma_bcast_bytes(rdma, &mut hdr, 4);
+
+    fn decode(bytes: [u8; 32]) -> Self {
+        let word = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let flags = word(8);
+        Self {
+            prompt_len: word(0) as usize,
+            max_tokens: word(4) as usize,
+            reuse_len: word(12) as usize,
+            temperature: f32::from_bits(word(16)),
+            top_p: f32::from_bits(word(20)),
+            seed: u64::from_le_bytes(bytes[24..].try_into().unwrap()),
+            use_spec: flags & 1 != 0,
+            want_prompt_lp: flags & 2 != 0,
+            direct_batch: flags & 4 != 0,
+            restore_snap: flags & 8 != 0,
+            ignore_eos: flags & 16 != 0,
+        }
+    }
+}
+
+fn encode_batch_stop_mask(cmd: &mut [u8; 256], ignore_eos: impl Iterator<Item = bool>) {
+    let mask = ignore_eos.enumerate().fold(0, |mask, (i, ignore)| mask | (u32::from(ignore) << i));
+    cmd[12..16].copy_from_slice(&mask.to_le_bytes());
+}
+
+fn decode_batch_stop_mask(cmd: &[u8; 256]) -> impl Fn(usize) -> bool {
+    let mask = u32::from_le_bytes(cmd[12..16].try_into().unwrap());
+    move |i| mask & (1 << i) != 0
+}
+
+/// Broadcast the job header and prompt IDs from rank 0 to ranks 1..3.
+fn sync_job_header(rdma: &mut RdmaGroup, rank: usize, prompt_ids: &mut Vec<u32>, header: &mut JobHeader) -> bool {
+    let mut bytes = if rank == 0 { header.encode() } else { [0; 32] };
+    rdma_bcast_bytes(rdma, &mut bytes, 4);
     let _ = rdma.allreduce_argmax_f32(0, 0.0, 6);
-    let plen = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    if rank != 0 {
+        *header = JobHeader::decode(bytes);
+    }
+    let plen = header.prompt_len;
     if plen == 0 {
         return false; // shutdown sentinel
     }
-    *max_tokens = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-    *use_spec = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) != 0;
-    *reuse_len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
-    *temperature = f32::from_bits(u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]));
-    *top_p = f32::from_bits(u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]));
-    *seed = u64::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31]]);
 
     let mut pbytes = vec![0u8; plen * 4];
     if rank == 0 {
@@ -666,21 +735,32 @@ fn compute_even_prefix_reuse(
     if n >= 16 { (n, false) } else { (0, false) }
 }
 
-fn take_even_prefix_reuse(
-    cached: &mut Vec<u32>,
-    snap_prompt: &[u32],
-    prompt: &[u32],
-    win: usize,
-    allow_reuse: bool,
-) -> (usize, bool) {
-    let reuse = if allow_reuse {
-        compute_even_prefix_reuse(cached, snap_prompt, prompt, win, true)
-    } else {
-        (0, false)
-    };
-    // Prefill can overwrite live KV even if decode never publishes a new prefix.
-    cached.clear();
-    reuse
+#[derive(Default)]
+struct PrefixCache {
+    live: Vec<u32>,
+    snapshot: Vec<u32>,
+    // Both records describe the same solo prefill; never sent to other ranks.
+    salt: Option<String>,
+}
+
+impl PrefixCache {
+    fn take_even_prefix_reuse(
+        &mut self,
+        prompt: &[u32],
+        win: usize,
+        allow_reuse: bool,
+        salt: Option<String>,
+    ) -> (usize, bool) {
+        let reuse = if allow_reuse && self.salt == salt {
+            compute_even_prefix_reuse(&self.live, &self.snapshot, prompt, win, true)
+        } else {
+            (0, false)
+        };
+        // Prefill can overwrite live KV even if decode never publishes a new prefix.
+        self.live.clear();
+        self.salt = salt;
+        reuse
+    }
 }
 
 fn emit_tok(stream_tx: &Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>, tok: u32) {
@@ -727,8 +807,7 @@ fn run_ds1214_worker_loop(
         .as_ref()
         .map(|ds| (0..ds.kv_windows.len()).map(|_| fuego_kernels::DeviceBuf::alloc_zeroed(win_layer_bytes)).collect())
         .unwrap_or_default();
-    let mut cached_tokens: Vec<u32> = Vec::new();
-    let mut snap_prompt_tokens: Vec<u32> = Vec::new();
+    let mut prefix = PrefixCache::default();
 
     // Pre-warm cuBLASLt heuristics & T = 1..=8 CUDA graphs ONCE at server startup (eliminates +150-350 ms first-request stalls!)
     unsafe { fuego_kernels::fuego_cublaslt_prewarm_ds1214(runner.stream); }
@@ -756,14 +835,9 @@ fn run_ds1214_worker_loop(
     }
 
     loop {
-        let mut prompt_ids: Vec<u32> = Vec::new();
-        let mut max_tokens: usize = 4096;
-        let mut use_spec: bool = true;
-        let mut reuse_len: usize = 0;
-        let mut temperature: f32 = 0.0;
-        let mut top_p: f32 = 1.0;
-        let mut seed: u64 = 0;
-        let mut want_prompt_lp: bool = false;
+        let mut prompt_ids = Vec::new();
+        let mut header = JobHeader::default();
+        let mut cache_salt = None;
         let mut stream_tx = None;
         let mut reply_tx = None;
         let mut prompt_logprobs_tx = None;
@@ -804,25 +878,21 @@ fn run_ds1214_worker_loop(
                             let Some(next) = jobs.recv_batch(Some(rem)) else { break };
                             pending_batch.push(next);
                         }
-                        prompt_ids = vec![DS_BOS];
-                        max_tokens = 1;
-                        use_spec = dspark.is_some();
+                        prompt_ids = vec![DS_BOS]; // Nonempty header sentinel for batch admission.
+                        header.direct_batch = true;
                     } else {
-                        let cap_p = runner.max_seq.saturating_sub(job.max_tokens.min(2048) + 16);
-                        prompt_ids = if job.prompt_ids.len() > cap_p {
-                            job.prompt_ids[job.prompt_ids.len() - cap_p..].to_vec()
-                        } else {
-                            job.prompt_ids
-                        };
-                        if prompt_ids.is_empty() {
-                            prompt_ids.push(DS_BOS);
+                        if job.is_abandoned() {
+                            continue;
                         }
-                        max_tokens = job.max_tokens.max(1);
-                        temperature = job.temperature;
-                        top_p = job.top_p;
-                        seed = job.seed;
-                        want_prompt_lp = job.prompt_logprobs_tx.is_some();
-                        use_spec = !want_prompt_lp && job.use_spec && dspark.is_some();
+                        prompt_ids = job.prompt_ids;
+                        header.max_tokens = job.max_tokens.max(1);
+                        header.temperature = job.temperature;
+                        header.top_p = job.top_p;
+                        header.seed = job.seed;
+                        header.want_prompt_lp = job.prompt_logprobs_tx.is_some();
+                        header.use_spec = !header.want_prompt_lp && job.use_spec && dspark.is_some();
+                        header.ignore_eos = job.ignore_eos;
+                        cache_salt = job.cache_salt;
                         stream_tx = job.stream_tx;
                         reply_tx = job.reply_tx;
                         prompt_logprobs_tx = job.prompt_logprobs_tx;
@@ -830,45 +900,29 @@ fn run_ds1214_worker_loop(
                 }
                 Err(_) => {
                     if let Some(ref mut grp) = runner.rdma {
-                        let mut empty = Vec::new();
-                        let _ = sync_job_header(grp, 0, &mut empty, &mut max_tokens, &mut use_spec, &mut reuse_len, &mut temperature, &mut top_p, &mut seed);
+                        let _ = sync_job_header(grp, 0, &mut prompt_ids, &mut header);
                     }
                     break;
                 }
             }
         }
 
-        // Only rank 0 decides reuse, but invalidate the prior live prefix on every rank.
-        let (prefix_len, restore_snap) = take_even_prefix_reuse(
-            &mut cached_tokens,
-            &snap_prompt_tokens,
-            &prompt_ids,
-            win_size,
-            rank == 0 && use_spec && pending_batch.is_empty(),
-        );
-        reuse_len = prefix_len;
-
-        // Encode restore_snap in bit 30, direct_batch in bit 29, want_prompt_lp in bit 28 of reuse_len!
-        if restore_snap {
-            reuse_len |= 1usize << 30;
+        if rank == 0 {
+            header.prompt_len = prompt_ids.len();
+            (header.reuse_len, header.restore_snap) =
+                prefix.take_even_prefix_reuse(&prompt_ids, win_size, header.use_spec, cache_salt);
         }
-        if !pending_batch.is_empty() {
-            reuse_len |= 1usize << 29;
-        }
-        if rank == 0 && want_prompt_lp {
-            reuse_len |= 1usize << 28;
-        }
-        if let Some(ref mut grp) = runner.rdma {
-            if !sync_job_header(grp, rank, &mut prompt_ids, &mut max_tokens, &mut use_spec, &mut reuse_len, &mut temperature, &mut top_p, &mut seed) {
+        if let Some(grp) = &mut runner.rdma {
+            if !sync_job_header(grp, rank, &mut prompt_ids, &mut header) {
                 break;
             }
         }
+        let JobHeader {
+            max_tokens, reuse_len, temperature, top_p, seed, use_spec, want_prompt_lp,
+            direct_batch, restore_snap, ignore_eos, ..
+        } = header;
         let mut rng = SampleRng::new(seed);
         let is_sampled = temperature > 1e-4;
-        let direct_batch = (reuse_len & (1usize << 29)) != 0;
-        want_prompt_lp = (reuse_len & (1usize << 28)) != 0;
-        let restore_snap = (reuse_len & (1usize << 30)) != 0;
-        reuse_len &= !((1usize << 30) | (1usize << 29) | (1usize << 28));
 
         let mut first_tok: u32 = DS_EOS;
         let mut last_chunk_len = 0usize;
@@ -971,7 +1025,7 @@ fn run_ds1214_worker_loop(
         };
         // Snapshot prompt-end window_kv (~10.5 MB GPU D2D, ~0.04 ms) so multi-turn prefix cache
         // stays 100% bit-exact even after Turn 1 generates hundreds of tokens and wraps the 256-slot ring!
-        if prompt_ids.len() >= 64 {
+        if prompt_ids.len() >= 64 && !want_prompt_lp {
             unsafe {
                 for (kv_st, snap) in runner.kv_states.iter().zip(snap_backbone_win.iter()) {
                     fuego_kernels::spark_cuda_memcpy_d2d_async(snap.ptr, kv_st.window_kv.ptr, win_ring_bytes, runner.stream);
@@ -982,14 +1036,15 @@ fn run_ds1214_worker_loop(
                     }
                 }
             }
-            snap_prompt_tokens = prompt_ids.clone();
+            if rank == 0 {
+                prefix.snapshot.clone_from(&prompt_ids);
+            }
         } else {
-            // Invalidate prior snapshot since compress_kv / index_k were overwritten by this shorter prompt!
-            snap_prompt_tokens.clear();
+            // Prefill overwrote compress_kv / index_k backing the old snapshot.
+            prefix.snapshot.clear();
         }
         prefill_ms = t_pf.elapsed().as_secs_f64() * 1e3;
         if want_prompt_lp {
-            snap_prompt_tokens.clear();
             if rank == 0 {
                 if let Some(lptx) = prompt_logprobs_tx {
                     let _ = lptx.send((prompt_lps_out, first_tok, prefill_ms));
@@ -1003,7 +1058,7 @@ fn run_ds1214_worker_loop(
         }
 
         // Check if additional concurrent requests arrived during User 0's prefill -> Continuous Multi-User Batching!
-        if rank == 0 && can_start_batch && first_tok != DS_EOS {
+        if rank == 0 && can_start_batch && !is_stop(first_tok, ignore_eos) {
             let jobs = jobs.as_mut().unwrap();
             while pending_batch.len() + 1 < MAX_BATCH {
                 let Some(job) = jobs.recv_batch(None) else { break };
@@ -1073,6 +1128,7 @@ fn run_ds1214_worker_loop(
                     prompt_tokens: prompt_ids.len(),
                     cached_prefix_tokens: reuse_len,
                     max_tokens,
+                    ignore_eos,
                     kv_len: prompt_ids.len(),
                     cur_tok: first_tok,
                     out_ids: vec![first_tok],
@@ -1099,31 +1155,29 @@ fn run_ds1214_worker_loop(
 
                 // Decide next lockstep command on rank 0: 1 = PACKED BATCH ADMIT, 2 = STEP, 0 = DONE
                 let mut cmd_buf = [0u8; 256];
-                let mut admit_jobs: Vec<(usize, DsJob, Vec<u32>)> = Vec::new();
+                let mut admit_jobs: Vec<(usize, DsJob)> = Vec::new();
                 if rank == 0 {
                     if !pending_batch.is_empty() && !free_slots.is_empty() {
                         let mut tot_p = 0usize;
                         while !pending_batch.is_empty() && !free_slots.is_empty() {
-                            let next_len = pending_batch[0].prompt_ids.len().max(1);
+                            let next_len = pending_batch[0].prompt_ids.len();
                             if !admit_jobs.is_empty() && (next_len > 256 || tot_p + next_len > max_t_chunk) {
                                 break;
                             }
                             let job = pending_batch.remove(0);
                             let sid = free_slots.pop().unwrap();
-                            let pids = if job.prompt_ids.is_empty() { vec![DS_BOS] } else { job.prompt_ids.clone() };
-                            let plen = pids.len();
-                            tot_p += plen;
-                            admit_jobs.push((sid, job, pids));
-                            if plen > 256 {
+                            tot_p += next_len;
+                            admit_jobs.push((sid, job));
+                            if next_len > 256 {
                                 break;
                             }
                         }
                         cmd_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
                         cmd_buf[4..8].copy_from_slice(&(admit_jobs.len() as u32).to_le_bytes());
-                        for (i, &(sid, _, ref pids)) in admit_jobs.iter().enumerate() {
+                        for (i, (sid, job)) in admit_jobs.iter().enumerate() {
                             let off = 16 + i * 12;
-                            cmd_buf[off..off + 4].copy_from_slice(&(sid as u32).to_le_bytes());
-                            cmd_buf[off + 4..off + 8].copy_from_slice(&(pids.len() as u32).to_le_bytes());
+                            cmd_buf[off..off + 4].copy_from_slice(&(*sid as u32).to_le_bytes());
+                            cmd_buf[off + 4..off + 8].copy_from_slice(&(job.prompt_ids.len() as u32).to_le_bytes());
                         }
                     } else if !active.is_empty() {
                         let b = active.len();
@@ -1137,6 +1191,7 @@ fn run_ds1214_worker_loop(
                         cmd_buf[0..4].copy_from_slice(&2u32.to_le_bytes());
                         cmd_buf[4..8].copy_from_slice(&(b as u32).to_le_bytes());
                         cmd_buf[8..12].copy_from_slice(&(bs as u32).to_le_bytes());
+                        encode_batch_stop_mask(&mut cmd_buf, active.iter().map(|req| req.ignore_eos));
                         for (i, req) in active.iter().enumerate() {
                             let off = 16 + i * 12;
                             cmd_buf[off..off + 4].copy_from_slice(&(req.slot_id as u32).to_le_bytes());
@@ -1170,8 +1225,8 @@ fn run_ds1214_worker_loop(
                     let mut pbytes = vec![0u8; tot_p * 4];
                     if rank == 0 {
                         let mut cur = 0usize;
-                        for &(_, _, ref pids) in &admit_jobs {
-                            for &tk in pids {
+                        for (_, job) in &admit_jobs {
+                            for &tk in &job.prompt_ids {
                                 pbytes[cur * 4..cur * 4 + 4].copy_from_slice(&tk.to_le_bytes());
                                 cur += 1;
                             }
@@ -1308,14 +1363,16 @@ fn run_ds1214_worker_loop(
                     let apf_ms = t_apf.elapsed().as_secs_f64() * 1e3;
 
                     if rank == 0 {
-                        for (i, (slot_id, job, pids)) in admit_jobs.into_iter().enumerate() {
+                        for (i, (slot_id, job)) in admit_jobs.into_iter().enumerate() {
+                            let plen = job.prompt_ids.len();
                             let ft = first_preds[i].0;
                             let mtok = job.max_tokens.max(1);
-                            if ft == DS_EOS || mtok == 1 {
-                                let out_vec = if ft == DS_EOS { Vec::new() } else { emit_tok(&job.stream_tx, ft); vec![ft] };
-                                let fr = if ft == DS_EOS { "stop" } else { "length" }.to_string();
+                            let hit_eos = is_stop(ft, job.ignore_eos);
+                            if hit_eos || mtok == 1 {
+                                let out_vec = if hit_eos { Vec::new() } else { emit_tok(&job.stream_tx, ft); vec![ft] };
+                                let fr = if hit_eos { "stop" } else { "length" }.to_string();
                                 let timings = Timings {
-                                    prompt_tokens: pids.len(),
+                                    prompt_tokens: plen,
                                     cached_prefix_tokens: 0,
                                     completion_tokens: out_vec.len(),
                                     prefill_ms: apf_ms,
@@ -1343,10 +1400,11 @@ fn run_ds1214_worker_loop(
                                 emit_tok(&job.stream_tx, ft);
                                 active.push(BatchReq {
                                     slot_id,
-                                    prompt_tokens: pids.len(),
+                                    prompt_tokens: plen,
                                     cached_prefix_tokens: 0,
                                     max_tokens: mtok,
-                                    kv_len: pids.len(),
+                                    ignore_eos: job.ignore_eos,
+                                    kv_len: plen,
                                     cur_tok: ft,
                                     out_ids: vec![ft],
                                     prefill_ms: apf_ms,
@@ -1363,6 +1421,7 @@ fn run_ds1214_worker_loop(
                 } else if cmd == 2 {
                     let b = u32::from_le_bytes([cmd_buf[4], cmd_buf[5], cmd_buf[6], cmd_buf[7]]) as usize;
                     let bs = u32::from_le_bytes([cmd_buf[8], cmd_buf[9], cmd_buf[10], cmd_buf[11]]) as usize;
+                    let batch_ignores_eos = decode_batch_stop_mask(&cmd_buf);
                     let mut sids = Vec::with_capacity(b);
                     let mut ctoks = Vec::with_capacity(b);
                     let mut poss = Vec::with_capacity(b);
@@ -1549,6 +1608,7 @@ fn run_ds1214_worker_loop(
 
                         let mut accepted_all: Vec<(usize, Vec<u32>, bool)> = Vec::with_capacity(b);
                         for i in 0..b {
+                            let ignore_eos = batch_ignores_eos(i);
                             let base = u_base[i];
                             let ku = k_user[i];
                             let mut n_match = 0usize;
@@ -1563,7 +1623,7 @@ fn run_ds1214_worker_loop(
                             let mut hit_eos = false;
                             for j in 0..n_match {
                                 let tk = u_drafts[i][j];
-                                if tk == DS_EOS {
+                                if is_stop(tk, ignore_eos) {
                                     hit_eos = true;
                                     break;
                                 }
@@ -1571,7 +1631,7 @@ fn run_ds1214_worker_loop(
                             }
                             let next_tok = preds[base + n_match].0;
                             if !hit_eos {
-                                if next_tok == DS_EOS {
+                                if is_stop(next_tok, ignore_eos) {
                                     hit_eos = true;
                                 } else {
                                     emitted.push(next_tok);
@@ -1624,7 +1684,7 @@ fn run_ds1214_worker_loop(
                                 let nt = preds[i].0;
                                 req.kv_len += 1;
                                 req.rounds += 1;
-                                let done_eos = nt == DS_EOS;
+                                let done_eos = is_stop(nt, batch_ignores_eos(i));
                                 if !done_eos {
                                     req.out_ids.push(nt);
                                     emit_tok(&req.stream_tx, nt);
@@ -1644,12 +1704,12 @@ fn run_ds1214_worker_loop(
                 }
             }
 
-            // Restore runner's full max_seq=16384 kv_states from slot_pool[0] if swapped
+            // Restore the runner's full-context state if it was swapped into slot 0.
             if swapped_u0 {
                 std::mem::swap(&mut runner.kv_states, &mut slot_pool[0].kv_states);
                 std::mem::swap(&mut runner.engram_hash, &mut slot_pool[0].engram_hash);
             }
-            snap_prompt_tokens.clear();
+            prefix.snapshot.clear();
             continue;
         }
 
@@ -1665,7 +1725,7 @@ fn run_ds1214_worker_loop(
         let mut full_seq: Vec<u32> = Vec::with_capacity(prompt_ids.len() + max_tokens + 8);
         full_seq.extend_from_slice(&prompt_ids);
 
-        if first_tok == DS_EOS {
+        if is_stop(first_tok, ignore_eos) {
             finish_reason = "stop".to_string();
         } else {
             out_ids.push(first_tok);
@@ -1728,7 +1788,7 @@ fn run_ds1214_worker_loop(
                         let mut hit_eos = false;
                         loop {
                             let pred_tok = preds[cur_node].0;
-                            if pred_tok == DS_EOS {
+                            if is_stop(pred_tok, ignore_eos) {
                                 finish_reason = "stop".to_string();
                                 hit_eos = true;
                                 break;
@@ -1927,7 +1987,7 @@ fn run_ds1214_worker_loop(
                     let mut emitted_match = 0usize;
                     for i in 0..n_match {
                         let tk = draft_slice[i];
-                        if tk == DS_EOS {
+                        if is_stop(tk, ignore_eos) {
                             finish_reason = "stop".to_string();
                             hit_eos = true;
                             break;
@@ -1942,7 +2002,7 @@ fn run_ds1214_worker_loop(
                         }
                     }
                     if !hit_eos {
-                        if next_tok == DS_EOS {
+                        if is_stop(next_tok, ignore_eos) {
                             finish_reason = "stop".to_string();
                             hit_eos = true;
                         } else if out_ids.len() < max_tokens {
@@ -1981,7 +2041,9 @@ fn run_ds1214_worker_loop(
                 }
                 // Keep exact materialized prefix cached for instant multi-turn TTFT!
                 // Note: kv_len tokens are materialized in both backbone & DSpark KV caches.
-                cached_tokens.extend_from_slice(&full_seq[..full_seq.len().min(kv_len)]);
+                if rank == 0 {
+                    prefix.live.extend_from_slice(&full_seq[..full_seq.len().min(kv_len)]);
+                }
             } else {
                 while out_ids.len() < max_tokens && kv_len + 2 < runner.max_seq {
                     let tv0 = Instant::now();
@@ -1998,7 +2060,7 @@ fn run_ds1214_worker_loop(
                     kv_len += 1;
                     rounds += 1;
                     total_acc += 1;
-                    if nt == DS_EOS {
+                    if is_stop(nt, ignore_eos) {
                         finish_reason = "stop".to_string();
                         break;
                     }
@@ -2083,17 +2145,29 @@ async fn handle_models(State(st): State<DsAppState>) -> impl IntoResponse {
     }))
 }
 
-async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletionReq>) -> Response {
-    let enable_thinking = matches!(
-        req.reasoning_effort.as_deref(),
-        Some("enabled") | Some("on") | Some("low") | Some("medium") | Some("high")
-    );
-    let prompt_ids = format_ds1214_chat(&st.tokenizer, &req.messages, &req.tools, enable_thinking);
+async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletionReq<OrderedJson>>) -> Response {
+    if req.max_tokens == 0 {
+        return zero_max_tokens_response();
+    }
+    let offered = match offered_tools(req.tool_choice.as_ref(), req.tools) {
+        Ok(tools) => tools,
+        Err(error) => return invalid_tool_choice_response(&error),
+    };
+    let effort = requested_effort(req.reasoning_effort.as_deref(), req.chat_template_kwargs.as_ref());
+    let enable_thinking = matches!(effort, Some("enabled" | "on" | "low" | "medium" | "high"));
+    let (prompt_ids, tool_parsing) = if !offered.is_empty() || tools::has_history(&req.messages) {
+        match tools::prepare(&st.tool_encoding, req.messages, offered, enable_thinking, effort) {
+            Ok(ToolPrompt { ids, parsing }) => (ids, Some(parsing)),
+            Err(error) => return invalid_prompt_response(&error),
+        }
+    } else {
+        (format_ds1214_chat(&st.tokenizer, &req.messages, enable_thinking), None)
+    };
     let max_allowed = st.max_seq.saturating_sub(16);
     if prompt_ids.len().saturating_add(req.max_tokens) > max_allowed {
         return crate::server::context_overflow_response(st.max_seq, prompt_ids.len(), req.max_tokens);
     }
-    let effective_max_tokens = match (req.max_reasoning_tokens, enable_thinking) {
+    let effective_max_tokens = match (req.max_reasoning_tokens, enable_thinking && !req.ignore_eos) {
         (Some(rb), true) => req
             .max_tokens
             .saturating_add(rb)
@@ -2115,7 +2189,6 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
             .unwrap_or_default()
             .as_nanos() as u64
     });
-    let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
 
     if req.stream {
         let (stx, srx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
@@ -2126,15 +2199,22 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
             top_p: req.top_p,
             seed: req_seed,
             use_spec: req.use_spec,
+            ignore_eos: req.ignore_eos,
+            cache_salt: req.cache_salt,
             stream_tx: Some(stx),
             reply_tx: None,
             prompt_logprobs_tx: None,
         };
         let _ = st.job_tx.send(job);
+        let input = UnboundedReceiverStream::new(srx);
+        if let Some(parsing) = tool_parsing {
+            let output = parsing.decode(input, st.tokenizer, enable_thinking, req.ignore_eos);
+            return tool_chat_sse(output, req_id, model_name);
+        }
         let tok = st.tokenizer.clone();
         let mut parser = DsThinkParser::new(enable_thinking);
 
-        let stream = UnboundedReceiverStream::new(srx).filter_map(move |item| {
+        let stream = input.filter_map(move |item| {
             let payload_opt = match item {
                 StreamItem::Token(id) => match parser.push_token(id, |ids| tok.decode(ids, true).unwrap_or_default()) {
                     DsDelta::None => None,
@@ -2165,8 +2245,11 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
                         .to_string(),
                     ),
                 },
-                StreamItem::Done(out) => Some(
-                    serde_json::json!({
+                StreamItem::Done(out) => {
+                    let usage = Usage::from_output(
+                        &out.timings, parser.visible_tokens, parser.reasoning_tokens, req.ignore_eos,
+                    );
+                    Some(serde_json::json!({
                         "id": req_id,
                         "object": "chat.completion.chunk",
                         "model": model_name,
@@ -2175,21 +2258,10 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
                             "delta": {},
                             "finish_reason": out.finish_reason,
                         }],
-                        "usage": {
-                            "prompt_tokens": out.timings.prompt_tokens,
-                            "completion_tokens": parser.visible_tokens,
-                            "total_tokens": out.timings.prompt_tokens + parser.visible_tokens + parser.reasoning_tokens,
-                            "prompt_tokens_details": {
-                                "cached_tokens": out.timings.cached_prefix_tokens,
-                            },
-                            "completion_tokens_details": {
-                                "reasoning_tokens": parser.reasoning_tokens,
-                            },
-                        },
+                        "usage": usage,
                         "timings": out.timings,
-                    })
-                    .to_string(),
-                ),
+                    }).to_string())
+                }
             };
             payload_opt.map(|payload| Ok::<Event, Infallible>(Event::default().data(payload)))
         });
@@ -2207,6 +2279,8 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
         top_p: req.top_p,
         seed: req_seed,
         use_spec: req.use_spec,
+        ignore_eos: req.ignore_eos,
+        cache_salt: req.cache_salt,
         stream_tx: None,
         reply_tx: Some(rtx),
         prompt_logprobs_tx: None,
@@ -2215,29 +2289,18 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
     let Ok(out) = rrx.await else {
         return worker_reply_dropped();
     };
+    if let Some(parsing) = tool_parsing {
+        let DsGenOut { token_ids, finish_reason, timings } = out;
+        let done = StreamItem::Done(GenerateOut { token_ids: Vec::new(), finish_reason, timings });
+        let input = tokio_stream::iter(token_ids.into_iter().map(StreamItem::Token).chain([done]));
+        let output = parsing.decode(input, st.tokenizer, enable_thinking, req.ignore_eos);
+        return tool_chat_json(output, req_id, model_name).await;
+    }
     let (reasoning_content, text, visible_tokens, reasoning_tokens) =
         parse_ds_tokens(&out.token_ids, enable_thinking, |ids| {
             st.tokenizer.decode(ids, true).unwrap_or_default()
         });
-    let tool_calls = if has_tools {
-        parse_tool_calls(&text, &text)
-    } else {
-        None
-    };
-    let (msg_content, finish_reason) = if tool_calls.is_some() {
-        (None, "tool_calls".to_string())
-    } else {
-        (Some(text), out.finish_reason)
-    };
-    let usage = Usage {
-        prompt_tokens: out.timings.prompt_tokens,
-        completion_tokens: visible_tokens,
-        total_tokens: out.timings.prompt_tokens + visible_tokens + reasoning_tokens,
-        prompt_tokens_details: PromptTokensDetails {
-            cached_tokens: out.timings.cached_prefix_tokens,
-        },
-        completion_tokens_details: CompletionTokensDetails { reasoning_tokens },
-    };
+    let usage = Usage::from_output(&out.timings, visible_tokens, reasoning_tokens, req.ignore_eos);
     Json(ChatResp {
         id: req_id,
         object: "chat.completion".to_string(),
@@ -2246,16 +2309,99 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
             index: 0,
             message: ChatChoiceMsg {
                 role: "assistant".to_string(),
-                content: msg_content,
+                content: Some(text),
                 reasoning_content,
-                tool_calls,
+                tool_calls: None,
             },
-            finish_reason,
+            finish_reason: out.finish_reason,
         }],
         usage,
         timings: out.timings,
     })
     .into_response()
+}
+
+fn tool_chat_sse(
+    output: impl tokio_stream::Stream<Item = ToolOutput> + Send + 'static,
+    req_id: String,
+    model_name: String,
+) -> Response {
+    use serde_json::json;
+
+    let stream = async_stream::stream! {
+        let event = |delta: serde_json::Value, done: Option<(String, Usage, Timings)>| {
+            let mut chunk = json!({
+                "id": req_id,
+                "object": "chat.completion.chunk",
+                "model": model_name,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": null}],
+            });
+            if let Some((reason, usage, timings)) = done {
+                chunk["choices"][0]["finish_reason"] = json!(reason);
+                chunk["usage"] = json!(usage);
+                chunk["timings"] = json!(timings);
+            }
+            Ok::<_, Infallible>(Event::default().data(chunk.to_string()))
+        };
+        let mut output = std::pin::pin!(output);
+        while let Some(item) = output.next().await {
+            match item {
+                ToolOutput::Content(content) => yield event(json!({"content": content}), None),
+                ToolOutput::Reasoning(content) => yield event(json!({"reasoning_content": content}), None),
+                ToolOutput::Call(index, call) => {
+                    yield event(json!({"tool_calls": [{
+                        "index": index, "id": call.id, "type": call.kind,
+                        "function": {"name": call.function.name},
+                    }]}), None);
+                    yield event(json!({"tool_calls": [{
+                        "index": index, "function": {"arguments": call.function.arguments},
+                    }]}), None);
+                }
+                ToolOutput::Done { finish_reason, usage, timings } => {
+                    yield event(json!({}), Some((finish_reason, usage, timings)));
+                    yield Ok(Event::default().data("[DONE]"));
+                    break;
+                }
+            }
+        }
+    };
+    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+}
+
+async fn tool_chat_json(
+    output: impl tokio_stream::Stream<Item = ToolOutput> + Send + 'static,
+    req_id: String,
+    model_name: String,
+) -> Response {
+    let (mut text, mut reasoning, mut calls) = (String::new(), String::new(), Vec::new());
+    let mut output = std::pin::pin!(output);
+    while let Some(item) = output.next().await {
+        match item {
+            ToolOutput::Content(content) => text.push_str(&content),
+            ToolOutput::Reasoning(content) => reasoning.push_str(&content),
+            ToolOutput::Call(_, call) => calls.push(call),
+            ToolOutput::Done { finish_reason, usage, timings } => {
+                return Json(ChatResp {
+                    id: req_id,
+                    object: "chat.completion".into(),
+                    model: model_name,
+                    choices: vec![ChatChoice {
+                        index: 0,
+                        message: ChatChoiceMsg {
+                            role: "assistant".into(),
+                            content: (!text.is_empty() || calls.is_empty()).then_some(text),
+                            reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+                            tool_calls: (!calls.is_empty()).then_some(calls),
+                        },
+                        finish_reason,
+                    }],
+                    usage,
+                    timings,
+                }).into_response();
+            }
+        }
+    }
+    worker_reply_dropped()
 }
 
 fn worker_reply_dropped() -> Response {
@@ -2268,13 +2414,45 @@ fn worker_reply_dropped() -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
 }
 
-async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<CompletionReq>) -> Response {
-    let CompletionPrompt::Text(prompt_str) = req.prompt else {
-        return crate::server::invalid_prompt_response("this model accepts only a string prompt");
+fn encode_text(tokenizer: &Tokenizer, text: &str, add_special_tokens: bool) -> tokenizers::Result<Vec<u32>> {
+    let enc = tokenizer.encode(text, false)?;
+    let mut ids = Vec::new();
+    if add_special_tokens {
+        ids.push(DS_BOS);
+    }
+    ids.extend_from_slice(enc.get_ids());
+    Ok(ids)
+}
+
+async fn handle_tokenize(State(st): State<DsAppState>, Json(req): Json<TokenizeReq>) -> Response {
+    let Ok(ids) = encode_text(&st.tokenizer, &req.prompt, req.add_special_tokens) else {
+        return invalid_prompt_response("could not tokenize prompt");
     };
-    let mut prompt_ids = vec![DS_BOS];
-    if let Ok(enc) = st.tokenizer.encode(prompt_str.as_str(), false) {
-        prompt_ids.extend_from_slice(enc.get_ids());
+    Json(serde_json::json!({
+        "count": ids.len(),
+        "max_model_len": st.max_seq,
+        "tokens": ids,
+        "token_strs": serde_json::Value::Null,
+    }))
+    .into_response()
+}
+
+async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<CompletionReq>) -> Response {
+    let prompt_ids = match &req.prompt {
+        CompletionPrompt::Text(text) if text.is_empty() => Vec::new(),
+        CompletionPrompt::Text(text) => match encode_text(&st.tokenizer, text, req.add_special_tokens) {
+            Ok(ids) => ids,
+            Err(_) => return invalid_prompt_response("could not tokenize prompt"),
+        },
+        CompletionPrompt::TokenIds(ids) => match check_token_ids(ids, st.vocab_size) {
+            Some(ids) => ids,
+            None => return invalid_prompt_response(&format!(
+                "prompt token IDs must be integers from 0 to {}", st.vocab_size - 1
+            )),
+        },
+    };
+    if prompt_ids.is_empty() {
+        return invalid_prompt_response("prompt must not be empty");
     }
     if prompt_ids.len().saturating_add(req.max_tokens) > st.max_seq.saturating_sub(16) {
         return crate::server::context_overflow_response(st.max_seq, prompt_ids.len(), req.max_tokens);
@@ -2289,6 +2467,9 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
     );
 
     let want_prompt_lp = !req.stream && ((req.echo && req.logprobs.is_some()) || req.prompt_logprobs.is_some());
+    if req.max_tokens == 0 && !want_prompt_lp {
+        return zero_max_tokens_response();
+    }
     if want_prompt_lp {
         let (lptx, lprx) = tokio::sync::oneshot::channel();
         let p_ids_clone = prompt_ids.clone();
@@ -2299,6 +2480,8 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
             top_p: 1.0,
             seed: 0,
             use_spec: false,
+            ignore_eos: false,
+            cache_salt: None,
             stream_tx: None,
             reply_tx: None,
             prompt_logprobs_tx: Some(lptx),
@@ -2307,13 +2490,21 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
         let Ok((token_logprobs, first_tok, prefill_ms)) = lprx.await else {
             return worker_reply_dropped();
         };
-        let gen_ids = if req.max_tokens > 0 && first_tok != DS_EOS {
+        let gen_ids = if req.max_tokens > 0 && !is_stop(first_tok, req.ignore_eos) {
             vec![first_tok]
         } else {
             Vec::new()
         };
         let gen_text = st.tokenizer.decode(&gen_ids, true).unwrap_or_default();
-        let text = if req.echo { format!("{}{}", prompt_str, gen_text) } else { gen_text };
+        let text = if req.echo {
+            let prompt_str = match req.prompt {
+                CompletionPrompt::Text(text) => text,
+                CompletionPrompt::TokenIds(_) => st.tokenizer.decode(&p_ids_clone, false).unwrap_or_default(),
+            };
+            prompt_str + &gen_text
+        } else {
+            gen_text
+        };
         let tokens: Vec<String> = p_ids_clone
             .iter()
             .map(|&id| st.tokenizer.decode(&[id], false).unwrap_or_default())
@@ -2372,6 +2563,8 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
             top_p: req.top_p,
             seed: cmpl_seed,
             use_spec: req.use_spec,
+            ignore_eos: req.ignore_eos,
+            cache_salt: req.cache_salt,
             stream_tx: Some(stx),
             reply_tx: None,
             prompt_logprobs_tx: None,
@@ -2454,6 +2647,8 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
         top_p: req.top_p,
         seed: cmpl_seed,
         use_spec: req.use_spec,
+        ignore_eos: req.ignore_eos,
+        cache_salt: req.cache_salt,
         stream_tx: None,
         reply_tx: Some(rtx),
         prompt_logprobs_tx: None,
@@ -2486,6 +2681,16 @@ async fn handle_completions(State(st): State<DsAppState>, Json(req): Json<Comple
         timings: out.timings,
     })
     .into_response()
+}
+
+fn ds_router(state: DsAppState) -> Router {
+    Router::new()
+        .route("/health", get(handle_health))
+        .route("/v1/models", get(handle_models))
+        .route("/tokenize", post(handle_tokenize))
+        .route("/v1/chat/completions", post(handle_chat))
+        .route("/v1/completions", post(handle_completions))
+        .with_state(state)
 }
 
 struct DsWorkerSend(DeepSeekV41Runner, Option<DSparkDrafter>);
@@ -2568,6 +2773,7 @@ pub fn run_serve_ds1214(
 
     let (tx, rx) = mpsc::channel::<DsJob>();
     let tl_worker = topo_label.clone();
+    let vocab_size = runner.cfg.vocab_size;
     let worker_send = DsWorkerSend(runner, dspark);
     std::thread::spawn(move || {
         worker_send.run(tl_worker, rx);
@@ -2575,9 +2781,11 @@ pub fn run_serve_ds1214(
 
     let state = DsAppState {
         job_tx: tx,
+        tool_encoding: tool_encoding(&tokenizer),
         tokenizer,
         topo_label,
         max_seq,
+        vocab_size,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -2585,15 +2793,8 @@ pub fn run_serve_ds1214(
         .expect("tokio rt");
 
     rt.block_on(async move {
-        let app = Router::new()
-            .route("/health", get(handle_health))
-            .route("/v1/models", get(handle_models))
-            .route("/v1/chat/completions", post(handle_chat))
-            .route("/v1/completions", post(handle_completions))
-            .with_state(state);
-
         let listener = tokio::net::TcpListener::bind(http_bind).await.expect("bind HTTP");
-        axum::serve(listener, app).await.expect("axum serve");
+        axum::serve(listener, ds_router(state)).await.expect("axum serve");
     });
 }
 
@@ -2609,28 +2810,184 @@ mod tests {
             top_p: 1.0,
             seed,
             use_spec: true,
+            ignore_eos: false,
+            cache_salt: None,
             stream_tx: None,
             reply_tx: None,
             prompt_logprobs_tx: None,
         }
     }
 
+    fn test_tokenizer() -> Arc<Tokenizer> {
+        Arc::new(Tokenizer::new(
+            tokenizers::models::wordlevel::WordLevel::builder()
+                .vocab([("test".to_owned(), 100)].into_iter().collect())
+                .build().unwrap(),
+        ))
+    }
+
+    #[test]
+    fn ds_job_header_preserves_flags_separately_from_reuse_length() {
+        for flags in 0..32 {
+            let header = JobHeader {
+                prompt_len: 131_072,
+                max_tokens: 400,
+                reuse_len: (1 << 30) | (1 << 29) | (1 << 28) | 64,
+                temperature: 0.8,
+                top_p: 0.95,
+                seed: 0x1234_5678_89ab_cdef,
+                use_spec: flags & 1 != 0,
+                want_prompt_lp: flags & 2 != 0,
+                direct_batch: flags & 4 != 0,
+                restore_snap: flags & 8 != 0,
+                ignore_eos: flags & 16 != 0,
+            };
+            let encoded = header.encode();
+            assert_eq!(encoded[8..12], (flags as u32).to_le_bytes());
+            assert_eq!(JobHeader::decode(encoded), header);
+        }
+        assert_eq!(JobHeader::decode([0; 32]).prompt_len, 0);
+    }
+
+    #[test]
+    fn ds_batch_step_stops_only_eos_enabled_requests() {
+        let mut command = [0; 256];
+        encode_batch_stop_mask(&mut command, (0..16).map(|i| i == 0 || i == 15));
+        let ignore = decode_batch_stop_mask(&command);
+        assert_eq!(command[12..16], 0x8001_u32.to_le_bytes());
+        assert_eq!(
+            (0..16).filter(|&i| !is_stop(DS_EOS, ignore(i))).collect::<Vec<_>>(),
+            [0, 15],
+        );
+        assert!((0..16).all(|i| !is_stop(DS_BOS, ignore(i))));
+    }
+
+    #[test]
+    fn ds_salt_gates_live_and_snapshot_independently() {
+        let prompt = [42; 65];
+        for snapshot in [false, true] {
+            for (stored, requested, hit) in [
+                (None, None, true),
+                (Some("a"), Some("a"), true),
+                (Some("a"), Some("b"), false),
+                (Some("a"), None, false),
+                (None, Some("a"), false),
+                (None, Some(""), false),
+            ] {
+                let mut prefix = PrefixCache { salt: stored.map(str::to_owned), ..Default::default() };
+                let record = if snapshot { &mut prefix.snapshot } else { &mut prefix.live };
+                record.extend_from_slice(&prompt[..64]);
+                let expected = if hit { (64, snapshot) } else { (0, false) };
+                assert_eq!(
+                    prefix.take_even_prefix_reuse(&prompt, 256, true, requested.map(str::to_owned)),
+                    expected,
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ds_exact_prefill_http_inputs() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use tokio::net::TcpListener;
+
+        let (job_tx, mut job_rx) = mpsc::channel::<DsJob>();
+        let tokenizer = test_tokenizer();
+        let state = DsAppState {
+            job_tx,
+            tool_encoding: tool_encoding(&tokenizer),
+            tokenizer,
+            topo_label: "switch".into(),
+            max_seq: 131_089,
+            vocab_size: 129_280,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, ds_router(state)).await.unwrap() });
+        let post = |path: &'static str, body: serde_json::Value| {
+            tokio::task::spawn_blocking(move || {
+                let mut socket = TcpStream::connect(address).unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                socket.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                let body = body.to_string();
+                write!(
+                    socket,
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                ).unwrap();
+                let mut response = String::new();
+                socket.read_to_string(&mut response).unwrap();
+                response
+            })
+        };
+
+        for (request, expected) in [
+            (serde_json::json!({"prompt": "test"}), serde_json::json!([0, 100])),
+            (serde_json::json!({"prompt": "test", "add_special_tokens": false}), serde_json::json!([100])),
+        ] {
+            let response = post("/tokenize", request).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 "));
+            let (_, body) = response.split_once("\r\n\r\n").unwrap();
+            let result: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(result["tokens"], expected);
+        }
+
+        for prompt in [
+            serde_json::json!([]), serde_json::json!(""), serde_json::json!([-1]),
+            serde_json::json!([1.5]), serde_json::json!([129_280]),
+            serde_json::json!([4_294_967_296_u64]), serde_json::json!([18_446_744_073_709_551_616_f64]),
+        ] {
+            let response = post("/v1/completions", serde_json::json!({"prompt": prompt, "max_tokens": 1})).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+        }
+
+        for prompt in [
+            serde_json::json!([1, "2"]), serde_json::json!([true]), serde_json::json!([null]),
+            serde_json::json!([{}]), serde_json::json!([[1]]),
+        ] {
+            let response = post("/v1/completions", serde_json::json!({"prompt": prompt, "max_tokens": 1})).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 422 "), "{response}");
+        }
+
+        for (prompt, expected) in [
+            (serde_json::json!("test"), vec![DS_BOS, 100]),
+            (serde_json::json!(vec![128_800; 131_072]), vec![128_800; 131_072]),
+        ] {
+            let request = post(
+                "/v1/completions",
+                serde_json::json!({"prompt": prompt, "max_tokens": 1, "cache_salt": "one", "ignore_eos": true}),
+            );
+            let (job, rx) = tokio::task::spawn_blocking(move || (job_rx.recv_timeout(Duration::from_secs(5)), job_rx))
+                .await.unwrap();
+            let job = job.unwrap();
+            assert_eq!(job.prompt_ids, expected);
+            assert!(job.ignore_eos);
+            assert_eq!(job.cache_salt.as_deref(), Some("one"));
+            drop(job);
+            assert!(request.await.unwrap().starts_with("HTTP/1.1 500 "));
+            job_rx = rx;
+        }
+        server.abort();
+    }
+
     #[test]
     fn ds_live_prefix_is_consumed_before_prefill() {
         let prompt = [42; 65];
         for (allow_reuse, expected) in [(true, (64, false)), (false, (0, false))] {
-            let mut cached = prompt[..64].to_vec();
-            assert_eq!(take_even_prefix_reuse(&mut cached, &[], &prompt, 256, allow_reuse), expected);
+            let mut prefix = PrefixCache { live: prompt[..64].to_vec(), ..Default::default() };
+            assert_eq!(prefix.take_even_prefix_reuse(&prompt, 256, allow_reuse, None), expected);
 
             // If decode exits without publishing a prefix, the old one must not be offered again.
-            assert_eq!(take_even_prefix_reuse(&mut cached, &[], &prompt, 256, true), (0, false));
+            assert_eq!(prefix.take_even_prefix_reuse(&prompt, 256, true, None), (0, false));
         }
     }
 
     #[test]
     fn ds_batch_eligibility_respects_sampling_scoring_and_slot_limit() {
         let mut job = greedy_job(0);
-        job.max_tokens = BATCH_MAX_SEQ - 33;
+        job.prompt_ids.resize(15_952, 0);
+        job.max_tokens = 400;
         job.temperature = 1e-4;
         assert!(!job.needs_exclusive(), "greedy request at the slot limit");
 
@@ -2676,9 +3033,7 @@ mod tests {
     #[test]
     fn ds_batch_finish_reports_reuse_from_prefill() {
         let prompt = [42; 65];
-        let mut cached = prompt[..64].to_vec();
-        let (cached_prefix_tokens, _) =
-            take_even_prefix_reuse(&mut cached, &[], &prompt, 256, true);
+        let cached_prefix_tokens = 64;
         let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
         let (stream_tx, mut stream_rx) = tokio::sync::mpsc::unbounded_channel();
         for (stream_tx, reply_tx, speculative) in [
@@ -2690,6 +3045,7 @@ mod tests {
                 prompt_tokens: prompt.len(),
                 cached_prefix_tokens,
                 max_tokens: 2,
+                ignore_eos: false,
                 kv_len: prompt.len() + 1,
                 cur_tok: 43,
                 out_ids: vec![42, 43],
@@ -2761,11 +3117,14 @@ mod tests {
     #[tokio::test]
     async fn ds_dropped_replies_return_internal_server_error() {
         let (job_tx, job_rx) = mpsc::channel::<DsJob>();
+        let tokenizer = test_tokenizer();
         let state = DsAppState {
             job_tx,
-            tokenizer: Arc::new(Tokenizer::new(tokenizers::models::bpe::BPE::default())),
+            tool_encoding: tool_encoding(&tokenizer),
+            tokenizer,
             topo_label: "switch".to_owned(),
             max_seq: 1024,
+            vocab_size: 128,
         };
         let worker = std::thread::spawn(move || {
             for job in job_rx {

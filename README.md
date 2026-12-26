@@ -102,9 +102,17 @@ export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
   --http-bind 0.0.0.0:18080
 ```
 
-### API Notes (Muse `reasoning_effort`)
+### HTTP API
 
-Muse accepts `reasoning_effort` values `none` (`0`), `low` (`8`), `medium` (`32`, default when omitted), `high` (`256`), and `xhigh` (`512`), or a non-negative integer; unknown names return HTTP 400. These follow the official Muse chat template and use less thinking than earlier builds (`low` 256 -> 8, `medium` 512 -> 32, `high` 1024 -> 256, and omitted `reasoning_effort` now defaults to 32 instead of 256).
+Both servers expose `/health`, `/v1/models`, `/tokenize`, `/v1/completions`, and `/v1/chat/completions`.
+
+- `POST /tokenize` takes `prompt` text and optional `add_special_tokens` (default `true`). On DeepSeek this prepends BOS. The response includes `tokens`, `count`, and `max_model_len`.
+- `POST /v1/completions` accepts text or a nonempty array of vocabulary token IDs as `prompt`. IDs are used exactly as supplied, with no automatic BOS. Empty text, empty arrays, and invalid numeric IDs (negative, fractional, or outside the vocabulary) return HTTP 400. Arrays with nonnumeric elements are rejected during JSON deserialization with HTTP 422.
+- On both generation endpoints, `cache_salt` must match for prefix reuse (omitted matches omitted). Set `ignore_eos: true` to generate `max_tokens` tokens, count them all in usage, and finish with `length`. Prompt logprob scoring still returns at most one generated token.
+- In chat, set `chat_template_kwargs.thinking` or `chat_template_kwargs.enable_thinking` to `false` to disable thinking. An explicit `reasoning_effort` wins. DeepSeek defaults to thinking off.
+- Muse accepts `reasoning_effort` strings `none` (`0`), `low` (`8`), `medium` (`32`, default when omitted), `high` (`256`), and `xhigh` (`512`), or a non-negative integer written as a string, such as `"64"`. Unknown names return HTTP 400. These follow the official Muse chat template and use less thinking than earlier builds (`low` 256 → 8, `medium` 512 → 32, `high` 1024 → 256, and the omitted effort defaults to 32 instead of 256).
+- DeepSeek uses its V4.1 tool format when tools are offered or chat history contains tool calls or results. Send back the assistant message (including `tool_calls` and, in thinking mode with tools, `reasoning_content`), followed by `tool` messages with matching `tool_call_id` values.
+- DeepSeek returns completed calls in `message.tool_calls` or streamed `delta.tool_calls`. Join the argument deltas by call index into a JSON string. A truncated call is never sent; `length` remains the finish reason even if earlier calls completed. `tool_choice: "none"` omits tool definitions; `"required"`, `"any"`, and named choices work like `"auto"` and do not force a call.
 
 ## Proof and Automated Tests
 
