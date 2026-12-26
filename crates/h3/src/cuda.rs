@@ -1,6 +1,6 @@
 use crate::{
     bundle::{self, Recipe, WIDTH},
-    metrics::{difference, Difference},
+    metrics::{difference, original_differences, Difference},
 };
 use fuego_bundle::{Dtype, MemoryBudget, Upload, STAGING_BYTES};
 use fuego_kernels::{
@@ -268,8 +268,6 @@ impl Job<'_> {
         {
             return Err("expected 5..=1000 timed runs and two matching reference outputs".into());
         }
-        // Both actual and reference are finite-checked before any timed work.
-        let baseline = difference(self.original_bf16, self.fp32, None)?;
         let in_bytes = self.input.hidden.len();
         let fixture_bytes =
             in_bytes + self.input.modulation.len() + self.input.tags.len() + self.input.rope.len();
@@ -289,6 +287,9 @@ impl Job<'_> {
             capacity_bytes: self.budget.capacity_bytes - already_live as u64,
             available_bytes: self.budget.available_bytes,
         };
+        let input: Vec<_> = bf16_values(self.input.hidden).collect();
+        let (baseline, baseline_update) =
+            original_differences(self.original_bf16, self.fp32, &input)?;
         let mut backend = CudaUpload;
         let weights = bundle::load(
             self.root,
@@ -310,12 +311,11 @@ impl Job<'_> {
         )?;
         device.forward()?;
         let actual = device.readback()?;
-        let input: Vec<_> = bf16_values(self.input.hidden).collect();
         let parity = Parity {
             candidate: difference(&actual, self.fp32, None)?,
             baseline,
             update: difference(&actual, self.fp32, Some(&input))?,
-            baseline_update: difference(self.original_bf16, self.fp32, Some(&input))?,
+            baseline_update,
         };
         if rows != 384 || !parity.passes() {
             return Ok(Report {

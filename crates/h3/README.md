@@ -59,8 +59,11 @@ original BF16 passes the output gate (relative L2 at most 1.5%, cosine at least
 0.9998 and largest error at most 5% of the FP32 peak), Fuego must pass the same
 gate. Otherwise, Fuego may have at most 1.25× the original relative L2 and
 1.5625× its cosine distance (`1 - cosine`); the 5% peak bound is unchanged.
-Update relative L2 must always be at most 1.25× the original. The fifth
-line is the parity verdict (`1` pass or `0` fail) and accounted peak buffer bytes,
+Update relative L2 must always be at most 1.25× the original. The reference
+bundle is rejected for nonfinite values, original BF16 output relative L2 or
+peak-relative largest error above 5%, or original BF16 update relative L2
+above 10%. The fifth line is the parity verdict (`1` pass or `0` fail) and
+accounted peak buffer bytes,
 including fixture and workspace buffers but not OS/driver usage. If timed, the
 sixth line is median, min and max device milliseconds, run count and warmup count.
 Exit 1 is a parity failure; exit 2 is an input or runtime error (stderr). Keep these
