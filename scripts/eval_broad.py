@@ -51,6 +51,32 @@ def detect_model(base_url: str) -> str:
         return data["data"][0]["id"]
 
 
+def detect_health(base_url: str) -> dict:
+    req = urllib.request.Request(f"{base_url.rstrip('/')}/health")
+    with urllib.request.urlopen(req, timeout=15) as r:
+        data = json.loads(r.read().decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+
+
+def verify_server_engine_revision(base_url: str, expected_rev: str):
+    health = detect_health(base_url)
+    live_rev = health.get("engine_revision")
+    if live_rev != expected_rev:
+        raise RuntimeError(
+            "Protocol --resume requires the server /health endpoint to report matching "
+            f"engine_revision {expected_rev!r}, got {live_rev!r}"
+        )
+
+
+def paths_refer_to_same_file(a: Path, b: Path) -> bool:
+    if a.resolve() == b.resolve():
+        return True
+    try:
+        return a.exists() and b.exists() and os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 def post_chat(base_url: str, model: str, messages, max_tokens: int = 4096,
               temperature: float = 0.0, top_p: float = 1.0, use_spec: bool = True,
               reasoning_effort: str = "none", seed: int | None = None,
@@ -484,6 +510,8 @@ class CheckpointStore:
         self.path = path
         self.expected_header = expected_header
         self.items: dict[tuple[str, int], dict] = {}
+        self.sessions: int = 0
+        self._session_recorded: bool = False
         self._file = None
         try:
             self._open_and_load(resume)
@@ -511,13 +539,18 @@ class CheckpointStore:
 
     def _open_and_load(self, resume: bool):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        flags = os.O_RDWR | os.O_CREAT | (0 if resume else os.O_EXCL)
-        try:
-            fd = os.open(self.path, flags, 0o644)
-        except FileExistsError as e:
-            raise RuntimeError(
-                f"Checkpoint file already exists: {self.path} (pass --resume to continue or use a new path)"
-            ) from e
+        if resume:
+            try:
+                fd = os.open(self.path, os.O_RDWR)
+            except FileNotFoundError as e:
+                raise RuntimeError(f"Checkpoint file does not exist for --resume: {self.path}") from e
+        else:
+            try:
+                fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError as e:
+                raise RuntimeError(
+                    f"Checkpoint file already exists: {self.path} (pass --resume to continue or use a new path)"
+                ) from e
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as e:
@@ -567,7 +600,17 @@ class CheckpointStore:
                 rec = json.loads(line)
             except json.JSONDecodeError as e:
                 raise RuntimeError(f"Corrupt JSON at checkpoint line {idx + 1} in {self.path}: {e}") from e
-            if not isinstance(rec, dict) or rec.get("kind") != "item":
+            if not isinstance(rec, dict):
+                raise RuntimeError(f"Invalid checkpoint record at line {idx + 1} in {self.path}")
+            kind = rec.get("kind")
+            if kind == "session":
+                sess_no = rec.get("session")
+                if type(sess_no) is not int or sess_no != self.sessions + 1:
+                    raise RuntimeError(f"Invalid checkpoint session record at line {idx + 1} in {self.path}")
+                self.sessions = sess_no
+                valid_len += len(line.encode("utf-8"))
+                continue
+            if kind != "item":
                 raise RuntimeError(f"Invalid checkpoint record at line {idx + 1} in {self.path}")
             suite = rec.get("suite")
             qidx = rec.get("index")
@@ -626,6 +669,12 @@ class CheckpointStore:
         passed: bool,
         resp: dict,
     ):
+        self._file.seek(0, os.SEEK_END)
+        if not self._session_recorded:
+            self.sessions += 1
+            sess_rec = {"kind": "session", "session": self.sessions}
+            self._file.write(json.dumps(sess_rec, separators=(",", ":")) + "\n")
+            self._session_recorded = True
         rec = {
             "kind": "item",
             "suite": suite,
@@ -636,7 +685,6 @@ class CheckpointStore:
             "passed": bool(passed),
             "resp": slim_response(resp),
         }
-        self._file.seek(0, os.SEEK_END)
         self._file.write(json.dumps(rec, separators=(",", ":")) + "\n")
         self._file.flush()
         os.fsync(self._file.fileno())
@@ -676,7 +724,7 @@ def main():
     if args.checkpoint:
         if not args.engine_revision or not re.fullmatch(r"[0-9a-f]{40}", args.engine_revision):
             raise RuntimeError("--checkpoint requires --engine-revision to be a 40-character lowercase hex git SHA")
-        if args.out and Path(args.checkpoint).resolve() == Path(args.out).resolve():
+        if args.out and paths_refer_to_same_file(Path(args.checkpoint), Path(args.out)):
             raise RuntimeError("--checkpoint and --out must refer to different files")
 
     protocol = None
@@ -687,6 +735,8 @@ def main():
         protocol_sha256 = hashlib.sha256(raw_p).hexdigest()
         protocol = json.loads(raw_p.decode("utf-8"))
         enforce_protocol(protocol, args)
+        if args.resume:
+            verify_server_engine_revision(args.url, args.engine_revision)
 
     max_tok_map = protocol["decoding"]["max_tokens"] if protocol else {
         "mmlu_pro": args.max_tokens,
@@ -699,12 +749,13 @@ def main():
     ckpt = None
     if args.checkpoint:
         self_sha = hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()
+        url_sha256 = hashlib.sha256(args.url.rstrip("/").encode("utf-8")).hexdigest()
         expected_header = {
             "kind": "header",
             "version": 1,
             "harness_sha256": self_sha,
             "protocol_sha256": protocol_sha256,
-            "url": args.url.rstrip("/"),
+            "url_sha256": url_sha256,
             "model": model,
             "topology": args.topology,
             "reasoning_effort": args.reasoning_effort,
@@ -937,6 +988,9 @@ def main():
             },
         }
 
+    if protocol and args.resume:
+        verify_server_engine_revision(args.url, args.engine_revision)
+
     summary = {
         "label": args.label,
         "model": model,
@@ -948,6 +1002,10 @@ def main():
         "token_usage": tok_stats,
         "task_ids_sha256": digests,
     }
+    if args.engine_revision:
+        summary["engine_revision"] = args.engine_revision
+    if ckpt is not None:
+        summary["checkpoint_sessions"] = ckpt.sessions
     if solve_time is not None:
         summary["solve_time"] = solve_time
     if protocol_sha256:
@@ -973,9 +1031,24 @@ def main():
             "quantization": args.quantization,
         }
     if args.out:
-        with open(args.out, "w", encoding="utf-8") as f:
-            json.dump(summary, f, indent=2)
-            f.write("\n")
+        out_path = Path(args.out)
+        if args.checkpoint and paths_refer_to_same_file(Path(args.checkpoint), out_path):
+            raise RuntimeError("--checkpoint and --out must refer to different files")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_out = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
+        try:
+            with open(tmp_out, "w", encoding="utf-8") as f:
+                json.dump(summary, f, indent=2)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_out, out_path)
+        except Exception:
+            try:
+                tmp_out.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
     print("\nSUMMARY_JSON:" + json.dumps(summary), flush=True)
 
 

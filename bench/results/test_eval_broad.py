@@ -3,6 +3,8 @@
 import hashlib
 import io
 import json
+import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -60,7 +62,7 @@ class TestTimeoutAndCheckpoint(unittest.TestCase):
             "version": 1,
             "harness_sha256": "a" * 64,
             "protocol_sha256": None,
-            "url": "http://127.0.0.1:18080",
+            "url_sha256": hashlib.sha256(b"http://127.0.0.1:18080").hexdigest(),
             "model": "muse-glimmer-1.5-30b-nvfp4",
             "topology": "local",
             "reasoning_effort": "medium",
@@ -101,26 +103,32 @@ class TestTimeoutAndCheckpoint(unittest.TestCase):
                 "usage": {"prompt_tokens": 10, "completion_tokens": 20, "completion_tokens_details": {"reasoning_tokens": 5}},
             }
             with eval_broad.CheckpointStore(ckpt_path, hdr, resume=False) as store:
+                self.assertEqual(stat.S_IMODE(ckpt_path.stat().st_mode), 0o600)
                 store.put("gpqa", 0, "digest_gpqa", rsha0, 1234.5, True, resp)
                 # Overlapping resume while locked must fail closed.
                 with self.assertRaises(RuntimeError):
                     eval_broad.CheckpointStore(ckpt_path, hdr, resume=True)
 
+            # Missing file on --resume must fail closed instead of starting fresh.
+            with self.assertRaises(RuntimeError):
+                eval_broad.CheckpointStore(Path(td) / "missing.jsonl", hdr, resume=True)
+
             # Overwriting without --resume must fail closed.
             with self.assertRaises(RuntimeError):
                 eval_broad.CheckpointStore(ckpt_path, hdr, resume=False)
 
-            # Identity mismatches must fail closed.
+            # Identity mismatches must fail closed without printing raw URLs.
             for field, val in [
-                ("url", "http://127.0.0.1:18081"),
+                ("url_sha256", hashlib.sha256(b"http://private-host.lan:18081").hexdigest()),
                 ("model", "deepseek-v4.1-flash"),
                 ("reasoning_effort", "high"),
                 ("engine_revision", "0" * 40),
                 ("temperature", 0.0),
                 ("harness_sha256", "b" * 64),
             ]:
-                with self.assertRaises(RuntimeError):
+                with self.assertRaises(RuntimeError) as ctx:
                     eval_broad.CheckpointStore(ckpt_path, self._base_header(**{field: val}), resume=True)
+                self.assertNotIn("private-host.lan", str(ctx.exception))
 
             # Simulate SIGKILL mid-write on trailing line without newline.
             with open(ckpt_path, "a", encoding="utf-8") as f:
@@ -204,15 +212,34 @@ class TestTimeoutAndCheckpoint(unittest.TestCase):
                      mock.patch("sys.stdout", new=io.StringIO()):
                     eval_broad.main()
 
-            # Resume should only query the remaining 2 items and match uninterrupted output byte-for-byte.
+            # Resume should only query the remaining 2 items and match uninterrupted output except checkpoint_sessions.
             run_once(base_args + ["--checkpoint", str(ckpt), "--resume", "--out", str(out_resumed)], canned[2:])
-            self.assertEqual(out_full.read_text(encoding="utf-8"), out_resumed.read_text(encoding="utf-8"))
+            full_obj = json.loads(out_full.read_text(encoding="utf-8"))
+            resumed_obj = json.loads(out_resumed.read_text(encoding="utf-8"))
+            self.assertEqual(resumed_obj.pop("checkpoint_sessions"), 2)
+            self.assertEqual(full_obj, resumed_obj)
+            self.assertEqual(resumed_obj["engine_revision"], "cf561d3332ee9adbac5552023c09247365f4e9bf")
+            self.assertNotIn("127.0.0.1", ckpt.read_text(encoding="utf-8"))
+
+            # Uninterrupted checkpointed run records checkpoint_sessions == 1.
+            ckpt_single = td_path / "ckpt_single.jsonl"
+            out_single = td_path / "single.json"
+            run_once(base_args + ["--checkpoint", str(ckpt_single), "--out", str(out_single)], canned)
+            single_obj = json.loads(out_single.read_text(encoding="utf-8"))
+            self.assertEqual(single_obj.pop("checkpoint_sessions"), 1)
+            self.assertEqual(full_obj, single_obj)
+
+            # Resuming an already-complete checkpoint does not inflate checkpoint_sessions.
+            out_single_re = td_path / "single_re.json"
+            run_once(base_args + ["--checkpoint", str(ckpt_single), "--resume", "--out", str(out_single_re)], [])
+            self.assertEqual(json.loads(out_single_re.read_text(encoding="utf-8"))["checkpoint_sessions"], 1)
 
             # Resuming against a different server mode must fail closed.
             ckpt_bad_mode = td_path / "ckpt_mode.jsonl"
             with open(ckpt_bad_mode, "w", encoding="utf-8") as f:
                 lines = ckpt.read_text(encoding="utf-8").splitlines(keepends=True)
-                f.writelines(lines[:3])  # header + 2 gpqa items (tp4-dflash2)
+                # Keep header, session 1, and first 2 gpqa items (tp4-dflash2).
+                f.writelines(lines[:4])
             wrong_mode_resp = (
                 {"choices": [{"finish_reason": "stop", "message": {"content": r"\boxed{B}"}}], "timings": {"mode": "tp1-dflash2"}, "usage": {"prompt_tokens": 20, "completion_tokens": 14}},
                 150.0,
@@ -220,9 +247,10 @@ class TestTimeoutAndCheckpoint(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 run_once(base_args + ["--checkpoint", str(ckpt_bad_mode), "--resume"], [wrong_mode_resp])
 
-            # Resuming against a different endpoint URL must fail closed.
-            with self.assertRaises(RuntimeError):
-                run_once(base_args + ["--url", "http://127.0.0.1:18081", "--checkpoint", str(ckpt_bad_mode), "--resume"], canned[2:])
+            # Resuming against a different endpoint URL must fail closed without leaking the URL.
+            with self.assertRaises(RuntimeError) as url_ctx:
+                run_once(base_args + ["--url", "http://secret-spark.lan:18081", "--checkpoint", str(ckpt_bad_mode), "--resume"], canned[2:])
+            self.assertNotIn("secret-spark.lan", str(url_ctx.exception))
 
             # Checkpoint requires a valid 40-char hex --engine-revision.
             no_rev_args = [a for i, a in enumerate(base_args) if a != "--engine-revision" and (i == 0 or base_args[i - 1] != "--engine-revision")]
@@ -230,10 +258,25 @@ class TestTimeoutAndCheckpoint(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     run_once(no_rev_args + bad_rev + ["--checkpoint", str(td_path / "norev.jsonl")], canned)
 
-            # Checkpoint and --out must not resolve to the same file.
+            # Checkpoint and --out must not resolve to the same file or share an inode via hard link.
             same_path = td_path / "same.jsonl"
             with self.assertRaises(RuntimeError):
                 run_once(base_args + ["--checkpoint", str(same_path), "--out", str(same_path)], canned)
+            hardlink_out = td_path / "hardlink_out.json"
+            os.link(ckpt, hardlink_out)
+            with self.assertRaises(RuntimeError):
+                run_once(base_args + ["--checkpoint", str(ckpt), "--resume", "--out", str(hardlink_out)], [])
+
+            # Protocol --resume requires /health to report a matching engine_revision.
+            rev = "cf561d3332ee9adbac5552023c09247365f4e9bf"
+            with mock.patch.object(eval_broad, "detect_health", return_value={"status": "ok"}):
+                with self.assertRaises(RuntimeError):
+                    eval_broad.verify_server_engine_revision("http://127.0.0.1:18080", rev)
+            with mock.patch.object(eval_broad, "detect_health", return_value={"status": "ok", "engine_revision": "0" * 40}):
+                with self.assertRaises(RuntimeError):
+                    eval_broad.verify_server_engine_revision("http://127.0.0.1:18080", rev)
+            with mock.patch.object(eval_broad, "detect_health", return_value={"status": "ok", "engine_revision": rev}):
+                eval_broad.verify_server_engine_revision("http://127.0.0.1:18080", rev)
 
             # Mutating grading content (same question_id) between runs must fail closed on resume.
             mutated_mmlu = [

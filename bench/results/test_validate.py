@@ -293,6 +293,14 @@ class TestArtifactClaims(unittest.TestCase):
         self.data["speed"]["muse1"]["source"]["kind"] = "cli"
         self.reject("speed.muse1: invalid kind cli")
 
+    def test_checkpoint_sessions(self):
+        self.mutate_artifact("quality", "checkpoint_sessions", 2)
+        validate.REPORT.write_text(json.dumps(self.data))
+        validate.validate()
+        for bad in (0, -1, True, "2"):
+            self.mutate_artifact("quality", "checkpoint_sessions", bad)
+            self.reject("invalid checkpoint_sessions")
+
 
 if __name__ == "__main__":
     unittest.main()
