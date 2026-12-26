@@ -242,25 +242,29 @@ def main():
             if len(observed_modes) > 1:
                 raise RuntimeError(f"Inconsistent timings.mode across sweep trials: {sorted(observed_modes)}")
             assistant_txt = res.pop("_text", "")
+            rt_val = res.get("reasoning_tokens")
+            if type(rt_val) is not int or rt_val < 0:
+                raise RuntimeError(f"Trial {pid} missing measured reasoning_tokens (got {rt_val!r})")
             rec = {
                 "prompt_id": pid,
                 "prompt_tokens": res["prompt_tokens"],
                 "cached_prefix_tokens": res["cached_prefix_tokens"],
                 "completion_tokens": res["completion_tokens"],
+                "reasoning_tokens": rt_val,
                 "ttft_ms": res["ttft_ms"],
                 "decode_tps": res["decode_tps"],
                 "total_ms": res["total_ms"],
                 "finish_reason": res["finish_reason"],
             }
-            if "reasoning_tokens" in res:
-                rec["reasoning_tokens"] = res["reasoning_tokens"]
-            if max_reasoning_tokens is not None:
-                rt_val = rec.get("reasoning_tokens")
+            if max_reasoning_tokens is None:
+                if rt_val != 0:
+                    raise RuntimeError(f"Trial {pid} emitted reasoning_tokens={rt_val} while reasoning_effort='none'")
+            else:
                 if rec.get("finish_reason") != "stop":
                     raise RuntimeError(
                         f"Trial {pid} ended with finish_reason={rec.get('finish_reason')!r} (must be 'stop' for thinking runs; budget reached)"
                     )
-                if type(rt_val) is not int or rec["completion_tokens"] + rt_val > args.max_tokens + max_reasoning_tokens:
+                if rec["completion_tokens"] + rt_val > args.max_tokens + max_reasoning_tokens:
                     raise RuntimeError(
                         f"Trial {pid} token total ({rec['completion_tokens']} + {rt_val}) exceeds {args.max_tokens + max_reasoning_tokens}"
                     )
@@ -292,27 +296,31 @@ def main():
             if len(observed_modes) > 1:
                 raise RuntimeError(f"Inconsistent timings.mode across sweep trials: {sorted(observed_modes)}")
             fres.pop("_text", None)
+            frt_val = fres.get("reasoning_tokens")
+            if type(frt_val) is not int or frt_val < 0:
+                raise RuntimeError(f"Trial {fpid} missing measured reasoning_tokens (got {frt_val!r})")
             frec = {
                 "prompt_id": fpid,
                 "prompt_tokens": fres["prompt_tokens"],
                 "cached_prefix_tokens": fres["cached_prefix_tokens"],
                 "completion_tokens": fres["completion_tokens"],
+                "reasoning_tokens": frt_val,
                 "ttft_ms": fres["ttft_ms"],
                 "decode_tps": fres["decode_tps"],
                 "total_ms": fres["total_ms"],
                 "finish_reason": fres["finish_reason"],
             }
-            if "reasoning_tokens" in fres:
-                frec["reasoning_tokens"] = fres["reasoning_tokens"]
-            if max_reasoning_tokens is not None:
-                rt_val = frec.get("reasoning_tokens")
+            if max_reasoning_tokens is None:
+                if frt_val != 0:
+                    raise RuntimeError(f"Trial {fpid} emitted reasoning_tokens={frt_val} while reasoning_effort='none'")
+            else:
                 if frec.get("finish_reason") != "stop":
                     raise RuntimeError(
                         f"Trial {fpid} ended with finish_reason={frec.get('finish_reason')!r} (must be 'stop' for thinking runs; budget reached)"
                     )
-                if type(rt_val) is not int or frec["completion_tokens"] + rt_val > args.max_tokens + max_reasoning_tokens:
+                if frec["completion_tokens"] + frt_val > args.max_tokens + max_reasoning_tokens:
                     raise RuntimeError(
-                        f"Trial {fpid} token total ({frec['completion_tokens']} + {rt_val}) exceeds {args.max_tokens + max_reasoning_tokens}"
+                        f"Trial {fpid} token total ({frec['completion_tokens']} + {frt_val}) exceeds {args.max_tokens + max_reasoning_tokens}"
                     )
             followup_trials.append(frec)
             print(

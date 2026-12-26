@@ -77,7 +77,17 @@ def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c
             res = sse_chat(url, model, [{"role": "user", "content": prompt}], max_tokens=max_tokens, reasoning_effort=reasoning_effort)
             res.pop("_text", None)
             ct = res["completion_tokens"]
-            fr = res.get("finish_reason") or "length"
+            fr = res.get("finish_reason")
+            if not fr:
+                fatal_errors.append(f"slot {slot}: missing finish_reason")
+                return
+            rt_val = res.get("reasoning_tokens")
+            if type(rt_val) is not int or rt_val < 0:
+                fatal_errors.append(f"slot {slot}: missing measured reasoning_tokens")
+                return
+            if reasoning_effort == "none" and rt_val != 0:
+                fatal_errors.append(f"slot {slot}: reasoning_tokens={rt_val} while reasoning_effort='none'")
+                return
             if allow_natural_stop:
                 if ct < 64 or ct > max_tokens or (ct < max_tokens and fr != "stop"):
                     fatal_errors.append(f"slot {slot}: completion_tokens={ct} finish_reason={fr} invalid")
@@ -100,14 +110,13 @@ def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c
                 "prompt_tokens": res["prompt_tokens"],
                 "cached_prefix_tokens": res["cached_prefix_tokens"],
                 "completion_tokens": ct,
+                "reasoning_tokens": rt_val,
                 "finish_reason": fr,
                 "ttft_ms": res["ttft_ms"],
                 "decode_tps": res["decode_tps"],
                 "total_ms": res["total_ms"],
                 "ok": True,
             }
-            if "reasoning_tokens" in res:
-                slot_rec["reasoning_tokens"] = res["reasoning_tokens"]
             results[slot] = slot_rec
         except Exception as exc:
             if is_server_capacity_http_error(exc):

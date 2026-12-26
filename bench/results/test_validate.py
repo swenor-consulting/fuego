@@ -376,7 +376,10 @@ class TestArtifactClaims(unittest.TestCase):
         pc["turn2_completion_tokens"] = 32
         pc["turn1_finish_reason"] = "length" if effort == "none" else "stop"
         pc["turn2_finish_reason"] = "length" if effort == "none" else "stop"
-        if effort != "none":
+        if effort == "none":
+            pc["turn1_reasoning_tokens"] = 0
+            pc["turn2_reasoning_tokens"] = 0
+        else:
             pc["turn1_reasoning_tokens"] = 40
             pc["turn2_reasoning_tokens"] = 35
         for sz_k, sz_entry in sp_art["context_sweep"]["sizes"].items():
@@ -998,7 +1001,7 @@ class TestArtifactClaims(unittest.TestCase):
         cut_resp = {
             "prompt_tokens": 100, "cached_prefix_tokens": 0, "completion_tokens": 100,
             "reasoning_tokens": 500, "ttft_ms": 500.0, "decode_tps": 40.0, "total_ms": 3000.0,
-            "finish_reason": "length", "timings": {"mode": "tp1-dflash2"}, "mode": "tp1-dflash2", "_text": "x",
+            "finish_reason": "length", "timings": {"mode": "tp1-dflash2", "cached_prefix_tokens": 0}, "mode": "tp1-dflash2", "_text": "x",
         }
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "medium", "--max-reasoning-tokens", "4096"]), \
              mock.patch.object(ds1214_head_to_head, "sse_chat", return_value=dict(cut_resp)):
@@ -1661,6 +1664,125 @@ class TestArtifactClaims(unittest.TestCase):
         self._rewrite_section(sp_norev, sp_norev_art, "bench/results/runs/muse1/speed_r23f_norev.json")
         self.data["variants"]["muse1-medium"]["speed"] = sp_norev
         self.reject("concurrency_sweep: requires speed.source.revision")
+
+    def test_rev23g_no_silent_defaults_in_validator_or_producers(self):
+        from unittest import mock
+        bench_dir = validate.ROOT / "bench"
+        if str(bench_dir) not in sys.path:
+            sys.path.insert(0, str(bench_dir))
+        import ds1214_head_to_head  # noqa: E402
+        import muse_concurrency_sweep  # noqa: E402
+        import muse_context_sweep  # noqa: E402
+
+        # 1. Validator requires turn1_reasoning_tokens and turn2_reasoning_tokens == 0 on Thinking Off new runs.
+        for key in ("turn1_reasoning_tokens", "turn2_reasoning_tokens"):
+            sp, q, sp_art, _ = self._build_v15_pair("none", f"r23g_no_{key}", include_diagnostics=True)
+            sp_art["prefix_cache"].pop(key)
+            self._rewrite_section(sp, sp_art, f"bench/results/runs/muse1/speed_r23g_no_{key}.json")
+            self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
+            self.reject(f"{key} must be present and 0")
+
+        # 2. ds1214_head_to_head requires reasoning_tokens and timings.cached_prefix_tokens (no silent 0/omission)
+        #    and sse_chat rejects missing prompt_tokens / completion_tokens instead of falling back to 0 / chunks.
+        rev = "a" * 40
+        out_p = self.root / "h2h_r23g.json"
+
+        def make_ok_resp():
+            return {
+                "prompt_tokens": 100, "cached_prefix_tokens": 0, "completion_tokens": 256,
+                "reasoning_tokens": 0, "ttft_ms": 100.0, "decode_tps": 50.0, "total_ms": 5200.0,
+                "finish_reason": "stop", "timings": {"prefill_ms": 50.0, "cached_prefix_tokens": 100}, "preview": "ok",
+            }
+
+        # Missing reasoning_tokens on prefix_cache turn2 raises
+        calls = [0]
+        def missing_pc_rt(*args, **kwargs):
+            calls[0] += 1
+            r = make_ok_resp()
+            if calls[0] == 12:  # 1 warmup + 5 workloads + 4 prefill + turn1 + turn2
+                r.pop("reasoning_tokens")
+            return r
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
+             mock.patch.object(ds1214_head_to_head, "sse_chat", side_effect=missing_pc_rt):
+            with self.assertRaisesRegex(RuntimeError, "Prefix probe turn2 missing measured reasoning_tokens"):
+                ds1214_head_to_head.main()
+
+        # Missing timings.cached_prefix_tokens on prefix_cache turn2 raises (no fallback to 0)
+        calls = [0]
+        def missing_t2_cached(*args, **kwargs):
+            calls[0] += 1
+            r = make_ok_resp()
+            if calls[0] == 12:
+                r["timings"].pop("cached_prefix_tokens")
+            return r
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
+             mock.patch.object(ds1214_head_to_head, "sse_chat", side_effect=missing_t2_cached):
+            with self.assertRaisesRegex(RuntimeError, "Prefix probe turn2 missing measured timings.cached_prefix_tokens"):
+                ds1214_head_to_head.main()
+
+        # Missing reasoning_tokens on Thinking Off workload raises
+        calls = [0]
+        def missing_wl_rt(*args, **kwargs):
+            calls[0] += 1
+            r = make_ok_resp()
+            if calls[0] == 2:
+                r.pop("reasoning_tokens")
+            return r
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
+             mock.patch.object(ds1214_head_to_head, "sse_chat", side_effect=missing_wl_rt):
+            with self.assertRaisesRegex(RuntimeError, "missing measured reasoning_tokens"):
+                ds1214_head_to_head.main()
+
+        # ds1214_head_to_head.sse_chat raises when completion_tokens or prompt_tokens are absent in both usage and timings
+        class _FakeResp:
+            def __init__(self, lines): self._lines = lines
+            def __enter__(self): return iter(self._lines)
+            def __exit__(self, *a): return False
+
+        no_comp = [
+            b'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10}}\n',
+            b"data: [DONE]\n",
+        ]
+        no_prompt = [
+            b'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"completion_tokens":1}}\n',
+            b"data: [DONE]\n",
+        ]
+        with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeResp(no_comp)):
+            with self.assertRaisesRegex(RuntimeError, "Missing completion_tokens"):
+                ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32)
+        with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeResp(no_prompt)):
+            with self.assertRaisesRegex(RuntimeError, "Missing prompt_tokens"):
+                ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32)
+
+        # 3. muse_context_sweep raises on missing reasoning_tokens even for effort='none'.
+        no_rt_trial = {
+            "prompt_tokens": 1024, "cached_prefix_tokens": 0, "completion_tokens": 256,
+            "ttft_ms": 100.0, "decode_tps": 50.0, "total_ms": 5200.0,
+            "finish_reason": "length", "mode": "tp1-dflash2", "_text": "ok",
+        }
+        with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", rev, "--sizes", "1024", "--reps", "1", "--out", str(self.root / "cs_r23g.json")]), \
+             mock.patch.object(muse_context_sweep, "detect_model", return_value="m"), \
+             mock.patch.object(muse_context_sweep, "build_prompt_for_target", return_value="tag\nbody"), \
+             mock.patch.object(muse_context_sweep, "sse_chat", return_value=dict(no_rt_trial)):
+            with self.assertRaisesRegex(RuntimeError, "missing measured reasoning_tokens"):
+                muse_context_sweep.main()
+
+        # 4. muse_concurrency_sweep rejects missing reasoning_tokens or finish_reason instead of defaulting/omitting.
+        with mock.patch.object(muse_concurrency_sweep, "sse_chat", return_value=dict(no_rt_trial)):
+            with self.assertRaisesRegex(RuntimeError, "missing measured reasoning_tokens"):
+                muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256)
+
+        no_fr_trial = dict(no_rt_trial, reasoning_tokens=0, finish_reason=None)
+        with mock.patch.object(muse_concurrency_sweep, "sse_chat", return_value=no_fr_trial):
+            with self.assertRaisesRegex(RuntimeError, "missing finish_reason"):
+                muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256)
+
+        # 5. Validator check_context_sweep line 426 rejects missing reasoning_tokens on paired fresh trial without defaulting to 0.
+        sp_cs, q_cs, sp_cs_art, _ = self._build_v15_pair("medium", "r23g_prev_nort", include_diagnostics=True)
+        sp_cs_art["context_sweep"]["sizes"]["1024"]["fresh"][0].pop("reasoning_tokens")
+        self._rewrite_section(sp_cs, sp_cs_art, "bench/results/runs/muse1/speed_r23g_prev_nort.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp_cs, "quality": q_cs}}
+        self.reject("missing reasoning_tokens")
 
 
 if __name__ == "__main__":

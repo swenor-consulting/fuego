@@ -423,7 +423,9 @@ def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=Non
                         prev = fresh_list[ti]
                         prev_pt = prev["prompt_tokens"]
                         prev_out = prev["completion_tokens"]
-                        prev_rt = prev.get("reasoning_tokens", 0)
+                        prev_rt = prev.get("reasoning_tokens")
+                        req(type(prev_rt) is int and prev_rt >= 0,
+                            f"{tctx}: paired fresh trial missing reasoning_tokens")
                         if model_k == "deep":
                             added = pt - prev_pt - prev_out
                             req(ct % 2 == 0 and 0 <= prev_pt - ct <= 2 and 0 < added <= 128,
@@ -747,8 +749,9 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
                 req(pc[f"{turn}_completion_tokens"] <= 32,
                     f"{ctx}.speed.prefix_cache.{turn}_completion_tokens ({pc[f'{turn}_completion_tokens']}) exceeds 32")
                 req(fr in {"length", "stop"}, f"{ctx}.speed.prefix_cache.{turn}_finish_reason: invalid {fr!r}")
-                if f"{turn}_reasoning_tokens" in pc:
-                    req(pc[f"{turn}_reasoning_tokens"] == 0, f"{ctx}.speed.prefix_cache.{turn}_reasoning_tokens must be 0")
+                trt = pc.get(f"{turn}_reasoning_tokens")
+                req(type(trt) is int and trt == 0,
+                    f"{ctx}.speed.prefix_cache.{turn}_reasoning_tokens must be present and 0")
             else:
                 req(fr == "stop", f"{ctx}.speed.prefix_cache.{turn}_finish_reason must be 'stop' for thinking runs, got {fr!r}")
                 trt = pc.get(f"{turn}_reasoning_tokens")
