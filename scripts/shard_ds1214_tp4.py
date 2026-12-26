@@ -9,6 +9,7 @@ without re-sharding their backbone.
 import argparse
 from contextlib import contextmanager, ExitStack
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -341,18 +342,12 @@ def check_engram_destination(path):
     return path
 
 
-def install_table(src, dest, copy):
+def table_current(src, dest, copy):
     if copy and dest.is_file() and not dest.is_symlink():
         old, new = dest.stat(), src.stat()
         if (old.st_size, old.st_mtime_ns) == (new.st_size, new.st_mtime_ns):
-            return  # A previous copy2 of this source is already in place.
-    if not copy and dest.is_symlink() and dest.readlink() == src:
-        return
-    with atomic_output(dest) as pending:
-        if copy:
-            shutil.copy2(src, pending)
-        else:
-            pending.symlink_to(src)
+            return True  # A previous copy2 of this source is already in place.
+    return not copy and dest.is_symlink() and dest.readlink() == src
 
 
 def is_managed_file(filename):
@@ -363,8 +358,12 @@ def is_managed_file(filename):
     )
 
 
-def remove_stale_engram(directory, filenames):
-    for filename in filenames:
+def remove_stale_engram(directory, filenames, retain_tables=()):
+    for filename in sorted(retain_tables):
+        path = directory / filename
+        if path.is_symlink() or path.is_file():
+            print(f"[shard] kept {path}; remove it only after all ranks start with the new Engram owner")
+    for filename in filenames - set(retain_tables):
         path = directory / filename
         if path.is_symlink() or (path.is_file() and engram_only_shard(path)):
             path.unlink()
@@ -377,37 +376,93 @@ def managed_engram_files(weight_map):
     }
 
 
-def install_engram(source, plan, token_map, out_dirs, indices, old_files, owner, copy):
+def stage_output(path, temporary_dir, queue):
+    pending = temporary_dir / path.name
+    backup = temporary_dir / (path.name + ".previous")
+    if path.is_symlink():
+        backup.symlink_to(path.readlink())
+    elif path.exists():
+        # Keep the original inode without duplicating multi-GB tables.
+        os.link(path, backup)
+    else:
+        backup = None
+    queue.append((pending, path, backup))
+    return pending
+
+
+def publish_outputs(files):
+    with ExitStack() as rollback:
+        for pending, path, backup in files:
+            pending.replace(path)
+            if backup is None:
+                rollback.callback(path.unlink, missing_ok=True)
+            else:
+                rollback.callback(backup.replace, path)
+        rollback.pop_all()
+
+
+def install_engram(source, plan, token_map, out_dirs, indices, old_files, owner, copy,
+                   config_updates=None, retain_tables=None):
     tensors, tables, table_files = plan
+    config_updates = config_updates or {}
+    retain_tables = retain_tables or {}
     small = {}
-    # Drop old nonowner references and copies before installing a new owner.
-    for rank in sorted(out_dirs, key=lambda rank: rank == owner):
+    keep = {}
+    order = sorted(out_dirs, key=lambda rank: rank != owner)
+
+    # Refuse collisions in every rank before copying tables or updating metadata.
+    for rank in order:
         directory = out_dirs[rank]
-        index = indices[rank]
-        wm = index["weight_map"]
-        keep = set()
-        extracted = {}
-        for name, filename in sorted(tensors.items()):
-            if rank == owner and filename in table_files:
-                dest = table_files[filename]
-                wm[name] = dest
-                keep.add(dest)
-            elif name not in tables:
-                if name not in small:
-                    small[name] = source.read(name)
-                extracted[name] = small[name]
-                wm[name] = SMALL_FILE
+        wm = indices[rank]["weight_map"]
+        extracted = {
+            name for name, filename in tensors.items()
+            if name not in tables and (rank != owner or filename not in table_files)
+        }
+        keep[rank] = set()
         if rank == owner:
-            for filename, dest in table_files.items():
-                install_table(source.directory / filename, check_engram_destination(directory / dest), copy)
+            for dest in table_files.values():
+                check_engram_destination(directory / dest)
+            wm.update((name, table_files[file]) for name, file in tensors.items() if file in table_files)
+            keep[rank].update(table_files.values())
         if extracted:
-            keep.add(SMALL_FILE)
-            with atomic_output(check_engram_destination(directory / SMALL_FILE)) as pending:
-                write_safetensors(pending, extracted)
-        if token_map is not None:
-            write_json(directory / TOKEN_MAP, token_map)
-        write_json(directory / INDEX, index)
-        remove_stale_engram(directory, old_files[rank] - keep)
+            check_engram_destination(directory / SMALL_FILE)
+            wm.update(dict.fromkeys(extracted, SMALL_FILE))
+            keep[rank].add(SMALL_FILE)
+            small[rank] = extracted
+
+    with ExitStack() as staging:
+        payloads, metadata = [], []
+        extracted = {name: source.read(name) for name in set().union(*small.values())}
+        for rank in order:
+            directory = out_dirs[rank]
+            tmp = Path(staging.enter_context(tempfile.TemporaryDirectory(
+                dir=directory, prefix=".fuego-pack-",
+            )))
+            if rank == owner:
+                for original, filename in table_files.items():
+                    src, dest = source.directory / original, directory / filename
+                    if not table_current(src, dest, copy):
+                        pending = stage_output(dest, tmp, payloads)
+                        if copy:
+                            shutil.copy2(src, pending)
+                        else:
+                            pending.symlink_to(src)
+            if rank in small:
+                pending = stage_output(directory / SMALL_FILE, tmp, payloads)
+                write_safetensors(pending, {name: extracted[name] for name in small[rank]})
+
+            config_path = directory / "config.json"
+            if config_path in config_updates:
+                stage_output(config_path, tmp, metadata).write_text(json.dumps(config_updates[config_path]))
+            if token_map is not None:
+                stage_output(directory / TOKEN_MAP, tmp, metadata).write_text(json.dumps(token_map))
+            stage_output(directory / INDEX, tmp, metadata).write_text(json.dumps(indices[rank]))
+
+        publish_outputs(payloads + metadata)
+
+    # The old owner keeps its files until all new payloads and indexes are committed.
+    for rank in order:
+        remove_stale_engram(out_dirs[rank], old_files[rank] - keep[rank], retain_tables.get(rank, ()))
         if tensors:
             print(f"[shard] r{rank}: wrote Engram index ({'table owner' if rank == owner else 'no tables'})", flush=True)
 
@@ -574,7 +629,8 @@ def repair_index(directory, rank, cfg):
         if is_managed_file(filename) or any(".engram." in name for name in header):
             raise ValueError(f"cannot repair r{rank}: Engram shares backbone shard {filename}")
     layers = {lid for lid in cfg["engram_layer_ids"] if f"layers.{lid}.attn_norm.weight" in wm}
-    return index, old_files, layers
+    old_tables = {file for name, file in original.items() if ".engram.embed." in name}
+    return index, old_files, old_tables, layers
 
 
 def export_small_engram(bundle, source, cfg, active_layers, token_map):
@@ -597,7 +653,7 @@ def repair_from_small_engram(args):
     token_map = read_json(bundle / TOKEN_MAP)
     cfg = token_map.pop("repair_text_config")
     config = repair_config(directory, rank, {"text_config": cfg})
-    index, old_files, layers = repair_index(directory, rank, cfg)
+    index, old_files, old_tables, layers = repair_index(directory, rank, cfg)
     if not layers or layers != set(cfg["engram_layer_ids"]):
         raise ValueError(f"r{rank}: the pack does not contain all configured Engram layers")
 
@@ -628,14 +684,18 @@ def repair_from_small_engram(args):
             or token_map["pad_id"] != ids[pad]):
         raise ValueError(f"{bundle / TOKEN_MAP}: invalid Engram vocabulary or pad mapping")
 
-    with atomic_output(check_engram_destination(directory / SMALL_FILE)) as pending:
-        shutil.copyfile(payload, pending)
-    write_json(directory / TOKEN_MAP, token_map)
-    if config is not None:
-        write_json(directory / "config.json", config)
     index["weight_map"].update(dict.fromkeys(expected, SMALL_FILE))
-    write_json(directory / INDEX, index)
-    remove_stale_engram(directory, old_files - {SMALL_FILE})
+    check_engram_destination(directory / SMALL_FILE)
+    with tempfile.TemporaryDirectory(dir=directory, prefix=".fuego-pack-") as tmp:
+        tmp = Path(tmp)
+        updates = []
+        shutil.copyfile(payload, stage_output(directory / SMALL_FILE, tmp, updates))
+        stage_output(directory / TOKEN_MAP, tmp, updates).write_text(json.dumps(token_map))
+        if config is not None:
+            stage_output(directory / "config.json", tmp, updates).write_text(json.dumps(config))
+        stage_output(directory / INDEX, tmp, updates).write_text(json.dumps(index))
+        publish_outputs(updates)
+    remove_stale_engram(directory, old_files - {SMALL_FILE}, old_tables)
     print(f"[shard] r{rank}: repaired from {bundle} (no tables)")
 
 
@@ -667,11 +727,14 @@ def repair_engram(args, official_config, source):
     old_files = {}
     rank_layers = []
     config_updates = {}
+    retain_tables = {}
     for rank, directory in out_dirs.items():
         config = repair_config(directory, rank, official_config)
         if config is not None:
             config_updates[directory / "config.json"] = config
-        indices[rank], old_files[rank], layers = repair_index(directory, rank, cfg)
+        indices[rank], old_files[rank], old_tables, layers = repair_index(directory, rank, cfg)
+        if args.repair_rank is not None and rank != args.engram_rank:
+            retain_tables[rank] = old_tables
         rank_layers.append(layers)
     if any(layers != rank_layers[0] for layers in rank_layers[1:]):
         raise ValueError("local rank packs disagree on the presence of Engram layers")
@@ -679,9 +742,10 @@ def repair_engram(args, official_config, source):
         raise ValueError("small Engram export requires all configured Engram layers")
     plan = engram_plan(cfg, source, rank_layers[0])
     token_map = build_token_map(source.directory / "tokenizer.json", cfg) if plan[0] else None
-    install_engram(source, plan, token_map, out_dirs, indices, old_files, args.engram_rank, args.copy_engram_tables)
-    for path, config in config_updates.items():
-        write_json(path, config)
+    install_engram(
+        source, plan, token_map, out_dirs, indices, old_files, args.engram_rank,
+        args.copy_engram_tables, config_updates, retain_tables,
+    )
     if args.export_engram_small is not None:
         export_small_engram(args.export_engram_small, source, cfg, rank_layers[0], token_map)
 

@@ -107,8 +107,9 @@ at that path on the owner, or pass `--copy-engram-tables` to copy them onto that
 rank.
 
 To repair an existing pack when only rank 2 has the official snapshot, stop all
-ranks. On rank 2, repair its pack, link the tables, and extract the two transfer
-files:
+ranks. Repair rank 2 first so the new owner is ready before the other ranks
+drop any old table references. On rank 2, repair its pack, link the tables,
+and extract the two transfer files:
 
 ```bash
 python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-ds1214 \
@@ -127,6 +128,8 @@ python3 scripts/shard_ds1214_tp4.py --engram-small-from /tmp/ds1214-engram \
 Repeat on ranks 1 and 3 with their own `--repair-rank` and the same
 `--engram-rank 2`. The non-owners need no snapshot. Repair validates the
 transferred files before updating the index and does not rewrite any backbone shards.
+Single-rank repairs keep any former table files in place. If repair lists old
+files, remove them only after all ranks have started with the new owner.
 
 Startup fails if any rank lacks valid Engram data, or if there is not exactly
 one table owner. Pass `--no-engram` on **all** ranks to intentionally run without it.

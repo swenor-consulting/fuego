@@ -225,6 +225,69 @@ class TestDs1214Pack(unittest.TestCase):
         self.assert_engram_visibility(0, owner=0)
         self.assert_engram_visibility(2, owner=0)
 
+    def test_failed_table_owner_change_preserves_the_existing_pack(self):
+        for rank in range(4):
+            self.legacy_rank(rank)
+        self.invoke("--repair-engram", "--copy-engram-tables")
+        old_tables = sorted((self.out / "r0").glob("engram-table-*.safetensors"))
+        collision = self.out / "r2" / old_tables[0].name
+
+        def pack_bytes():
+            return {p.relative_to(self.out): p.read_bytes() for p in self.out.rglob("*") if p.is_file()}
+
+        pack.write_safetensors(collision, {"foreign.weight": tensor("BF16", [1])})
+        before = pack_bytes()
+        switch_owner = ("--repair-engram", "--engram-rank", "2", "--copy-engram-tables")
+        self.assert_rejected("refusing to overwrite non-Engram shard", *switch_owner)
+        self.assertTrue(pack_bytes() == before, "failed owner change modified the pack")
+        self.assert_engram_visibility(0, owner=0)
+        self.assert_engram_visibility(2, owner=0)
+
+        collision.unlink()
+        before = pack_bytes()
+        replace = Path.replace
+
+        def fail_index_commit(path, target):
+            if path.name == INDEX and target == self.out / "r0" / INDEX:
+                raise OSError("old owner index cannot be replaced")
+            return replace(path, target)
+
+        with mock.patch.object(Path, "replace", fail_index_commit):
+            self.assert_rejected("old owner index cannot be replaced", *switch_owner)
+        self.assertTrue(pack_bytes() == before, "failed owner change modified the pack")
+        self.assert_engram_visibility(0, owner=0)
+        self.assert_engram_visibility(2, owner=0)
+
+    def test_demoting_an_isolated_owner_retains_its_table_copies(self):
+        self.legacy_rank(0)
+        self.invoke("--repair-engram", "--repair-rank", "0", "--copy-engram-tables")
+        directory = self.out / "r0"
+        indexed = (directory / INDEX).read_bytes()
+        tables = {p: p.read_bytes() for p in directory.glob("engram-table-*.safetensors")}
+        self.assertEqual(len(tables), 2)
+
+        # Simulate the new owner on a host where the old pack is not visible.
+        original_out = self.out
+        self.out = self.root / "other-host"
+        self.legacy_rank(2)
+        bundle = self.root / "transfer"
+        self.invoke("--repair-engram", "--repair-rank", "2", "--engram-rank", "2",
+                    "--export-engram-small", str(bundle))
+        self.out = original_out
+
+        options = ["--repair-engram", "--repair-rank", "0", "--engram-rank", "2"]
+        for source_flags in (["--src-dir", str(self.src)], ["--engram-small-from", str(bundle)]):
+            with self.subTest(source=source_flags[0]):
+                (directory / INDEX).write_bytes(indexed)
+                stdout = io.StringIO()
+                with redirect_stdout(stdout):
+                    pack.main([*source_flags, "--out-root", str(self.out), *options])
+                self.assert_engram_visibility(0, owner=2)
+                for path, data in tables.items():
+                    self.assertFalse(path.is_symlink())
+                    self.assertEqual(path.read_bytes(), data)
+                    self.assertIn(f"kept {path}; remove it only after all ranks start", stdout.getvalue())
+
     def test_repair_explicit_nonowner_when_only_its_rank_is_local(self):
         self.legacy_rank(3)
         self.invoke("--repair-engram", "--repair-rank", "3", "--engram-rank", "2")

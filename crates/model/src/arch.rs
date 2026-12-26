@@ -149,6 +149,8 @@ fn default_cand_blk() -> usize { 8 }
 fn default_hc_mult() -> usize { 4 }
 fn default_hc_iters() -> usize { 20 }
 fn default_hc_eps() -> f32 { 1e-6 }
+pub(crate) const DS1214_ENGRAM_LAYER_IDS: [usize; 2] = [1, 14];
+
 fn default_engram_vocab() -> usize { 16_000_000 }
 fn default_engram_comp_vocab() -> usize { 99_092 }
 fn default_engram_pad() -> u32 { 2 }
@@ -210,7 +212,7 @@ impl DeepSeekV41TextConfig {
             hc_mult: 4,
             hc_sinkhorn_iters: 20,
             hc_eps: 1e-6,
-            engram_layer_ids: vec![1, 14],
+            engram_layer_ids: DS1214_ENGRAM_LAYER_IDS.to_vec(),
             engram_num_embeddings: vec![384_006_168, 384_016_682],
             engram_max_ngram_size: 4,
             engram_n_heads: 8,

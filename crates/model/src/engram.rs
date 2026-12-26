@@ -17,7 +17,7 @@ const LINUX_O_DIRECT: i32 = 0x10000;
 #[cfg(not(target_arch = "aarch64"))]
 const LINUX_O_DIRECT: i32 = 0x4000;
 
-use crate::arch::DeepSeekV41TextConfig;
+use crate::arch::{DeepSeekV41TextConfig, DS1214_ENGRAM_LAYER_IDS};
 use crate::safetensors::SafetensorsStore;
 
 fn is_prime(n: u64) -> bool {
@@ -142,8 +142,11 @@ impl EngramCheckpoint {
         if !enabled {
             return Ok(None);
         }
-        if cfg.engram_layer_ids.is_empty() {
-            return Err("config.json: DeepSeek-V4.1-Flash-1214 requires engram_layer_ids; use --no-engram to disable Engram explicitly".into());
+        if cfg.engram_layer_ids != DS1214_ENGRAM_LAYER_IDS {
+            return Err(format!(
+                "config.json: DeepSeek-V4.1-Flash-1214 requires engram_layer_ids {:?} in that order, got {:?}; use --no-engram to disable Engram explicitly",
+                DS1214_ENGRAM_LAYER_IDS, cfg.engram_layer_ids,
+            ));
         }
         let rows = cfg.hc_mult.checked_add(1).and_then(|n| n.checked_mul(cfg.hidden_size));
         let cols = cfg.engram_max_ngram_size.checked_sub(1)
@@ -866,13 +869,19 @@ mod tests {
             }
         }
 
-        cfg.engram_layer_ids.clear();
-        let dir = root.0.join("r0");
-        let store = SafetensorsStore::open(&dir).unwrap();
-        assert!(EngramCheckpoint::inspect(&cfg, &store, &dir, true)
-            .unwrap_err().contains("requires engram_layer_ids"));
-        assert!(EngramCheckpoint::inspect(&cfg, &store, &dir, false)
-            .unwrap().is_none());
+        for rank in 0..4 {
+            let dir = root.0.join(format!("r{rank}"));
+            write_checkpoint(&dir, rank == 0, "", None);
+            std::fs::write(dir.join("engram_token_map.json"), valid_map).unwrap();
+            let store = SafetensorsStore::open(&dir).unwrap();
+            for layers in [&[][..], &[1], &[14], &[14, 1], &[1, 1]] {
+                cfg.engram_layer_ids = layers.to_vec();
+                assert!(EngramCheckpoint::inspect(&cfg, &store, &dir, true)
+                    .unwrap_err().contains("requires engram_layer_ids [1, 14]"), "rank {rank}: {layers:?}");
+                assert!(EngramCheckpoint::inspect(&cfg, &store, &dir, false)
+                    .unwrap().is_none());
+            }
+        }
     }
 
     #[test]
