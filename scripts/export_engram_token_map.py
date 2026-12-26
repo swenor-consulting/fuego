@@ -7,22 +7,19 @@ EngramHashState computes identical n-gram row IDs with zero Python runtime depen
 import argparse
 import json
 import os
-from tokenizers import Regex, Tokenizer, normalizers
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model-dir", required=True)
-    ap.add_argument("--out", default=None)
-    args = ap.parse_args()
+def build_token_map(tokenizer_path, text_config):
+    from tokenizers import Regex, Tokenizer, normalizers
 
-    tok_path = os.path.join(args.model_dir, "tokenizer.json")
-    cfg_path = os.path.join(args.model_dir, "config.json")
-    with open(cfg_path) as f:
-        tc = json.load(f)["text_config"]
-
-    backend = Tokenizer.from_file(tok_path)
+    backend = Tokenizer.from_file(os.fspath(tokenizer_path))
     vocab_len = backend.get_vocab_size(with_added_tokens=True)
+    expected_vocab = text_config["vocab_size"]
+    if vocab_len != expected_vocab:
+        raise ValueError(f"tokenizer vocabulary mismatch: got {vocab_len}, expected {expected_vocab}")
+    pad_raw = text_config.get("engram_pad_token_id", 2)
+    if not 0 <= pad_raw < vocab_len:
+        raise ValueError(f"Engram pad token {pad_raw} is outside tokenizer vocabulary ({vocab_len})")
 
     sentinel = "\ue000"
     normalizer = normalizers.Sequence(
@@ -45,6 +42,8 @@ def main():
         if "\ufffd" in text:
             key = backend.id_to_token(tid)
         else:
+            if not text and backend.id_to_token(tid) is None:
+                raise ValueError(f"tokenizer vocabulary is missing token ID {tid}")
             norm = normalizer.normalize_str(text)
             key = norm if norm else text
         nid = key_to_new.get(key)
@@ -54,16 +53,26 @@ def main():
         lookup[tid] = nid
 
     comp_vocab = len(key_to_new)
-    expected = tc.get("engram_compressed_vocab_size", 0)
-    if expected:
-        assert comp_vocab == expected, f"compressed vocab mismatch: got {comp_vocab}, expected {expected}"
-    pad_raw = tc.get("engram_pad_token_id", 2)
-    pad_id = lookup[pad_raw]
+    expected = text_config["engram_compressed_vocab_size"]
+    if comp_vocab != expected:
+        raise ValueError(f"compressed vocabulary mismatch: got {comp_vocab}, expected {expected}")
+    return {"compressed_vocab_size": comp_vocab, "pad_id": lookup[pad_raw], "token_map": lookup}
 
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model-dir", required=True)
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args()
+
+    with open(os.path.join(args.model_dir, "config.json")) as f:
+        cfg = json.load(f)["text_config"]
+    token_map = build_token_map(os.path.join(args.model_dir, "tokenizer.json"), cfg)
     out_path = args.out or os.path.join(args.model_dir, "engram_token_map.json")
     with open(out_path, "w") as f:
-        json.dump({"compressed_vocab_size": comp_vocab, "pad_id": pad_id, "token_map": lookup}, f)
-    print(f"Wrote {out_path}: vocab_len={vocab_len}, compressed_vocab_size={comp_vocab}, pad_id={pad_id}")
+        json.dump(token_map, f)
+    print(f"Wrote {out_path}: vocab_len={len(token_map['token_map'])}, "
+          f"compressed_vocab_size={token_map['compressed_vocab_size']}, pad_id={token_map['pad_id']}")
 
 
 if __name__ == "__main__":

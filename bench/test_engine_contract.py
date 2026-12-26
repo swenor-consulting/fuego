@@ -2,7 +2,7 @@
 """Live HTTP/SSE contract and correctness regression suite for Fuego servers (Muse and DeepSeek).
 
 Catches engine and telemetry bugs before trusting any benchmark run:
-1. /health and /v1/models capability metadata (max_model_len, supported_reasoning_efforts).
+1. /health and /v1/models capability metadata (max_model_len, supported_reasoning_efforts, DeepSeek Engram).
 2. Thinking-Off zero leakage: reasoning_content absent, usage.completion_tokens_details.reasoning_tokens == 0.
 3. SSE vs non-streaming exact parity for content, reasoning_content, completion_tokens, and reasoning_tokens.
 4. Thinking-On channel isolation: reasoning never leaks into visible content (including truncated mid-thought).
@@ -111,6 +111,18 @@ def cache_counts(resp: dict):
     return cached, timings_cached
 
 
+def deepseek_engram_check(health: dict, *, no_engram: bool, model_info: dict | None = None):
+    expected = not no_engram
+    ok = health.get("engram") is expected
+    detail = f"expected engram={expected!r}, /health={health.get('engram', 'missing')!r}"
+    if model_info is not None:
+        ok = ok and model_info.get("engram") is expected
+        detail += f", /v1/models={model_info.get('engram', 'missing')!r}"
+    if not ok:
+        detail += "; use the harness --no-engram only when the server was started with --no-engram"
+    return "deepseek_engram", ok, detail
+
+
 def deepseek_window_checks(url: str, model_id: str, health: dict, *, baseline_chunk: int | None = None):
     """On an idle DeepSeek+DSpark server, the tail is shorter than the fixed SP4 cutoff."""
     started = time.monotonic()
@@ -200,18 +212,18 @@ def deepseek_window_checks(url: str, model_id: str, health: dict, *, baseline_ch
         and len(scores) == size and len(before) == len(after) == band
         and all(type(v) in (float, int) and math.isfinite(v) for band in (before, after) for v in band)
     )
-    delta = (sum(before) - sum(after)) / len(after) if valid else math.inf
+    delta = abs(sum(before) - sum(after)) / len(after) if valid else math.inf
     elapsed = time.monotonic() - started
     # Compressed memory can recover repeated text, so damage costs only ~0.1 NLL here.
     return [
         ("deepseek_cached_followup_matches_cold", warm_ok, warm_detail),
         ("deepseek_chunk_boundary_logprobs", valid and delta <= 0.03 and elapsed < 60,
          f"status={score_status} n={len(scores)} {config} tail={suffix} compared={band} "
-         f"mean_nll_delta={delta:.3f} elapsed={elapsed:.1f}s"),
+         f"abs_mean_nll_delta={delta:.3f} elapsed={elapsed:.1f}s"),
     ]
 
 
-def run_suite(url: str, skip_batch: bool = False):
+def run_suite(url: str, skip_batch: bool = False, *, no_engram: bool = False):
     failures = []
     ran = []
 
@@ -224,6 +236,13 @@ def run_suite(url: str, skip_batch: bool = False):
             print(msg, flush=True)
             failures.append(msg)
 
+    def finish():
+        print(f"\nCONTRACT CHECKS: {len(ran) - len(failures)}/{len(ran)} passed", flush=True)
+        if failures:
+            print(f"\nCONTRACT SUITE FAILED ({len(failures)} failures)", file=sys.stderr)
+            sys.exit(1)
+        print("\nALL ENGINE CONTRACT TESTS PASSED!", flush=True)
+
     # 1. Health & models metadata
     st_h, health = http_json(url, "/health")
     st_m, models = http_json(url, "/v1/models")
@@ -235,6 +254,11 @@ def run_suite(url: str, skip_batch: bool = False):
     max_seq = int(model_info.get("max_model_len") or health.get("max_model_len") or 0)
     efforts = model_info.get("supported_reasoning_efforts") or health.get("supported_reasoning_efforts") or []
     check("models_metadata", st_m == 200 and bool(model_id) and max_seq >= 4096 and "none" in efforts, f"model={model_id} max_seq={max_seq} efforts={efforts}")
+    if deepseek:
+        name, ok, detail = deepseek_engram_check(health, no_engram=no_engram, model_info=model_info)
+        check(name, ok, detail, show_detail=True)
+        if not ok:
+            finish()
 
     # 2. Thinking-Off SSE vs non-streaming exact parity & zero reasoning leakage
     prompt_off = "List the first 5 prime numbers separated by commas, then write one short sentence."
@@ -1142,32 +1166,36 @@ def run_suite(url: str, skip_batch: bool = False):
             zero_results.append(repr(exc))
     check("max_tokens_zero_keeps_serving", zero_results[0] in (200, 400) and zero_results[1] == 200, f"zero, next={zero_results}")
 
-    print(f"\nCONTRACT CHECKS: {len(ran) - len(failures)}/{len(ran)} passed", flush=True)
-    if failures:
-        print(f"\nCONTRACT SUITE FAILED ({len(failures)} failures)", file=sys.stderr)
-        sys.exit(1)
-    print("\nALL ENGINE CONTRACT TESTS PASSED!", flush=True)
+    finish()
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", required=True, help="Base URL of running Fuego server, e.g. http://127.0.0.1:8080")
     ap.add_argument("--skip-batch", action="store_true", help="Skip c=4 batch parity test")
+    ap.add_argument("--no-engram", action="store_true", help="Require Engram off on a DeepSeek server started with --no-engram")
     ap.add_argument("--deepseek-window-only", action="store_true", help="Run the DeepSeek sliding-window regressions only")
     ap.add_argument("--deepseek-baseline-chunk", type=int, help="Override the prefill chunk only on an older DeepSeek baseline server")
     args = ap.parse_args()
-    if args.deepseek_baseline_chunk is not None and not args.deepseek_window_only:
-        ap.error("--deepseek-baseline-chunk requires --deepseek-window-only")
+    if args.deepseek_baseline_chunk is not None:
+        if not args.deepseek_window_only:
+            ap.error("--deepseek-baseline-chunk requires --deepseek-window-only")
+        if args.no_engram:
+            ap.error("--deepseek-baseline-chunk cannot verify --no-engram on an older baseline server")
     if args.deepseek_window_only:
         status, health = http_json(args.url, "/health", timeout=5)
         model_id = health.get("model", "")
         if status != 200 or not model_id.startswith("deepseek"):
             ap.error("--deepseek-window-only requires a DeepSeek server")
-        results = deepseek_window_checks(args.url, model_id, health, baseline_chunk=args.deepseek_baseline_chunk)
+        results = []
+        if args.deepseek_baseline_chunk is None:
+            results.append(deepseek_engram_check(health, no_engram=args.no_engram))
+        if all(ok for _, ok, _ in results):
+            results.extend(deepseek_window_checks(args.url, model_id, health, baseline_chunk=args.deepseek_baseline_chunk))
         for name, ok, detail in results:
             print(f"{'PASS' if ok else 'FAIL'}: {name} ({detail})", flush=True)
         sys.exit(int(not all(ok for _, ok, _ in results)))
-    run_suite(args.url, skip_batch=args.skip_batch)
+    run_suite(args.url, skip_batch=args.skip_batch, no_engram=args.no_engram)
 
 
 if __name__ == "__main__":

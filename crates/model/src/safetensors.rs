@@ -48,18 +48,23 @@ impl SafetensorsStore {
             }
             let mut f = File::open(&fpath).map_err(|e| format!("open {:?}: {}", fpath, e))?;
             let mut len_buf = [0u8; 8];
-            f.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
+            f.read_exact(&mut len_buf).map_err(|e| format!("{fname}: {e}"))?;
             let hlen = u64::from_le_bytes(len_buf);
+            // The safetensors format bounds headers to 100 MB.
+            let file_len = f.metadata().map_err(|e| format!("{fname}: {e}"))?.len();
+            if hlen > 100_000_000 || hlen > file_len.saturating_sub(8) {
+                return Err(format!("{fname}: invalid safetensors header length {hlen}"));
+            }
             let mut hbuf = vec![0u8; hlen as usize];
-            f.read_exact(&mut hbuf).map_err(|e| e.to_string())?;
+            f.read_exact(&mut hbuf).map_err(|e| format!("{fname}: {e}"))?;
             let raw: HashMap<String, serde_json::Value> =
-                serde_json::from_slice(&hbuf).map_err(|e| e.to_string())?;
+                serde_json::from_slice(&hbuf).map_err(|e| format!("{fname}: {e}"))?;
             let base = 8 + hlen;
             for (k, v) in raw {
                 if k == "__metadata__" {
                     continue;
                 }
-                let meta: TensorMeta = serde_json::from_value(v).map_err(|e| e.to_string())?;
+                let meta: TensorMeta = serde_json::from_value(v).map_err(|e| format!("{fname}: {k}: {e}"))?;
                 entries.insert(k, (fname.clone(), base, meta));
             }
             files.insert(fname, f);
@@ -117,6 +122,8 @@ impl SafetensorsStore {
             .entries
             .get(name)
             .ok_or_else(|| format!("missing tensor: {}", name))?;
-        Ok((self.dir.join(fname), base + meta.data_offsets[0] as u64, meta.clone()))
+        let start = base.checked_add(meta.data_offsets[0] as u64)
+            .ok_or_else(|| format!("{name}: invalid tensor offset"))?;
+        Ok((self.dir.join(fname), start, meta.clone()))
     }
 }
