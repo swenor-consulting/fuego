@@ -78,6 +78,7 @@ Run Stages 1-3 for every solo `"ready"` release (plus Stage 4 for shared-use con
     - `Token Speed = 100 * R / (R + 50)` (half-credit at `50` effective visible tok/s).
     - Uses the exact same end-to-end formula for both streamed and buffered clients (zero fabricated TTFT or decode rate; streamed-only TTFT, writing rate, and standardized 256-token time appear in the proof drawer).
     - Use Token Speed at 8K in place of Solve Speed while any compared setup lacks complete solve timings.
+    - Any setup that lacks an 8K result stays off the 8K headline comparison (and Best Value) and appears only on its measured sizes.
   - **Team Speed Score v2 (shared DGX Spark box)**:
     - Fixed real-world interactive wait targets per input size: `2.0s` at `1024`, `5.0s` at `8192`, `15.0s` at `32768`; writing speed target: `>= 10.0 tok/s` per user.
     - Group sweep evidence must cover at least `c = 1, 2, 4, 8` or confirmed `capacity_exceeded`. Safety-limited sweeps with full `1, 2, 4, 8` coverage are eligible (labeled by their tested range, never claiming a theoretical peak).
