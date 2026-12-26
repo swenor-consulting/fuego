@@ -62,7 +62,7 @@ jobs:
       - name: Validate benchmark registries and artifact checksums
         run: |
           python3 bench/results/validate.py
-          python3 -m unittest bench/results/test_validate.py bench/results/test_eval_broad.py -v
+          python3 -m unittest bench/results/test_validate.py bench/results/test_protocol_table.py bench/results/test_eval_broad.py -v
 
       - name: Test the Spark gate's scope and verdict rules
         run: python3 -m unittest scripts/test_ci_gate.py

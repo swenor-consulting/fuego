@@ -1239,7 +1239,7 @@ class TestArtifactClaims(unittest.TestCase):
         ev["messages"] = [{"role": "user", "content": "secret"}]
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_aud_raw.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("eval artifact contains unexpected keys")
+        self.reject(r"\.eval: unexpected keys")
 
         # 7. Contradictory truncated_count vs token_usage, negative turn2_cached_tokens, timings bounds, variant concurrency_sweep, and manifest drift.
         sp, q, _, ev = self._build_v15_pair("none", "aud_trunc_tok", include_diagnostics=True)
@@ -1465,7 +1465,7 @@ class TestArtifactClaims(unittest.TestCase):
         sp_art["context_sweep"]["sizes"]["1024"]["raw_answers"] = ["secret"]
         self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_pa_szkey.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("context_sweep.1024: unexpected keys")
+        self.reject(r"context_sweep\.sizes\.1024: unexpected keys")
 
         sp, q, _, ev = self._build_v15_pair("medium", "pa_sym", include_diagnostics=True)
         sym_rel = "bench/results/runs/muse1/stage1_sym.json"
@@ -1826,7 +1826,7 @@ class TestArtifactClaims(unittest.TestCase):
             ev["stage1"]["sha256"] = hashlib.sha256(st1_raw).hexdigest()
             self._rewrite_section(q, ev, f"bench/results/runs/muse1/eval_r23h_t_{bad_temp}.json")
             self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-            self.reject("stage1 artifact requires temperature=0")
+            self.reject(r"(?:stage1 artifact requires temperature=0|stage1\.temperature: expected finite number, got bool)")
 
         # 3. Both Stage 3 programs read max_model_len from /v1/models, write max_seq, and stop if missing.
         class _JsonResp:
