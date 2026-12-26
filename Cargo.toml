@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/bundle",
     "crates/spec",
     "crates/rdma",
     "crates/kernels",

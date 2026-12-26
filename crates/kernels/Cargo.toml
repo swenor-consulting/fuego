@@ -2,3 +2,9 @@
 name = "fuego-kernels"
 version.workspace = true
 edition.workspace = true
+
+[features]
+bundle = ["dep:fuego-bundle"]
+
+[dependencies]
+fuego-bundle = { path = "../bundle", optional = true }
