@@ -6634,6 +6634,7 @@ __global__ void __launch_bounds__(256, 2) mla_sparse_tail_union2_fp8_kernel(
     const float*   __restrict__ d_sc_c,
     const float*   __restrict__ attn_sink,
     const int32_t* __restrict__ topk_idxs,
+    const int32_t* __restrict__ pos_ids,
     __nv_bfloat16* __restrict__ Out,
     int T_contig, int T_tail, int total_topk, int win_slots, int c_tot, int win,
     float softmax_scale
@@ -6925,6 +6926,7 @@ __global__ void __launch_bounds__(256, 1) mla_sparse_tail_union4_fp8_kernel(
     const float*   __restrict__ d_sc_c,
     const float*   __restrict__ attn_sink,
     const int32_t* __restrict__ topk_idxs,
+    const int32_t* __restrict__ pos_ids,
     __nv_bfloat16* __restrict__ Out,
     int T_contig, int T_tail, int total_topk, int win_slots, int c_tot, int win,
     float softmax_scale
@@ -7421,6 +7423,7 @@ static int fuego_mla_prefill_hybrid_fp8_lt_impl(
                 g_mla.d_sc + 1, g_mla.d_sc + 2,
                 attn_sink,
                 topk_tail_idxs,
+                pos_ids + T_contig,
                 reinterpret_cast<__nv_bfloat16*>(Out_bf16) + (size_t)T_contig * 16 * 512,
                 T_contig, t_tail, total_topk_tail, win_kv_rows, c_tot, win, softmax_scale
             );
@@ -7432,6 +7435,7 @@ static int fuego_mla_prefill_hybrid_fp8_lt_impl(
                 g_mla.d_sc + 1, g_mla.d_sc + 2,
                 attn_sink,
                 topk_tail_idxs,
+                pos_ids + T_contig,
                 reinterpret_cast<__nv_bfloat16*>(Out_bf16) + (size_t)T_contig * 16 * 512,
                 T_contig, t_tail, total_topk_tail, win_kv_rows, c_tot, win, softmax_scale
             );
