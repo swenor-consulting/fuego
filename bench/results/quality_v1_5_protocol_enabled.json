@@ -84,7 +84,7 @@
       "harness": "scripts/eval_fuego.py"
     }
   },
-  "harness_sha256": "9b6f694907e98c5fc6fc83b007efe4d5f424e061bd3cea71dc5e3527702f9712",
+  "harness_sha256": "55a73021423a9634ff0d7acef38f9ec91b363d688b6124fc240021867548d45f",
   "sampling_seed": "fuego-quality-v1",
   "dependencies": {
     "langdetect": "1.0.9",

@@ -19,6 +19,7 @@ import math
 import os
 import pickle
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,20 @@ def detect_model(base_url: str) -> str:
         return data["data"][0]["id"]
 
 
+HEALTH_FINGERPRINT_KEYS = (
+    "engine",
+    "version",
+    "model",
+    "tp_size",
+    "max_model_len",
+    "saguaro",
+    "default_reasoning_effort",
+    "supported_reasoning_efforts",
+    "features",
+    "engine_revision",
+)
+
+
 def detect_health(base_url: str) -> dict:
     req = urllib.request.Request(f"{base_url.rstrip('/')}/health")
     with urllib.request.urlopen(req, timeout=15) as r:
@@ -58,14 +73,13 @@ def detect_health(base_url: str) -> dict:
         return data if isinstance(data, dict) else {}
 
 
-def verify_server_engine_revision(base_url: str, expected_rev: str):
-    health = detect_health(base_url)
+def health_fingerprint(health: dict, expected_rev: str) -> dict:
     live_rev = health.get("engine_revision")
-    if live_rev != expected_rev:
+    if live_rev is not None and live_rev != expected_rev:
         raise RuntimeError(
-            "Protocol --resume requires the server /health endpoint to report matching "
-            f"engine_revision {expected_rev!r}, got {live_rev!r}"
+            f"Server /health engine_revision {live_rev!r} != --engine-revision {expected_rev!r}"
         )
+    return {k: health.get(k) for k in HEALTH_FINGERPRINT_KEYS if k in health}
 
 
 def paths_refer_to_same_file(a: Path, b: Path) -> bool:
@@ -735,8 +749,6 @@ def main():
         protocol_sha256 = hashlib.sha256(raw_p).hexdigest()
         protocol = json.loads(raw_p.decode("utf-8"))
         enforce_protocol(protocol, args)
-        if args.resume:
-            verify_server_engine_revision(args.url, args.engine_revision)
 
     max_tok_map = protocol["decoding"]["max_tokens"] if protocol else {
         "mmlu_pro": args.max_tokens,
@@ -744,6 +756,10 @@ def main():
         "livecodebench": max(args.max_tokens, 768),
         "ifeval": args.max_tokens,
     }
+
+    live_health_fp = None
+    if args.checkpoint and protocol:
+        live_health_fp = health_fingerprint(detect_health(args.url), args.engine_revision)
 
     model = args.model or detect_model(args.url)
     ckpt = None
@@ -756,6 +772,7 @@ def main():
             "harness_sha256": self_sha,
             "protocol_sha256": protocol_sha256,
             "url_sha256": url_sha256,
+            "health_fingerprint": live_health_fp,
             "model": model,
             "topology": args.topology,
             "reasoning_effort": args.reasoning_effort,
@@ -988,8 +1005,10 @@ def main():
             },
         }
 
-    if protocol and args.resume:
-        verify_server_engine_revision(args.url, args.engine_revision)
+    if ckpt is not None and protocol:
+        end_fp = health_fingerprint(detect_health(args.url), args.engine_revision)
+        if end_fp != live_health_fp:
+            raise RuntimeError(f"Server /health fingerprint changed during run: {live_health_fp!r} -> {end_fp!r}")
 
     summary = {
         "label": args.label,
@@ -1035,6 +1054,7 @@ def main():
         if args.checkpoint and paths_refer_to_same_file(Path(args.checkpoint), out_path):
             raise RuntimeError("--checkpoint and --out must refer to different files")
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        existing_mode = stat.S_IMODE(out_path.stat().st_mode) if out_path.exists() else None
         tmp_out = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
         try:
             with open(tmp_out, "w", encoding="utf-8") as f:
@@ -1042,6 +1062,8 @@ def main():
                 f.write("\n")
                 f.flush()
                 os.fsync(f.fileno())
+            if existing_mode is not None:
+                os.chmod(tmp_out, existing_mode)
             os.replace(tmp_out, out_path)
         except Exception:
             try:

@@ -63,6 +63,7 @@ class TestTimeoutAndCheckpoint(unittest.TestCase):
             "harness_sha256": "a" * 64,
             "protocol_sha256": None,
             "url_sha256": hashlib.sha256(b"http://127.0.0.1:18080").hexdigest(),
+            "health_fingerprint": None,
             "model": "muse-glimmer-1.5-30b-nvfp4",
             "topology": "local",
             "reasoning_effort": "medium",
@@ -267,16 +268,73 @@ class TestTimeoutAndCheckpoint(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 run_once(base_args + ["--checkpoint", str(ckpt), "--resume", "--out", str(hardlink_out)], [])
 
-            # Protocol --resume requires /health to report a matching engine_revision.
+            # Existing --out file permissions (e.g. 0600) are preserved on atomic replace.
+            priv_out = td_path / "private_out.json"
+            priv_out.write_text("{}", encoding="utf-8")
+            os.chmod(priv_out, 0o600)
+            run_once(base_args + ["--checkpoint", str(ckpt_single), "--resume", "--out", str(priv_out)], [])
+            self.assertEqual(stat.S_IMODE(priv_out.stat().st_mode), 0o600)
+
+            # /health fingerprinting works for current Muse and DeepSeek /health shapes (without engine_revision)
+            # and rejects mismatched engine_revision when a server exposes it.
             rev = "cf561d3332ee9adbac5552023c09247365f4e9bf"
-            with mock.patch.object(eval_broad, "detect_health", return_value={"status": "ok"}):
+            muse_health = {"status": "ok", "engine": "fuego", "version": "1.0.0", "model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 4, "max_model_len": 36864, "saguaro": False}
+            ds_health = {"status": "ok", "engine": "fuego", "version": "1.0.0", "model": "deepseek-v4.1-flash", "tp_size": 4, "max_model_len": 36864}
+            self.assertEqual(eval_broad.health_fingerprint(muse_health, rev)["tp_size"], 4)
+            self.assertEqual(eval_broad.health_fingerprint(ds_health, rev)["model"], "deepseek-v4.1-flash")
+            with self.assertRaises(RuntimeError):
+                eval_broad.health_fingerprint(dict(muse_health, engine_revision="0" * 40), rev)
+            self.assertEqual(eval_broad.health_fingerprint(dict(muse_health, engine_revision=rev), rev)["engine_revision"], rev)
+
+            # End-to-end --protocol --checkpoint + --resume works against current Muse /health shape
+            # and rejects a server /health change (e.g. tp_size 4 -> 1) on resume.
+            proto_path = td_path / "mini_proto.json"
+            harness_sha = hashlib.sha256((ROOT / "scripts/eval_broad.py").read_bytes()).hexdigest()
+            gpqa_digest = eval_broad.verify_task_ids_digest("gpqa", gpqa_rows, None)
+            mmlu_digest = eval_broad.verify_task_ids_digest("mmlu_pro", mmlu_rows, None)
+            empty_digest = hashlib.sha256(b"[]").hexdigest()
+            proto_obj = {
+                "harness_sha256": harness_sha,
+                "decoding": {
+                    "reasoning_effort": "medium",
+                    "temperature": 1.0,
+                    "top_p": 0.95,
+                    "max_tokens": {"mmlu_pro": 16384, "gpqa": 16384, "livecodebench": 16384, "ifeval": 16384},
+                },
+                "suites": {
+                    "gpqa": {"total": 2, "task_ids_sha256": gpqa_digest},
+                    "mmlu_pro": {"total": 2, "task_ids_sha256": mmlu_digest},
+                    "ifeval": {"total": 0, "task_ids_sha256": empty_digest},
+                    "livecodebench": {"total": 0, "task_ids_sha256": empty_digest},
+                },
+            }
+            proto_path.write_text(json.dumps(proto_obj), encoding="utf-8")
+            p_ckpt = td_path / "proto_ckpt.jsonl"
+            p_out = td_path / "proto_out.json"
+            p_calls = {"n": 0}
+            def crash_proto(*a, **kw):
+                idx = p_calls["n"]
+                p_calls["n"] += 1
+                if idx == 2:
+                    raise TimeoutError("simulated timeout")
+                return canned[idx]
+            with mock.patch.object(eval_broad, "langdetect", object()), \
+                 mock.patch.object(eval_broad, "nltk", object()), \
+                 mock.patch.object(eval_broad, "detect_health", return_value=muse_health):
+                with self.assertRaises(TimeoutError):
+                    with mock.patch.object(sys, "argv", ["eval_broad.py"] + base_args + ["--protocol", str(proto_path), "--checkpoint", str(p_ckpt), "--out", str(p_out)]), \
+                         mock.patch.object(eval_broad, "post_chat", side_effect=crash_proto), \
+                         mock.patch("sys.stdout", new=io.StringIO()):
+                        eval_broad.main()
+                # Resuming against same Muse /health succeeds and records checkpoint_sessions == 2.
+                run_once(base_args + ["--protocol", str(proto_path), "--checkpoint", str(p_ckpt), "--resume", "--out", str(p_out)], canned[2:])
+                self.assertEqual(json.loads(p_out.read_text(encoding="utf-8"))["checkpoint_sessions"], 2)
+            # Resuming against a changed /health (tp_size 4 -> 1) fails closed.
+            with mock.patch.object(eval_broad, "langdetect", object()), \
+                 mock.patch.object(eval_broad, "nltk", object()), \
+                 mock.patch.object(eval_broad, "detect_health", return_value=dict(muse_health, tp_size=1)):
                 with self.assertRaises(RuntimeError):
-                    eval_broad.verify_server_engine_revision("http://127.0.0.1:18080", rev)
-            with mock.patch.object(eval_broad, "detect_health", return_value={"status": "ok", "engine_revision": "0" * 40}):
-                with self.assertRaises(RuntimeError):
-                    eval_broad.verify_server_engine_revision("http://127.0.0.1:18080", rev)
-            with mock.patch.object(eval_broad, "detect_health", return_value={"status": "ok", "engine_revision": rev}):
-                eval_broad.verify_server_engine_revision("http://127.0.0.1:18080", rev)
+                    run_once(base_args + ["--protocol", str(proto_path), "--checkpoint", str(p_ckpt), "--resume", "--out", str(p_out)], [])
 
             # Mutating grading content (same question_id) between runs must fail closed on resume.
             mutated_mmlu = [
