@@ -106,8 +106,10 @@ They are symlinked to the official files by default; keep the snapshot accessibl
 at that path on the owner, or pass `--copy-engram-tables` to copy them onto that
 rank. For an existing TP4 pack, add `--repair-engram` to the command above to
 fix just the Engram files and index, without rewriting the backbone weights.
-If a host has only its local rank directory, also pass `--repair-rank R`. Use
-the same `--engram-rank` on every host.
+If a host has only its local rank directory, also pass `--repair-rank R`. Every
+repair needs access to the official snapshot, even for a non-owner: the small
+weights live in the same source files as the tables. Use the same `--engram-rank`
+on every host.
 
 Startup fails if any rank lacks valid Engram data, or if there is not exactly
 one table owner. Pass `--no-engram` on **all** ranks to intentionally run without it.

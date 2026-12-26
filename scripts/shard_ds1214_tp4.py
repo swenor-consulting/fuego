@@ -232,7 +232,7 @@ def shard_layer(source, names, prefix, n_experts, cfg, tp_size, out_dirs, weight
 
 def engram_names(cfg, source):
     layers = cfg.get("engram_layer_ids", [])
-    if len(set(layers)) != len(layers) or any(not 0 <= lid < cfg["num_hidden_layers"] for lid in layers):
+    if not layers or len(set(layers)) != len(layers) or any(not 0 <= lid < cfg["num_hidden_layers"] for lid in layers):
         raise ValueError("invalid engram_layer_ids")
     names = {
         f"layers.{lid}.engram.{suffix}"
@@ -520,7 +520,8 @@ def shard(args, cfg, source, engram):
           f"{omitted_layers} intentionally omitted (--layers excludes other backbone layers and all MTP)", flush=True)
 
 
-def repair_engram(args, cfg, source):
+def repair_engram(args, official_config, source):
+    cfg = official_config["text_config"]
     local_ranks = {
         int(path.name[1:]): path for path in args.out_root.glob("r*")
         if re.fullmatch(r"r(?:0|[1-9][0-9]*)", path.name) and path.is_dir()
@@ -546,7 +547,23 @@ def repair_engram(args, cfg, source):
     indices = {}
     old_files = {}
     rank_layers = []
+    config_updates = {}
+    official_engram = {key: value for key, value in cfg.items() if key.startswith("engram_")}
     for rank, directory in out_dirs.items():
+        config_path = directory / "config.json"
+        if config_path.is_file():
+            conf = read_json(config_path)
+            text = conf["text_config"]
+            for key, default in (("hidden_size", None), ("vocab_size", None), ("hc_mult", 4)):
+                if text.get(key, default) != cfg.get(key, default):
+                    raise ValueError(f"r{rank}/config.json: {key} does not match the official snapshot")
+            corrected = {key: value for key, value in text.items() if not key.startswith("engram_")}
+            corrected.update(official_engram)
+            if corrected != text:
+                conf["text_config"] = corrected
+                config_updates[config_path] = conf
+        else:
+            config_updates[config_path] = official_config
         index = read_json(directory / INDEX)
         old_files[rank] = managed_engram_files(index["weight_map"])
         index["weight_map"] = wm = {k: v for k, v in index["weight_map"].items() if ".engram." not in k}
@@ -562,6 +579,8 @@ def repair_engram(args, cfg, source):
     plan = engram_plan(cfg, source, rank_layers[0])
     token_map = build_token_map(source.directory / "tokenizer.json", cfg) if plan[0] else None
     install_engram(source, plan, token_map, out_dirs, indices, old_files, args.engram_rank, args.copy_engram_tables)
+    for path, config in config_updates.items():
+        write_json(path, config)
 
 
 def main(argv=None):
@@ -586,12 +605,13 @@ def main(argv=None):
         ap.error("--repair-engram uses the existing rank's layer selection, not --layers")
 
     try:
-        cfg = read_json(args.src_dir / "config.json")["text_config"]
+        official_config = read_json(args.src_dir / "config.json")
+        cfg = official_config["text_config"]
         with ExitStack() as stack:
             source = Source(args.src_dir, stack)
             engram = engram_names(cfg, source)
             if args.repair_engram:
-                repair_engram(args, cfg, source)
+                repair_engram(args, official_config, source)
             else:
                 shard(args, cfg, source, engram)
     except (OSError, ValueError, KeyError) as e:

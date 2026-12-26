@@ -749,46 +749,6 @@ fn uma_allreduce_4_ring_bw_inplace_ex(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::ring_rs_pieces;
-
-    #[test]
-    fn engram_ring_pieces_cover_uneven_ranks_without_exceeding_slot_capacity() {
-        const SLOT: usize = 8 * 1024 * 1024;
-        const WIDTH: usize = 25_600;
-        for (tokens, fp8_pieces, fp4_pieces) in [
-            (1268, 1, 1), (1272, 1, 1), (2540, 2, 1),
-            (2544, 2, 1), (3000, 2, 1), (5632, 3, 2),
-        ] {
-            let base = (tokens / 4) & !1;
-            let lengths = [base, base, base, tokens - 3 * base].map(|n| n * WIDTH);
-            let offsets = [0, base, base * 2, base * 3].map(|n| n * WIDTH);
-            for (wire_bytes, expected_pieces) in [(33, fp8_pieces), (17, fp4_pieces)] {
-                let split = lengths.map(|n| n / 64 * 32);
-                let mut next = [offsets, std::array::from_fn(|r| offsets[r] + split[r])];
-                let mut count = 0;
-                for piece in ring_rs_pieces(offsets, lengths, 32, wire_bytes, SLOT) {
-                    count += 1;
-                    for (dir, (off, len)) in piece.into_iter().enumerate() {
-                        for r in 0..4 {
-                            assert_eq!(off[r], next[dir][r]);
-                            assert_eq!(len[r] % 32, 0);
-                            assert!(len[r] / 32 * wire_bytes <= SLOT);
-                            next[dir][r] += len[r];
-                        }
-                    }
-                }
-                assert_eq!(count, expected_pieces, "{tokens} tokens, {wire_bytes} bytes/block");
-                for r in 0..4 {
-                    assert_eq!(next[0][r], offsets[r] + split[r]);
-                    assert_eq!(next[1][r], offsets[r] + lengths[r]);
-                }
-            }
-        }
-    }
-}
-
 /// Tile the two original halves independently, preserving the reduction order
 /// for every wire block. All ranks traverse the same pieces, including empty
 /// lanes on a tail piece.
@@ -1577,6 +1537,46 @@ pub fn uma_allgather_4_raw(
     for (dst_off, rx_ptr, n_b) in deferred_copy.drain(..) {
         unsafe {
             spark_cuda_memcpy_d2d_async((buf_gpu as *mut u8).add(dst_off) as *mut c_void, rx_ptr, n_b, stream);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ring_rs_pieces;
+
+    #[test]
+    fn engram_ring_pieces_cover_uneven_ranks_without_exceeding_slot_capacity() {
+        const SLOT: usize = 8 * 1024 * 1024;
+        const WIDTH: usize = 25_600;
+        for (tokens, fp8_pieces, fp4_pieces) in [
+            (1268, 1, 1), (1272, 1, 1), (2540, 2, 1),
+            (2544, 2, 1), (3000, 2, 1), (5632, 3, 2),
+        ] {
+            let base = (tokens / 4) & !1;
+            let lengths = [base, base, base, tokens - 3 * base].map(|n| n * WIDTH);
+            let offsets = [0, base, base * 2, base * 3].map(|n| n * WIDTH);
+            for (wire_bytes, expected_pieces) in [(33, fp8_pieces), (17, fp4_pieces)] {
+                let split = lengths.map(|n| n / 64 * 32);
+                let mut next = [offsets, std::array::from_fn(|r| offsets[r] + split[r])];
+                let mut count = 0;
+                for piece in ring_rs_pieces(offsets, lengths, 32, wire_bytes, SLOT) {
+                    count += 1;
+                    for (dir, (off, len)) in piece.into_iter().enumerate() {
+                        for r in 0..4 {
+                            assert_eq!(off[r], next[dir][r]);
+                            assert_eq!(len[r] % 32, 0);
+                            assert!(len[r] / 32 * wire_bytes <= SLOT);
+                            next[dir][r] += len[r];
+                        }
+                    }
+                }
+                assert_eq!(count, expected_pieces, "{tokens} tokens, {wire_bytes} bytes/block");
+                for r in 0..4 {
+                    assert_eq!(next[0][r], offsets[r] + split[r]);
+                    assert_eq!(next[1][r], offsets[r] + lengths[r]);
+                }
+            }
         }
     }
 }

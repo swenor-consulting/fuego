@@ -190,10 +190,16 @@ class TestDs1214Pack(unittest.TestCase):
         for r in range(4):
             path = self.legacy_rank(r)
             old[r] = (path, path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes(), self.index(r))
+        config = {k: v for k, v in self.cfg.items() if k != "engram_layer_ids"}
+        config["max_position_embeddings"] = 1024
+        config_path = self.out / "r2" / "config.json"
+        config_path.write_text(json.dumps({"text_config": config}))
         unrelated = self.out / "r1" / "engram-table-unrelated.safetensors"
         pack.write_safetensors(unrelated, {"other.weight": tensor("BF16", [1])})
         args = ("--repair-engram", "--engram-rank", "2", "--copy-engram-tables")
         self.invoke(*args)
+        repaired = json.loads(config_path.read_text())["text_config"]
+        self.assertEqual(repaired, config | {"engram_layer_ids": self.cfg["engram_layer_ids"]})
         table_paths = sorted((self.out / "r2").glob("engram-table-*.safetensors"))
         self.assertEqual(len(table_paths), 2)
         for copy, src in zip(table_paths, self.table_files):
