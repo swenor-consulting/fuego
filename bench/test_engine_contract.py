@@ -112,7 +112,7 @@ def cache_counts(resp: dict):
 
 
 def deepseek_window_checks(url: str, model_id: str, health: dict, *, baseline_chunk: int | None = None):
-    """Requires an idle DeepSeek+DSpark server with the default SP4 cutoff."""
+    """On an idle DeepSeek+DSpark server, the tail is shorter than the fixed SP4 cutoff."""
     started = time.monotonic()
     suffix = 300
     chunk = health.get("prefill_chunk_tokens")

@@ -3969,12 +3969,10 @@ impl DeepSeekV41Runner {
         let use_sp4 = *USE_SP4_PF.get_or_init(|| {
             std::env::var("FUEGO_SP4_PREFILL").map(|v| v != "0").unwrap_or(true)
         });
-        static SP4_MIN_T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let sp4_min_t = *SP4_MIN_T.get_or_init(|| {
-            std::env::var("FUEGO_SP4_MIN_T").ok().and_then(|s| s.parse().ok()).unwrap_or(512)
-        });
+        // The live sliding-window contract relies on its 300-token tail staying below this cutoff.
+        const SP4_MIN_T: usize = 512;
         let sp4_pos_ok = start_pos == 0 || (start_pos % 2 == 0 && start_pos + t <= 40960);
-        if use_sp4 && sp4_pos_ok && !is_tree && t >= sp4_min_t && self.layout.tp_size == 4 && self.rdma.is_some() {
+        if use_sp4 && sp4_pos_ok && !is_tree && t >= SP4_MIN_T && self.layout.tp_size == 4 && self.rdma.is_some() {
             return self.forward_prefill_sp4(token_ids, start_pos, need_out);
         }
 
