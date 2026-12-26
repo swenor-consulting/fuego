@@ -798,6 +798,8 @@ def run_suite(url: str, skip_batch: bool = False):
                     "temperature": 1.0,
                     "seed": seed,
                     "reasoning_effort": "none",
+                    # Compare cold prefills: Muse can sample differently from a reused prefix.
+                    "cache_salt": str(uuid.uuid4()),
                 },
             )
             choice = (response.get("choices") or [{}])[0]
