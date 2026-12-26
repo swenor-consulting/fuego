@@ -1416,7 +1416,47 @@ fn moe_uses_wnat(hidden: usize, inter_local: usize) -> bool {
     hidden % 64 == 0 && inter_local % 64 == 0 && inter_local <= 576
 }
 
+fn linear_window_prefix(start_pos: usize, t: usize, win: usize, win_ring: usize, is_tree: bool) -> usize {
+    // The first query may still need win - 1 history rows after all t writes.
+    if !is_tree && start_pos > 0 && t > win_ring - win + 1 {
+        start_pos.min(win)
+    } else {
+        0
+    }
+}
+
+fn linear_window_slot(start_pos: usize, qi: usize, col: usize, win: usize, win_ring: usize, prefix: usize) -> i32 {
+    if start_pos == 0 || prefix > 0 {
+        let local_q = prefix + qi;
+        let pos = (local_q + 1).saturating_sub(win) + col;
+        if pos <= local_q { pos as i32 } else { -1 }
+    } else {
+        let q_pos = start_pos + qi;
+        let d = q_pos.wrapping_sub(col) & (win - 1);
+        match q_pos.checked_sub(d) {
+            Some(p) => (p & (win_ring - 1)) as i32,
+            None => -1,
+        }
+    }
+}
+
 impl DsScratch {
+    /// Snapshot the old window before any ring writes, then append the current rows in order.
+    unsafe fn stage_window_kv(
+        &self, ring_ptr: *const c_void, start_pos: usize, prefix: usize, t: usize,
+        win_ring: usize, head_dim: usize, stream: CudaStream,
+    ) {
+        fuego_launch_ds_copy_win_ring_prefix(
+            ring_ptr, self.kv_concat.ptr, start_pos as i32, prefix as i32,
+            win_ring as i32, head_dim as i32, stream,
+        );
+        let row_bytes = head_dim * 2;
+        spark_cuda_memcpy_d2d_async(
+            (self.kv_concat.ptr as *mut u8).add(prefix * row_bytes) as *mut c_void,
+            self.kv_cur.ptr, t * row_bytes, stream,
+        );
+    }
+
     #[inline]
     pub fn mapped_ids_ptr(&self) -> *mut i32 { self.mapped_host as *mut i32 }
     #[inline]
@@ -1914,6 +1954,8 @@ impl DeepSeekV41Runner {
         let head_dim = self.cfg.head_dim;
         let rope_dim = self.cfg.qk_rope_head_dim;
         let win = self.cfg.sliding_window;
+        let win_ring = win * 2;
+        let win_prefix = linear_window_prefix(start_pos, t, win, win_ring, is_tree);
         let norm_eps = self.cfg.rms_norm_eps;
         let hc_eps = self.cfg.hc_eps;
         let hc_iters = self.cfg.hc_sinkhorn_iters as i32;
@@ -2201,8 +2243,12 @@ impl DeepSeekV41Runner {
                 stream,
             );
 
-            // Update sliding-window double-buffered ring (2 * win = 256) so T <= 128 never overwrites active window!
-            let win_ring = win * 2;
+            if win_prefix > 0 {
+                self.scratch.stage_window_kv(
+                    kv_st.window_kv.ptr, start_pos, win_prefix, t, win_ring, head_dim, stream,
+                );
+            }
+            // Update the persistent ring for the next pass.
             let row_bytes = head_dim * 2;
             if is_tree {
                 // Tree-DSpark: stage all T tree nodes into non-destructive slots [win_ring .. win_ring + t]
@@ -2254,8 +2300,13 @@ impl DeepSeekV41Runner {
         prof_lap!(1);
 
         // Fast GPU-only path when no long-context Indexer top-K selection is needed!
-        let win_ring = win * 2;
-        let win_kv_slots = if is_tree { win_ring + 8 } else if start_pos == 0 { t } else { win_ring };
+        let win_kv_slots = if is_tree {
+            win_ring + 8
+        } else if start_pos == 0 || win_prefix > 0 {
+            win_prefix + t
+        } else {
+            win_ring
+        };
         let win_topk = if let Some(tm) = tree.filter(|m| !m.is_linear) {
             (start_pos + tm.max_depth + 1).min(win)
         } else if start_pos == 0 {
@@ -2866,6 +2917,7 @@ impl DeepSeekV41Runner {
                                         t as i32,
                                         win as i32,
                                         win_kv_slots as i32,
+                                        win_prefix as i32,
                                         win_topk as i32,
                                         compress_ratio as i32,
                                         cmp_len as i32,
@@ -2895,6 +2947,7 @@ impl DeepSeekV41Runner {
                                         t as i32,
                                         win as i32,
                                         win_kv_slots as i32,
+                                        win_prefix as i32,
                                         win_topk as i32,
                                         cmp_topk_len as i32,
                                         stream,
@@ -3012,7 +3065,8 @@ impl DeepSeekV41Runner {
                         start_pos as i32,
                         t as i32,
                         win as i32,
-                        if start_pos == 0 { t as i32 } else { win_kv_slots as i32 },
+                        win_kv_slots as i32,
+                        win_prefix as i32,
                         win_topk as i32,
                         cmp_topk_len as i32,
                         stream,
@@ -3069,6 +3123,7 @@ impl DeepSeekV41Runner {
                         t as i32,
                         win as i32,
                         win_kv_slots as i32,
+                        win_prefix as i32,
                         win_topk as i32,
                         compress_ratio as i32,
                         cmp_len as i32,
@@ -3103,24 +3158,10 @@ impl DeepSeekV41Runner {
                             }
                         }
                     }
-                } else if start_pos == 0 {
-                    for qi in 0..t {
-                        let base = (qi as isize - win as isize + 1).max(0);
-                        for j in 0..win_topk {
-                            let pos = base + j as isize;
-                            win_idxs[qi * win_topk + j] = if pos <= qi as isize { pos as i32 } else { -1 };
-                        }
-                    }
                 } else {
-                    for qi in 0..t {
-                        let q_pos = start_pos + qi;
-                        for col in 0..win_topk {
-                            let d = (q_pos.wrapping_sub(col)) & (win - 1);
-                            win_idxs[qi * win_topk + col] = if q_pos >= d {
-                                ((q_pos - d) & (win_ring - 1)) as i32
-                            } else {
-                                -1
-                            };
+                    for (qi, row) in win_idxs.chunks_exact_mut(win_topk).enumerate() {
+                        for (col, slot) in row.iter_mut().enumerate() {
+                            *slot = linear_window_slot(start_pos, qi, col, win, win_ring, win_prefix);
                         }
                     }
                 }
@@ -3191,6 +3232,7 @@ impl DeepSeekV41Runner {
                     t as i32,
                     win as i32,
                     win_kv_slots as i32,
+                    win_prefix as i32,
                     win_topk as i32,
                     0,
                     0,
@@ -3207,7 +3249,13 @@ impl DeepSeekV41Runner {
         };
         {
             let layer = &self.layers[idx];
-            let kv_win_ptr = if start_pos == 0 && !is_tree { self.scratch.kv_cur.ptr as *const c_void } else { self.kv_states[idx].window_kv.ptr as *const c_void };
+            let kv_win_ptr = if win_prefix > 0 {
+                self.scratch.kv_concat.ptr
+            } else if start_pos == 0 && !is_tree {
+                self.scratch.kv_cur.ptr
+            } else {
+                self.kv_states[idx].window_kv.ptr
+            } as *const c_void;
             let kv_cmp_ptr = if compress_ratio > 0 && cmp_len > 0 { shared.compress_kv_ptr } else { std::ptr::null() };
             static USE_MLA_FP8_LT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let use_mla_fp8 = *USE_MLA_FP8_LT.get_or_init(|| {
@@ -3921,12 +3969,10 @@ impl DeepSeekV41Runner {
         let use_sp4 = *USE_SP4_PF.get_or_init(|| {
             std::env::var("FUEGO_SP4_PREFILL").map(|v| v != "0").unwrap_or(true)
         });
-        static SP4_MIN_T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let sp4_min_t = *SP4_MIN_T.get_or_init(|| {
-            std::env::var("FUEGO_SP4_MIN_T").ok().and_then(|s| s.parse().ok()).unwrap_or(512)
-        });
+        // The live sliding-window contract relies on its 300-token tail staying below this cutoff.
+        const SP4_MIN_T: usize = 512;
         let sp4_pos_ok = start_pos == 0 || (start_pos % 2 == 0 && start_pos + t <= 40960);
-        if use_sp4 && sp4_pos_ok && !is_tree && t >= sp4_min_t && self.layout.tp_size == 4 && self.rdma.is_some() {
+        if use_sp4 && sp4_pos_ok && !is_tree && t >= SP4_MIN_T && self.layout.tp_size == 4 && self.rdma.is_some() {
             return self.forward_prefill_sp4(token_ids, start_pos, need_out);
         }
 
@@ -4852,20 +4898,8 @@ impl DeepSeekV41Runner {
                 let row_bytes = head_dim * 2;
                 unsafe {
                     if win_prefix > 0 {
-                        fuego_launch_ds_copy_win_ring_prefix(
-                            kv_st.window_kv.ptr,
-                            self.scratch.kv_concat.ptr,
-                            start_pos as i32,
-                            win_prefix as i32,
-                            win_ring as i32,
-                            head_dim as i32,
-                            stream,
-                        );
-                        spark_cuda_memcpy_d2d_async(
-                            (self.scratch.kv_concat.ptr as *mut u8).add(win_prefix * row_bytes) as *mut c_void,
-                            self.scratch.kv_cur.ptr,
-                            t * row_bytes,
-                            stream,
+                        self.scratch.stage_window_kv(
+                            kv_st.window_kv.ptr, start_pos, win_prefix, t, win_ring, head_dim, stream,
                         );
                     }
                     if t >= win_ring {
@@ -5065,6 +5099,7 @@ impl DeepSeekV41Runner {
                 }
                 if !short_ctx {
                     let rem_t = t - t_contig;
+                    let win_rows_before_tail = win_prefix + t_contig;
                     let cmp_topk_len = self.cfg.index_topk.min(cmp_len);
                     total_topk = win_topk + cmp_topk_len;
                     if is_index_source {
@@ -5204,7 +5239,8 @@ impl DeepSeekV41Runner {
                                     self.scratch.idx_scores.ptr,
                                     self.scratch.topk_idxs_dev.ptr as *mut i32,
                                     self.scratch.last_cmp_topk_dev.ptr as *mut i32,
-                                    (start_pos + t_contig) as i32, rem_t as i32, win as i32, win_kv_rows as i32, win_topk as i32,
+                                    (start_pos + t_contig) as i32, rem_t as i32, win as i32, win_kv_rows as i32,
+                                    win_rows_before_tail as i32, win_topk as i32,
                                     cmp_topk_len as i32, stream,
                                 );
                             }
@@ -5222,7 +5258,8 @@ impl DeepSeekV41Runner {
                                         self.scratch.idx_scores_bf16.ptr,
                                         self.scratch.topk_idxs_dev.ptr as *mut i32,
                                         self.scratch.last_cmp_topk_dev.ptr as *mut i32,
-                                        (start_pos + t_contig) as i32, rem_t as i32, win as i32, win_kv_rows as i32, win_topk as i32,
+                                        (start_pos + t_contig) as i32, rem_t as i32, win as i32, win_kv_rows as i32,
+                                    win_rows_before_tail as i32, win_topk as i32,
                                         compress_ratio as i32, cmp_len as i32, cmp_topk_len as i32, stream,
                                     );
                                 } else {
@@ -5238,7 +5275,8 @@ impl DeepSeekV41Runner {
                                         self.scratch.idx_scores.ptr,
                                         self.scratch.topk_idxs_dev.ptr as *mut i32,
                                         self.scratch.last_cmp_topk_dev.ptr as *mut i32,
-                                        (start_pos + t_contig) as i32, rem_t as i32, win as i32, win_kv_rows as i32, win_topk as i32,
+                                        (start_pos + t_contig) as i32, rem_t as i32, win as i32, win_kv_rows as i32,
+                                    win_rows_before_tail as i32, win_topk as i32,
                                         cmp_topk_len as i32, stream,
                                     );
                                 }
@@ -9737,6 +9775,55 @@ impl DSparkDrafter {
             }
         }
         (drafts, confs_out)
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::{linear_window_prefix, linear_window_slot};
+
+    #[test]
+    fn linear_window_reads_only_the_querys_own_positions() {
+        const WIN: usize = 128;
+        const RING: usize = WIN * 2;
+        for start in [0usize, 1, 50, 127, 128, 129, 500, 5632] {
+            for t in [1, 16, 128, 129, 130, 255, 256, 257, 300, 511, 512, 5632] {
+                let mut ring = [usize::MAX; RING];
+                for pos in start.saturating_sub(RING)..start {
+                    ring[pos % RING] = pos;
+                }
+                let prefix = linear_window_prefix(start, t, WIN, RING, false);
+                let mut contiguous = Vec::new();
+                if prefix > 0 {
+                    assert_eq!(prefix, start.min(WIN));
+                    contiguous.extend((start - prefix..start).map(|p| ring[p % RING]));
+                }
+                if start == 0 || prefix > 0 {
+                    contiguous.extend(start..start + t);
+                }
+                for pos in start + t.saturating_sub(RING)..start + t {
+                    ring[pos % RING] = pos;
+                }
+                let rows = if contiguous.is_empty() { &ring[..] } else { &contiguous };
+
+                let mut positions = Vec::with_capacity(WIN);
+                for qi in 0..t {
+                    let q = start + qi;
+                    positions.clear();
+                    positions.extend((0..WIN).filter_map(|col| {
+                        let slot = linear_window_slot(start, qi, col, WIN, RING, prefix);
+                        (slot >= 0).then(|| rows[slot as usize])
+                    }));
+                    positions.sort_unstable();
+                    assert!(
+                        positions.iter().copied().eq((q + 1).saturating_sub(WIN)..=q),
+                        "start={start}, t={t}, query={q}: {positions:?}",
+                    );
+                }
+            }
+        }
+        assert_eq!(linear_window_prefix(500, 129, WIN, RING, false), 0);
+        assert_eq!(linear_window_prefix(500, 130, WIN, RING, true), 0);
     }
 }
 

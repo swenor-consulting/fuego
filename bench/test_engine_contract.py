@@ -12,6 +12,7 @@ Catches engine and telemetry bugs before trusting any benchmark run:
 8. No reuse of a cached prefix whose KV has been overwritten, by other requests or by a longer chat.
 9. max_tokens=0 does not stop the server from answering later requests.
 10. SparkModelBench prefill and c4 request fields: /tokenize, token-ID prompts, ignore_eos, thinking switches, cache_salt.
+11. DeepSeek causal sliding window across cached extensions and prefill chunk boundaries.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -101,6 +102,113 @@ def http_sse(url: str, path: str, payload: dict, timeout: float = 180.0, *, star
         "finish_reason": finish_reason,
         "saw_done": saw_done,
     }
+
+
+def cache_counts(resp: dict):
+    usage = resp.get("usage") or {}
+    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+    timings_cached = (resp.get("timings") or {}).get("cached_prefix_tokens")
+    return cached, timings_cached
+
+
+def deepseek_window_checks(url: str, model_id: str, health: dict, *, baseline_chunk: int | None = None):
+    """On an idle DeepSeek+DSpark server, the tail is shorter than the fixed SP4 cutoff."""
+    started = time.monotonic()
+    suffix = 300
+    chunk = health.get("prefill_chunk_tokens")
+    source = "/health"
+    if baseline_chunk is not None:
+        if "prefill_chunk_tokens" in health:
+            return [("deepseek_window_fixture", False, "baseline override requires a server without prefill_chunk_tokens")]
+        chunk = baseline_chunk
+        source = "baseline override"
+    config = f"chunk={chunk!r} ({source})"
+    if type(chunk) is not int or chunk < suffix:
+        return [("deepseek_window_fixture", False, f"{config}: need integer prefill_chunk_tokens >= {suffix}")]
+    max_len = health.get("max_model_len")
+    size = chunk + suffix
+    if type(max_len) is not int or size + 1 > max_len - 16:
+        return [("deepseek_window_fixture", False, f"{config}: {size} prompt tokens do not fit max_model_len={max_len!r} with the completion and context reserve")]
+
+    def request(path, body):
+        remaining = 59 - (time.monotonic() - started)
+        if remaining <= 0:
+            raise TimeoutError("DeepSeek window checks exceeded their 59 s budget")
+        return http_json(url, path, body, timeout=remaining)
+
+    passage = (
+        "Inventory report: the north depot received seventeen blue lanterns and four brass keys. "
+        "The west depot received amber thread, three maple rulers, and a slate compass. "
+        "The courier signed the receipt before the afternoon train departed.\n"
+    )
+    status, tokenized = request("/tokenize", {
+        "model": model_id, "prompt": passage, "add_special_tokens": False,
+    })
+    cycle = tokenized.get("tokens") or []
+    if status != 200 or not cycle or len(cycle) > chunk:
+        return [("deepseek_window_fixture", False, f"{config}: tokenize_status={status} period={len(cycle)}")]
+
+    # Compare cached and uncached completion text. This does not check the
+    # early tail scores: the final prompt tokens can still give the same answer.
+    # Keep the cold control's second chunk, if any, at most 64 tokens.
+    prefix = min(200, max(64, chunk - suffix)) & ~1
+    ids = [0] + (cycle * ((size + len(cycle) - 2) // len(cycle)))[:size - 1]
+    completion = "/v1/completions"
+    warm_salt = str(uuid.uuid4())
+    greedy = {"model": model_id, "temperature": 0.0, "max_tokens": 8, "ignore_eos": True}
+    followup = ids[:prefix + suffix]
+    cold_status, cold = request(completion, dict(greedy, prompt=followup, cache_salt=str(uuid.uuid4())))
+    prime_status, prime = request(completion, dict(greedy, prompt=ids[:prefix], cache_salt=warm_salt, max_tokens=1))
+    warm_status, warm = request(completion, dict(greedy, prompt=followup, cache_salt=warm_salt))
+
+    def text(resp):
+        return (resp.get("choices") or [{}])[0].get("text")
+
+    cold_cache, prime_cache, warm_cache = map(cache_counts, (cold, prime, warm))
+    cold_usage, warm_usage = cold.get("usage") or {}, warm.get("usage") or {}
+    warm_ok = (
+        cold_status == prime_status == warm_status == 200
+        and (prime.get("usage") or {}).get("prompt_tokens") == prefix
+        and cold_cache == prime_cache == (0, 0) and warm_cache == (prefix, prefix)
+        and cold_usage.get("prompt_tokens") == warm_usage.get("prompt_tokens") == prefix + suffix
+        and cold_usage.get("completion_tokens") == warm_usage.get("completion_tokens") == greedy["max_tokens"]
+        and bool(text(cold)) and text(cold) == text(warm)
+    )
+    warm_detail = (
+        f"status={cold_status}/{prime_status}/{warm_status} cached={cold_cache}/{prime_cache}/{warm_cache} "
+        f"{config} new={suffix} completions={cold_usage.get('completion_tokens')}/{warm_usage.get('completion_tokens')} "
+        f"text_equal={text(cold) == text(warm)}"
+    )
+
+    score_status, scored = request(completion, {
+        "model": model_id, "prompt": ids, "max_tokens": 1, "temperature": 0.0,
+        "echo": True, "logprobs": 1,
+    })
+    choice = (scored.get("choices") or [{}])[0]
+    scores = (choice.get("logprobs") or {}).get("token_logprobs") or []
+    # The first tail token was scored by the preceding chunk. Compare the
+    # next scores with the same token phases (whole periods earlier).
+    period = len(cycle)
+    band = min(suffix - 1, (chunk // period) * period)
+    shift = ((band + period - 1) // period) * period
+    begin, end = chunk + 1, chunk + 1 + band
+    after = scores[begin:end]
+    before = scores[begin - shift:end - shift]
+    valid = (
+        score_status == 200 and cache_counts(scored) == (0, 0)
+        and (scored.get("usage") or {}).get("prompt_tokens") == size
+        and len(scores) == size and len(before) == len(after) == band
+        and all(type(v) in (float, int) and math.isfinite(v) for band in (before, after) for v in band)
+    )
+    delta = (sum(before) - sum(after)) / len(after) if valid else math.inf
+    elapsed = time.monotonic() - started
+    # Compressed memory can recover repeated text, so damage costs only ~0.1 NLL here.
+    return [
+        ("deepseek_cached_followup_matches_cold", warm_ok, warm_detail),
+        ("deepseek_chunk_boundary_logprobs", valid and delta <= 0.03 and elapsed < 60,
+         f"status={score_status} n={len(scores)} {config} tail={suffix} compared={band} "
+         f"mean_nll_delta={delta:.3f} elapsed={elapsed:.1f}s"),
+    ]
 
 
 def run_suite(url: str, skip_batch: bool = False):
@@ -315,12 +423,6 @@ def run_suite(url: str, skip_batch: bool = False):
         cached_t > 200 and cached_u == cached_t and bool(r2["content"].strip()),
         f"cached_prefix_tokens={cached_t} usage_cached_tokens={cached_u}",
     )
-
-    def cache_counts(resp: dict):
-        usage = resp.get("usage") or {}
-        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
-        timings_cached = (resp.get("timings") or {}).get("cached_prefix_tokens")
-        return cached, timings_cached
 
     def warm_cache(resp: dict, prompt_tokens: int):
         cached, timings_cached = cache_counts(resp)
@@ -813,6 +915,9 @@ def run_suite(url: str, skip_batch: bool = False):
             f"(length, run, exact, first_mismatch)={cases}",
         )
 
+        for name, ok, detail in deepseek_window_checks(url, model_id, health):
+            check(name, ok, detail, show_detail=True)
+
     # 10b. Sampled and scoring requests wait for the active batch, then run alone.
     if muse or deepseek:
         def while_busy(send):
@@ -1048,7 +1153,20 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", required=True, help="Base URL of running Fuego server, e.g. http://127.0.0.1:8080")
     ap.add_argument("--skip-batch", action="store_true", help="Skip c=4 batch parity test")
+    ap.add_argument("--deepseek-window-only", action="store_true", help="Run the DeepSeek sliding-window regressions only")
+    ap.add_argument("--deepseek-baseline-chunk", type=int, help="Override the prefill chunk only on an older DeepSeek baseline server")
     args = ap.parse_args()
+    if args.deepseek_baseline_chunk is not None and not args.deepseek_window_only:
+        ap.error("--deepseek-baseline-chunk requires --deepseek-window-only")
+    if args.deepseek_window_only:
+        status, health = http_json(args.url, "/health", timeout=5)
+        model_id = health.get("model", "")
+        if status != 200 or not model_id.startswith("deepseek"):
+            ap.error("--deepseek-window-only requires a DeepSeek server")
+        results = deepseek_window_checks(args.url, model_id, health, baseline_chunk=args.deepseek_baseline_chunk)
+        for name, ok, detail in results:
+            print(f"{'PASS' if ok else 'FAIL'}: {name} ({detail})", flush=True)
+        sys.exit(int(not all(ok for _, ok, _ in results)))
     run_suite(args.url, skip_batch=args.skip_batch)
 
 

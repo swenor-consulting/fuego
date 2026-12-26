@@ -299,6 +299,7 @@ struct DsAppState {
     tokenizer: Arc<Tokenizer>,
     topo_label: String,
     max_seq: usize,
+    prefill_chunk_tokens: usize,
     vocab_size: usize,
 }
 
@@ -2109,6 +2110,7 @@ async fn handle_health(State(st): State<DsAppState>) -> impl IntoResponse {
         "topology": st.topo_label,
         "model": DS_MODEL_ID,
         "max_model_len": st.max_seq,
+        "prefill_chunk_tokens": st.prefill_chunk_tokens,
         "default_reasoning_effort": "none",
         "supported_reasoning_efforts": ["none", "enabled"],
     }))
@@ -2684,6 +2686,7 @@ pub fn run_serve_ds1214(
     let (tx, rx) = mpsc::channel::<DsJob>();
     let tl_worker = topo_label.clone();
     let vocab_size = runner.cfg.vocab_size;
+    let prefill_chunk_tokens = runner.scratch.max_t;
     let worker_send = DsWorkerSend(runner, dspark);
     std::thread::spawn(move || {
         worker_send.run(tl_worker, rx);
@@ -2694,6 +2697,7 @@ pub fn run_serve_ds1214(
         tokenizer,
         topo_label,
         max_seq,
+        prefill_chunk_tokens,
         vocab_size,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2807,6 +2811,7 @@ mod tests {
             tokenizer: test_tokenizer(),
             topo_label: "switch".into(),
             max_seq: 131_089,
+            prefill_chunk_tokens: 5632,
             vocab_size: 129_280,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3028,6 +3033,7 @@ mod tests {
             tokenizer: test_tokenizer(),
             topo_label: "switch".to_owned(),
             max_seq: 1024,
+            prefill_chunk_tokens: 512,
             vocab_size: 128,
         };
         let worker = std::thread::spawn(move || {

@@ -105,6 +105,7 @@ export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
 ### HTTP API
 
 Both servers expose `/health`, `/v1/models`, `/tokenize`, `/v1/completions`, and `/v1/chat/completions`.
+DeepSeek’s `/health` includes `prefill_chunk_tokens`, the maximum number of prompt tokens processed per prefill chunk.
 
 - `POST /tokenize` takes `prompt` text and optional `add_special_tokens` (default `true`). On DeepSeek this prepends BOS. The response includes `tokens`, `count`, and `max_model_len`.
 - `POST /v1/completions` accepts text or a nonempty array of vocabulary token IDs as `prompt`. IDs are used exactly as supplied, with no automatic BOS. Empty text, empty arrays, and invalid numeric IDs (negative, fractional, or outside the vocabulary) return HTTP 400. Arrays with nonnumeric elements are rejected during JSON deserialization with HTTP 422.

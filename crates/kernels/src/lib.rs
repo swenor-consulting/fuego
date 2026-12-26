@@ -338,12 +338,13 @@ extern "C" {
     );
     pub fn fuego_launch_ds_indexer_topk_and_win_gpu(
         scores_bf16: *const c_void, out_topk: *mut i32, cached_cmp: *mut i32,
-        start_pos: i32, t: i32, win: i32, win_kv_slots: i32, win_topk: i32,
+        start_pos: i32, t: i32, win: i32, win_kv_slots: i32, win_prefix: i32, win_topk: i32,
         compress_ratio: i32, cmp_len: i32, cmp_topk_len: i32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_fill_win_and_cached_cmp(
         out_topk: *mut i32, cached_cmp: *const i32,
-        start_pos: i32, t: i32, win: i32, win_kv_slots: i32, win_topk: i32, cmp_topk_len: i32, stream: CudaStream,
+        start_pos: i32, t: i32, win: i32, win_kv_slots: i32, win_prefix: i32, win_topk: i32,
+        cmp_topk_len: i32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_argmax_f32(
         logits: *const f32, v: i32, out_id: *mut i32, out_val: *mut f32, stream: CudaStream,
@@ -380,7 +381,7 @@ extern "C" {
         latent_pos_ids: *mut i32, start_pos: i32, n_new: i32, ratio: i32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_fill_short_topk_idxs(
-        out_idxs: *mut i32, start_pos: i32, t: i32, win: i32, win_kv_slots: i32, win_topk: i32,
+        out_idxs: *mut i32, start_pos: i32, t: i32, win: i32, win_kv_slots: i32, win_prefix: i32, win_topk: i32,
         compress_ratio: i32, cmp_len: i32, stream: CudaStream,
     );
     pub fn fuego_launch_l2_prefetch(
@@ -673,7 +674,8 @@ extern "C" {
     );
     pub fn fuego_launch_ds_unpack_u16_cmp_and_win(
         cmp_u16: *const c_void, out_topk: *mut i32, cached_cmp: *mut i32,
-        start_pos: i32, t: i32, win: i32, win_kv_slots: i32, win_topk: i32, cmp_topk_len: i32, stream: CudaStream,
+        start_pos: i32, t: i32, win: i32, win_kv_slots: i32, win_prefix: i32, win_topk: i32,
+        cmp_topk_len: i32, stream: CudaStream,
     );
     pub fn fuego_mxfp4_wnat_moe_and_shared_k64_smallt(
         w1_nat: *const c_void, s1_nat: *const c_void,
@@ -1232,7 +1234,7 @@ mod tests {
         d_sin.copy_from_slice(unsafe { std::slice::from_raw_parts(sin_t.as_ptr() as *const u8, sin_t.len() * 4) });
         d_pos.copy_from_slice(unsafe { std::slice::from_raw_parts(pos_i.as_ptr() as *const u8, tm * 4) });
         unsafe {
-            fuego_launch_ds_fill_short_topk_idxs(d_tk.ptr as *mut i32, 0, tm as i32, 512, tm as i32, tm as i32, 2, (tm / 2) as i32, stream);
+            fuego_launch_ds_fill_short_topk_idxs(d_tk.ptr as *mut i32, 0, tm as i32, 512, tm as i32, 0, tm as i32, 2, (tm / 2) as i32, stream);
             fuego_launch_ds_sparse_mla_attn_dual_fused(
                 d_q.ptr, d_wkv.ptr, d_ckv.ptr, d_sink.ptr as *const f32, d_tk.ptr as *const i32,
                 d_cos.ptr as *const f32, d_sin.ptr as *const f32, d_pos.ptr as *const i32, d_o_ref.ptr,

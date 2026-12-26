@@ -4131,11 +4131,27 @@ __global__ void __launch_bounds__(256) ds_fill_latent_pos_kernel(
     }
 }
 
+__device__ __forceinline__ int ds_linear_win_slot(
+    int qi, int col, int start_pos, int win, int win_kv_slots, int win_prefix
+) {
+    // A positive prefix is the number of contiguous rows before query 0.
+    if (win_prefix > 0 || (start_pos == 0 && win_kv_slots != (win << 1))) {
+        int local_q = win_prefix + qi;
+        int pos = max(0, local_q - win + 1) + col;
+        return (pos <= local_q) ? pos : -1;
+    }
+    // Preserve the ring's T-invariant column layout (col = p & (win-1)) for exact AR/spec parity.
+    int q_pos = start_pos + qi;
+    int d = (q_pos - col) & (win - 1);
+    int p = q_pos - d;
+    return (p >= 0) ? (p & (win_kv_slots - 1)) : -1;
+}
+
 // Fill exact causal sliding-window + short-context compressed KV indices directly on GPU!
 // Layout: [T, win_topk + cmp_topk], where cmp_topk = 0 if compress_ratio == 0 or cmp_len == 0.
 __global__ void __launch_bounds__(256) ds_fill_short_topk_idxs_kernel(
     int32_t* __restrict__ out_idxs,
-    int start_pos, int T, int win, int win_kv_slots, int win_topk,
+    int start_pos, int T, int win, int win_kv_slots, int win_prefix, int win_topk,
     int compress_ratio, int cmp_len
 ) {
     int qi = blockIdx.y;
@@ -4145,19 +4161,7 @@ __global__ void __launch_bounds__(256) ds_fill_short_topk_idxs_kernel(
 
     int val = -1;
     if (col < win_topk) {
-        if (start_pos == 0 && win_kv_slots != (win << 1)) {
-            int base = qi - win + 1;
-            if (base < 0) base = 0;
-            int pos = base + col;
-            val = (pos <= qi) ? pos : -1;
-        } else {
-            // Double-buffered power-of-2 ring (win_kv_slots = 2 * win): ZERO wraparound overwrite
-            // AND 100% T-invariant column layout (col = p & (win-1)) for bit-exact AR == Spec!
-            int q_pos = start_pos + qi;
-            int d = (q_pos - col) & (win - 1);
-            int p = q_pos - d;
-            val = (p >= 0) ? (p & (win_kv_slots - 1)) : -1;
-        }
+        val = ds_linear_win_slot(qi, col, start_pos, win, win_kv_slots, win_prefix);
     } else if (compress_ratio > 0 && cmp_len > 0) {
         int j = col - win_topk;
         int clen = (start_pos + qi + 1) / compress_ratio;
@@ -5596,25 +5600,10 @@ __device__ __forceinline__ uint16_t ds_bf16_to_sortable_u16(uint16_t bits) {
 }
 
 __device__ __forceinline__ void ds_fill_win_row(
-    int32_t* out_row, int qi, int start_pos, int T, int win, int win_kv_slots, int win_topk, int tid, int bdim
+    int32_t* out_row, int qi, int start_pos, int win, int win_kv_slots, int win_prefix, int win_topk, int tid, int bdim
 ) {
-    if (start_pos == 0 ? (win_kv_slots != (win << 1)) : (win_kv_slots > (win << 1))) {
-        int local_q = (start_pos == 0 || start_pos + T == win_kv_slots)
-            ? (start_pos + qi)
-            : ((win_kv_slots - T) + qi);
-        int base = local_q - win + 1;
-        if (base < 0) base = 0;
-        for (int j = tid; j < win_topk; j += bdim) {
-            int pos = base + j;
-            out_row[j] = (pos <= local_q) ? pos : -1;
-        }
-    } else {
-        int q_pos = start_pos + qi;
-        for (int col = tid; col < win_topk; col += bdim) {
-            int d = (q_pos - col) & (win - 1);
-            int p = q_pos - d;
-            out_row[col] = (p >= 0) ? (p & (win_kv_slots - 1)) : -1;
-        }
+    for (int col = tid; col < win_topk; col += bdim) {
+        out_row[col] = ds_linear_win_slot(qi, col, start_pos, win, win_kv_slots, win_prefix);
     }
 }
 
@@ -5624,7 +5613,7 @@ __global__ void __launch_bounds__(256) ds_indexer_topk_and_win_gpu_kernel(
     const __nv_bfloat16* __restrict__ scores_bf16, // [T, cmp_len] BF16 (already TP-reduced!)
     int32_t* __restrict__ out_topk,                // [T, win_topk + cmp_topk_len]
     int32_t* __restrict__ cached_cmp,              // [T, cmp_topk_len]
-    int start_pos, int T, int win, int win_kv_slots, int win_topk,
+    int start_pos, int T, int win, int win_kv_slots, int win_prefix, int win_topk,
     int compress_ratio, int cmp_len, int cmp_topk_len
 ) {
     int qi = blockIdx.x;
@@ -5636,7 +5625,7 @@ __global__ void __launch_bounds__(256) ds_indexer_topk_and_win_gpu_kernel(
     int32_t* cmp_cache = cached_cmp + (size_t)qi * cmp_topk_len;
 
     // 1. Fill window indices directly on GPU
-    ds_fill_win_row(out_row, qi, start_pos, T, win, win_kv_slots, win_topk, tid, 256);
+    ds_fill_win_row(out_row, qi, start_pos, win, win_kv_slots, win_prefix, win_topk, tid, 256);
 
     int clen = (start_pos + qi + 1) / compress_ratio;
     if (clen > cmp_len) clen = cmp_len;
@@ -5760,14 +5749,14 @@ __global__ void __launch_bounds__(256) ds_indexer_topk_and_win_gpu_kernel(
 __global__ void __launch_bounds__(256) ds_fill_win_and_cached_cmp_kernel(
     int32_t* __restrict__ out_topk,
     const int32_t* __restrict__ cached_cmp,
-    int start_pos, int T, int win, int win_kv_slots, int win_topk, int cmp_topk_len
+    int start_pos, int T, int win, int win_kv_slots, int win_prefix, int win_topk, int cmp_topk_len
 ) {
     int qi = blockIdx.x;
     if (qi >= T) return;
     int tid = threadIdx.x;
     int total_topk = win_topk + cmp_topk_len;
     int32_t* out_row = out_topk + (size_t)qi * total_topk;
-    ds_fill_win_row(out_row, qi, start_pos, T, win, win_kv_slots, win_topk, tid, 256);
+    ds_fill_win_row(out_row, qi, start_pos, win, win_kv_slots, win_prefix, win_topk, tid, 256);
     const int32_t* src = cached_cmp + (size_t)qi * cmp_topk_len;
     int32_t* dst = out_row + win_topk;
     for (int k = tid; k < cmp_topk_len; k += 256) {
@@ -5926,14 +5915,14 @@ __global__ void __launch_bounds__(256) ds_unpack_u16_cmp_and_win_kernel(
     const uint16_t* __restrict__ cmp_u16,
     int32_t* __restrict__ out_topk,
     int32_t* __restrict__ cached_cmp,
-    int start_pos, int T, int win, int win_kv_slots, int win_topk, int cmp_topk_len
+    int start_pos, int T, int win, int win_kv_slots, int win_prefix, int win_topk, int cmp_topk_len
 ) {
     int qi = blockIdx.x;
     if (qi >= T) return;
     int tid = threadIdx.x;
     int total_topk = win_topk + cmp_topk_len;
     int32_t* out_row = out_topk + (size_t)qi * total_topk;
-    ds_fill_win_row(out_row, qi, start_pos, T, win, win_kv_slots, win_topk, tid, 256);
+    ds_fill_win_row(out_row, qi, start_pos, win, win_kv_slots, win_prefix, win_topk, tid, 256);
     const uint16_t* src = cmp_u16 + (size_t)qi * cmp_topk_len;
     int32_t* dst = out_row + win_topk;
     int32_t* cache = cached_cmp + (size_t)qi * cmp_topk_len;
@@ -6379,13 +6368,13 @@ void fuego_launch_ds_fill_latent_pos(int32_t* latent_pos_ids, int start_pos, int
 }
 
 void fuego_launch_ds_fill_short_topk_idxs(
-    int32_t* out_idxs, int start_pos, int T, int win, int win_kv_slots, int win_topk,
+    int32_t* out_idxs, int start_pos, int T, int win, int win_kv_slots, int win_prefix, int win_topk,
     int compress_ratio, int cmp_len, cudaStream_t stream
 ) {
     int total_topk = win_topk + cmp_len;
     if (T <= 0 || total_topk <= 0) return;
     ds_fill_short_topk_idxs_kernel<<<dim3((total_topk + 255) / 256, T), 256, 0, stream>>>(
-        out_idxs, start_pos, T, win, win_kv_slots, win_topk, compress_ratio, cmp_len
+        out_idxs, start_pos, T, win, win_kv_slots, win_prefix, win_topk, compress_ratio, cmp_len
     );
 }
 
@@ -7241,22 +7230,22 @@ void fuego_launch_ds_f32_to_bf16(
 
 void fuego_launch_ds_indexer_topk_and_win_gpu(
     const void* scores_bf16, int32_t* out_topk, int32_t* cached_cmp,
-    int start_pos, int T, int win, int win_kv_slots, int win_topk,
+    int start_pos, int T, int win, int win_kv_slots, int win_prefix, int win_topk,
     int compress_ratio, int cmp_len, int cmp_topk_len, cudaStream_t stream
 ) {
     ds_indexer_topk_and_win_gpu_kernel<<<T, 256, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(scores_bf16),
         out_topk, cached_cmp,
-        start_pos, T, win, win_kv_slots, win_topk, compress_ratio, cmp_len, cmp_topk_len
+        start_pos, T, win, win_kv_slots, win_prefix, win_topk, compress_ratio, cmp_len, cmp_topk_len
     );
 }
 
 void fuego_launch_ds_fill_win_and_cached_cmp(
     int32_t* out_topk, const int32_t* cached_cmp,
-    int start_pos, int T, int win, int win_kv_slots, int win_topk, int cmp_topk_len, cudaStream_t stream
+    int start_pos, int T, int win, int win_kv_slots, int win_prefix, int win_topk, int cmp_topk_len, cudaStream_t stream
 ) {
     ds_fill_win_and_cached_cmp_kernel<<<T, 256, 0, stream>>>(
-        out_topk, cached_cmp, start_pos, T, win, win_kv_slots, win_topk, cmp_topk_len
+        out_topk, cached_cmp, start_pos, T, win, win_kv_slots, win_prefix, win_topk, cmp_topk_len
     );
 }
 
@@ -7273,11 +7262,11 @@ void fuego_launch_ds_indexer_topk_u16(
 
 void fuego_launch_ds_unpack_u16_cmp_and_win(
     const void* cmp_u16, int32_t* out_topk, int32_t* cached_cmp,
-    int start_pos, int T, int win, int win_kv_slots, int win_topk, int cmp_topk_len, cudaStream_t stream
+    int start_pos, int T, int win, int win_kv_slots, int win_prefix, int win_topk, int cmp_topk_len, cudaStream_t stream
 ) {
     ds_unpack_u16_cmp_and_win_kernel<<<T, 256, 0, stream>>>(
         reinterpret_cast<const uint16_t*>(cmp_u16),
-        out_topk, cached_cmp, start_pos, T, win, win_kv_slots, win_topk, cmp_topk_len
+        out_topk, cached_cmp, start_pos, T, win, win_kv_slots, win_prefix, win_topk, cmp_topk_len
     );
 }
 
