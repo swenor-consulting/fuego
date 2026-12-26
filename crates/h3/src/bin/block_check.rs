@@ -95,7 +95,7 @@ fn run(args: &[String]) -> Result<bool, String> {
         runs: runs.parse().map_err(|_| "invalid run count")?,
     }
     .run()?;
-    let passed = report.parity.passes(recipe, index);
+    let passed = report.parity.passes();
     print_difference(report.parity.candidate);
     print_difference(report.parity.baseline);
     print_difference(report.parity.update);

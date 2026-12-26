@@ -51,7 +51,7 @@ jobs:
           echo "Rust types only: GPU code is not built or run; the Spark proof is still required where applicable."
           cargo check --locked --workspace
           cargo check --locked -p fuego-kernels --features bundle --test bundle_spark
-          cargo check --locked -p fuego-h3 --features cuda
+          cargo check --locked -p fuego-h3 --features cuda --tests
 
       - name: Test Fuego and Fuego Model pure Rust logic
         env:

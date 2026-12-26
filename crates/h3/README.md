@@ -1,7 +1,7 @@
 # H3 block check
 
-Maintainer: [@cswenor](https://github.com/cswenor). This experimental crate is not
-part of the server build. It runs one BF16 transformer block on an exclusive
+Maintainer to be named before merge. This experimental crate is not part of
+the server build. It runs one BF16 transformer block on an exclusive
 DGX Spark, for FL2VA or Singularity. It does not generate video or audio. The
 operator must have a licence for the weights and comply with its territorial
 restrictions (including the USA, EU, UK and South Korea). Fuego includes no weights,
@@ -54,7 +54,12 @@ cargo run --locked --release -p fuego-h3 --features cuda --bin h3-block-check --
 
 Stdout is numeric. The first four lines are relative L2, largest absolute error
 and cosine for Fuego output, original BF16 output, Fuego update and original BF16
-update, each against FP32. An update is output minus the supplied input. The fifth
+update, each against FP32. An update is output minus the supplied input. If the
+original BF16 passes the output gate (relative L2 at most 1.5%, cosine at least
+0.9998 and largest error at most 5% of the FP32 peak), Fuego must pass the same
+gate. Otherwise, Fuego may have at most 1.25× the original relative L2 and
+1.5625× its cosine distance (`1 - cosine`); the 5% peak bound is unchanged.
+Update relative L2 must always be at most 1.25× the original. The fifth
 line is the parity verdict (`1` pass or `0` fail) and accounted peak buffer bytes,
 including fixture and workspace buffers but not OS/driver usage. If timed, the
 sixth line is median, min and max device milliseconds, run count and warmup count.
@@ -62,4 +67,14 @@ Exit 1 is a parity failure; exit 2 is an input or runtime error (stderr). Keep t
 results private; Fuego's testing protocol does not yet cover media benchmarks.
 
 CPU-only: `cargo test --locked -p fuego-h3` checks the local contracts and synthetic
-scalar calculations without compiling CUDA.
+scalar calculations without compiling CUDA. On an exclusive Spark, run the
+public comparison without model weights or fixtures:
+
+```sh
+cargo test --locked --release -p fuego-h3 --features cuda \
+  synthetic_block_matches_scalar_oracle -- --ignored --nocapture
+```
+
+The test allocates one model-sized synthetic block at a time, compares both
+recipes to the scalar FP64 implementation at 32 rows, and prints elapsed time
+for each recipe including synthetic weight creation and upload.

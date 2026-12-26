@@ -7,6 +7,16 @@ pub struct Difference {
 }
 
 impl Difference {
+    pub fn passes_against_baseline(self, baseline: Self) -> bool {
+        if baseline.passes_output(0.015, 0.9998) {
+            return self.passes_output(0.015, 0.9998);
+        }
+        baseline.relative_l2.is_finite()
+            && self.relative_l2 <= 1.25 * baseline.relative_l2
+            && 1.0 - self.cosine <= 1.5625 * (1.0 - baseline.cosine)
+            && self.max_absolute <= 0.05 * self.reference_peak
+    }
+
     pub fn passes_output(self, relative_limit: f64, cosine_floor: f64) -> bool {
         self.relative_l2 <= relative_limit
             && self.cosine >= cosine_floor
@@ -78,6 +88,21 @@ mod tests {
         assert!(update.passes_output(0.015, 0.9998));
         let bf16 = difference(&baseline, &truth, Some(&x)).unwrap();
         assert!(!update.passes_update(bf16));
+    }
+
+    #[test]
+    fn baseline_relaxes_only_the_relative_and_angular_bounds_if_needed() {
+        let truth = [1.0, 0.0];
+        let metric = |y| difference(&[1.0, y], &truth, None).unwrap();
+        assert!(metric(0.014).passes_against_baseline(metric(0.01)));
+        assert!(!metric(0.017).passes_against_baseline(metric(0.01)));
+        assert!(metric(0.024).passes_against_baseline(metric(0.02)));
+        assert!(!metric(0.026).passes_against_baseline(metric(0.02)));
+        assert!(!metric(0.051).passes_against_baseline(metric(0.06)));
+
+        let radial_baseline = difference(&[1.02, 0.0], &truth, None).unwrap();
+        // An equally small error in the wrong direction breaks the cosine bound.
+        assert!(!metric(0.02).passes_against_baseline(radial_baseline));
     }
 
     #[test]

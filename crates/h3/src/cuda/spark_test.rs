@@ -1,0 +1,230 @@
+use super::*;
+use crate::block::{reference, silu, Geometry, Matrix, Weights};
+use crate::bundle::{AFFINE, FF, HEADS, HEAD_DIM, QKV};
+use std::time::Instant;
+
+const ROWS: usize = 32;
+type Entry = (usize, usize, f64);
+
+fn bf16(x: f64) -> u16 {
+    let bits = (x as f32).to_bits();
+    ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+}
+
+fn bf16_exact(x: f64) -> f64 {
+    f32::from_bits(u32::from(bf16(x)) << 16) as f64
+}
+
+fn encode(x: f64, dtype: Dtype) -> u16 {
+    if dtype == Dtype::BF16 || x == 0.0 {
+        return bf16(x);
+    }
+    // All synthetic FP16 weights are dyadic and exactly normal in FP16.
+    let bits = (x as f32).to_bits();
+    ((bits >> 16) & 0x8000) as u16
+        | ((((bits >> 23) & 0xff) - 112) as u16) << 10
+        | ((bits >> 13) & 1023) as u16
+}
+
+fn vector(backend: &mut CudaUpload, values: &[f64], dtype: Dtype) -> CudaWeight {
+    let bytes: Vec<_> = values
+        .iter()
+        .flat_map(|&x| encode(x, dtype).to_le_bytes())
+        .collect();
+    upload(backend, &bytes).unwrap()
+}
+
+fn matrix(
+    backend: &mut CudaUpload,
+    rows: usize,
+    cols: usize,
+    entries: impl Iterator<Item = Entry>,
+    dtype: Dtype,
+) -> CudaWeight {
+    let mut bytes = vec![0; rows * cols * 2];
+    for (row, col, value) in entries {
+        let at = 2 * (row * cols + col);
+        bytes[at..at + 2].copy_from_slice(&encode(value, dtype).to_le_bytes());
+    }
+    upload(backend, &bytes).unwrap()
+}
+
+fn synthetic(recipe: Recipe) {
+    let started = Instant::now();
+    let taps = |n, input, step, offset, weight| -> Vec<Entry> {
+        (0..n)
+            .map(|r| (r, (step * r + offset) % input, weight))
+            .collect()
+    };
+    let q = taps(QKV, WIDTH, 1, 0, 0.75);
+    let k = taps(QKV, WIDTH, 1, 5, 0.625);
+    let v = taps(QKV, WIDTH, 3, 11, 0.5);
+    let out = taps(WIDTH, QKV, 1, 19, 1.0);
+    let mut up = taps(FF, WIDTH, 1, 29, 1.0);
+    up.extend(
+        taps(FF, WIDTH, 1, 73, 0.375)
+            .into_iter()
+            .map(|(r, c, x)| (FF + r, c, x)),
+    );
+    let down = taps(WIDTH, FF, 1, 137, 1.0);
+    let norm1 = vec![1.0; WIDTH];
+    let norm2 = vec![0.875; WIDTH];
+    let norm_q: Vec<_> = (0..HEAD_DIM).map(|i| 0.75 + (i % 5) as f64 / 8.0).collect();
+    let norm_k: Vec<_> = (0..HEAD_DIM).map(|i| 1.25 - (i % 7) as f64 / 8.0).collect();
+    let hidden: Vec<_> = (0..ROWS * WIDTH)
+        .map(|i| (((i.wrapping_mul(2654435761) ^ (i >> 5)) >> 24) % 31) as f64 / 32.0 - 0.375)
+        .collect();
+    let rotations: Vec<Vec<_>> = (0..ROWS)
+        .map(|row| {
+            (0..ROPE_PAIRS)
+                .map(|p| {
+                    let angle = row as f64 * (p + 3) as f64 / 29.0;
+                    [bf16_exact(angle.cos()), bf16_exact(angle.sin())]
+                })
+                .collect()
+        })
+        .collect();
+    let tags: Vec<_> = (0..ROWS).map(|r| (r % 6) as u8).collect();
+    let (_, dim) = recipe.modulation_input();
+    let coords: Vec<_> = (0..2 * dim)
+        .map(|i| (i / dim) as f64 * 1.5 + (i % 7) as f64 / 8.0 - 0.75)
+        .collect();
+    let mod_weight = taps(AFFINE, dim, 1, 3, 0.125);
+    let bias: Vec<_> = (0..AFFINE)
+        .map(|i| {
+            let vector = i / WIDTH;
+            let shift = (vector / 6) as f64 / 8.0;
+            match vector % 6 {
+                2 | 5 => 0.75 + shift,
+                0 | 3 => -0.125 + shift,
+                _ => shift,
+            }
+        })
+        .collect();
+    let table: Vec<Vec<_>> = coords
+        .chunks_exact(dim)
+        .map(|level| {
+            let coords: Vec<_> = level
+                .iter()
+                .copied()
+                .map(|x| match recipe {
+                    Recipe::Fl2va => x,
+                    Recipe::Singularity => silu(x),
+                })
+                .collect();
+            let mut projection = bias.clone();
+            for &(row, col, w) in &mod_weight {
+                projection[row] += w * coords[col];
+            }
+            projection
+        })
+        .collect();
+    let mod_rows: Vec<_> = tags
+        .iter()
+        .map(|&tag| {
+            let level = usize::from(tag) / 3;
+            let base = (usize::from(tag) % 3) * 6 * WIDTH;
+            std::array::from_fn(|i| &table[level][base + i * WIDTH..base + (i + 1) * WIDTH])
+        })
+        .collect();
+    let rotation_refs: Vec<_> = rotations.iter().map(Vec::as_slice).collect();
+    let expected: Vec<_> = reference(
+        Geometry {
+            width: WIDTH,
+            heads: HEADS,
+            head_dim: HEAD_DIM,
+            ff: FF,
+            epsilon: 1e-5,
+        },
+        Weights {
+            norm1: &norm1,
+            q: Matrix::Sparse(&q),
+            k: Matrix::Sparse(&k),
+            v: Matrix::Sparse(&v),
+            norm_q: &norm_q,
+            norm_k: &norm_k,
+            out: Matrix::Sparse(&out),
+            norm2: &norm2,
+            up: Matrix::Sparse(&up),
+            down: Matrix::Sparse(&down),
+        },
+        &hidden,
+        &rotation_refs,
+        &mod_rows,
+    )
+    .into_iter()
+    .map(|x| x as f32)
+    .collect();
+
+    let mut backend = CudaUpload;
+    let packed_qkv = [&q, &k, &v]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(i, m)| m.iter().map(move |&(r, c, x)| (i * QKV + r, c, x)));
+    let b = Dtype::BF16;
+    let mod_dtype = if recipe == Recipe::Fl2va {
+        Dtype::F16
+    } else {
+        b
+    };
+    let weights = [
+        vector(&mut backend, &norm1, b),
+        matrix(&mut backend, 3 * QKV, WIDTH, packed_qkv, b),
+        vector(&mut backend, &norm_q, b),
+        vector(&mut backend, &norm_k, b),
+        matrix(&mut backend, WIDTH, QKV, out.iter().copied(), b),
+        vector(&mut backend, &norm2, b),
+        matrix(&mut backend, 2 * FF, WIDTH, up.iter().copied(), b),
+        matrix(&mut backend, WIDTH, FF, down.iter().copied(), b),
+        matrix(
+            &mut backend,
+            AFFINE,
+            dim,
+            mod_weight.iter().copied(),
+            mod_dtype,
+        ),
+        vector(&mut backend, &bias, mod_dtype),
+    ];
+    let hidden: Vec<_> = hidden.iter().flat_map(|&x| bf16(x).to_le_bytes()).collect();
+    let rope: Vec<_> = rotations
+        .iter()
+        .flatten()
+        .flat_map(|&pair| pair)
+        .flat_map(|x| bf16(x).to_le_bytes())
+        .collect();
+    let modulation: Vec<_> = match recipe {
+        Recipe::Fl2va => coords
+            .iter()
+            .flat_map(|&x| (x as f32).to_le_bytes())
+            .collect(),
+        Recipe::Singularity => coords.iter().flat_map(|&x| bf16(x).to_le_bytes()).collect(),
+    };
+    let input = Input {
+        hidden: &hidden,
+        modulation: &modulation,
+        tags: &tags,
+        rope: &rope,
+        time: 0.0,
+        levels: [0.0, 1.0],
+    };
+    let rows = input.check(recipe).unwrap();
+    let device = DeviceBlock::new(&mut backend, &weights, recipe, &input, rows, unsafe {
+        h3_workspace_bytes(rows as i32)
+    })
+    .unwrap();
+    device.forward().unwrap();
+    let delta = difference(&device.readback().unwrap(), &expected, None).unwrap();
+    assert!(
+        delta.passes_output(0.015, 0.9998),
+        "{recipe:?} disagrees with FP64 oracle: {delta:?}"
+    );
+    eprintln!("{recipe:?} synthetic H3 block: {:.2?}", started.elapsed());
+}
+
+#[test]
+#[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
+fn synthetic_block_matches_scalar_oracle() {
+    for recipe in [Recipe::Fl2va, Recipe::Singularity] {
+        synthetic(recipe);
+    }
+}

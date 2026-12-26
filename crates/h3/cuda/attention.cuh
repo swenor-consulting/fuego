@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cublas_v2.h>
 #include <math_constants.h>
 
 namespace h3 {
@@ -52,13 +53,17 @@ __global__ void weighted_values(bf16* out, const float* p, const bf16* values,
     out[(size_t(r) * heads + head) * head_dim + d] = __float2bfloat16(sum);
 }
 
-inline int attention(const bf16* q, const bf16* k, const bf16* v,
+inline int attention(cublasHandle_t blas, const float* q, const float* k, const bf16* v,
                      bf16* out, float* scores, int rows, int padded) {
     constexpr float scale = 0.08838834764831845f; // 1/sqrt(128)
+    constexpr float zero = 0.0f;
     for (int h = 0; h < heads; ++h) {
         size_t start = size_t(h) * padded * head_dim;
-        if (!fuego_cublaslt_bf16_gemm(k + start, q + start, scores, nullptr,
-                                      padded, head_dim, rows, scale, nullptr)) return -6;
+        // Column-major K^T * Q yields contiguous keys for each query. The
+        // pedantic handle keeps these dot products in FP32, not TF32.
+        if (cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, rows, head_dim,
+                        &scale, k + start, head_dim, q + start, head_dim,
+                        &zero, scores, padded) != CUBLAS_STATUS_SUCCESS) return -6;
         softmax<<<rows, 256>>>(scores, rows, padded);
         weighted_values<<<rows, head_dim>>>(out, scores, v + start, rows, padded, h);
     }

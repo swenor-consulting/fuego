@@ -11,17 +11,39 @@ pub(crate) struct Geometry {
     pub epsilon: f64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Matrix<'a> {
+    Dense(&'a [f64]),
+    #[cfg(feature = "cuda")]
+    Sparse(&'a [(usize, usize, f64)]),
+}
+
+impl Matrix<'_> {
+    pub(crate) fn apply(self, input: &[f64], out: &mut [f64]) {
+        match self {
+            Self::Dense(values) => linear(input, values, out),
+            #[cfg(feature = "cuda")]
+            Self::Sparse(entries) => {
+                out.fill(0.0);
+                for &(row, col, value) in entries {
+                    out[row] += value * input[col];
+                }
+            }
+        }
+    }
+}
+
 pub(crate) struct Weights<'a> {
     pub norm1: &'a [f64],
-    pub q: &'a [f64],
-    pub k: &'a [f64],
-    pub v: &'a [f64],
+    pub q: Matrix<'a>,
+    pub k: Matrix<'a>,
+    pub v: Matrix<'a>,
     pub norm_q: &'a [f64],
     pub norm_k: &'a [f64],
-    pub out: &'a [f64],
+    pub out: Matrix<'a>,
     pub norm2: &'a [f64],
-    pub up: &'a [f64],
-    pub down: &'a [f64],
+    pub up: Matrix<'a>,
+    pub down: Matrix<'a>,
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -81,14 +103,14 @@ pub(crate) fn reference(
         affine(&mut x, modulation[r][0], modulation[r][1]);
         for (out, weight, gamma) in [(&mut q, w.q, w.norm_q), (&mut k, w.k, w.norm_k)] {
             let projected = &mut out[r * a..(r + 1) * a];
-            linear(&x, weight, projected);
+            weight.apply(&x, projected);
             for projected in projected.chunks_exact_mut(g.head_dim) {
                 norm(projected, gamma, g.epsilon, &mut head);
                 rotary(&mut head, coefficients[r]);
                 projected.copy_from_slice(&head);
             }
         }
-        linear(&x, w.v, &mut v[r * a..(r + 1) * a]);
+        w.v.apply(&x, &mut v[r * a..(r + 1) * a]);
     }
 
     let mut out = input.to_vec();
@@ -115,18 +137,18 @@ pub(crate) fn reference(
                 }
             }
         }
-        linear(&attention, w.out, &mut delta);
+        w.out.apply(&attention, &mut delta);
         for ((value, d), gate) in row.iter_mut().zip(&delta).zip(modulation[r][2]) {
             *value += gate * d;
         }
         norm(row, w.norm2, g.epsilon, &mut x);
         affine(&mut x, modulation[r][3], modulation[r][4]);
-        linear(&x, w.up, &mut up);
+        w.up.apply(&x, &mut up);
         let (gate, value) = up.split_at_mut(g.ff);
         for (a, &b) in value.iter_mut().zip(gate.iter()) {
             *a *= silu(b);
         }
-        linear(value, w.down, &mut delta);
+        w.down.apply(value, &mut delta);
         for ((value, d), gate) in row.iter_mut().zip(&delta).zip(modulation[r][5]) {
             *value += gate * d;
         }
@@ -152,15 +174,15 @@ mod tests {
         let one = [1., 1.];
         let w = Weights {
             norm1: &one,
-            q: &i,
-            k: &i,
-            v: &i,
+            q: Matrix::Dense(&i),
+            k: Matrix::Dense(&i),
+            v: Matrix::Dense(&i),
             norm_q: &one,
             norm_k: &one,
-            out: &i,
+            out: Matrix::Dense(&i),
             norm2: &one,
-            up: &[1., 0., 0., 1.],
-            down: &[1., -1.],
+            up: Matrix::Dense(&[1., 0., 0., 1.]),
+            down: Matrix::Dense(&[1., -1.]),
         };
         let got = reference(
             g,

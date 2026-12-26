@@ -15,7 +15,10 @@ use crate::fixture::MAX_ROWS;
 extern "C" {
     fn h3_workspace_bytes(rows: i32) -> usize;
     fn fuego_cublaslt_workspace_bytes() -> usize;
+    fn h3_score_create(handle: *mut *mut c_void) -> i32;
+    fn h3_score_destroy(handle: *mut c_void);
     fn h3_forward(
+        blas: *mut c_void,
         weights: *const *mut c_void,
         fl2va: i32,
         rows: i32,
@@ -120,18 +123,9 @@ pub struct Parity {
     pub baseline_update: Difference,
 }
 impl Parity {
-    pub fn passes(&self, recipe: Recipe, block: u8) -> bool {
-        let (output, cosine, update) = match (block, recipe) {
-            (49, Recipe::Fl2va) => (0.0271, 0.99963, Some(0.0341)),
-            (49, Recipe::Singularity) => (0.0385, 0.99926, Some(0.0458)),
-            _ => (0.015, 0.9998, None),
-        };
-        self.baseline.passes_output(output, cosine)
-            && self.candidate.passes_output(output, cosine)
-            && update.map_or_else(
-                || self.update.passes_update(self.baseline_update),
-                |limit| self.update.relative_l2 <= limit,
-            )
+    pub fn passes(&self) -> bool {
+        self.candidate.passes_against_baseline(self.baseline)
+            && self.update.passes_update(self.baseline_update)
     }
 }
 
@@ -154,6 +148,97 @@ fn upload(backend: &mut CudaUpload, data: &[u8]) -> Result<CudaWeight, String> {
     backend.copy(&mut dst, 0, data)?;
     Ok(dst)
 }
+
+struct ScoreBlas(*mut c_void);
+
+impl ScoreBlas {
+    fn new() -> Result<Self, String> {
+        let mut handle = ptr::null_mut();
+        check(
+            unsafe { h3_score_create(&mut handle) },
+            "H3 cuBLAS initialization",
+        )?;
+        Ok(Self(handle))
+    }
+}
+impl Drop for ScoreBlas {
+    fn drop(&mut self) {
+        unsafe { h3_score_destroy(self.0) };
+    }
+}
+
+struct DeviceBlock<'a> {
+    blas: ScoreBlas,
+    weights: &'a [CudaWeight; 10],
+    recipe: Recipe,
+    rows: usize,
+    x: CudaWeight,
+    modulation: CudaWeight,
+    tags: CudaWeight,
+    rope: CudaWeight,
+    out: CudaWeight,
+    work: CudaWeight,
+}
+
+impl<'a> DeviceBlock<'a> {
+    fn new(
+        backend: &mut CudaUpload,
+        weights: &'a [CudaWeight; 10],
+        recipe: Recipe,
+        input: &Input<'_>,
+        rows: usize,
+        work_bytes: usize,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            blas: ScoreBlas::new()?,
+            weights,
+            recipe,
+            rows,
+            x: upload(backend, input.hidden)?,
+            modulation: upload(backend, input.modulation)?,
+            tags: upload(backend, input.tags)?,
+            rope: upload(backend, input.rope)?,
+            out: backend.allocate(input.hidden.len())?,
+            work: backend.allocate(work_bytes)?,
+        })
+    }
+
+    fn forward(&self) -> Result<(), String> {
+        let weights = self.weights.each_ref().map(CudaWeight::as_device_ptr);
+        check(
+            unsafe {
+                h3_forward(
+                    self.blas.0,
+                    weights.as_ptr(),
+                    i32::from(self.recipe == Recipe::Fl2va),
+                    self.rows as i32,
+                    self.x.as_device_ptr(),
+                    self.modulation.as_device_ptr(),
+                    self.tags.as_device_ptr(),
+                    self.rope.as_device_ptr(),
+                    self.out.as_device_ptr(),
+                    self.work.as_device_ptr(),
+                )
+            },
+            "H3 forward (negative codes indicate GEMM failure)",
+        )
+    }
+
+    fn readback(&self) -> Result<Vec<f32>, String> {
+        check(unsafe { spark_cuda_sync() }, "H3 forward synchronization")?;
+        let mut raw = vec![0u8; self.rows * WIDTH * 2];
+        check(
+            unsafe {
+                spark_cuda_memcpy_d2h(raw.as_mut_ptr().cast(), self.out.as_device_ptr(), raw.len())
+            },
+            "H3 output download",
+        )?;
+        Ok(bf16_values(&raw).collect())
+    }
+}
+
+#[cfg(test)]
+mod spark_test;
 
 pub fn bf16_values(data: &[u8]) -> impl Iterator<Item = f32> + '_ {
     data.chunks_exact(2)
@@ -215,42 +300,16 @@ impl Job<'_> {
         )?;
         let peak_buffer_bytes =
             weights.resident_bytes + (device_run_bytes.max(STAGING_BYTES) + host_bytes) as u64;
-        let ptrs = weights.weights.each_ref().map(CudaWeight::as_device_ptr);
-        let x = upload(&mut backend, self.input.hidden)?;
-        let mod_input = upload(&mut backend, self.input.modulation)?;
-        let tags = upload(&mut backend, self.input.tags)?;
-        let rope = upload(&mut backend, self.input.rope)?;
-        let out = backend.allocate(in_bytes)?;
-        let work = backend.allocate(work_bytes)?;
-        let forward = || {
-            check(
-                unsafe {
-                    h3_forward(
-                        ptrs.as_ptr(),
-                        i32::from(weights.recipe == Recipe::Fl2va),
-                        rows as i32,
-                        x.as_device_ptr(),
-                        mod_input.as_device_ptr(),
-                        tags.as_device_ptr(),
-                        rope.as_device_ptr(),
-                        out.as_device_ptr(),
-                        work.as_device_ptr(),
-                    )
-                },
-                "H3 forward (negative codes indicate GEMM failure)",
-            )
-        };
-        forward()?;
-        check(unsafe { spark_cuda_sync() }, "H3 forward synchronization")?;
-        let mut raw = vec![0u8; in_bytes];
-        check(
-            unsafe {
-                spark_cuda_memcpy_d2h(raw.as_mut_ptr().cast(), out.as_device_ptr(), in_bytes)
-            },
-            "H3 output download",
+        let device = DeviceBlock::new(
+            &mut backend,
+            &weights.weights,
+            weights.recipe,
+            &self.input,
+            rows,
+            work_bytes,
         )?;
-        let actual: Vec<_> = bf16_values(&raw).collect();
-        drop(raw);
+        device.forward()?;
+        let actual = device.readback()?;
         let input: Vec<_> = bf16_values(self.input.hidden).collect();
         let parity = Parity {
             candidate: difference(&actual, self.fp32, None)?,
@@ -258,7 +317,7 @@ impl Job<'_> {
             update: difference(&actual, self.fp32, Some(&input))?,
             baseline_update: difference(self.original_bf16, self.fp32, Some(&input))?,
         };
-        if rows != 384 || !parity.passes(self.recipe, self.index) {
+        if rows != 384 || !parity.passes() {
             return Ok(Report {
                 parity,
                 timing: None,
@@ -268,7 +327,7 @@ impl Job<'_> {
         drop((input, actual));
         const WARMUPS: usize = 3;
         for _ in 0..WARMUPS {
-            forward()?;
+            device.forward()?;
         }
         check(unsafe { spark_cuda_sync() }, "H3 warmups")?;
         let start = Event::new()?;
@@ -276,7 +335,7 @@ impl Job<'_> {
         let mut times = Vec::with_capacity(self.runs);
         for _ in 0..self.runs {
             start.record()?;
-            forward()?;
+            device.forward()?;
             end.record()?;
             check(unsafe { cudaEventSynchronize(end.0) }, "H3 timed forward")?;
             let mut ms = 0.0;

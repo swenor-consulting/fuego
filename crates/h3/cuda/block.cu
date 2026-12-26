@@ -20,7 +20,8 @@ struct BlockWeights {
     const void *mod_weight, *mod_bias;
 };
 
-// Own one layout for checked sizing and partitioning. No tensor scales as rows squared.
+// Own one layout for checked sizing and partitioning. The only quadratic
+// allocation is one score matrix shared by all heads (at most 4,096 rows).
 struct Scratch {
     size_t bytes = 0;
     char* base;
@@ -33,19 +34,19 @@ struct Scratch {
 struct Layout {
     int padded;
     int chunk;
-    bf16 *q, *k, *v, *attention_out, *x, *projected, *activated;
+    float *q, *k;
+    bf16 *v, *attention_out, *x, *projected, *activated;
     bf16 *mod, *temb;
-    float *attention_state, *mod_acc, *qk_tile;
+    float *attention_state, *mod_acc;
     size_t bytes;
     Layout(void* base, int rows) : padded((rows + key_tile - 1) / key_tile * key_tile), chunk(rows < slab ? rows : slab) {
         Scratch s{0, static_cast<char*>(base)};
-        q = s.take<bf16>(size_t(padded) * qkv);
-        k = s.take<bf16>(size_t(padded) * qkv);
+        q = s.take<float>(size_t(padded) * qkv);
+        k = s.take<float>(size_t(padded) * qkv);
         v = s.take<bf16>(size_t(padded) * qkv);
         attention_out = s.take<bf16>(size_t(rows) * qkv);
         x = s.take<bf16>(size_t(chunk) * width);
-        projected = s.take<bf16>(size_t(chunk) * (2 * ff)); // BF16 V or packed MLP
-        qk_tile = s.take<float>(size_t(chunk) * (2 * qkv));
+        projected = s.take<bf16>(size_t(chunk) * (2 * ff)); // packed QKV or MLP
         activated = s.take<bf16>(size_t(chunk) * ff);
         mod = s.take<bf16>(2 * affine);
         temb = s.take<bf16>(2 * dense_time);
@@ -97,21 +98,17 @@ __global__ void norm_affine(bf16* out, const bf16* x, const bf16* weight,
     }
 }
 
-__global__ void pack_qkv(bf16* q, bf16* k, bf16* v, const float* qk_tile, const bf16* v_tile,
+__global__ void pack_qkv(float* q, float* k, bf16* v, const bf16* projected,
                          const bf16* nq, const bf16* nk, const bf16* coeff,
-                         int start, int count, int padded) {
+                         int start, int padded) {
     int local = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
     int r = start + local;
     size_t offset = (size_t(head) * padded + r) * head_dim + d;
-    if (local >= count) {
-        q[offset] = k[offset] = v[offset] = __float2bfloat16(0.0f); // masked GEMM tail
-        return;
-    }
-    size_t src = size_t(local) * 2 * qkv + head * head_dim + d;
-    v[offset] = v_tile[size_t(local) * qkv + head * head_dim + d];
+    size_t src = size_t(local) * 3 * qkv + head * head_dim + d;
+    v[offset] = projected[src + 2 * qkv];
     __shared__ float normed[head_dim];
     for (int component = 0; component < 2; ++component) {
-        float x = qk_tile[src + component * qkv];
+        float x = __bfloat162float(projected[src + component * qkv]);
         float inv = norm_scale<128>(x * x, head_dim);
         normed[d] = x * inv * __bfloat162float((component ? nk : nq)[d]);
         __syncthreads();
@@ -123,9 +120,8 @@ __global__ void pack_qkv(bf16* q, bf16* k, bf16* v, const float* qk_tile, const 
             float a = normed[j], b = normed[j + rope];
             out = d < rope ? c * a - s * b : s * a + c * b;
         }
-        // Q/K have one rounding boundary: FP32 from the projection through
-        // RMSNorm and RoPE, rounded BF16 just before entering attention.
-        (component ? k : q)[offset] = __float2bfloat16(out);
+        // Keep Q and K in FP32 from RMSNorm through the score GEMM.
+        (component ? k : q)[offset] = out;
         __syncthreads();
     }
 }
@@ -181,7 +177,17 @@ bool gemm(int rows, int inner, int cols, const bf16* input, const bf16* weight, 
 
 extern "C" size_t h3_workspace_bytes(int rows) { return h3::Layout(nullptr, rows).bytes; }
 
-extern "C" int h3_forward(const h3::BlockWeights* w, int fl2va,
+extern "C" int h3_score_create(cublasHandle_t* handle) {
+    auto status = cublasCreate(handle);
+    if (status != CUBLAS_STATUS_SUCCESS) return status;
+    status = cublasSetMathMode(*handle, CUBLAS_PEDANTIC_MATH);
+    if (status != CUBLAS_STATUS_SUCCESS) cublasDestroy(*handle);
+    return status;
+}
+
+extern "C" void h3_score_destroy(cublasHandle_t handle) { cublasDestroy(handle); }
+
+extern "C" int h3_forward(cublasHandle_t blas, const h3::BlockWeights* w, int fl2va,
                           int rows, const h3::bf16* input, const void* time, const unsigned char* tags,
                           const h3::bf16* coeff, h3::bf16* output, void* work) {
     using namespace h3;
@@ -199,14 +205,12 @@ extern "C" int h3_forward(const h3::BlockWeights* w, int fl2va,
     for (int start = 0; start < rows; start += s.chunk) {
         int count = min(rows - start, s.chunk);
         norm_affine<<<count, 256>>>(s.x, input + size_t(start) * width, w->norm1, s.mod, tags + start);
-        if (!fuego_cublaslt_bf16_gemm(w->qkv_proj, s.x, s.qk_tile, nullptr,
-                                      2 * qkv, width, count, 1.0f, nullptr)) return -2;
-        if (!gemm(count, width, qkv, s.x, w->qkv_proj + size_t(2 * qkv) * width, s.projected)) return -7;
-        int pack = (count + key_tile - 1) / key_tile * key_tile;
-        pack_qkv<<<dim3(pack, heads), head_dim>>>(s.q, s.k, s.v, s.qk_tile, s.projected,
-                                                 w->norm_q, w->norm_k, coeff, start, count, s.padded);
+        if (!gemm(count, width, 3 * qkv, s.x, w->qkv_proj, s.projected)) return -2;
+        pack_qkv<<<dim3(count, heads), head_dim>>>(s.q, s.k, s.v, s.projected,
+                                                  w->norm_q, w->norm_k, coeff, start, s.padded);
     }
-    if (int status = attention(s.q, s.k, s.v, s.attention_out, s.attention_state, rows, s.padded)) return status;
+    if (int status = attention(blas, s.q, s.k, s.v, s.attention_out, s.attention_state, rows, s.padded))
+        return status;
     for (int start = 0; start < rows; start += s.chunk) {
         int count = min(rows - start, s.chunk);
         auto x = input + size_t(start) * width;
