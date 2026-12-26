@@ -1,0 +1,65 @@
+# H3 block check
+
+Maintainer: [@cswenor](https://github.com/cswenor). This experimental crate is not
+part of the server build. It runs one BF16 transformer block on an exclusive
+DGX Spark, for FL2VA or Singularity. It does not generate video or audio. The
+operator must have a licence for the weights and comply with its territorial
+restrictions (including the USA, EU, UK and South Korea). Fuego includes no weights,
+adapters, model downloads, inputs or media. See [NOTICE](NOTICE) for code attribution.
+
+## Run on a Spark
+
+With CUDA 13.0 and local, licensed adapter-applied weights:
+
+```sh
+cargo run --locked --release -p fuego-h3 --features cuda --bin h3-block-check -- \
+  RECIPE BLOCK BUNDLE FIXTURE FP32 BF16 ROW-RUNS BUDGET-MiB RUNS
+```
+
+- `RECIPE` is `fl2va` or `singularity`. `BLOCK` is its zero-based index (0–49).
+- `BUNDLE` follows the [local bundle contract](../../DESIGN.md#local-bundle-format-and-admission):
+  identity recipe `h3`, variant equal to `RECIPE`, a digest-checked `block.json` marked
+  as configuration containing `{"block":0}` for block 0, and the ten indexed
+  tensors below. Weights already include the desired adapter strength. The loader
+  retains an open descriptor per component during load so it copies the checked
+  file. If it hits the process descriptor limit (`EMFILE`), combine small components
+  and rebuild the index, or raise the process's open-file limit.
+
+| Local tensor name | Shape | Dtype |
+|---|---|---|
+| `norm1.weight`, `norm2.weight` | `[5376]` each | BF16 |
+| `attn.qkv_proj.weight` | `[21504,5376]`, Q then K then V | BF16 |
+| `attn.norm_q.weight`, `attn.norm_k.weight` | `[128]` each | BF16 |
+| `attn.out_proj.weight` | `[5376,7168]` | BF16 |
+| `mlp.fc1.weight` | `[28672,5376]`, gate then value | BF16 |
+| `mlp.fc2.weight` | `[5376,14336]` | BF16 |
+| `adaln_proj.linear.weight` | `[96768,8]` for FL2VA; `[96768,2688]` for Singularity | F16 / BF16 |
+| `adaln_proj.linear.bias` | `[96768]` | F16 / BF16 |
+
+- `FIXTURE` is local safetensors containing `bBLOCK.in` (BF16 `[rows,5376]`),
+  `positions` (BF16 `[1,rows,1,48,2,2]`, `[cos,-sin;sin,cos]`), `time` (F32 `[1]`),
+  `levels` (F32 `[2]`), and `modulation` (FL2VA F32 `[2,8]` after activation;
+  Singularity BF16 `[2,2688]` before SiLU). This is a packed input after conditioning.
+  The block consumes the supplied modulation coordinates rather than recomputing
+  them from time and levels. It processes one unmasked, noncausal attention document.
+  Inputs over 4,096 rows are refused; this is a correctness path, not long-video attention.
+- `FP32` and `BF16` are separate local safetensors files, each containing `bBLOCK.out`
+  with the matching shape, from the same input and effective weights. Use an
+  independent no-TF32 FP32 reference and the original's BF16 SDPA path, not an INT8 output.
+- `ROW-RUNS` is a comma-separated list of `count:tag`. The tag is `level*3+kind`
+  (video 0, text 1, audio 2); all rows must be covered exactly once in packed order.
+- `BUDGET-MiB` is the available operator budget after OS and CUDA driver headroom.
+  `RUNS` is 5–1,000. The command only records times at 384 rows after the parity gate
+  passes. The numbers are isolated block measurements, not step or video speed.
+
+Stdout is numeric. The first four lines are relative L2, largest absolute error
+and cosine for Fuego output, original BF16 output, Fuego update and original BF16
+update, each against FP32. An update is output minus the supplied input. The fifth
+line is the parity verdict (`1` pass or `0` fail) and accounted peak buffer bytes,
+including fixture and workspace buffers but not OS/driver usage. If timed, the
+sixth line is median, min and max device milliseconds, run count and warmup count.
+Exit 1 is a parity failure; exit 2 is an input or runtime error (stderr). Keep these
+results private; Fuego's testing protocol does not yet cover media benchmarks.
+
+CPU-only: `cargo test --locked -p fuego-h3` checks the local contracts and synthetic
+scalar calculations without compiling CUDA.

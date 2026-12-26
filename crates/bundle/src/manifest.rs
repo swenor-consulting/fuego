@@ -112,6 +112,11 @@ pub struct PreparedBundle {
 }
 
 impl PreparedBundle {
+    /// Metadata only. File contents have not yet been checked against the manifest.
+    pub fn tensors(&self) -> impl Iterator<Item = &Tensor> {
+        self.files.values().flat_map(|file| &file.tensors)
+    }
+
     pub fn open(root: &Path, recipe: &str, variant: &str) -> Result<Self, String> {
         let root = open_path(libc::AT_FDCWD, root, true, false)
             .map_err(|e| format!("bundle directory {}: {e}", root.display()))?;

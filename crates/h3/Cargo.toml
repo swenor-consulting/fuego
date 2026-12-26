@@ -1,0 +1,19 @@
+[package]
+name = "fuego-h3"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+
+[features]
+cuda = ["dep:fuego-kernels"]
+
+[dependencies]
+fuego-bundle = { path = "../bundle" }
+fuego-kernels = { path = "../kernels", features = ["bundle"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "h3-block-check"
+path = "src/bin/block_check.rs"
+required-features = ["cuda"]

@@ -1,0 +1,9 @@
+Fuego H3
+
+Block algebra and dense modulation based on Diffusers:
+src/diffusers/models/transformers/transformer_minimax_h3.py
+Revision: 0fe91f0368fa636e43701120873fd4270a2e0915
+Copyright 2025 The MiniMax Team and The HuggingFace Team. All rights reserved.
+Licensed under the Apache License, Version 2.0. See the repository LICENSE.
+
+This notice does not grant any rights to the model weights.

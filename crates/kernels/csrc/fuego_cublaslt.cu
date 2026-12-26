@@ -473,6 +473,9 @@ static uint64_t algo_key(int mode, int M, int N, int K, int out_ty) {
 
 extern "C" {
 
+// The standalone H3 caller includes the workspace in its run reservation.
+size_t fuego_cublaslt_workspace_bytes() { return FUEGO_LT_WS_BYTES; }
+
 // 1. Native BF16xBF16 -> FP32/BF16 Tensor Core GEMM (returns 1 if executed, 0 if unsupported)
 int fuego_cublaslt_bf16_gemm(
     const void* W, const void* X, float* Y_f32, void* Y_bf16,

@@ -7,6 +7,15 @@ members = [
     "crates/kernels",
     "crates/model",
     "crates/engine",
+    "crates/h3",
+]
+default-members = [
+    "crates/bundle",
+    "crates/spec",
+    "crates/rdma",
+    "crates/kernels",
+    "crates/model",
+    "crates/engine",
 ]
 
 [workspace.package]
