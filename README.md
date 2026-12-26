@@ -102,6 +102,15 @@ export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
   --http-bind 0.0.0.0:18080
 ```
 
+### HTTP API
+
+Both servers expose `/health`, `/v1/models`, `/tokenize`, `/v1/completions`, and `/v1/chat/completions`.
+
+- `POST /tokenize` takes `prompt` text and optional `add_special_tokens` (default `true`). On DeepSeek this prepends BOS. The response includes `tokens`, `count`, and `max_model_len`.
+- `POST /v1/completions` accepts text or a nonempty array of vocabulary token IDs as `prompt`. IDs are used exactly as supplied, with no automatic BOS. Invalid IDs return HTTP 400.
+- On both generation endpoints, `cache_salt` must match for prefix reuse (omitted matches omitted). Set `ignore_eos: true` to generate `max_tokens` tokens, count them all in usage, and finish with `length`. Prompt logprob scoring still returns at most one generated token.
+- In chat, set `chat_template_kwargs.thinking` or `chat_template_kwargs.enable_thinking` to `false` to disable thinking. An explicit `reasoning_effort` wins. DeepSeek defaults to thinking off.
+
 ## Proof and Automated Tests
 
 Every number published on [enfuego.dev](https://enfuego.dev) is tied to a 40-character git revision and SHA-256 checksummed benchmark artifacts under `bench/results/`.

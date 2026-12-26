@@ -226,10 +226,10 @@ pub enum CompletionPrompt {
 }
 
 #[derive(Deserialize, Debug)]
-struct TokenizeReq {
-    prompt: String,
+pub(crate) struct TokenizeReq {
+    pub(crate) prompt: String,
     #[serde(default = "default_true")]
-    add_special_tokens: bool,
+    pub(crate) add_special_tokens: bool,
 }
 
 #[derive(Deserialize, Debug)]
@@ -335,7 +335,7 @@ pub fn context_overflow_response(
 }
 
 /// The generation loops always emit the prefill token, so a zero budget cannot be served.
-fn zero_max_tokens_response() -> Response {
+pub(crate) fn zero_max_tokens_response() -> Response {
     let body = serde_json::json!({
         "error": {
             "message": "max_tokens must be at least 1.",
@@ -1209,12 +1209,12 @@ struct AppState {
 }
 
 /// An explicit `reasoning_effort` wins over the `thinking`/`enable_thinking` template switches.
-fn requested_effort<'a>(reasoning_effort: Option<&'a str>, template_kwargs: Option<&serde_json::Value>) -> Option<&'a str> {
+pub(crate) fn requested_effort<'a>(reasoning_effort: Option<&'a str>, template_kwargs: Option<&serde_json::Value>) -> Option<&'a str> {
     let off = |key: &str| template_kwargs.and_then(|k| k.get(key)).and_then(|v| v.as_bool()) == Some(false);
     reasoning_effort.or(if off("thinking") || off("enable_thinking") { Some("none") } else { None })
 }
 
-fn check_token_ids(ids: &[serde_json::Number], vocab_size: usize) -> Option<Vec<u32>> {
+pub(crate) fn check_token_ids(ids: &[serde_json::Number], vocab_size: usize) -> Option<Vec<u32>> {
     ids.iter()
         .map(|n| n.as_u64().filter(|&id| id < vocab_size as u64).map(|id| id as u32))
         .collect()
@@ -1992,7 +1992,7 @@ async fn handle_models(State(st): State<AppState>) -> Json<serde_json::Value> {
 
 /// `(completion_tokens, total_tokens)`. With `ignore_eos`, control tokens after an end token
 /// belong to no channel, so every generated token is counted to match `max_tokens`.
-fn chat_token_usage(t: &Timings, visible: usize, reasoning: usize, ignore_eos: bool) -> (usize, usize) {
+pub(crate) fn chat_token_usage(t: &Timings, visible: usize, reasoning: usize, ignore_eos: bool) -> (usize, usize) {
     if ignore_eos {
         (t.completion_tokens, t.prompt_tokens + t.completion_tokens)
     } else {
