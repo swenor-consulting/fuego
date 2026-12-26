@@ -17,9 +17,14 @@ or dsv4-pico):
 import argparse
 import concurrent.futures
 import json
+import re
 import sys
 import time
 import urllib.request
+
+HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
+ZERO_SHA = "0" * 40
+VALID_EFFORTS = {"none", "low", "medium", "high", "xhigh", "enabled"}
 
 
 WORKLOADS = [
@@ -76,6 +81,8 @@ def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
     text_parts = []
     usage = {}
     timings = {}
+    finish_reason = None
+    saw_done = False
     with urllib.request.urlopen(req, timeout=300) as resp:
         for raw in resp:
             line = raw.decode("utf-8", errors="replace").strip()
@@ -83,6 +90,7 @@ def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
                 continue
             payload = line[5:].strip()
             if payload == "[DONE]":
+                saw_done = True
                 break
             try:
                 obj = json.loads(payload)
@@ -94,6 +102,8 @@ def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
                 timings = obj["timings"]
             ch = obj.get("choices") or []
             if ch:
+                if ch[0].get("finish_reason"):
+                    finish_reason = ch[0]["finish_reason"]
                 delta = ch[0].get("delta") or {}
                 if (extra or {}).get("reasoning_effort") == "none" and delta.get("reasoning_content"):
                     raise RuntimeError("Unexpected reasoning_content emitted while reasoning_effort='none'")
@@ -104,13 +114,29 @@ def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
                     chunks += 1
                     text_parts.append(content)
     t_end = time.perf_counter()
+    if not saw_done:
+        raise RuntimeError("SSE stream ended prematurely without [DONE]")
     if t_first is None:
-        t_first = t_end
+        raise RuntimeError("No visible content tokens received in SSE stream")
     ttft_ms = (t_first - t0) * 1e3
     total_ms = (t_end - t0) * 1e3
     gen_s = max(t_end - t_first, 1e-6)
-    comp_toks = usage.get("completion_tokens") or timings.get("completion_tokens") or chunks
-    prompt_toks = usage.get("prompt_tokens") or timings.get("prompt_tokens") or 0
+    if "completion_tokens" in usage and usage["completion_tokens"] is not None:
+        comp_toks = int(usage["completion_tokens"])
+    elif "completion_tokens" in timings and timings["completion_tokens"] is not None:
+        comp_toks = int(timings["completion_tokens"])
+    else:
+        comp_toks = chunks
+    if comp_toks <= 0:
+        raise RuntimeError(f"Expected positive completion_tokens in SSE stream, got {comp_toks!r}")
+    if finish_reason is None:
+        raise RuntimeError("Missing finish_reason in SSE stream")
+    if "prompt_tokens" in usage and usage["prompt_tokens"] is not None:
+        prompt_toks = int(usage["prompt_tokens"])
+    elif "prompt_tokens" in timings and timings["prompt_tokens"] is not None:
+        prompt_toks = int(timings["prompt_tokens"])
+    else:
+        prompt_toks = 0
     ctd = usage.get("completion_tokens_details") or {}
     if isinstance(ctd, dict) and "reasoning_tokens" in ctd and ctd["reasoning_tokens"] is not None:
         reasoning_toks = int(ctd["reasoning_tokens"])
@@ -120,17 +146,20 @@ def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
         reasoning_toks = None
     # Use steady post-TTFT decode tok/s when comp_toks > 1
     decode_tps = ((comp_toks - 1) / gen_s) if comp_toks > 1 else (comp_toks / max(total_ms * 1e-3, 1e-6))
+    decode_tps_val = round(decode_tps, 2) if decode_tps >= 0.01 else float(f"{decode_tps:.6g}")
     rec = {
         "prompt_tokens": prompt_toks,
         "completion_tokens": comp_toks,
         "ttft_ms": round(ttft_ms, 2),
         "total_ms": round(total_ms, 2),
-        "decode_tps": round(decode_tps, 2),
+        "decode_tps": decode_tps_val,
         "timings": timings,
         "preview": "".join(text_parts)[:160].replace("\n", "\\n"),
     }
     if reasoning_toks is not None:
         rec["reasoning_tokens"] = reasoning_toks
+    if finish_reason is not None:
+        rec["finish_reason"] = finish_reason
     return rec
 
 
@@ -159,12 +188,31 @@ def main():
     ap.add_argument("--concurrency", default="1,4,8", help="Comma-separated multi-user concurrency levels (e.g. 1,4,8,16)")
     ap.add_argument("--conc-tokens", type=int, default=128)
     ap.add_argument("--reasoning-effort", default="none")
+    ap.add_argument("--max-reasoning-tokens", type=int, default=None)
+    ap.add_argument("--engine-revision", required=True)
     ap.add_argument("--topology", default=None)
     ap.add_argument("--api-key", default=None)
     args = ap.parse_args()
+    if not HEX40.match(args.engine_revision) or args.engine_revision == ZERO_SHA:
+        raise ValueError(f"--engine-revision must be a non-zero 40-char lowercase git SHA, got {args.engine_revision!r}")
+    if args.reasoning_effort not in VALID_EFFORTS:
+        raise ValueError(f"--reasoning-effort must be one of {sorted(VALID_EFFORTS)}, got {args.reasoning_effort!r}")
     import os
     api_key = args.api_key or os.environ.get("OPENAI_API_KEY")
     base_extra = {"reasoning_effort": args.reasoning_effort} if args.reasoning_effort else None
+    if args.reasoning_effort == "none":
+        if args.max_reasoning_tokens is not None:
+            raise ValueError("--max-reasoning-tokens must not be set when --reasoning-effort is 'none'")
+        max_rsn = None
+    else:
+        if args.max_reasoning_tokens is None or not (1 <= args.max_reasoning_tokens <= 16384):
+            raise ValueError("--max-reasoning-tokens (int in 1..16384) is required when --reasoning-effort != 'none'")
+        max_rsn = args.max_reasoning_tokens
+    workload_extra = dict(base_extra) if base_extra else {}
+    if max_rsn is not None:
+        workload_extra["max_reasoning_tokens"] = max_rsn
+    if not workload_extra:
+        workload_extra = None
 
     # Auto-detect model id from /v1/models
     model = args.model
@@ -176,17 +224,39 @@ def main():
             model = mdata["data"][0]["id"]
     print(f"=== Benchmarking [{args.label}] url={args.url} model={model} ===", flush=True)
 
-    # Warmup (short 16-tok request so CUDA graphs & caches are warm)
-    _ = sse_chat(args.url, model, [{"role": "user", "content": "Say hello in five words."}], 16, extra=base_extra, api_key=api_key)
+    # Warmup (short 16-tok request so CUDA graphs & caches are warm; always effort=none so it finishes fast with visible text)
+    _ = sse_chat(args.url, model, [{"role": "user", "content": "Say hello in five words."}], 16, extra={"reasoning_effort": "none"}, api_key=api_key)
 
-    results = {"label": args.label, "url": args.url, "model": model, "reasoning_effort": args.reasoning_effort, "workloads": {}, "prefill": {}, "prefix_cache": {}, "concurrency": {}}
+    results = {
+        "label": args.label,
+        "url": args.url,
+        "model": model,
+        "engine_revision": args.engine_revision,
+        "reasoning_effort": args.reasoning_effort,
+        "workloads": {},
+        "prefill": {},
+        "prefix_cache": {},
+        "concurrency": {},
+    }
+    if max_rsn is not None:
+        results["max_reasoning_tokens"] = max_rsn
     if args.topology:
         results["topology"] = args.topology
 
     # 1. 5 Decode workloads
     tps_list = []
     for name, prompt, max_tok in WORKLOADS:
-        res = sse_chat(args.url, model, [{"role": "user", "content": prompt}], max_tok, extra=base_extra, api_key=api_key)
+        res = sse_chat(args.url, model, [{"role": "user", "content": prompt}], max_tok, extra=workload_extra, api_key=api_key)
+        if max_rsn is not None:
+            rt_val = res.get("reasoning_tokens")
+            if res.get("finish_reason") != "stop":
+                raise RuntimeError(
+                    f"Workload {name} ended with finish_reason={res.get('finish_reason')!r} (must be 'stop' for thinking runs; budget reached)"
+                )
+            if type(rt_val) is not int or res["completion_tokens"] + rt_val > max_tok + max_rsn:
+                raise RuntimeError(
+                    f"Workload {name} token total ({res['completion_tokens']} + {rt_val}) exceeds {max_tok + max_rsn}"
+                )
         results["workloads"][name] = res
         tps_list.append(res["decode_tps"])
         tm = res.get("timings") or {}
@@ -207,12 +277,18 @@ def main():
     # 2. Cold Prefill (512, 1024, 2048, 4096 approx tokens, unique prefix per length!)
     for target_len in [512, 1024, 2048, 4096]:
         p_txt = f"[COLD_RUN_{args.label}_{target_len}_{int(time.time())}]\n" + make_filler_prompt(target_len)
-        res = sse_chat(args.url, model, [{"role": "user", "content": p_txt}], 4, extra=base_extra, api_key=api_key)
-        ptok = res["prompt_tokens"] or target_len
-        pf_ms = res.get("timings", {}).get("prefill_ms") or res["ttft_ms"]
+        res = sse_chat(args.url, model, [{"role": "user", "content": p_txt}], 4, extra=workload_extra, api_key=api_key)
+        ptok = res["prompt_tokens"]
+        if ptok <= 0:
+            raise RuntimeError(f"Prefill ~{target_len} missing measured prompt_tokens")
+        pf_ms = (res.get("timings") or {}).get("prefill_ms")
+        if pf_ms is None or pf_ms <= 0:
+            raise RuntimeError(f"Prefill ~{target_len} missing measured timings.prefill_ms")
         pf_tps = round(ptok / max(pf_ms * 1e-3, 1e-6), 1)
         results["prefill"][str(target_len)] = {
             "prompt_tokens": ptok,
+            "completion_tokens": res["completion_tokens"],
+            "finish_reason": res["finish_reason"],
             "ttft_ms": res["ttft_ms"],
             "prefill_ms": round(pf_ms, 2),
             "prefill_tps": pf_tps,
@@ -224,7 +300,7 @@ def main():
 
     # 3. Multi-turn Prefix KV Cache Reuse (~1024-tok shared doc)
     shared_doc = f"[PREFIX_TEST_{int(time.time())}]\n" + make_filler_prompt(1024)
-    t1 = sse_chat(args.url, model, [{"role": "user", "content": shared_doc}], 32, extra=base_extra, api_key=api_key)
+    t1 = sse_chat(args.url, model, [{"role": "user", "content": shared_doc}], 32, extra=workload_extra, api_key=api_key)
     t2 = sse_chat(
         args.url,
         model,
@@ -234,17 +310,37 @@ def main():
             {"role": "user", "content": "Now list three bullet points on RoCEv2 overlap."},
         ],
         32,
-        extra=base_extra,
+        extra=workload_extra,
         api_key=api_key,
     )
-    results["prefix_cache"] = {
+    if max_rsn is not None:
+        for turn_name, turn_res in (("turn1", t1), ("turn2", t2)):
+            rt_val = turn_res.get("reasoning_tokens")
+            if turn_res.get("finish_reason") != "stop":
+                raise RuntimeError(
+                    f"Prefix probe {turn_name} ended with finish_reason={turn_res.get('finish_reason')!r} (must be 'stop' for thinking runs; budget reached)"
+                )
+            if type(rt_val) is not int or turn_res["completion_tokens"] + rt_val > 32 + max_rsn:
+                raise RuntimeError(
+                    f"Prefix probe {turn_name} token total ({turn_res['completion_tokens']} + {rt_val}) exceeds {32 + max_rsn}"
+                )
+    pc_rec = {
         "turn1_ttft_ms": t1["ttft_ms"],
         "turn2_ttft_ms": t2["ttft_ms"],
         "turn1_prompt_tokens": t1["prompt_tokens"],
         "turn2_prompt_tokens": t2["prompt_tokens"],
+        "turn1_completion_tokens": t1["completion_tokens"],
+        "turn2_completion_tokens": t2["completion_tokens"],
+        "turn1_finish_reason": t1["finish_reason"],
+        "turn2_finish_reason": t2["finish_reason"],
         "turn2_cached_tokens": t2.get("timings", {}).get("cached_prefix_tokens", 0),
         "speedup_x": round(t1["ttft_ms"] / max(t2["ttft_ms"], 0.1), 2),
     }
+    if t1.get("reasoning_tokens") is not None:
+        pc_rec["turn1_reasoning_tokens"] = t1["reasoning_tokens"]
+    if t2.get("reasoning_tokens") is not None:
+        pc_rec["turn2_reasoning_tokens"] = t2["reasoning_tokens"]
+    results["prefix_cache"] = pc_rec
     print(
         f"  [prefix_cache] Turn1 TTFT={t1['ttft_ms']:.1f}ms -> Turn2 TTFT={t2['ttft_ms']:.1f}ms "
         f"({results['prefix_cache']['speedup_x']:.2f}x faster, cached={results['prefix_cache']['turn2_cached_tokens']})",
@@ -266,12 +362,14 @@ def main():
         c = int(c_str)
         def run_one(i):
             prompt = f"[CONC_C{c}_U{i}_{int(time.time())}] " + conc_prompts[i % len(conc_prompts)]
-            return sse_chat(args.url, model, [{"role": "user", "content": prompt}], args.conc_tokens, extra=base_extra, api_key=api_key)
+            return sse_chat(args.url, model, [{"role": "user", "content": prompt}], args.conc_tokens, extra=workload_extra, api_key=api_key)
         t_c0 = time.perf_counter()
         with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
             outs = list(ex.map(run_one, range(c)))
         wall_s = max(time.perf_counter() - t_c0, 1e-6)
         tot_toks = sum(o["completion_tokens"] for o in outs)
+        if tot_toks <= 0:
+            raise RuntimeError(f"Concurrency c={c} produced 0 visible tokens across {c} requests")
         agg_tps = round(tot_toks / wall_s, 2)
         avg_user_tps = round(sum(o["decode_tps"] for o in outs) / len(outs), 2)
         avg_ttft = round(sum(o["ttft_ms"] for o in outs) / len(outs), 1)

@@ -7,8 +7,15 @@ prefix-cached follow-ups with 3 repetitions per size.
 """
 import argparse
 import json
+import re
 import time
 import urllib.request
+
+HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
+ZERO_SHA = "0" * 40
+VALID_EFFORTS = {"none", "low", "medium", "high", "xhigh", "enabled"}
+MUSE_EFFORTS = {"none", "low", "medium", "high", "xhigh"}
+DEEP_EFFORTS = {"none", "enabled"}
 
 
 BASE_PARA = (
@@ -35,7 +42,15 @@ def detect_model(url: str) -> str:
         return json.loads(r.read().decode("utf-8"))["data"][0]["id"]
 
 
-def sse_chat(url: str, model: str, messages, max_tokens: int = 256, reasoning_effort: str = "none", max_reasoning_tokens: int | None = None):
+def sse_chat(
+    url: str,
+    model: str,
+    messages,
+    max_tokens: int = 256,
+    reasoning_effort: str = "none",
+    max_reasoning_tokens: int | None = None,
+    allow_empty_completion: bool = False,
+):
     body = {
         "model": model,
         "messages": messages,
@@ -59,6 +74,7 @@ def sse_chat(url: str, model: str, messages, max_tokens: int = 256, reasoning_ef
     usage = {}
     timings = {}
     finish_reason = None
+    saw_done = False
     with urllib.request.urlopen(req, timeout=600) as resp:
         for raw in resp:
             line = raw.decode("utf-8", errors="replace").strip()
@@ -66,6 +82,7 @@ def sse_chat(url: str, model: str, messages, max_tokens: int = 256, reasoning_ef
                 continue
             payload = line[5:].strip()
             if payload == "[DONE]":
+                saw_done = True
                 break
             try:
                 obj = json.loads(payload)
@@ -89,11 +106,13 @@ def sse_chat(url: str, model: str, messages, max_tokens: int = 256, reasoning_ef
                     chunks += 1
                     text_parts.append(content)
     t_end = time.perf_counter()
-    if t_first is None:
+    if not saw_done:
+        raise RuntimeError("SSE stream ended prematurely without [DONE]")
+    if t_first is None and not allow_empty_completion:
         raise RuntimeError("No visible content tokens received in SSE stream")
-    ttft_ms = (t_first - t0) * 1e3
+    ttft_ms = ((t_first - t0) * 1e3) if t_first is not None else ((t_end - t0) * 1e3)
     total_ms = (t_end - t0) * 1e3
-    gen_s = max(t_end - t_first, 1e-6)
+    gen_s = max((t_end - t_first) if t_first is not None else 0.0, 1e-6)
     if "completion_tokens" not in usage and "completion_tokens" not in timings:
         raise RuntimeError("Missing completion_tokens in both usage and timings")
     if "prompt_tokens" not in usage and "prompt_tokens" not in timings:
@@ -101,6 +120,8 @@ def sse_chat(url: str, model: str, messages, max_tokens: int = 256, reasoning_ef
     if "cached_prefix_tokens" not in timings:
         raise RuntimeError("Missing cached_prefix_tokens in timings")
     comp_toks = int(usage["completion_tokens"] if "completion_tokens" in usage else timings["completion_tokens"])
+    if comp_toks <= 0 and not allow_empty_completion:
+        raise RuntimeError(f"Expected positive completion_tokens in SSE stream, got {comp_toks!r}")
     prompt_toks = int(usage["prompt_tokens"] if "prompt_tokens" in usage else timings["prompt_tokens"])
     cached_toks = int(timings["cached_prefix_tokens"])
     ctd = usage.get("completion_tokens_details") or {}
@@ -111,14 +132,17 @@ def sse_chat(url: str, model: str, messages, max_tokens: int = 256, reasoning_ef
     else:
         reasoning_toks = None
     decode_tps = ((comp_toks - 1) / gen_s) if comp_toks > 1 else (comp_toks / max(total_ms * 1e-3, 1e-6))
+    if finish_reason is None:
+        raise RuntimeError("Missing finish_reason in SSE stream")
+    decode_tps_rounded = round(decode_tps, 2) if decode_tps >= 0.01 else float(f"{decode_tps:.6g}")
     rec = {
         "prompt_tokens": prompt_toks,
         "cached_prefix_tokens": cached_toks,
         "completion_tokens": comp_toks,
         "ttft_ms": round(ttft_ms, 2),
-        "decode_tps": round(decode_tps, 2),
+        "decode_tps": decode_tps_rounded,
         "total_ms": round(total_ms, 2),
-        "finish_reason": finish_reason or "length",
+        "finish_reason": finish_reason,
         "mode": timings.get("mode", ""),
         "_text": "".join(text_parts),
     }
@@ -134,7 +158,10 @@ def build_prompt_for_target(url: str, model: str, target_tokens: int, tag: str) 
         body = "".join(BASE_PARA.format(i=k) for k in range(np_))
         return f"[{tag}]\n{body}{TASK_SUFFIX}"
     txt = make_txt(n_paras)
-    probe = sse_chat(url, model, [{"role": "user", "content": txt}], max_tokens=1, reasoning_effort="none")
+    probe = sse_chat(
+        url, model, [{"role": "user", "content": txt}],
+        max_tokens=1, reasoning_effort="none", allow_empty_completion=True,
+    )
     pt = probe["prompt_tokens"]
     if pt > 0 and abs(pt - target_tokens) > 25:
         toks_per_para = max((pt - 110) / max(n_paras, 1), 20.0)
@@ -156,6 +183,19 @@ def main():
     ap.add_argument("--max-reasoning-tokens", type=int, default=None)
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    if not HEX40.match(args.engine_revision) or args.engine_revision == ZERO_SHA:
+        raise ValueError(f"--engine-revision must be a non-zero 40-char lowercase git SHA, got {args.engine_revision!r}")
+    allowed_eff = MUSE_EFFORTS if args.setup.startswith("muse") else (DEEP_EFFORTS if args.setup.startswith("deep") else VALID_EFFORTS)
+    if args.reasoning_effort not in allowed_eff:
+        raise ValueError(f"--reasoning-effort must be one of {sorted(allowed_eff)} for setup {args.setup!r}, got {args.reasoning_effort!r}")
+    if args.reasoning_effort == "none":
+        if args.max_reasoning_tokens is not None:
+            raise ValueError("--max-reasoning-tokens must not be set when --reasoning-effort is 'none'")
+        max_reasoning_tokens = None
+    else:
+        if args.max_reasoning_tokens is None or not (1 <= args.max_reasoning_tokens <= 16384):
+            raise ValueError("--max-reasoning-tokens (int in 1..16384) is required when --reasoning-effort != 'none'")
+        max_reasoning_tokens = args.max_reasoning_tokens
 
     model = detect_model(args.url)
     # Warmup
@@ -170,6 +210,9 @@ def main():
         "reasoning_effort": args.reasoning_effort,
         "sizes": {},
     }
+    if max_reasoning_tokens is not None:
+        sweep["max_reasoning_tokens"] = max_reasoning_tokens
+    observed_modes = set()
 
     for sz_str in [s.strip() for s in args.sizes.split(",") if s.strip()]:
         sz = int(sz_str)
@@ -183,15 +226,21 @@ def main():
             pid = f"ctx{sz}_fresh_r{rep}"
             cold_prompt = f"[FRESH_TRIAL_{args.setup}_{sz}_R{rep}_{int(time.time())}_{rep*137}]\n{cal_body}"
             # Reset prefix cache with a tiny 6-tok request before each fresh trial
-            _ = sse_chat(args.url, model, [{"role": "user", "content": f"Reset {sz} {rep}."}], max_tokens=2, reasoning_effort="none")
+            _ = sse_chat(args.url, model, [{"role": "user", "content": f"Reset {sz} {rep}."}], max_tokens=2, reasoning_effort="none", allow_empty_completion=True)
             res = sse_chat(
                 args.url,
                 model,
                 [{"role": "user", "content": cold_prompt}],
                 max_tokens=args.max_tokens,
                 reasoning_effort=args.reasoning_effort,
-                max_reasoning_tokens=args.max_reasoning_tokens,
+                max_reasoning_tokens=max_reasoning_tokens,
             )
+            mode_val = res.get("mode") or ""
+            if not mode_val:
+                raise RuntimeError(f"Trial {pid} missing timings.mode")
+            observed_modes.add(mode_val)
+            if len(observed_modes) > 1:
+                raise RuntimeError(f"Inconsistent timings.mode across sweep trials: {sorted(observed_modes)}")
             assistant_txt = res.pop("_text", "")
             rec = {
                 "prompt_id": pid,
@@ -205,6 +254,16 @@ def main():
             }
             if "reasoning_tokens" in res:
                 rec["reasoning_tokens"] = res["reasoning_tokens"]
+            if max_reasoning_tokens is not None:
+                rt_val = rec.get("reasoning_tokens")
+                if rec.get("finish_reason") != "stop":
+                    raise RuntimeError(
+                        f"Trial {pid} ended with finish_reason={rec.get('finish_reason')!r} (must be 'stop' for thinking runs; budget reached)"
+                    )
+                if type(rt_val) is not int or rec["completion_tokens"] + rt_val > args.max_tokens + max_reasoning_tokens:
+                    raise RuntimeError(
+                        f"Trial {pid} token total ({rec['completion_tokens']} + {rt_val}) exceeds {args.max_tokens + max_reasoning_tokens}"
+                    )
             fresh_trials.append(rec)
             print(
                 f"[{args.setup} ctx={sz} fresh r{rep}] ptok={rec['prompt_tokens']} cached={rec['cached_prefix_tokens']} "
@@ -224,8 +283,14 @@ def main():
                 ],
                 max_tokens=args.max_tokens,
                 reasoning_effort=args.reasoning_effort,
-                max_reasoning_tokens=args.max_reasoning_tokens,
+                max_reasoning_tokens=max_reasoning_tokens,
             )
+            fmode_val = fres.get("mode") or ""
+            if not fmode_val:
+                raise RuntimeError(f"Trial {fpid} missing timings.mode")
+            observed_modes.add(fmode_val)
+            if len(observed_modes) > 1:
+                raise RuntimeError(f"Inconsistent timings.mode across sweep trials: {sorted(observed_modes)}")
             fres.pop("_text", None)
             frec = {
                 "prompt_id": fpid,
@@ -239,6 +304,16 @@ def main():
             }
             if "reasoning_tokens" in fres:
                 frec["reasoning_tokens"] = fres["reasoning_tokens"]
+            if max_reasoning_tokens is not None:
+                rt_val = frec.get("reasoning_tokens")
+                if frec.get("finish_reason") != "stop":
+                    raise RuntimeError(
+                        f"Trial {fpid} ended with finish_reason={frec.get('finish_reason')!r} (must be 'stop' for thinking runs; budget reached)"
+                    )
+                if type(rt_val) is not int or frec["completion_tokens"] + rt_val > args.max_tokens + max_reasoning_tokens:
+                    raise RuntimeError(
+                        f"Trial {fpid} token total ({frec['completion_tokens']} + {rt_val}) exceeds {args.max_tokens + max_reasoning_tokens}"
+                    )
             followup_trials.append(frec)
             print(
                 f"[{args.setup} ctx={sz} fup   r{rep}] ptok={frec['prompt_tokens']} cached={frec['cached_prefix_tokens']} "
@@ -248,6 +323,8 @@ def main():
 
         sweep["sizes"][str(sz)] = {"fresh": fresh_trials, "followup": followup_trials}
 
+    if observed_modes:
+        sweep["mode"] = next(iter(observed_modes))
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(sweep, f, indent=2)
         f.write("\n")

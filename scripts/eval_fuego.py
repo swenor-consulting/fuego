@@ -109,10 +109,14 @@ def main():
     ap.add_argument("--use-spec", type=int, default=1)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--reasoning-effort", default="none")
+    ap.add_argument("--engine-revision", default=None)
     ap.add_argument("--label", default="run")
     ap.add_argument("--topology", default=None)
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
+    if args.engine_revision is not None:
+        if not re.fullmatch(r"[0-9a-f]{40}", args.engine_revision) or args.engine_revision == "0" * 40:
+            raise ValueError(f"--engine-revision must be a non-zero 40-char lowercase git SHA, got {args.engine_revision!r}")
 
     model = args.model or detect_model(args.url)
     use_spec = bool(args.use_spec)
@@ -126,9 +130,13 @@ def main():
     mode_name = ""
 
     gsm_ok = 0
+    gsm_total = 0
     if args.gsm8k > 0:
         with open(f"{args.evaldata.rstrip('/')}/gsm8k_test.jsonl") as f:
             rows = [json.loads(line) for _, line in zip(range(args.gsm8k), f)]
+        if len(rows) < args.gsm8k:
+            raise ValueError(f"gsm8k_test.jsonl has only {len(rows)} rows, requested {args.gsm8k}")
+        gsm_total = len(rows)
         for i, row in enumerate(rows):
             msgs = [
                 {"role": "system", "content": "Solve the math problem step by step concisely, then write the final numeric answer on the last line as: #### <number>"},
@@ -163,9 +171,13 @@ def main():
                 )
 
     he_ok = 0
+    he_total = 0
     if args.humaneval > 0:
         with open(f"{args.evaldata.rstrip('/')}/humaneval.jsonl") as f:
             rows = [json.loads(line) for _, line in zip(range(args.humaneval), f)]
+        if len(rows) < args.humaneval:
+            raise ValueError(f"humaneval.jsonl has only {len(rows)} rows, requested {args.humaneval}")
+        he_total = len(rows)
         for i, row in enumerate(rows):
             msgs = [
                 {"role": "system", "content": "You are an expert Python programmer. Return ONLY the complete Python function inside a ```python code block with no extra explanation."},
@@ -214,11 +226,11 @@ def main():
             a_ar = (r_ar["choices"][0]["message"].get("content") or "")
             a_sp = (r_sp["choices"][0]["message"].get("content") or "")
             parity_total += 1
-            if a_ar == a_sp:
+            if bool(a_ar.strip()) and a_ar == a_sp:
                 parity_matched += 1
             else:
                 print(f"  [PARITY DIFF #{pi+1}] ar={a_ar[:100]!r} vs sp={a_sp[:100]!r}", flush=True)
-            print(f"[{args.label}] PARITY {pi+1}/{len(parity_qs)}: exact={a_ar == a_sp}", flush=True)
+            print(f"[{args.label}] PARITY {pi+1}/{len(parity_qs)}: exact={bool(a_ar.strip()) and a_ar == a_sp}", flush=True)
 
     agg_tps = total_toks / total_decode_s if total_decode_s > 0 else 0.0
     agg_tpr = total_toks / total_rounds if total_rounds > 0 else 0.0
@@ -230,10 +242,11 @@ def main():
         "label": args.label,
         "model": model,
         "mode": mode_name,
+        "reasoning_effort": args.reasoning_effort,
         "gsm8k_correct": gsm_ok,
-        "gsm8k_total": args.gsm8k,
+        "gsm8k_total": gsm_total,
         "humaneval_pass": he_ok,
-        "humaneval_total": args.humaneval,
+        "humaneval_total": he_total,
         "total_completion_tokens": total_toks,
         "total_decode_s": round(total_decode_s, 3),
         "sustained_tok_per_sec": round(agg_tps, 2),
@@ -248,8 +261,11 @@ def main():
         summary["exact_match_ar"] = (parity_matched == parity_total)
         summary["parity_matched"] = parity_matched
         summary["parity_total"] = parity_total
+        summary["parity_tokens"] = args.parity_tokens
     if args.topology:
         summary["topology"] = args.topology
+    if args.engine_revision:
+        summary["engine_revision"] = args.engine_revision
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2)

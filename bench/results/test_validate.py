@@ -205,7 +205,7 @@ class TestArtifactClaims(unittest.TestCase):
 
     def test_revision(self):
         for section in ("speed", "quality"):
-            self.data[section]["muse1"]["source"]["revision"] = "0" * 40
+            self.data[section]["muse1"]["source"]["revision"] = "f" * 40
         self.reject("speed.muse1: artifact mismatch engine_revision")
 
     def test_profile(self):
@@ -237,7 +237,7 @@ class TestArtifactClaims(unittest.TestCase):
         self.reject("quality.muse1: artifact mismatch mode")
 
     def test_eval_revision(self):
-        self.mutate_artifact("quality", "engine_revision", "0" * 40)
+        self.mutate_artifact("quality", "engine_revision", "f" * 40)
         self.reject("quality.muse1: artifact mismatch engine_revision")
 
     def test_artifact_protocol(self):
@@ -292,6 +292,1250 @@ class TestArtifactClaims(unittest.TestCase):
     def test_uncheckable_source_kind(self):
         self.data["speed"]["muse1"]["source"]["kind"] = "cli"
         self.reject("speed.muse1: invalid kind cli")
+
+    def _build_v15_pair(self, effort, tag, include_diagnostics=True):
+        proto_name = "quality_v1_5_protocol.json" if effort == "none" else f"quality_v1_5_protocol_{effort}.json"
+        proto_sha = hashlib.sha256((validate.ROOT / "bench/results" / proto_name).read_bytes()).hexdigest()
+
+        base_q = copy.deepcopy(self.data["quality"]["muse1"])
+        base_sp = copy.deepcopy(self.data["speed"]["muse1"])
+        rev = base_q["source"]["revision"]
+        ev_art = json.loads((self.root / base_q["source"]["artifact"]).read_text())
+        sp_art = json.loads((self.root / base_sp["source"]["artifact"]).read_text())
+
+        ev_art["reasoning_effort"] = effort
+        ev_art["protocol_sha256"] = proto_sha
+        ev_art["index_v1"]["protocol_sha256"] = proto_sha
+        ev_art["engine_revision"] = rev
+        st1_art = {
+            "label": f"muse1-{tag}-stage1",
+            "model": "muse-glimmer-1.5-30b-nvfp4",
+            "mode": "tp1-dflash2",
+            "topology": "local",
+            "reasoning_effort": "none",
+            "engine_revision": rev,
+            "gsm8k_correct": ev_art["gsm8k_correct"],
+            "gsm8k_total": 40,
+            "humaneval_pass": ev_art["humaneval_pass"],
+            "humaneval_total": 20,
+            "exact_match_ar": True,
+            "parity_matched": 5,
+            "parity_total": 5,
+            "parity_tokens": 64,
+            "total_completion_tokens": 6271,
+            "total_decode_s": 79.682,
+            "sustained_tok_per_sec": 78.7,
+            "avg_tok_per_round": 8.46,
+            "avg_draft_ms": 14.77,
+            "avg_verify_ms": 92.72,
+            "saguaro_hits": 0,
+            "saguaro_misses": 0,
+            "saguaro_hit_rate_pct": 0.0,
+        }
+        st1_rel = f"bench/results/runs/muse1/stage1_{tag}.json"
+        st1_raw = json.dumps(st1_art).encode()
+        (self.root / st1_rel).write_bytes(st1_raw)
+        ev_art["stage1"] = {"artifact": st1_rel, "sha256": hashlib.sha256(st1_raw).hexdigest()}
+        if effort != "none":
+            ev_art["truncated_count"] = {sk: 0 for sk in validate.FIRE_SUITES}
+        if not include_diagnostics:
+            ev_art["scores"].pop("gsm8k", None)
+            ev_art["scores"].pop("humaneval", None)
+            for dk in ("gsm8k_correct", "gsm8k_total", "humaneval_pass", "humaneval_total"):
+                ev_art.pop(dk, None)
+
+        sp_art["engine_revision"] = rev
+        sp_art["reasoning_effort"] = effort
+        sp_art["context_sweep"]["engine_revision"] = rev
+        sp_art["context_sweep"]["reasoning_effort"] = effort
+        sp_art["context_sweep"]["mode"] = "tp1-dflash2"
+        if effort == "none":
+            sp_art.pop("max_reasoning_tokens", None)
+            sp_art["context_sweep"].pop("max_reasoning_tokens", None)
+        else:
+            sp_art["max_reasoning_tokens"] = 4096
+            sp_art["context_sweep"]["max_reasoning_tokens"] = 4096
+        for sample in sp_art["workloads"].values():
+            sample["reasoning_tokens"] = 0 if effort == "none" else 146
+            if effort == "none":
+                sample["finish_reason"] = "length"
+            else:
+                sample["completion_tokens"] = 803
+                sample["finish_reason"] = "stop"
+                ms = sample["total_ms"] - sample["ttft_ms"]
+                sample["decode_tps"] = round(1000.0 * (sample["completion_tokens"] - 1) / ms, 2)
+            sample["timings"]["completion_tokens"] = sample["completion_tokens"] + sample["reasoning_tokens"]
+        sp_art["avg_decode_tps"] = round(
+            sum(w["decode_tps"] for w in sp_art["workloads"].values()) / len(sp_art["workloads"]), 2
+        )
+        for pf in sp_art["prefill"].values():
+            pf["completion_tokens"] = 4
+            pf["finish_reason"] = "length"
+        pc = sp_art["prefix_cache"]
+        pc["turn1_completion_tokens"] = 32
+        pc["turn2_completion_tokens"] = 32
+        pc["turn1_finish_reason"] = "length" if effort == "none" else "stop"
+        pc["turn2_finish_reason"] = "length" if effort == "none" else "stop"
+        if effort != "none":
+            pc["turn1_reasoning_tokens"] = 40
+            pc["turn2_reasoning_tokens"] = 35
+        for sz_k, sz_entry in sp_art["context_sweep"]["sizes"].items():
+            for ti in range(len(sz_entry["fresh"])):
+                fr = sz_entry["fresh"][ti]
+                fu = sz_entry["followup"][ti]
+                if effort == "none":
+                    fr["reasoning_tokens"] = 0
+                    fu["reasoning_tokens"] = 0
+                else:
+                    # Use real observed Thinking On prompt/cache/token relationship:
+                    # Muse strips past reasoning on follow-ups, so cached = prev_pt + 1 when SWA is intact
+                    # and followup prompt_tokens = prev_pt + prev_out + 42.
+                    fr["reasoning_tokens"] = 116 if sz_k == "1024" else 47
+                    fr["completion_tokens"] = 1457 if sz_k == "1024" else 1254
+                    fr["finish_reason"] = "stop"
+                    fr["ttft_ms"] = 3847.0 if sz_k == "1024" else 5211.6
+                    fr["total_ms"] = 29251.5 if sz_k == "1024" else 31267.8
+                    fr["decode_tps"] = round(1000.0 * (fr["completion_tokens"] - 1) / (fr["total_ms"] - fr["ttft_ms"]), 2)
+
+                    fu["prompt_tokens"] = fr["prompt_tokens"] + fr["completion_tokens"] + 42
+                    fu["cached_prefix_tokens"] = fr["prompt_tokens"] + 1
+                    fu["reasoning_tokens"] = 166 if sz_k == "1024" else 142
+                    fu["completion_tokens"] = 1773
+                    fu["finish_reason"] = "stop"
+                    fu["ttft_ms"] = 6332.9
+                    fu["total_ms"] = 26382.3
+                    fu["decode_tps"] = round(1000.0 * (fu["completion_tokens"] - 1) / (fu["total_ms"] - fu["ttft_ms"]), 2)
+
+        ev_rel = f"bench/results/runs/muse1/eval_{tag}.json"
+        sp_rel = f"bench/results/runs/muse1/speed_{tag}.json"
+        ev_raw = json.dumps(ev_art).encode()
+        sp_raw = json.dumps(sp_art).encode()
+        (self.root / ev_rel).write_bytes(ev_raw)
+        (self.root / sp_rel).write_bytes(sp_raw)
+
+        q = copy.deepcopy(base_q)
+        q["scores"] = copy.deepcopy(ev_art["scores"])
+        q["index_v1"]["protocol_sha256"] = proto_sha
+        q["source"]["artifact"] = ev_rel
+        q["source"]["sha256"] = hashlib.sha256(ev_raw).hexdigest()
+
+        sp = copy.deepcopy(base_sp)
+        sp["decode"] = {k: v["decode_tps"] for k, v in sp_art["workloads"].items()}
+        sp["source"]["artifact"] = sp_rel
+        sp["source"]["sha256"] = hashlib.sha256(sp_raw).hexdigest()
+        return sp, q, sp_art, ev_art
+
+    def _rewrite_section(self, section_obj, art_obj, rel_path):
+        raw = json.dumps(art_obj).encode()
+        (self.root / rel_path).write_bytes(raw)
+        section_obj["source"]["artifact"] = rel_path
+        section_obj["source"]["sha256"] = hashlib.sha256(raw).hexdigest()
+
+    def test_v15_ready_profile_and_variants_pass(self):
+        # 1. v1_5 result without Thinking on a ready profile passes.
+        sp_none, q_none, _, _ = self._build_v15_pair("none", "v15_prof_none", include_diagnostics=True)
+        self.data["speed"]["muse1"] = sp_none
+        self.data["quality"]["muse1"] = q_none
+        # 2. v1_5 result without Thinking on a ready variant passes (Off requires diagnostics).
+        sp_vnone, q_vnone, _, _ = self._build_v15_pair("none", "v15_var_none", include_diagnostics=True)
+        # 3. v1_5 result with Thinking (medium) on a ready variant with real-shaped Muse follow-ups
+        # (including intact prefix reuse at 1K/8K, SWA ring wrap cached=0 at 32K, and zero-reasoning fresh trial) passes.
+        sp_med, q_med, sp_med_art, _ = self._build_v15_pair("medium", "v15_var_med", include_diagnostics=True)
+        # Make 32768 trial 0 wrap SWA ring (prev_pt + prev_rt + prev_out + 16 > prev_pt - 2048 + 4096 -> cached=0)
+        fr32 = sp_med_art["context_sweep"]["sizes"]["32768"]["fresh"][0]
+        fu32 = sp_med_art["context_sweep"]["sizes"]["32768"]["followup"][0]
+        fr32["reasoning_tokens"] = 400
+        fr32["completion_tokens"] = 1900
+        fr32["decode_tps"] = round(1000.0 * (fr32["completion_tokens"] - 1) / (fr32["total_ms"] - fr32["ttft_ms"]), 2)
+        fu32["prompt_tokens"] = fr32["prompt_tokens"] + fr32["completion_tokens"] + 42
+        fu32["cached_prefix_tokens"] = 0
+        # Make 32768 trial 1 have 0 reasoning tokens on fresh (falls back to full prompt+answer prefix reuse rule)
+        fr32_1 = sp_med_art["context_sweep"]["sizes"]["32768"]["fresh"][1]
+        fu32_1 = sp_med_art["context_sweep"]["sizes"]["32768"]["followup"][1]
+        fr32_1["reasoning_tokens"] = 0
+        fr32_1["completion_tokens"] = 200
+        fr32_1["decode_tps"] = round(1000.0 * (fr32_1["completion_tokens"] - 1) / (fr32_1["total_ms"] - fr32_1["ttft_ms"]), 2)
+        fu32_1["prompt_tokens"] = fr32_1["prompt_tokens"] + fr32_1["completion_tokens"] + 42
+        fu32_1["cached_prefix_tokens"] = fr32_1["prompt_tokens"] + fr32_1["completion_tokens"]
+        self._rewrite_section(sp_med, sp_med_art, "bench/results/runs/muse1/speed_v15_var_med.json")
+        self.data["variants"] = {
+            "muse1-none": {
+                "profile": "muse1",
+                "reasoning_effort": "none",
+                "status": "ready",
+                "speed": sp_vnone,
+                "quality": q_vnone,
+            },
+            "muse1-medium": {
+                "profile": "muse1",
+                "reasoning_effort": "medium",
+                "status": "ready",
+                "speed": sp_med,
+                "quality": q_med,
+            },
+        }
+        validate.REPORT.write_text(json.dumps(self.data))
+        validate.validate()
+
+    def test_v15_wrong_effort_digest_rejected(self):
+        low_sha = hashlib.sha256((validate.ROOT / "bench/results/quality_v1_5_protocol_low.json").read_bytes()).hexdigest()
+        med_sha = hashlib.sha256((validate.ROOT / "bench/results/quality_v1_5_protocol_medium.json").read_bytes()).hexdigest()
+
+        # Variant: medium variant using v1_5 low digest is refused.
+        sp_med, q_med, _, ev_art = self._build_v15_pair("medium", "wrong_eff_var")
+        ev_art["protocol_sha256"] = low_sha
+        ev_art["index_v1"]["protocol_sha256"] = low_sha
+        q_med["index_v1"]["protocol_sha256"] = low_sha
+        self._rewrite_section(q_med, ev_art, "bench/results/runs/muse1/eval_wrong_eff_var.json")
+        self.data["variants"] = {
+            "muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp_med, "quality": q_med}
+        }
+        self.reject("variants.muse1-medium: protocol_sha256 must match quality_v1_5 for effort medium")
+
+        # Profile: none profile using v1_5 medium digest is refused.
+        self.data.pop("variants", None)
+        sp_none, q_none, _, ev_none = self._build_v15_pair("none", "wrong_eff_prof", include_diagnostics=True)
+        ev_none["protocol_sha256"] = med_sha
+        ev_none["index_v1"]["protocol_sha256"] = med_sha
+        q_none["index_v1"]["protocol_sha256"] = med_sha
+        self._rewrite_section(q_none, ev_none, "bench/results/runs/muse1/eval_wrong_eff_prof.json")
+        self.data["speed"]["muse1"] = sp_none
+        self.data["quality"]["muse1"] = q_none
+        self.reject("ready profile muse1: protocol_sha256 must match quality_v1_5 for effort none")
+
+    def test_ready_variant_and_profile_quality_rules(self):
+        # Missing quality artifact
+        sp, q, _, ev = self._build_v15_pair("medium", "q_noart")
+        q["source"].pop("artifact")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("variants.muse1-medium.quality: source needs the artifact")
+
+        # 1/1 parity even with exact_match_ar=True
+        sp, q, _, ev = self._build_v15_pair("medium", "q_p1")
+        ev["parity_matched"] = 1
+        ev["parity_total"] = 1
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_p1.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("variants.muse1-medium: eval artifact must record parity_matched=5, parity_total=5")
+
+        # Suite with 59 items instead of 60
+        sp, q, _, ev = self._build_v15_pair("medium", "q_59")
+        ev["scores"]["gpqa"] = [40, 59]
+        q["scores"]["gpqa"] = [40, 59]
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_59.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("variants.muse1-medium: missing 60-item FIRE suite gpqa")
+
+        # Scores mismatch between variant entry and quality artifact
+        sp, q, _, ev = self._build_v15_pair("medium", "q_mismatch")
+        q["scores"]["gpqa"] = [60, 60]
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("variants.muse1-medium.quality: artifact mismatch scores")
+
+        # Missing truncated_count
+        sp, q, _, ev = self._build_v15_pair("medium", "q_notrunc")
+        ev.pop("truncated_count")
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_notrunc.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("variants.muse1-medium: eval artifact missing truncated_count")
+
+        # Invalid truncated_count (> 60)
+        sp, q, _, ev = self._build_v15_pair("medium", "q_badtrunc")
+        ev["truncated_count"]["gpqa"] = 61
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_badtrunc.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("variants.muse1-medium: invalid truncated_count.gpqa")
+
+        # Missing solve_time
+        sp, q, _, ev = self._build_v15_pair("medium", "q_nosolve")
+        ev.pop("solve_time")
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_nosolve.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("variants.muse1-medium: eval artifact missing solve_time")
+
+        # Missing / mismatched reasoning_effort in eval artifact
+        sp, q, _, ev = self._build_v15_pair("medium", "q_noeff")
+        ev.pop("reasoning_effort")
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_noeff.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("variants.muse1-medium: eval artifact reasoning_effort mismatch")
+
+        # Missing top-level protocol_sha256 in eval artifact
+        sp, q, _, ev = self._build_v15_pair("medium", "q_noproto")
+        ev.pop("protocol_sha256")
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_noproto.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("variants.muse1-medium: eval artifact missing or mismatched protocol_sha256")
+
+        # Missing or wrong task_ids_sha256 in eval artifact
+        sp, q, _, ev = self._build_v15_pair("medium", "q_notasks")
+        ev.pop("task_ids_sha256")
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_notasks.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("variants.muse1-medium: eval artifact task_ids_sha256 mismatch")
+
+        sp, q, _, ev = self._build_v15_pair("medium", "q_badtask")
+        ev["task_ids_sha256"]["gpqa"] = "0" * 64
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_badtask.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("variants.muse1-medium: eval artifact task_ids_sha256 mismatch")
+
+        # v1_5 Thinking Off variant with nonzero reasoning_usage must be refused
+        sp, q, _, ev = self._build_v15_pair("none", "q_off_rsn", include_diagnostics=True)
+        ev["reasoning_usage"] = {"requests": 240, "reported": 240, "nonzero": 1, "total_tokens": 10, "max_tokens": 10}
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_off_rsn.json")
+        self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("variants.muse1-none: effort=none observed reasoning")
+
+        # Impossible reasoning_usage (240 nonzero, 300 total, max=1 -> max*nonzero < total)
+        sp, q, _, ev = self._build_v15_pair("medium", "q_bad_ru")
+        ev["reasoning_usage"] = {"requests": 240, "reported": 240, "nonzero": 240, "total_tokens": 300, "max_tokens": 1}
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_bad_ru.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("impossible reasoning_usage totals")
+
+        # Impossible solve_time (median_ms > p90_ms)
+        sp, q, _, ev = self._build_v15_pair("medium", "q_bad_st")
+        ev["solve_time"]["median_ms"] = 999999.0
+        ev["solve_time"]["p90_ms"] = 1.0
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_bad_st.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("median_ms cannot exceed p90_ms")
+
+        # Impossible solve_time (total_ms=240, mean=1, median=p90=100 -> below 96*med + 25*p90)
+        sp, q, _, ev = self._build_v15_pair("medium", "q_bad_st_q")
+        ev["solve_time"]["total_ms"] = 240.0
+        ev["solve_time"]["mean_ms"] = 1.0
+        ev["solve_time"]["median_ms"] = 100.0
+        ev["solve_time"]["p90_ms"] = 100.0
+        ev["solve_time"]["by_suite_mean_ms"] = {s: 1.0 for s in validate.FIRE_SUITES}
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_bad_st_q.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("impossibly below quantile lower bound")
+
+        # Impossible solve_time (suite means 397, 1, 1, 1 cannot support median=p90=100)
+        sp, q, _, ev = self._build_v15_pair("medium", "q_bad_st_suite")
+        ev["solve_time"]["total_ms"] = 24000.0
+        ev["solve_time"]["mean_ms"] = 100.0
+        ev["solve_time"]["median_ms"] = 100.0
+        ev["solve_time"]["p90_ms"] = 100.0
+        ev["solve_time"]["by_suite_mean_ms"] = {"gpqa": 397.0, "mmlu_pro": 1.0, "ifeval": 1.0, "livecodebench": 1.0}
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_bad_st_suite.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("suite means cannot jointly support")
+
+        # Jointly impossible solve_time (suite means 100, 100, 1.5, 1.5 cannot support median=100 AND p90=101)
+        sp, q, _, ev = self._build_v15_pair("medium", "q_bad_st_joint")
+        ev["solve_time"]["total_ms"] = 12180.0
+        ev["solve_time"]["mean_ms"] = 50.75
+        ev["solve_time"]["median_ms"] = 100.0
+        ev["solve_time"]["p90_ms"] = 101.0
+        ev["solve_time"]["by_suite_mean_ms"] = {"gpqa": 100.0, "mmlu_pro": 100.0, "ifeval": 1.5, "livecodebench": 1.5}
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_bad_st_joint.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("suite means cannot jointly support")
+
+        # Valid rounded solve_time (two suites 59x100.02151 + 1x0.0001, one 3x100.02151 + 57x0.001, one 60x0.001 -> rounded med=p90=100.022) MUST pass.
+        sp, q, _, ev = self._build_v15_pair("medium", "q_ok_st_round")
+        s1 = round((59 * 100.02151 + 0.0001) / 60.0, 3)
+        s3 = round((3 * 100.02151 + 57 * 0.001) / 60.0, 3)
+        s4 = 0.001
+        tot_r = round(60 * (s1 + s1 + s3 + s4), 3)
+        ev["solve_time"]["total_ms"] = tot_r
+        ev["solve_time"]["mean_ms"] = round(tot_r / 240.0, 3)
+        ev["solve_time"]["median_ms"] = 100.022
+        ev["solve_time"]["p90_ms"] = 100.022
+        ev["solve_time"]["by_suite_mean_ms"] = {"gpqa": s1, "mmlu_pro": s1, "ifeval": s3, "livecodebench": s4}
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_ok_st_round.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        validate.REPORT.write_text(json.dumps(self.data))
+        validate.validate()
+
+        # Numeric JSON integer revision (40 ones) must be refused.
+        sp, q, sp_art, ev = self._build_v15_pair("medium", "q_int_sha")
+        int_rev = int("1" * 40)
+        sp["source"]["revision"] = int_rev
+        q["source"]["revision"] = int_rev
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("revision must be non-zero 40-char git SHA")
+
+        # New ready eval.json omitting top-level engine_revision or stage1 must be refused (P1.2 + P1.3).
+        sp, q, _, ev = self._build_v15_pair("medium", "q_no_engrev")
+        ev.pop("engine_revision", None)
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_no_engrev.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("eval artifact requires engine_revision matching source.revision")
+
+        sp, q, _, ev = self._build_v15_pair("medium", "q_no_stage1")
+        ev.pop("stage1", None)
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_no_stage1.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("eval artifact requires stage1")
+
+        sp, q, _, ev = self._build_v15_pair("medium", "q_bad_stage1_rev")
+        st1_p = self.root / ev["stage1"]["artifact"]
+        st1_obj = json.loads(st1_p.read_text())
+        st1_obj["engine_revision"] = "f" * 40
+        st1_raw = json.dumps(st1_obj).encode()
+        st1_p.write_bytes(st1_raw)
+        ev["stage1"]["sha256"] = hashlib.sha256(st1_raw).hexdigest()
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_bad_stage1_rev.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("stage1 artifact engine_revision must match source.revision")
+
+        sp, q, _, ev = self._build_v15_pair("medium", "q_bad_stage1_eff")
+        st1_p = self.root / ev["stage1"]["artifact"]
+        st1_obj = json.loads(st1_p.read_text())
+        st1_obj["reasoning_effort"] = "medium"
+        st1_raw = json.dumps(st1_obj).encode()
+        st1_p.write_bytes(st1_raw)
+        ev["stage1"]["sha256"] = hashlib.sha256(st1_raw).hexdigest()
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_bad_stage1_eff.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("stage1 artifact reasoning_effort must be 'none'")
+
+        # Thinking variant omitting Stage 1 GSM8K/40 or HumanEval/20 must be refused (P1.2).
+        sp, q, _, ev = self._build_v15_pair("medium", "q_med_nodiag", include_diagnostics=False)
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("variants.muse1-medium: missing diagnostic gsm8k/40")
+
+        # Non-legacy ready run using old quality_v1_4 manifest must be refused (P1.4).
+        v14_sha = hashlib.sha256((validate.ROOT / "bench/results/quality_v1_4_protocol_medium.json").read_bytes()).hexdigest()
+        sp, q, _, ev = self._build_v15_pair("medium", "q_old_v14")
+        ev["protocol_sha256"] = v14_sha
+        ev["index_v1"]["protocol_sha256"] = v14_sha
+        q["index_v1"]["protocol_sha256"] = v14_sha
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_old_v14.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("protocol_sha256 must match quality_v1_5")
+
+        # Even a mutated copy of a published v1_4 Off profile (different SHA) cannot use v1_4 or 1/240 reasoning (P1.4).
+        v14_none_sha = hashlib.sha256((validate.ROOT / "bench/results/quality_v1_4_protocol.json").read_bytes()).hexdigest()
+        sp, q, _, ev = self._build_v15_pair("none", "q_new_v14_off", include_diagnostics=True)
+        ev["protocol_sha256"] = v14_none_sha
+        ev["index_v1"]["protocol_sha256"] = v14_none_sha
+        q["index_v1"]["protocol_sha256"] = v14_none_sha
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_new_v14_off.json")
+        self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("protocol_sha256 must match quality_v1_5")
+
+        # Zero visible output_tokens with positive passing answers must be refused.
+        sp, q, _, ev = self._build_v15_pair("medium", "q_zero_out")
+        ev["token_usage"]["output_tokens"] = 0
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_zero_out.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("cannot be less than passed answers")
+
+        # Trailing newline in 40-char SHA must be refused.
+        sp, q, sp_art, ev = self._build_v15_pair("medium", "q_nl_sha")
+        nl_rev = sp["source"]["revision"] + "\n"
+        sp["source"]["revision"] = nl_rev
+        q["source"]["revision"] = nl_rev
+        sp_art["context_sweep"]["engine_revision"] = nl_rev
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_q_nl_sha.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("revision must be non-zero 40-char git SHA")
+
+        # Missing token_usage in eval artifact must be refused
+        sp, q, _, ev = self._build_v15_pair("medium", "q_notu")
+        ev.pop("token_usage")
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_notu.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("missing or malformed token_usage")
+
+        # reasoning_usage.max_tokens exceeding manifest limit (16385 > 16384) must be refused
+        sp, q, _, ev = self._build_v15_pair("medium", "q_overlim")
+        ev["reasoning_usage"] = {"requests": 240, "reported": 240, "nonzero": 1, "total_tokens": 16385, "max_tokens": 16385}
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_overlim.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("exceeds manifest limit")
+
+        # Off variant omitting Stage 1 diagnostics must be refused (same rule as base Off profile)
+        sp, q, _, ev = self._build_v15_pair("none", "q_off_nodiag", include_diagnostics=False)
+        self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("variants.muse1-none: missing diagnostic gsm8k/40")
+
+        # Ready profile missing GSM8K/40 diagnostic is refused.
+        self.data.pop("variants", None)
+        sp_p, q_p, _, ev_p = self._build_v15_pair("none", "prof_nodiag", include_diagnostics=False)
+        self.data["speed"]["muse1"] = sp_p
+        self.data["quality"]["muse1"] = q_p
+        self.reject("ready profile muse1: missing diagnostic gsm8k/40")
+
+    def test_ready_variant_and_profile_speed_rules(self):
+        def check_variant_speed_mutation(tag, mutate_fn, expected_err):
+            sp, q, sp_art, _ = self._build_v15_pair("medium", tag)
+            mutate_fn(sp, q, sp_art)
+            if "artifact" in sp["source"]:
+                self._rewrite_section(sp, sp_art, f"bench/results/runs/muse1/speed_{tag}.json")
+            self.data["variants"] = {
+                "muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}
+            }
+            self.reject(expected_err)
+
+        # Missing speed artifact
+        check_variant_speed_mutation("sp_noart", lambda sp, q, art: sp["source"].pop("artifact"), "variants.muse1-medium.speed: source needs the artifact")
+        # Speed / quality revision mismatch
+        def bad_rev(sp, q, art):
+            sp["source"]["revision"] = "f" * 40
+            art["engine_revision"] = "f" * 40
+            art["context_sweep"]["engine_revision"] = "f" * 40
+        check_variant_speed_mutation("sp_rev", bad_rev, "variants.muse1-medium: speed and quality revisions must match")
+        # Missing top-level engine_revision on new ready speed.json (P1.3)
+        check_variant_speed_mutation("sp_no_engrev", lambda sp, q, art: art.pop("engine_revision"), "artifact requires engine_revision matching source.revision")
+        # Top-level speed reasoning_effort mismatch (e.g. none workloads paired with medium context_sweep)
+        check_variant_speed_mutation("sp_top_eff", lambda sp, q, art: art.__setitem__("reasoning_effort", "none"), "variants.muse1-medium.speed: artifact reasoning_effort mismatch")
+        # context_sweep reasoning_effort mismatch
+        check_variant_speed_mutation("sp_cs_eff", lambda sp, q, art: art["context_sweep"].__setitem__("reasoning_effort", "none"), "variants.muse1-medium.speed: context_sweep reasoning_effort mismatch")
+        # Missing context_sweep
+        check_variant_speed_mutation("sp_nocs", lambda sp, q, art: art.pop("context_sweep"), "variants.muse1-medium: speed artifact must include 18-trial context_sweep")
+        # Empty context_sweep: {}
+        check_variant_speed_mutation("sp_emptycs", lambda sp, q, art: art.__setitem__("context_sweep", {}), "variants.muse1-medium.speed: context_sweep reasoning_effort mismatch")
+        # Bad output_budget
+        check_variant_speed_mutation("sp_budget", lambda sp, q, art: art["context_sweep"].__setitem__("output_budget", 128), "output_budget must be 256")
+        # Fresh prompt_tokens out of +/- 32 range
+        check_variant_speed_mutation("sp_pt", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].__setitem__("prompt_tokens", 100), "fresh prompt_tokens 100 outside 1024")
+        # Fresh cached_prefix_tokens invalid (500)
+        check_variant_speed_mutation("sp_fresh_ct", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].__setitem__("cached_prefix_tokens", 500), "fresh cached_prefix_tokens must be 0 or 68")
+        # Followup cached_prefix_tokens == 0 when SWA window is intact (1K) must fail (P1.1)
+        check_variant_speed_mutation("sp_fup_ct", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["followup"][0].__setitem__("cached_prefix_tokens", 0), "must be in .* when SWA window is intact")
+        # Followup cached_prefix_tokens claiming old prev_pt+prev_out when fresh had reasoning must fail (P1.1)
+        def bad_fup_old_rule(sp, q, art):
+            fr = art["context_sweep"]["sizes"]["1024"]["fresh"][0]
+            fu = art["context_sweep"]["sizes"]["1024"]["followup"][0]
+            fu["cached_prefix_tokens"] = fr["prompt_tokens"] + fr["completion_tokens"]
+        check_variant_speed_mutation("sp_fup_ct_high", bad_fup_old_rule, "must be in .* when SWA window is intact")
+        # Followup cached_prefix_tokens != 0 when SWA ring strictly wrapped (>32 over limit) must fail (P1.1)
+        def bad_fup_wrapped_nonzero(sp, q, art):
+            fr = art["context_sweep"]["sizes"]["32768"]["fresh"][0]
+            fu = art["context_sweep"]["sizes"]["32768"]["followup"][0]
+            fr["reasoning_tokens"] = 500
+            fr["completion_tokens"] = 1900
+            fr["decode_tps"] = round(1000.0 * (fr["completion_tokens"] - 1) / (fr["total_ms"] - fr["ttft_ms"]), 2)
+            fu["prompt_tokens"] = fr["prompt_tokens"] + fr["completion_tokens"] + 42
+            fu["cached_prefix_tokens"] = fr["prompt_tokens"] + 1
+        check_variant_speed_mutation("sp_fup_wrap_nz", bad_fup_wrapped_nonzero, "must be 0 when SWA ring wrapped")
+        # Followup prompt_tokens inconsistent with fresh trial
+        def bad_fup_pt(sp, q, art):
+            tr = art["context_sweep"]["sizes"]["1024"]["followup"][0]
+            tr["prompt_tokens"] = 500
+            tr["cached_prefix_tokens"] = 400
+        check_variant_speed_mutation("sp_fup_pt", bad_fup_pt, "inconsistent with fresh trial")
+        # Missing or 'length' finish_reason on thinking sweep trial
+        check_variant_speed_mutation("sp_nofr", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].pop("finish_reason"), "must end with finish_reason='stop'")
+        check_variant_speed_mutation("sp_lenfr", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].__setitem__("finish_reason", "length"), "must end with finish_reason='stop'")
+        # Missing reasoning_tokens
+        check_variant_speed_mutation("sp_nort", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].pop("reasoning_tokens"), "missing reasoning_tokens")
+        # Thinking sweep missing/mismatched max_reasoning_tokens, exceeding 256+max_reasoning_tokens, or below 80 visible tokens
+        check_variant_speed_mutation("sp_nomrt", lambda sp, q, art: art.pop("max_reasoning_tokens"), "artifact requires max_reasoning_tokens")
+        check_variant_speed_mutation("sp_cs_nomrt", lambda sp, q, art: art["context_sweep"].pop("max_reasoning_tokens"), "context_sweep requires max_reasoning_tokens")
+        check_variant_speed_mutation("sp_cs_diffmrt", lambda sp, q, art: art["context_sweep"].__setitem__("max_reasoning_tokens", 2048), "context_sweep max_reasoning_tokens .* != speed artifact")
+        def bad_sweep_rsn_limit(sp, q, art):
+            tr = art["context_sweep"]["sizes"]["1024"]["fresh"][0]
+            tr["reasoning_tokens"] = 4353 - tr["completion_tokens"]
+        check_variant_speed_mutation("sp_sweep_rsn_lim", bad_sweep_rsn_limit, "exceeds 256 \\+ max_reasoning_tokens")
+        def bad_sweep_short(sp, q, art):
+            tr = art["context_sweep"]["sizes"]["1024"]["fresh"][0]
+            tr["completion_tokens"] = 79
+            tr["decode_tps"] = round(1000.0 * 78 / (tr["total_ms"] - tr["ttft_ms"]), 2)
+        check_variant_speed_mutation("sp_sweep_short", bad_sweep_short, "thinking completion_tokens must be in 80..16384")
+        # max_reasoning_tokens > 16384 rejected in validator (P2)
+        def bad_mrt_over(sp, q, art):
+            art["max_reasoning_tokens"] = 16385
+            art["context_sweep"]["max_reasoning_tokens"] = 16385
+        check_variant_speed_mutation("sp_mrt_over", bad_mrt_over, "max_reasoning_tokens in 1..16384")
+        # Duplicate prompt_id across fresh and followup
+        check_variant_speed_mutation(
+            "sp_duppid",
+            lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["followup"][0].__setitem__("prompt_id", art["context_sweep"]["sizes"]["1024"]["fresh"][0]["prompt_id"]),
+            "missing or duplicate prompt_id",
+        )
+        # ttft_ms >= total_ms
+        check_variant_speed_mutation(
+            "sp_ttft",
+            lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].__setitem__("ttft_ms", art["context_sweep"]["sizes"]["1024"]["fresh"][0]["total_ms"] + 10.0),
+            "total_ms must exceed ttft_ms",
+        )
+        # Followup absurd prompt_tokens (1000000) with cached_prefix_tokens=1
+        def bad_fup_huge(sp, q, art):
+            tr = art["context_sweep"]["sizes"]["1024"]["followup"][0]
+            tr["prompt_tokens"] = 1000000
+            tr["cached_prefix_tokens"] = 1
+        check_variant_speed_mutation("sp_fup_huge", bad_fup_huge, "inconsistent with fresh trial")
+        # Removing required context_sweep metadata (model / setup / topology / engine_revision)
+        check_variant_speed_mutation("sp_nomodel", lambda sp, q, art: art["context_sweep"].pop("model"), "context_sweep missing or mismatched model")
+        check_variant_speed_mutation("sp_nosetup", lambda sp, q, art: art["context_sweep"].pop("setup"), "context_sweep missing or mismatched setup")
+        # Workload with 0 visible completion_tokens, missing timestamps, negative TTFT, missing reasoning_tokens, or over-limit reasoning
+        check_variant_speed_mutation("sp_wl0", lambda sp, q, art: art["workloads"]["code_python"].__setitem__("completion_tokens", 0), "thinking completion_tokens must be in 80..16384")
+        check_variant_speed_mutation("sp_wl_notimes", lambda sp, q, art: (art["workloads"]["code_python"].pop("ttft_ms"), art["workloads"]["code_python"].pop("total_ms")), "ttft_ms: must be finite > 0")
+        check_variant_speed_mutation("sp_wl_negttft", lambda sp, q, art: art["workloads"]["code_python"].__setitem__("ttft_ms", -100.0), "ttft_ms: must be finite > 0")
+        check_variant_speed_mutation("sp_wl_nort", lambda sp, q, art: art["workloads"]["code_python"].pop("reasoning_tokens"), "missing reasoning_tokens")
+        check_variant_speed_mutation("sp_wl_lenfr", lambda sp, q, art: art["workloads"]["code_python"].__setitem__("finish_reason", "length"), "must end with finish_reason='stop'")
+        check_variant_speed_mutation("sp_wl_budget", lambda sp, q, art: art["workloads"]["code_python"].__setitem__("reasoning_tokens", 4129), "exceeds 256 \\+ max_reasoning_tokens")
+        # Workload decode_tps contradicting elapsed time, or missing prompt_tokens
+        def bad_wl_rate(sp, q, art):
+            art["workloads"]["code_rust"]["decode_tps"] = 99999.0
+            sp["decode"]["code_rust"] = 99999.0
+        check_variant_speed_mutation("sp_wl_rate", bad_wl_rate, "disagrees with elapsed time")
+        check_variant_speed_mutation("sp_wl_nopt", lambda sp, q, art: art["workloads"]["code_rust"].pop("prompt_tokens"), "prompt_tokens: must be positive int")
+        # Bogus 1-token prefill
+        def bad_prefill(sp, q, art):
+            sp["prefill"]["512"]["tokens"] = 1
+            art["prefill"]["512"]["prompt_tokens"] = 1
+        check_variant_speed_mutation("sp_pf1", bad_prefill, "tokens out of calibrated range")
+
+        # Near-target prefill (511 for nominal 512) must PASS.
+        sp_near, q_near, sp_near_art, _ = self._build_v15_pair("none", "v15_prefill_511", include_diagnostics=True)
+        pf512_tps = round(511 / (sp_near_art["prefill"]["512"]["prefill_ms"] / 1000.0), 1)
+        sp_near["prefill"]["512"]["tokens"] = 511
+        sp_near["prefill"]["512"]["tps"] = pf512_tps
+        sp_near_art["prefill"]["512"]["prompt_tokens"] = 511
+        sp_near_art["prefill"]["512"]["prefill_tps"] = pf512_tps
+        self._rewrite_section(sp_near, sp_near_art, "bench/results/runs/muse1/speed_v15_prefill_511.json")
+        self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp_near, "quality": q_near}}
+        validate.REPORT.write_text(json.dumps(self.data))
+        validate.validate()
+
+        # Thinking Off workload with nonzero reasoning_tokens must be refused.
+        sp_near_art["workloads"]["code_python"]["reasoning_tokens"] = 4
+        self._rewrite_section(sp_near, sp_near_art, "bench/results/runs/muse1/speed_v15_off_wl_rt.json")
+        self.reject("effort=none requires reasoning_tokens=0")
+
+        # Thinking Off speed artifact or context_sweep must NOT carry max_reasoning_tokens.
+        sp_off_mrt, q_off_mrt, sp_off_mrt_art, _ = self._build_v15_pair("none", "v15_off_mrt", include_diagnostics=True)
+        sp_off_mrt_art["max_reasoning_tokens"] = 4096
+        self._rewrite_section(sp_off_mrt, sp_off_mrt_art, "bench/results/runs/muse1/speed_v15_off_mrt.json")
+        self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp_off_mrt, "quality": q_off_mrt}}
+        self.reject("artifact must not set max_reasoning_tokens when effort='none'")
+
+        sp_off_csmrt, q_off_csmrt, sp_off_csmrt_art, _ = self._build_v15_pair("none", "v15_off_csmrt", include_diagnostics=True)
+        sp_off_csmrt_art["context_sweep"]["max_reasoning_tokens"] = 4096
+        self._rewrite_section(sp_off_csmrt, sp_off_csmrt_art, "bench/results/runs/muse1/speed_v15_off_csmrt.json")
+        self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp_off_csmrt, "quality": q_off_csmrt}}
+        self.reject("context_sweep must not set max_reasoning_tokens when effort='none'")
+
+        # v1_5 Off variant cannot bypass reasoning_tokens check via legacy revision SHA.
+        sp_leg, q_leg, sp_leg_art, ev_leg = self._build_v15_pair("none", "v15_legacy_bypass", include_diagnostics=True)
+        leg_sha = "949a7f0131be04e5971aac006130ddaf66b24d58"
+        sp_leg["source"]["revision"] = leg_sha
+        q_leg["source"]["revision"] = leg_sha
+        ev_leg["engine_revision"] = leg_sha
+        st1_p = self.root / ev_leg["stage1"]["artifact"]
+        st1_obj = json.loads(st1_p.read_text())
+        st1_obj["engine_revision"] = leg_sha
+        st1_raw = json.dumps(st1_obj).encode()
+        st1_p.write_bytes(st1_raw)
+        ev_leg["stage1"]["sha256"] = hashlib.sha256(st1_raw).hexdigest()
+        sp_leg_art["engine_revision"] = leg_sha
+        sp_leg_art["context_sweep"]["engine_revision"] = leg_sha
+        sp_leg_art["context_sweep"]["sizes"]["1024"]["fresh"][0].pop("reasoning_tokens")
+        self._rewrite_section(sp_leg, sp_leg_art, "bench/results/runs/muse1/speed_v15_legacy_bypass.json")
+        self._rewrite_section(q_leg, ev_leg, "bench/results/runs/muse1/eval_v15_legacy_bypass.json")
+        self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp_leg, "quality": q_leg}}
+        self.reject("missing reasoning_tokens")
+
+        # Profile-level check: ready effort='none' profile rejects nonzero reasoning_tokens and top-level effort mismatch.
+        self.data.pop("variants", None)
+        sp_p, q_p, sp_art, _ = self._build_v15_pair("none", "prof_rt", include_diagnostics=True)
+        sp_art["context_sweep"]["sizes"]["1024"]["fresh"][0]["reasoning_tokens"] = 5
+        self._rewrite_section(sp_p, sp_art, "bench/results/runs/muse1/speed_prof_rt.json")
+        self.data["speed"]["muse1"] = sp_p
+        self.data["quality"]["muse1"] = q_p
+        self.reject("effort=none requires reasoning_tokens=0")
+
+        sp_p2, q_p2, sp_art2, _ = self._build_v15_pair("none", "prof_eff", include_diagnostics=True)
+        sp_art2["reasoning_effort"] = "low"
+        self._rewrite_section(sp_p2, sp_art2, "bench/results/runs/muse1/speed_prof_eff.json")
+        self.data["speed"]["muse1"] = sp_p2
+        self.data["quality"]["muse1"] = q_p2
+        self.reject("ready profile muse1.speed: artifact reasoning_effort mismatch")
+
+    def test_speed_scripts_require_explicit_max_reasoning_tokens_and_reject_cut_thinking(self):
+        from unittest import mock
+        bench_dir = validate.ROOT / "bench"
+        if str(bench_dir) not in sys.path:
+            sys.path.insert(0, str(bench_dir))
+        import ds1214_head_to_head  # noqa: E402
+        import muse_context_sweep  # noqa: E402
+
+        rev = "a" * 40
+        # Missing or invalid --engine-revision fails closed in both scripts (P1.3).
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--out", "/tmp/x.json"]):
+            with self.assertRaises(SystemExit):
+                ds1214_head_to_head.main()
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--engine-revision", "not-a-sha", "--out", "/tmp/x.json"]):
+            with self.assertRaisesRegex(ValueError, "40-char lowercase git SHA"):
+                ds1214_head_to_head.main()
+        with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", "not-a-sha", "--out", "/tmp/x.json"]):
+            with self.assertRaisesRegex(ValueError, "40-char lowercase git SHA"):
+                muse_context_sweep.main()
+
+        # Missing --max-reasoning-tokens on Thinking On fails closed (no silent default).
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "medium"]):
+            with self.assertRaisesRegex(ValueError, "required when --reasoning-effort"):
+                ds1214_head_to_head.main()
+        with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "medium"]):
+            with self.assertRaisesRegex(ValueError, "required when --reasoning-effort"):
+                muse_context_sweep.main()
+
+        # Passing --max-reasoning-tokens > 16384 fails closed in both scripts (P2).
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "medium", "--max-reasoning-tokens", "16385"]):
+            with self.assertRaisesRegex(ValueError, "1..16384"):
+                ds1214_head_to_head.main()
+        with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "medium", "--max-reasoning-tokens", "16385"]):
+            with self.assertRaisesRegex(ValueError, "1..16384"):
+                muse_context_sweep.main()
+
+        # Passing --max-reasoning-tokens on effort='none' fails closed.
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "none", "--max-reasoning-tokens", "4096"]):
+            with self.assertRaisesRegex(ValueError, "must not be set"):
+                ds1214_head_to_head.main()
+        with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "none", "--max-reasoning-tokens", "4096"]):
+            with self.assertRaisesRegex(ValueError, "must not be set"):
+                muse_context_sweep.main()
+
+        # Budget-cut trial (finish_reason='length') fails in both scripts.
+        cut_resp = {
+            "prompt_tokens": 100, "cached_prefix_tokens": 0, "completion_tokens": 100,
+            "reasoning_tokens": 500, "ttft_ms": 500.0, "decode_tps": 40.0, "total_ms": 3000.0,
+            "finish_reason": "length", "timings": {"mode": "tp1-dflash2"}, "mode": "tp1-dflash2", "_text": "x",
+        }
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "medium", "--max-reasoning-tokens", "4096"]), \
+             mock.patch.object(ds1214_head_to_head, "sse_chat", return_value=dict(cut_resp)):
+            with self.assertRaisesRegex(RuntimeError, "must be 'stop'"):
+                ds1214_head_to_head.main()
+        with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", rev, "--sizes", "1024", "--reps", "1", "--out", "/tmp/x.json", "--reasoning-effort", "medium", "--max-reasoning-tokens", "4096"]), \
+             mock.patch.object(muse_context_sweep, "detect_model", return_value="m"), \
+             mock.patch.object(muse_context_sweep, "build_prompt_for_target", return_value="tag\nbody"), \
+             mock.patch.object(muse_context_sweep, "sse_chat", return_value=dict(cut_resp)):
+            with self.assertRaisesRegex(RuntimeError, "must be 'stop'"):
+                muse_context_sweep.main()
+
+        # Valid ds1214_head_to_head run writes top-level engine_revision (P1.3).
+        ok_resp = {
+            "prompt_tokens": 100, "cached_prefix_tokens": 0, "completion_tokens": 256,
+            "reasoning_tokens": 0, "ttft_ms": 100.0, "decode_tps": 50.0, "total_ms": 5200.0,
+            "finish_reason": "stop", "timings": {"prefill_ms": 50.0, "cached_prefix_tokens": 100}, "preview": "ok",
+        }
+        out_p = self.root / "h2h_ok.json"
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
+             mock.patch.object(ds1214_head_to_head, "sse_chat", return_value=dict(ok_resp)):
+            ds1214_head_to_head.main()
+        written = json.loads(out_p.read_text(encoding="utf-8"))
+        self.assertEqual(written["engine_revision"], rev)
+
+    def test_p1_1_muse_thinking_followup_swa_boundary_and_real_rows(self):
+        # Real observed Muse Thinking On follow-up rows (numbers only: 1K & 8K intact) + SWA boundary tests.
+        sp, q, sp_art, _ = self._build_v15_pair("low", "p11_swa", include_diagnostics=True)
+        # Near-limit (+/-32 tokens): prev_pt=8191 -> swa_limit=10239 -> margin=0 when prev_pt+rt+out+16=10239 -> rt+out=2032
+        fr = sp_art["context_sweep"]["sizes"]["8192"]["fresh"][0]
+        fu = sp_art["context_sweep"]["sizes"]["8192"]["followup"][0]
+        fr["prompt_tokens"] = 8191
+        fr["reasoning_tokens"] = 100
+        fr["completion_tokens"] = 1932
+        fr["decode_tps"] = round(1000.0 * (fr["completion_tokens"] - 1) / (fr["total_ms"] - fr["ttft_ms"]), 2)
+        fu["prompt_tokens"] = 8191 + 1932 + 42
+        # Near limit: cached=0 must pass
+        fu["cached_prefix_tokens"] = 0
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_p11_swa0.json")
+        self.data["variants"] = {"muse1-low": {"profile": "muse1", "reasoning_effort": "low", "status": "ready", "speed": sp, "quality": q}}
+        validate.REPORT.write_text(json.dumps(self.data))
+        validate.validate()
+        # Near limit: cached=prev_pt+1 must also pass
+        fu["cached_prefix_tokens"] = 8192
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_p11_swa1.json")
+        validate.REPORT.write_text(json.dumps(self.data))
+        validate.validate()
+        # Near limit: cached=prev_pt+9 must fail
+        fu["cached_prefix_tokens"] = 8200
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_p11_swabad.json")
+        self.reject("near SWA ring limit")
+
+    def test_p1_2_thinking_variant_requires_stage1_diagnostics_and_provenance(self):
+        sp, q, _, ev = self._build_v15_pair("high", "p12_nodiag", include_diagnostics=False)
+        self.data["variants"] = {"muse1-high": {"profile": "muse1", "reasoning_effort": "high", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("variants.muse1-high: missing diagnostic gsm8k/40")
+
+        sp, q, _, ev = self._build_v15_pair("high", "p12_nostage1", include_diagnostics=True)
+        ev.pop("stage1")
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_p12_nostage1.json")
+        self.data["variants"] = {"muse1-high": {"profile": "muse1", "reasoning_effort": "high", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("eval artifact requires stage1")
+
+    def test_p1_3_new_ready_run_requires_engine_revision_in_all_stages(self):
+        sp, q, sp_art, ev = self._build_v15_pair("medium", "p13_sp_rev", include_diagnostics=True)
+        sp_art.pop("engine_revision")
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_p13_sp_rev.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("artifact requires engine_revision matching source.revision")
+
+        sp, q, sp_art, ev = self._build_v15_pair("medium", "p13_ev_rev", include_diagnostics=True)
+        ev.pop("engine_revision")
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_p13_ev_rev.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("eval artifact requires engine_revision matching source.revision")
+
+    def test_p1_4_legacy_exceptions_limited_to_published_artifact_shas(self):
+        # Copying published legacy muse2 (v1_4 + 1/240 reasoning + no engine_revision/stage1) into a variant must fail.
+        self.data["variants"] = {
+            "muse2-none": {
+                "profile": "muse2",
+                "reasoning_effort": "none",
+                "status": "ready",
+                "speed": copy.deepcopy(self.data["speed"]["muse2"]),
+                "quality": copy.deepcopy(self.data["quality"]["muse2"]),
+            }
+        }
+        self.reject("variants.muse2-none: protocol_sha256 must match quality_v1_5")
+
+    def test_p2_max_reasoning_tokens_bounds_1_to_16384(self):
+        from unittest import mock
+        bench_dir = validate.ROOT / "bench"
+        if str(bench_dir) not in sys.path:
+            sys.path.insert(0, str(bench_dir))
+        import ds1214_head_to_head  # noqa: E402
+        import muse_context_sweep  # noqa: E402
+
+        rev = "a" * 40
+        for bad in ("0", "-1", "16385"):
+            with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "low", "--max-reasoning-tokens", bad]):
+                with self.assertRaisesRegex(ValueError, "1..16384"):
+                    ds1214_head_to_head.main()
+            with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "low", "--max-reasoning-tokens", bad]):
+                with self.assertRaisesRegex(ValueError, "1..16384"):
+                    muse_context_sweep.main()
+        # Upper boundary 16384 passes validator
+        sp, q, sp_art, _ = self._build_v15_pair("low", "p2_16384", include_diagnostics=True)
+        sp_art["max_reasoning_tokens"] = 16384
+        sp_art["context_sweep"]["max_reasoning_tokens"] = 16384
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_p2_16384.json")
+        self.data["variants"] = {"muse1-low": {"profile": "muse1", "reasoning_effort": "low", "status": "ready", "speed": sp, "quality": q}}
+        validate.REPORT.write_text(json.dumps(self.data))
+        validate.validate()
+        # 16385 fails validator
+        sp_art["max_reasoning_tokens"] = 16385
+        sp_art["context_sweep"]["max_reasoning_tokens"] = 16385
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_p2_16385.json")
+        self.reject("max_reasoning_tokens in 1..16384")
+
+    def test_audit_hardening_speed_reconciliation_efforts_provenance_privacy(self):
+        from unittest import mock
+        bench_dir = validate.ROOT / "bench"
+        if str(bench_dir) not in sys.path:
+            sys.path.insert(0, str(bench_dir))
+        import ds1214_head_to_head  # noqa: E402
+        import muse_context_sweep  # noqa: E402
+
+        # 1. Contradictory speed evidence: Off finish_reason='error', timings.completion_tokens=1, concurrency users/tokens=0.
+        sp, q, sp_art, _ = self._build_v15_pair("none", "aud_fr", include_diagnostics=True)
+        sp_art["workloads"]["code_python"]["finish_reason"] = "error"
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_aud_fr.json")
+        self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("invalid finish_reason")
+
+        sp, q, sp_art, _ = self._build_v15_pair("none", "aud_tmct", include_diagnostics=True)
+        sp_art["workloads"]["code_python"]["timings"]["completion_tokens"] = 1
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_aud_tmct.json")
+        self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("timings.completion_tokens .* disagrees")
+
+        sp, q, sp_art, _ = self._build_v15_pair("none", "aud_conc0", include_diagnostics=True)
+        sp_art["concurrency"]["1"]["users"] = 0
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_aud_conc0.json")
+        self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("users must match level 1")
+
+        sp, q, sp_art, _ = self._build_v15_pair("none", "aud_conctot0", include_diagnostics=True)
+        sp_art["concurrency"]["1"]["total_tokens"] = 0
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_aud_conctot0.json")
+        self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("total_tokens: must be positive int")
+
+        # 2. Unsupported model efforts rejected in validator and both CLIs.
+        sp, q, _, _ = self._build_v15_pair("adaptive", "aud_adap", include_diagnostics=True)
+        self.data["variants"] = {"muse1-adaptive": {"profile": "muse1", "reasoning_effort": "adaptive", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("not supported by muse")
+
+        rev = "a" * 40
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "bogus"]):
+            with self.assertRaisesRegex(ValueError, "--reasoning-effort must be one of"):
+                ds1214_head_to_head.main()
+        with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "deep4-switch", "--topology", "switch", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "xhigh", "--max-reasoning-tokens", "4096"]):
+            with self.assertRaisesRegex(ValueError, "--reasoning-effort must be one of"):
+                muse_context_sweep.main()
+
+        # 3. All-zero SHA rejected in validator and both CLIs; conflicting Stage 1 scores for same (profile, rev) rejected.
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--engine-revision", "0" * 40, "--out", "/tmp/x.json"]):
+            with self.assertRaisesRegex(ValueError, "non-zero 40-char"):
+                ds1214_head_to_head.main()
+        sp, q, sp_art, ev = self._build_v15_pair("medium", "aud_zsha", include_diagnostics=True)
+        sp["source"]["revision"] = "0" * 40
+        q["source"]["revision"] = "0" * 40
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("non-zero 40-char git SHA")
+
+        sp, q, _, ev = self._build_v15_pair("medium", "aud_st1_conflict", include_diagnostics=True)
+        ev["gsm8k_correct"] = 0
+        ev["scores"]["gsm8k"] = [0, 40]
+        q["scores"]["gsm8k"] = [0, 40]
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_aud_st1_conflict.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("Stage 1 scores .* conflict with existing ready run")
+
+        # 4. Legal zero-reasoning Muse Thinking On multi-block turn (8192 fresh ctok=1254 rtok=0 -> cached=8395) PASSES.
+        sp, q, sp_art, _ = self._build_v15_pair("low", "aud_mb_zero", include_diagnostics=True)
+        fr = sp_art["context_sweep"]["sizes"]["8192"]["fresh"][0]
+        fu = sp_art["context_sweep"]["sizes"]["8192"]["followup"][0]
+        fr["prompt_tokens"] = 8192
+        fr["reasoning_tokens"] = 0
+        fr["completion_tokens"] = 1254
+        fr["decode_tps"] = round(1000.0 * (fr["completion_tokens"] - 1) / (fr["total_ms"] - fr["ttft_ms"]), 2)
+        fu["prompt_tokens"] = 8192 + 1254 + 42
+        fu["cached_prefix_tokens"] = 8395
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_aud_mb_zero.json")
+        self.data["variants"] = {"muse1-low": {"profile": "muse1", "reasoning_effort": "low", "status": "ready", "speed": sp, "quality": q}}
+        validate.REPORT.write_text(json.dumps(self.data))
+        validate.validate()
+
+        # 5. Mixing new speed artifact with pinned legacy v1_4 eval artifact is rejected (coupled pair rule).
+        orig_muse1_sp = copy.deepcopy(self.data["speed"]["muse1"])
+        self.data.pop("variants", None)
+        sp_new, _, _, _ = self._build_v15_pair("none", "aud_mix_sp", include_diagnostics=True)
+        self.data["speed"]["muse1"] = sp_new
+        self.reject("ready profile muse1: protocol_sha256 must match quality_v1_5")
+
+        # 6. Privacy checks: private LAN url, preview in speed.json, raw_answers in eval.json all rejected.
+        self.data["speed"]["muse1"] = orig_muse1_sp
+        sp, q, sp_art, _ = self._build_v15_pair("medium", "aud_lan", include_diagnostics=True)
+        sp_art["url"] = "http://192.0.2.10:18080"
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_aud_lan.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("url must be sanitized to loopback")
+
+        sp, q, sp_art, _ = self._build_v15_pair("medium", "aud_prev", include_diagnostics=True)
+        sp_art["workloads"]["code_python"]["preview"] = "leaked text"
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_aud_prev.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("unexpected keys")
+
+        sp, q, sp_art, _ = self._build_v15_pair("medium", "aud_wl_raw", include_diagnostics=True)
+        sp_art["workloads"]["code_python"]["raw_responses"] = ["secret"]
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_aud_wl_raw.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("unexpected keys")
+
+        sp, q, _, ev = self._build_v15_pair("medium", "aud_raw", include_diagnostics=True)
+        ev["messages"] = [{"role": "user", "content": "secret"}]
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_aud_raw.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("eval artifact contains unexpected keys")
+
+        # 7. Contradictory truncated_count vs token_usage, negative turn2_cached_tokens, timings bounds, variant concurrency_sweep, and manifest drift.
+        sp, q, _, ev = self._build_v15_pair("none", "aud_trunc_tok", include_diagnostics=True)
+        ev["truncated_count"] = {sk: 60 for sk in validate.FIRE_SUITES}
+        ev["token_usage"]["output_tokens"] = 165
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_aud_trunc_tok.json")
+        self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("truncated_count .* requires at least")
+
+        sp, q, sp_art, _ = self._build_v15_pair("none", "aud_t2c_neg", include_diagnostics=True)
+        sp_art["prefix_cache"]["turn2_cached_tokens"] = -1
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_aud_t2c_neg.json")
+        self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("invalid turn2_cached_tokens")
+
+        sp, q, sp_art, _ = self._build_v15_pair("none", "aud_tm_cached", include_diagnostics=True)
+        sp_art["workloads"]["code_python"]["timings"]["cached_prefix_tokens"] = 999999
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_aud_tm_cached.json")
+        self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("invalid timings.cached_prefix_tokens")
+
+        sp, q, sp_art, _ = self._build_v15_pair("none", "aud_tm_only_mode", include_diagnostics=True)
+        sp_art["workloads"]["code_python"]["timings"] = {"mode": "tp1-dflash2"}
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_aud_tm_only_mode.json")
+        self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("timings.prompt_tokens missing")
+
+        # Variant concurrency_sweep pointing to missing artifact must be rejected.
+        sp, q, _, _ = self._build_v15_pair("medium", "aud_var_cs", include_diagnostics=True)
+        self.data["variants"] = {
+            "muse1-medium": {
+                "profile": "muse1",
+                "reasoning_effort": "medium",
+                "status": "ready",
+                "speed": sp,
+                "quality": q,
+                "concurrency_sweep": {
+                    "artifact": "bench/results/runs/muse1/does_not_exist.json",
+                    "sha256": "a" * 64,
+                    "revision": sp["source"]["revision"],
+                    "measured_at": "2026-12-26T12:00:00Z",
+                },
+            }
+        }
+        self.reject("missing artifact")
+
+        # Zero-reasoning multi-block Muse Thinking On turn with 1900 visible tokens wrapping SWA (cached=0) passes.
+        sp, q, sp_art, _ = self._build_v15_pair("low", "aud_mb_wrap", include_diagnostics=True)
+        fr = sp_art["context_sweep"]["sizes"]["8192"]["fresh"][0]
+        fu = sp_art["context_sweep"]["sizes"]["8192"]["followup"][0]
+        fr["prompt_tokens"] = 8192
+        fr["reasoning_tokens"] = 0
+        fr["completion_tokens"] = 1900
+        fr["decode_tps"] = round(1000.0 * (fr["completion_tokens"] - 1) / (fr["total_ms"] - fr["ttft_ms"]), 2)
+        fu["prompt_tokens"] = 8192 + 1900 + 42
+        fu["cached_prefix_tokens"] = 0
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_aud_mb_wrap.json")
+        self.data["variants"] = {"muse1-low": {"profile": "muse1", "reasoning_effort": "low", "status": "ready", "speed": sp, "quality": q}}
+        validate.REPORT.write_text(json.dumps(self.data))
+        validate.validate()
+
+        # Drifted quality_v1_5 manifest fails pinned digest check.
+        m_path = self.root / "bench/results/quality_v1_5_protocol_low.json"
+        m_obj = json.loads(m_path.read_text(encoding="utf-8"))
+        m_obj["decoding"]["temperature"] = 0.1
+        m_raw = json.dumps(m_obj).encode("utf-8")
+        m_path.write_bytes(m_raw)
+        self.reject("manifest SHA-256 drifted")
+
+    def test_rev23e_1_prefix_probe_thinking_and_no_end_of_stream_ttft(self):
+        from unittest import mock
+        import io
+        bench_dir = validate.ROOT / "bench"
+        if str(bench_dir) not in sys.path:
+            sys.path.insert(0, str(bench_dir))
+        import ds1214_head_to_head  # noqa: E402
+
+        # 1. sse_chat MUST raise (never substitute stream-end for TTFT) when reasoning-only SSE produces 0 visible content.
+        sse_lines = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"thinking..."},"finish_reason":null}]}\n',
+            b'data: {"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":20,"completion_tokens":0,"completion_tokens_details":{"reasoning_tokens":32}}}\n',
+            b"data: [DONE]\n",
+        ]
+        class _FakeResp:
+            def __enter__(self): return iter(sse_lines)
+            def __exit__(self, *a): return False
+        with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeResp()):
+            with self.assertRaisesRegex(RuntimeError, "No visible content tokens received"):
+                ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra={"reasoning_effort": "medium"})
+
+        # 2. ds1214_head_to_head.main passes max_reasoning_tokens to BOTH prefix_cache turns and records completion_tokens + finish_reason.
+        rev = "a" * 40
+        seen_extras = []
+        def fake_sse(url, model, msgs, max_tokens, extra=None, api_key=None):
+            seen_extras.append((max_tokens, dict(extra) if extra else None))
+            return {
+                "prompt_tokens": 100 if len(msgs) == 1 else 142,
+                "cached_prefix_tokens": 0 if len(msgs) == 1 else 101,
+                "completion_tokens": 120 if max_tokens == 256 else 16,
+                "reasoning_tokens": 20,
+                "ttft_ms": 120.0,
+                "decode_tps": 50.0,
+                "total_ms": 2500.0,
+                "finish_reason": "stop",
+                "timings": {"prefill_ms": 50.0, "cached_prefix_tokens": 101},
+                "preview": "ok",
+            }
+        out_p = self.root / "h2h_think_ok.json"
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--reasoning-effort", "medium", "--max-reasoning-tokens", "4096", "--concurrency", "1", "--out", str(out_p)]), \
+             mock.patch.object(ds1214_head_to_head, "sse_chat", side_effect=fake_sse):
+            ds1214_head_to_head.main()
+        # Every measured call after warmup (index 1..end) must carry max_reasoning_tokens=4096 (including prefill, both prefix turns, concurrency).
+        for mt, ex in seen_extras[1:]:
+            self.assertEqual((ex or {}).get("max_reasoning_tokens"), 4096)
+        written = json.loads(out_p.read_text(encoding="utf-8"))
+        self.assertEqual(written["prefix_cache"]["turn1_finish_reason"], "stop")
+        self.assertEqual(written["prefix_cache"]["turn2_finish_reason"], "stop")
+        self.assertEqual(written["prefix_cache"]["turn1_completion_tokens"], 16)
+        self.assertEqual(written["prefix_cache"]["turn2_completion_tokens"], 16)
+
+        # 3. Validator rejects missing/cut prefix_cache turns on Thinking On.
+        sp, q, sp_art, _ = self._build_v15_pair("medium", "r23e_pc_cut", include_diagnostics=True)
+        sp_art["prefix_cache"]["turn2_finish_reason"] = "length"
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_r23e_pc_cut.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("turn2_finish_reason must be 'stop'")
+
+        sp, q, sp_art, _ = self._build_v15_pair("medium", "r23e_pc_0tok", include_diagnostics=True)
+        sp_art["prefix_cache"]["turn1_completion_tokens"] = 0
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_r23e_pc_0tok.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("turn1_completion_tokens: must be positive int")
+
+    def test_rev23e_2_stage1_artifact_verified_against_eval_and_setup(self):
+        # 1. Stage 1 artifact from a wrong setup (tp4-dflash2 instead of tp1-dflash2) is rejected.
+        sp, q, _, ev = self._build_v15_pair("medium", "r23e_st1_mode", include_diagnostics=True)
+        st1_p = self.root / ev["stage1"]["artifact"]
+        st1_obj = json.loads(st1_p.read_text())
+        st1_obj["mode"] = "tp4-dflash2"
+        st1_raw = json.dumps(st1_obj).encode()
+        st1_p.write_bytes(st1_raw)
+        ev["stage1"]["sha256"] = hashlib.sha256(st1_raw).hexdigest()
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_r23e_st1_mode.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("stage1 artifact mode mismatch")
+
+        # 2. Stage 1 artifact count disagreeing with eval.json is rejected.
+        sp, q, _, ev = self._build_v15_pair("medium", "r23e_st1_cnt", include_diagnostics=True)
+        st1_p = self.root / ev["stage1"]["artifact"]
+        st1_obj = json.loads(st1_p.read_text())
+        st1_obj["gsm8k_correct"] = 38
+        st1_raw = json.dumps(st1_obj).encode()
+        st1_p.write_bytes(st1_raw)
+        ev["stage1"]["sha256"] = hashlib.sha256(st1_raw).hexdigest()
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_r23e_st1_cnt.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("stage1 artifact gsm8k_correct disagrees")
+
+        # 3. Two variants of the same setup and revision sharing one stage1.json artifact PASS.
+        sp_low, q_low, _, ev_low = self._build_v15_pair("low", "r23e_shared_low", include_diagnostics=True)
+        sp_med, q_med, _, ev_med = self._build_v15_pair("medium", "r23e_shared_med", include_diagnostics=True)
+        ev_med["stage1"] = copy.deepcopy(ev_low["stage1"])
+        self._rewrite_section(q_med, ev_med, "bench/results/runs/muse1/eval_r23e_shared_med.json")
+        self.data["variants"] = {
+            "muse1-low": {"profile": "muse1", "reasoning_effort": "low", "status": "ready", "speed": sp_low, "quality": q_low},
+            "muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp_med, "quality": q_med},
+        }
+        validate.REPORT.write_text(json.dumps(self.data))
+        validate.validate()
+
+    def test_rev23e_3_stage4_concurrency_sweep_matches_anchor(self):
+        # Stage 4 concurrency_sweep whose reasoning_effort or revision disagrees with its anchor is rejected.
+        sp, q, _, _ = self._build_v15_pair("medium", "r23e_s4", include_diagnostics=True)
+        cs_art = json.loads((self.root / "bench/results/runs/muse1/concurrency_sweep.json").read_text())
+        # Committed muse1 concurrency_sweep has reasoning_effort='none', while variant is 'medium'.
+        cs_rel = "bench/results/runs/muse1/cs_r23e_wrong_eff.json"
+        cs_raw = json.dumps(cs_art).encode()
+        (self.root / cs_rel).write_bytes(cs_raw)
+        self.data["variants"] = {
+            "muse1-medium": {
+                "profile": "muse1",
+                "reasoning_effort": "medium",
+                "status": "ready",
+                "speed": sp,
+                "quality": q,
+                "concurrency_sweep": {
+                    "artifact": cs_rel,
+                    "sha256": hashlib.sha256(cs_raw).hexdigest(),
+                    "revision": sp["source"]["revision"],
+                    "measured_at": "2026-12-26T12:00:00Z",
+                },
+            }
+        }
+        self.reject("artifact reasoning_effort mismatch")
+
+        # Matching model/topology/effort/revision passes Stage 4 anchor validation.
+        cs_art["reasoning_effort"] = "medium"
+        cs_art["engine_revision"] = sp["source"]["revision"]
+        cs_raw_ok = json.dumps(cs_art).encode()
+        (self.root / cs_rel).write_bytes(cs_raw_ok)
+        self.data["variants"]["muse1-medium"]["concurrency_sweep"]["sha256"] = hashlib.sha256(cs_raw_ok).hexdigest()
+        validate.REPORT.write_text(json.dumps(self.data))
+        validate.validate()
+
+    def test_provenance_audit_hardening_mode_symlinks_stage4_and_eof(self):
+        from unittest import mock
+        bench_dir = validate.ROOT / "bench"
+        scripts_dir = validate.ROOT / "scripts"
+        for d in (bench_dir, scripts_dir):
+            if str(d) not in sys.path:
+                sys.path.insert(0, str(d))
+        import ds1214_head_to_head  # noqa: E402
+        import muse_context_sweep  # noqa: E402
+        import eval_fuego  # noqa: E402
+
+        # 1. Context sweep wrong mode rejected.
+        sp, q, sp_art, _ = self._build_v15_pair("medium", "pa_mode", include_diagnostics=True)
+        sp_art["context_sweep"]["mode"] = "tp1-ar"
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_pa_mode.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("context_sweep missing or mismatched mode")
+
+        # 2. Extra keys in timings or context_sweep size dict rejected; symlink stage1 rejected.
+        sp, q, sp_art, _ = self._build_v15_pair("medium", "pa_tmkey", include_diagnostics=True)
+        sp_art["workloads"]["code_python"]["timings"]["raw_answers"] = "secret"
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_pa_tmkey.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("timings: unexpected keys")
+
+        sp, q, sp_art, _ = self._build_v15_pair("medium", "pa_szkey", include_diagnostics=True)
+        sp_art["context_sweep"]["sizes"]["1024"]["raw_answers"] = ["secret"]
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_pa_szkey.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("context_sweep.1024: unexpected keys")
+
+        sp, q, _, ev = self._build_v15_pair("medium", "pa_sym", include_diagnostics=True)
+        sym_rel = "bench/results/runs/muse1/stage1_sym.json"
+        (self.root / sym_rel).symlink_to(self.root / ev["stage1"]["artifact"])
+        ev["stage1"]["artifact"] = sym_rel
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_pa_sym.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("must not traverse symlink")
+
+        # 3. Budget caps on Thinking Off prefix_cache and concurrency avg_ttft_ms > wall_s rejected.
+        sp, q, sp_art, _ = self._build_v15_pair("none", "pa_pc_cap", include_diagnostics=True)
+        sp_art["prefix_cache"]["turn1_completion_tokens"] = 999
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_pa_pc_cap.json")
+        self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("turn1_completion_tokens .* exceeds 32")
+
+        sp, q, sp_art, _ = self._build_v15_pair("none", "pa_ttft_wall", include_diagnostics=True)
+        bad_ttft = round(sp_art["concurrency"]["1"]["wall_s"] * 1000.0 + 500.0, 1)
+        sp_art["concurrency"]["1"]["avg_ttft_ms"] = bad_ttft
+        sp["concurrency"]["1"]["ttft_ms"] = bad_ttft
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_pa_ttft_wall.json")
+        self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("avg_ttft_ms .* exceeds wall_s")
+
+        # 4. Stage 4 empty slot dicts and impossible peak_concurrency rejected.
+        sp, q, _, _ = self._build_v15_pair("medium", "pa_s4_bad", include_diagnostics=True)
+        cs_art = json.loads((self.root / "bench/results/runs/muse1/concurrency_sweep.json").read_text())
+        cs_art["reasoning_effort"] = "medium"
+        cs_art["engine_revision"] = sp["source"]["revision"]
+        cs_art["sizes"]["1024"]["levels"]["2"]["repeats"][0]["requests"] = [{}, {}]
+        cs_rel = "bench/results/runs/muse1/cs_pa_empty.json"
+        cs_raw = json.dumps(cs_art).encode()
+        (self.root / cs_rel).write_bytes(cs_raw)
+        self.data["variants"] = {
+            "muse1-medium": {
+                "profile": "muse1", "reasoning_effort": "medium", "status": "ready",
+                "speed": sp, "quality": q,
+                "concurrency_sweep": {"artifact": cs_rel, "sha256": hashlib.sha256(cs_raw).hexdigest(), "revision": sp["source"]["revision"], "measured_at": "2026-12-26T12:00:00Z"},
+            }
+        }
+        self.reject("request must have ok=true")
+
+        # 5. Premature EOF without [DONE] rejected in both SSE helpers; calibration allows empty completion.
+        eof_lines = [
+            b'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1},"timings":{"cached_prefix_tokens":0,"mode":"tp1-dflash2"}}\n',
+        ]
+        cal_empty_done = [
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1024,"completion_tokens":0},"timings":{"cached_prefix_tokens":0,"mode":"tp1-dflash2"}}\n',
+            b"data: [DONE]\n",
+        ]
+        class _FakeResp:
+            def __init__(self, lines): self._lines = lines
+            def __enter__(self): return iter(self._lines)
+            def __exit__(self, *a): return False
+        with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeResp(eof_lines)):
+            with self.assertRaisesRegex(RuntimeError, "without \\[DONE\\]"):
+                ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32)
+        with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeResp(eof_lines)):
+            with self.assertRaisesRegex(RuntimeError, "without \\[DONE\\]"):
+                muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32)
+        with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeResp(cal_empty_done)):
+            cal_res = muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 1, allow_empty_completion=True)
+            self.assertEqual(cal_res["prompt_tokens"], 1024)
+
+        # 6. eval_fuego rejects short dataset instead of misreporting requested total.
+        ed = self.root / "short_evaldata"
+        ed.mkdir()
+        (ed / "gsm8k_test.jsonl").write_text('{"question":"1+1?","answer":"#### 2"}\n', encoding="utf-8")
+        (ed / "humaneval.jsonl").write_text("", encoding="utf-8")
+        with mock.patch.object(sys, "argv", ["eval_fuego.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--evaldata", str(ed), "--gsm8k", "40", "--humaneval", "0"]), \
+             mock.patch.object(eval_fuego, "post_chat"):
+            with self.assertRaisesRegex(ValueError, "has only 1 rows"):
+                eval_fuego.main()
 
 
 if __name__ == "__main__":

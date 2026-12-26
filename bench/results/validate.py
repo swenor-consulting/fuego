@@ -19,15 +19,147 @@ PROFILES = {
 }
 STATUSES = {"ready", "tuning", "planned"}
 EFFORTS = {"none", "low", "medium", "high", "xhigh", "max", "adaptive", "enabled"}
+MODEL_EFFORTS = {
+    "muse": {"none", "low", "medium", "high", "xhigh"},
+    "deep": {"none", "enabled"},
+}
 CLOUD_PROVIDERS = {"OpenAI", "Anthropic", "Google"}
-SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*$")
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*\Z")
 WORKLOADS = {"code_rust", "code_python", "chat_tech", "json_struct", "agentic_edit"}
 SUITES = {"gsm8k", "humaneval", "mmlu_pro", "ifeval", "gpqa", "livecodebench"}
 FIRE_SUITES = ("mmlu_pro", "gpqa", "livecodebench", "ifeval")
-ISO_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
-HEX64 = re.compile(r"^[0-9a-f]{64}$")
-HEX40 = re.compile(r"^[0-9a-f]{40}$")
-URL_RE = re.compile(r"^https://\S+$")
+ISO_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
+HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
+HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
+ZERO_SHA = "0" * 40
+URL_RE = re.compile(r"^https://\S+\Z")
+LOOPBACK_URL_RE = re.compile(r"^http://(?:127\.0\.0\.1|localhost)(?::\d+)?\Z")
+
+V15_MANIFEST_SHAS = {
+    "none": "fb5f9e202a1b786993ec1c7efe5acb4b2bf33ea5175d865122de8ddb405e8e82",
+    "adaptive": "04ba8b27cc13f6629f292882b337d555fea816035b75aea3d5bb2d44251dc833",
+    "enabled": "550c13ef23bf0930337820447cd94ddce66a31fcac59ebb1e44842da138f8e51",
+    "high": "d631f1421676692df687e02f1a0d756074da9f6361273f4efa3d563651f15ae8",
+    "low": "0132936ff952773395ec96884e53382e42cbda22132f581ddacb8203efbb7387",
+    "max": "6e2ec1ed1c40a9d5c5ee98a9225bf1b3cb64993b1c9d53d1e16717af82b89170",
+    "medium": "201b64724d3e2769eb31dee2daaf2d088c9e49669614ad21f39e4386b20f8a43",
+    "xhigh": "20c26657da6b50df8e33ad1d141ecabb3c559a6da95d79b183bfafc537d44f88",
+}
+
+ALLOWED_EVAL_KEYS = {
+    "label", "model", "mode", "topology", "reasoning_effort", "engine_revision",
+    "stage1", "scores", "truncated_count", "reasoning_usage", "token_usage",
+    "task_ids_sha256", "solve_time", "protocol_sha256", "index_v1",
+    "gsm8k_correct", "gsm8k_total", "humaneval_pass", "humaneval_total",
+    "exact_match_ar", "parity_matched", "parity_total",
+}
+ALLOWED_SPEED_KEYS = {
+    "label", "url", "model", "topology", "engine_revision", "reasoning_effort",
+    "max_reasoning_tokens", "workloads", "avg_decode_tps", "prefill",
+    "prefix_cache", "concurrency", "context_sweep",
+}
+ALLOWED_WORKLOAD_KEYS = {
+    "prompt_tokens", "completion_tokens", "reasoning_tokens", "ttft_ms",
+    "total_ms", "decode_tps", "finish_reason", "timings",
+}
+ALLOWED_PREFILL_KEYS = {"prompt_tokens", "completion_tokens", "finish_reason", "ttft_ms", "prefill_ms", "prefill_tps"}
+ALLOWED_PREFIX_CACHE_KEYS = {
+    "turn1_ttft_ms", "turn2_ttft_ms", "turn1_prompt_tokens",
+    "turn2_prompt_tokens", "turn1_completion_tokens", "turn2_completion_tokens",
+    "turn1_finish_reason", "turn2_finish_reason",
+    "turn1_reasoning_tokens", "turn2_reasoning_tokens",
+    "turn2_cached_tokens", "speedup_x",
+}
+ALLOWED_STAGE1_KEYS = {
+    "label", "model", "mode", "topology", "reasoning_effort", "engine_revision",
+    "gsm8k_correct", "gsm8k_total", "humaneval_pass", "humaneval_total",
+    "exact_match_ar", "parity_matched", "parity_total", "parity_tokens",
+    "total_completion_tokens", "total_decode_s", "sustained_tok_per_sec",
+    "avg_tok_per_round", "avg_draft_ms", "avg_verify_ms",
+    "saguaro_hits", "saguaro_misses", "saguaro_hit_rate_pct",
+}
+ALLOWED_CONCURRENCY_KEYS = {
+    "users", "total_tokens", "wall_s", "agg_tps", "per_user_tps",
+    "avg_ttft_ms", "avg_acc", "avg_draft_ms", "avg_verify_ms",
+}
+ALLOWED_SWEEP_KEYS = {
+    "setup", "topology", "model", "mode", "engine_revision", "output_budget",
+    "reasoning_effort", "max_reasoning_tokens", "sizes",
+}
+ALLOWED_SWEEP_TRIAL_KEYS = {
+    "prompt_id", "prompt_tokens", "cached_prefix_tokens", "completion_tokens",
+    "reasoning_tokens", "ttft_ms", "decode_tps", "total_ms", "finish_reason",
+}
+ALLOWED_TIMINGS_KEYS = {
+    "mode", "prompt_tokens", "cached_prefix_tokens", "completion_tokens",
+    "prefill_ms", "decode_ms", "tok_per_sec", "rounds", "avg_tok_per_round",
+    "draft_ms_avg", "verify_ms_avg", "saguaro_hits", "saguaro_misses",
+}
+ALLOWED_STAGE4_KEYS = {
+    "version", "setup", "model", "topology", "engine_revision", "output_budget",
+    "reasoning_effort", "max_reasoning_tokens", "max_seq", "max_concurrent_slots",
+    "stop_rule", "sizes",
+}
+ALLOWED_STAGE4_SIZE_KEYS = {"levels", "peak_concurrency", "peak_confirmed", "stop_reason"}
+ALLOWED_STAGE4_LEVEL_KEYS = {
+    "status", "source", "repeats", "recheck_initial_repeats", "rechecked", "reason", "confirmed",
+}
+ALLOWED_STAGE4_REPEAT_KEYS = {"repeat", "requests", "wall_ms"}
+ALLOWED_STAGE4_REQ_KEYS = {
+    "slot", "prompt_id", "prompt_tokens", "cached_prefix_tokens",
+    "completion_tokens", "reasoning_tokens", "ttft_ms", "decode_tps",
+    "total_ms", "finish_reason", "ok",
+}
+
+
+def resolve_repo_artifact(rel: str, ctx: str) -> Path:
+    req(isinstance(rel, str) and len(rel) > 0 and not rel.startswith("/") and ".." not in Path(rel).parts,
+        f"{ctx}: bad artifact path {rel!r}")
+    root_resolved = ROOT.resolve()
+    cur = ROOT
+    for part in Path(rel).parts:
+        cur = cur / part
+        req(not cur.is_symlink(), f"{ctx}: artifact path must not traverse symlink ({rel})")
+    req(cur.is_file(), f"{ctx}: missing artifact {rel}")
+    req(cur.resolve().is_relative_to(root_resolved), f"{ctx}: artifact escapes repo root ({rel})")
+    return cur
+
+# Exact (eval_sha256, speed_sha256, max_off_nonzero_reasoning) tuples for published local ready
+# pairs grandfathered before quality_v1_5 and strict per-stage engine_revision/stage1 fields.
+# Grandfathering applies only to an exact unmodified published pair; replacing either artifact
+# requires the full pair to satisfy quality_v1_5 and all strict checks without exception.
+LEGACY_PUBLISHED_READY_PAIRS = {
+    ("muse1", "19644d7eb970eb057a24af1583e890b7ed9a3726"): (
+        "a3c712b903ef563d7423263a9bd93f81ae2cd13818a898aef26d8dbf53e73dd2",
+        "b4676dcc705b591d9ceb4c8937383c6566c6cc95d99e18ffac212c2d7abe1bcd",
+        0,
+    ),
+    ("muse2", "759188b9b1426bfe65225f4703b2a4f27db499d1"): (
+        "232ec4394a71254de91b72c8fbaf87519e1d37c5abce061dbde084e09489dea3",
+        "be981238a91c77a59c438640ea730e506985afef50085398b552242d757f6a9c",
+        5,
+    ),
+    ("muse4", "b4e6acd4c4e437f16b6f13ee6459384b73409033"): (
+        "4eea2fca9b341b2ac4d4d6e29950e13df19c6989a50557bf10669da3289bd616",
+        "f25611ee3034279012665feea3be6739d5456113ec91a7d3048aba455e54ef43",
+        0,
+    ),
+    ("deep4-switch", "8c14c41285c1558466fdf0a5c516d3205dde5da1"): (
+        "3eebdbfc78674b4636c20165b00b87026750f6bd229e8bf24b7b361e0085c387",
+        "891f14753fca6299a2929932f37c07c2f0bcb05efa150e6526a0ce119698b1a4",
+        0,
+    ),
+}
+
+
+def v15_protocol_manifest_for_effort(effort: str) -> tuple[str, Path]:
+    req(effort in EFFORTS, f"unknown reasoning_effort: {effort}")
+    fname = "quality_v1_5_protocol.json" if effort == "none" else f"quality_v1_5_protocol_{effort}.json"
+    p = ROOT / "bench/results" / fname
+    req(p.is_file(), f"missing quality_v1_5 protocol manifest {fname}")
+    digest = hashlib.sha256(p.read_bytes()).hexdigest()
+    req(digest == V15_MANIFEST_SHAS[effort], f"{fname}: manifest SHA-256 drifted from pinned digest")
+    return digest, p
 
 
 def pinned_protocol_sha_for_effort(effort: str) -> str:
@@ -38,14 +170,22 @@ def pinned_protocol_sha_for_effort(effort: str) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
-def allowed_protocol_shas_for_effort(effort: str) -> set[str]:
-    shas = {pinned_protocol_sha_for_effort(effort)}
-    for prefix in ("quality_v1_1_protocol", "quality_v1_2_protocol", "quality_v1_3_protocol", "quality_v1_4_protocol"):
-        fname = f"{prefix}.json" if effort == "none" else f"{prefix}_{effort}.json"
-        p = ROOT / "bench/results" / fname
+def allowed_protocol_manifests_for_effort(effort: str) -> dict[str, Path]:
+    req(effort in EFFORTS, f"unknown reasoning_effort: {effort}")
+    fname = "quality_v1_protocol.json" if effort == "none" else f"quality_v1_protocol_{effort}.json"
+    base = ROOT / "bench/results" / fname
+    req(base.is_file(), f"missing pinned protocol manifest {fname}")
+    out = {hashlib.sha256(base.read_bytes()).hexdigest(): base}
+    for prefix in ("quality_v1_1_protocol", "quality_v1_2_protocol", "quality_v1_3_protocol", "quality_v1_4_protocol", "quality_v1_5_protocol"):
+        alt_name = f"{prefix}.json" if effort == "none" else f"{prefix}_{effort}.json"
+        p = ROOT / "bench/results" / alt_name
         if p.is_file():
-            shas.add(hashlib.sha256(p.read_bytes()).hexdigest())
-    return shas
+            out[hashlib.sha256(p.read_bytes()).hexdigest()] = p
+    return out
+
+
+def allowed_protocol_shas_for_effort(effort: str) -> set[str]:
+    return set(allowed_protocol_manifests_for_effort(effort))
 
 
 SOLVE_CLOCKS = {"http_submit_to_body", "claude_launch_to_exit", "codex_turn_to_exit"}
@@ -62,6 +202,11 @@ def check_solve_time(st_obj, allowed_clocks: set[str], ctx: str):
     req(type(st_obj["reported"]) is int and st_obj["reported"] == 240, f"{ctx}: solve_time.reported must be 240")
     for k in ("total_ms", "mean_ms", "median_ms", "p90_ms"):
         pos(st_obj[k], f"{ctx}.solve_time.{k}")
+    req(float(st_obj["median_ms"]) <= float(st_obj["p90_ms"]), f"{ctx}.solve_time: median_ms cannot exceed p90_ms")
+    req(
+        float(st_obj["total_ms"]) >= 96.0 * float(st_obj["median_ms"]) + 25.0 * float(st_obj["p90_ms"]) - 1.0,
+        f"{ctx}.solve_time: total_ms ({st_obj['total_ms']}) is impossibly below quantile lower bound",
+    )
     req(abs(st_obj["total_ms"] / 240.0 - st_obj["mean_ms"]) <= 0.01, f"{ctx}: solve_time total_ms/240 != mean_ms")
     bs = st_obj["by_suite_mean_ms"]
     req(isinstance(bs, dict) and set(bs) == set(FIRE_SUITES), f"{ctx}: invalid solve_time.by_suite_mean_ms keys")
@@ -69,6 +214,30 @@ def check_solve_time(st_obj, allowed_clocks: set[str], ctx: str):
         pos(bs[sk], f"{ctx}.solve_time.by_suite_mean_ms.{sk}")
     suite_avg = sum(bs[sk] for sk in FIRE_SUITES) / 4.0
     req(abs(suite_avg - st_obj["mean_ms"]) <= 0.01, f"{ctx}: solve_time suite mean average != mean_ms")
+    # Exact joint per-suite feasibility for >=120 items >= median_ms and >=25 of them >= p90_ms,
+    # accounting for 0.001 ms rounding on suite means (+/-0.0005 ms * 60 = 0.03 ms) and quantiles (+/-0.0005 ms).
+    med_lo = max(0.0, float(st_obj["median_ms"]) - 0.0005)
+    p90_lo = max(med_lo, float(st_obj["p90_ms"]) - 0.0005)
+    delta = p90_lo - med_lo
+    if med_lo > 0.0:
+        dp = [-1] * 121
+        dp[0] = 0
+        for sk in FIRE_SUITES:
+            s_hi = 60.0 * float(bs[sk]) + 0.0305
+            max_k = min(60, int(s_hi // med_lo))
+            ndp = [-1] * 121
+            for k in range(max_k + 1):
+                rem = s_hi - k * med_lo
+                m = k if delta <= 1e-12 else min(k, int(rem // delta))
+                for prev_k in range(121):
+                    if dp[prev_k] < 0:
+                        continue
+                    nk = min(120, prev_k + k)
+                    cand = dp[prev_k] + m
+                    if cand > ndp[nk]:
+                        ndp[nk] = cand
+            dp = ndp
+        req(dp[120] >= 25, f"{ctx}.solve_time: suite means cannot jointly support median_ms={st_obj['median_ms']} and p90_ms={st_obj['p90_ms']}")
 
 
 def req(cond, msg):
@@ -88,16 +257,14 @@ def check_source(src, kinds, ctx):
     req(isinstance(src, dict), f"{ctx}: source must be object")
     req(set(src) <= {"kind", "sha256", "revision", "artifact", "measured_at"}, f"{ctx}: unexpected source keys")
     req(src.get("kind") in kinds, f"{ctx}: invalid kind {src.get('kind')}")
-    req(bool(HEX64.match(str(src.get("sha256", "")))), f"{ctx}: invalid sha256")
+    req(isinstance(src.get("sha256"), str) and bool(HEX64.match(src["sha256"])), f"{ctx}: invalid sha256")
     if "revision" in src:
-        req(bool(HEX40.match(str(src["revision"]))), f"{ctx}: revision must be 40-char git SHA")
+        req(isinstance(src["revision"], str) and bool(HEX40.match(src["revision"])) and src["revision"] != ZERO_SHA,
+            f"{ctx}: revision must be non-zero 40-char git SHA")
     if "measured_at" in src:
-        req(bool(ISO_UTC.match(str(src["measured_at"]))), f"{ctx}: measured_at must be ISO-8601 UTC ending in Z")
+        req(isinstance(src["measured_at"], str) and bool(ISO_UTC.match(src["measured_at"])), f"{ctx}: measured_at must be ISO-8601 UTC ending in Z")
     req("artifact" in src, f"{ctx}: source needs the artifact its numbers come from")
-    rel = src["artifact"]
-    req(isinstance(rel, str) and not rel.startswith("/") and ".." not in Path(rel).parts, f"{ctx}: bad artifact path")
-    art = ROOT / rel
-    req(art.is_file(), f"{ctx}: missing artifact {rel}")
+    art = resolve_repo_artifact(src["artifact"], ctx)
     digest = hashlib.sha256(art.read_bytes()).hexdigest()
     req(digest == src["sha256"], f"{ctx}: artifact sha256 mismatch ({digest} != {src['sha256']})")
 
@@ -132,6 +299,7 @@ def check_artifact(run, key, section, ctx):
         scores = dict(art.get("scores", {}))
         for suite, field in (("gsm8k", "gsm8k_correct"), ("humaneval", "humaneval_pass")):
             if field in art or suite + "_total" in art:
+                req(field in art and suite + "_total" in art, f"{ctx}: incomplete {suite} diagnostic fields in artifact")
                 value = [art[field], art[suite + "_total"]]
                 if suite in scores:
                     match("scores", scores[suite], value)
@@ -147,6 +315,483 @@ def check_artifact(run, key, section, ctx):
         match(field, run.get(field), value)
 
 
+def check_speed_fields(run, ctx):
+    req(set(run["decode"]) == WORKLOADS, f"{ctx}: incomplete workloads")
+    req(set(run["prefill"]) == {"512", "1024", "2048", "4096"}, f"{ctx}: incomplete prefill")
+    req({"1", "4"} <= set(run["concurrency"]), f"{ctx}: missing concurrency levels")
+    for c, sample in run["concurrency"].items():
+        req(set(sample) == {"aggregate", "ttft_ms"}, f"{ctx}.concurrency.{c}: bad keys")
+        pos(sample["aggregate"], f"{ctx}.concurrency.{c}.aggregate")
+        pos(sample["ttft_ms"], f"{ctx}.concurrency.{c}.ttft_ms")
+    pos(run["prefix_ms"], f"{ctx}.prefix_ms")
+    pos(run["prefix_gain"], f"{ctx}.prefix_gain")
+    for wk, rate in run["decode"].items():
+        pos(rate, f"{ctx}.decode.{wk}")
+    for pl, pf in run.get("prefill", {}).items():
+        req(pl in {"512", "1024", "2048", "4096"} and set(pf) == {"tokens", "tps"}, f"{ctx}.prefill.{pl}")
+        pos_int(pf["tokens"], f"{ctx}.prefill.{pl}.tokens")
+        req(int(pl) - 64 <= pf["tokens"] <= int(pl) + 256, f"{ctx}.prefill.{pl}.tokens out of calibrated range ({pf['tokens']})")
+        pos(pf["tps"], f"{ctx}.prefill.{pl}.tps")
+
+
+def check_decode_timing(total_ms, ttft_ms, completion_tokens: int, decode_tps, ctx: str):
+    """Verify decode_tps matches (completion_tokens - 1) / ((total_ms - ttft_ms) / 1000)."""
+    ms = float(total_ms) - float(ttft_ms)
+    req(ms > 0.0, f"{ctx}: total_ms must exceed ttft_ms")
+    toks = completion_tokens - 1
+    rate = float(decode_tps)
+    req(
+        abs(ms * rate - 1000.0 * toks) <= ms * 0.005 + rate * 0.011,
+        f"{ctx}: decode_tps ({decode_tps}) disagrees with elapsed time ({ms:.2f}ms for {completion_tokens} tokens)",
+    )
+
+
+def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=None, expected_revision=None, expected_max_reasoning_tokens=None, require_mode=False):
+    req(isinstance(cs, dict), f"{ctx}: context_sweep must be object")
+    if expected_effort is not None:
+        req(
+            cs.get("reasoning_effort") == expected_effort,
+            f"{ctx}: context_sweep reasoning_effort mismatch (expected {expected_effort!r}, got {cs.get('reasoning_effort')!r})",
+        )
+    eff = expected_effort if expected_effort is not None else cs.get("reasoning_effort")
+    cs_mrt = cs.get("max_reasoning_tokens")
+    if is_ready:
+        req(set(cs) <= ALLOWED_SWEEP_KEYS, f"{ctx}: context_sweep has unexpected keys {sorted(set(cs) - ALLOWED_SWEEP_KEYS)}")
+        req(cs.get("output_budget") == 256, f"{ctx}: context_sweep output_budget must be 256")
+        if eff == "none":
+            req("max_reasoning_tokens" not in cs, f"{ctx}: context_sweep must not set max_reasoning_tokens when effort='none'")
+        else:
+            req(type(cs_mrt) is int and 1 <= cs_mrt <= 16384, f"{ctx}: context_sweep requires max_reasoning_tokens in 1..16384, got {cs_mrt!r}")
+            if expected_max_reasoning_tokens is not None:
+                req(cs_mrt == expected_max_reasoning_tokens, f"{ctx}: context_sweep max_reasoning_tokens ({cs_mrt}) != speed artifact ({expected_max_reasoning_tokens})")
+        if profile_key is not None:
+            model_k, sparks_k, topo_k = PROFILES[profile_key]
+            expected_model = {"muse": "muse-glimmer-1.5-30b-nvfp4", "deep": "deepseek-v4.1-flash"}[model_k]
+            expected_mode = f"tp{sparks_k}-dflash2" if model_k == "muse" else f"ds1214-tp4-{topo_k}-dspark"
+            req(cs.get("model") == expected_model, f"{ctx}: context_sweep missing or mismatched model")
+            req(cs.get("setup") == profile_key, f"{ctx}: context_sweep missing or mismatched setup")
+            req(cs.get("topology") == topo_k, f"{ctx}: context_sweep missing or mismatched topology")
+            if require_mode or "mode" in cs:
+                req(cs.get("mode") == expected_mode, f"{ctx}: context_sweep missing or mismatched mode (expected {expected_mode!r}, got {cs.get('mode')!r})")
+        if expected_revision is not None:
+            req(cs.get("engine_revision") == expected_revision, f"{ctx}: context_sweep missing or mismatched engine_revision")
+    sz_map = cs.get("sizes") if isinstance(cs.get("sizes"), dict) else {
+        k: cs[k] for k in ("1024", "8192", "32768") if k in cs
+    }
+    req(set(sz_map) == {"1024", "8192", "32768"}, f"{ctx}: context_sweep must contain 1024, 8192, 32768 (got {sorted(sz_map)})")
+    model_k = PROFILES[profile_key][0] if profile_key is not None else None
+    seen_pids = set()
+    for sz_k in ("1024", "8192", "32768"):
+        sz = int(sz_k)
+        entry = sz_map[sz_k]
+        req(isinstance(entry, dict), f"{ctx}.context_sweep.{sz_k}: must be object")
+        if is_ready:
+            req(set(entry) == {"fresh", "followup"},
+                f"{ctx}.context_sweep.{sz_k}: unexpected keys {sorted(set(entry) - {'fresh', 'followup'})}")
+        fresh_list = entry.get("fresh")
+        for kind in ("fresh", "followup"):
+            trials = entry.get(kind)
+            req(isinstance(trials, list) and len(trials) == 3, f"{ctx}.context_sweep.{sz_k}.{kind}: expected 3 trials")
+            for ti, tr in enumerate(trials):
+                tctx = f"{ctx}.context_sweep.{sz_k}.{kind}[{ti}]"
+                req(isinstance(tr, dict), f"{tctx}: trial must be object")
+                ct_out = tr.get("completion_tokens")
+                if eff == "none" or eff is None:
+                    req(ct_out == 256, f"{tctx}: completion_tokens must be 256")
+                else:
+                    # Thinking-on sweeps supply max_reasoning_tokens so the model finishes thinking and emits
+                    # a full visible response (>=80 visible tokens, matching cloud Thinking speed validation).
+                    req(type(ct_out) is int and 80 <= ct_out <= 16384, f"{tctx}: thinking completion_tokens must be in 80..16384, got {ct_out!r}")
+                pos(tr.get("ttft_ms"), f"{tctx}.ttft_ms")
+                pos(tr.get("decode_tps"), f"{tctx}.decode_tps")
+                pos(tr.get("total_ms"), f"{tctx}.total_ms")
+                if is_ready:
+                    req(set(tr) <= ALLOWED_SWEEP_TRIAL_KEYS, f"{tctx}: unexpected keys {sorted(set(tr) - ALLOWED_SWEEP_TRIAL_KEYS)}")
+                    check_decode_timing(tr["total_ms"], tr["ttft_ms"], ct_out, tr["decode_tps"], tctx)
+                    pid = tr.get("prompt_id")
+                    req(isinstance(pid, str) and len(pid) > 0 and pid not in seen_pids, f"{tctx}: missing or duplicate prompt_id {pid!r}")
+                    seen_pids.add(pid)
+                    pt = tr.get("prompt_tokens")
+                    pos_int(pt, f"{tctx}.prompt_tokens")
+                    ct = tr.get("cached_prefix_tokens")
+                    req(type(ct) is int and 0 <= ct < pt, f"{tctx}: invalid cached_prefix_tokens {ct!r}")
+                    if kind == "fresh":
+                        req(abs(pt - sz) <= 32, f"{tctx}: fresh prompt_tokens {pt} outside {sz}+/-32")
+                        req(ct == 0 or (model_k != "deep" and ct == 68), f"{tctx}: fresh cached_prefix_tokens must be 0 or 68, got {ct!r}")
+                    else:
+                        prev = fresh_list[ti]
+                        prev_pt = prev["prompt_tokens"]
+                        prev_out = prev["completion_tokens"]
+                        prev_rt = prev.get("reasoning_tokens", 0)
+                        if model_k == "deep":
+                            added = pt - prev_pt - prev_out
+                            req(ct % 2 == 0 and 0 <= prev_pt - ct <= 2 and 0 < added <= 128,
+                                f"{tctx}: followup prompt/cache ({pt}, {ct}) inconsistent with fresh trial ({prev_pt}, {prev_out})")
+                        elif eff not in (None, "none") and type(prev_rt) is int and prev_rt > 0:
+                            # Muse strips past reasoning on follow-ups (format_muse_chat), so the common prefix
+                            # ends right after prev_pt (prev_pt..prev_pt+8) when the SWA ring (cap 4096, window 2048)
+                            # is intact, or drops to 0 when long thinking + visible output wraps the ring.
+                            added = pt - prev_pt - prev_out
+                            req(0 < added <= 128,
+                                f"{tctx}: followup prompt_tokens ({pt}) inconsistent with fresh trial ({prev_pt}, {prev_out})")
+                            swa_limit = max(prev_pt - 2048, 0) + 4096
+                            margin = swa_limit - (prev_pt + prev_rt + prev_out + 16)
+                            cached_ok = prev_pt <= ct <= prev_pt + 8
+                            if margin > 32:
+                                req(cached_ok,
+                                    f"{tctx}: followup cached_prefix_tokens ({ct}) must be in {prev_pt}..{prev_pt + 8} when SWA window is intact")
+                            elif margin < -32:
+                                req(ct == 0,
+                                    f"{tctx}: followup cached_prefix_tokens ({ct}) must be 0 when SWA ring wrapped")
+                            else:
+                                req(ct == 0 or cached_ok,
+                                    f"{tctx}: followup cached_prefix_tokens ({ct}) must be 0 or in {prev_pt}..{prev_pt + 8} near SWA ring limit")
+                        elif eff not in (None, "none"):
+                            # Muse Thinking On with 0 reasoning tokens on the fresh turn can match up to the full
+                            # visible answer, or diverge earlier if multi-block output re-formats on follow-up;
+                            # if a long answer wraps SWA after an early divergence, 0 is also possible.
+                            added = pt - prev_pt - prev_out
+                            req(0 < added <= 128,
+                                f"{tctx}: followup prompt_tokens ({pt}) inconsistent with fresh trial ({prev_pt}, {prev_out})")
+                            swa_limit = max(prev_pt - 2048, 0) + 4096
+                            can_wrap = (prev_pt + prev_out + 16) >= swa_limit - 256
+                            req(prev_pt <= ct <= prev_pt + prev_out + 4 or (can_wrap and ct == 0),
+                                f"{tctx}: followup cached_prefix_tokens ({ct}) inconsistent with zero-reasoning fresh trial ({prev_pt}, {prev_out})")
+                        else:
+                            req(abs(ct - prev_pt - prev_out) <= 4 and 0 < pt - ct <= 128,
+                                f"{tctx}: followup prompt/cache ({pt}, {ct}) inconsistent with fresh trial ({prev_pt}, {prev_out})")
+                    if eff == "none":
+                        req(tr.get("finish_reason") in {"length", "stop"}, f"{tctx}: invalid finish_reason {tr.get('finish_reason')!r}")
+                    else:
+                        req(tr.get("finish_reason") == "stop", f"{tctx}: thinking trial must end with finish_reason='stop', got {tr.get('finish_reason')!r}")
+                    rt = tr.get("reasoning_tokens")
+                    req(type(rt) is int and rt >= 0, f"{tctx}: missing reasoning_tokens")
+                    if eff == "none":
+                        req(rt == 0, f"{tctx}: effort=none requires reasoning_tokens=0")
+                    else:
+                        req(ct_out + rt <= 256 + cs_mrt, f"{tctx}: completion_tokens ({ct_out}) + reasoning_tokens ({rt}) exceeds 256 + max_reasoning_tokens ({256 + cs_mrt})")
+
+
+def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=False, stage1_registry=None):
+    """Unified readiness gate shared by ready profiles (effort='none') and ready variants."""
+    model_k, _, topo_k = PROFILES[profile_key]
+    req(effort in MODEL_EFFORTS[model_k], f"{ctx}: reasoning_effort {effort!r} is not supported by {model_k}")
+    expected_model = {"muse": "muse-glimmer-1.5-30b-nvfp4", "deep": "deepseek-v4.1-flash"}[model_k]
+
+    # Sources and matching 40-char engine revisions
+    check_source(sp_entry.get("source"), {"sse"}, f"{ctx}.speed")
+    check_source(q_entry.get("source"), {"eval"}, f"{ctx}.quality")
+    req("revision" in sp_entry["source"] and "revision" in q_entry["source"], f"{ctx}: requires source.revision on speed and quality")
+    rev = sp_entry["source"]["revision"]
+    req(rev == q_entry["source"]["revision"], f"{ctx}: speed and quality revisions must match")
+
+    # Quality entry fields, artifact consistency, 5/5 parity, 4x60 suites, task digests, reasoning_usage, truncated_count, and solve_time
+    q_fields = set(q_entry) - {"model", "sparks", "topology", "source"}
+    req(q_fields <= {"scores", "exact_match_ar", "reference_scores", "index_v1"}, f"{ctx}.quality: unexpected keys")
+    check_artifact(q_entry, profile_key, "quality", f"{ctx}.quality")
+    req(q_entry.get("exact_match_ar") is True, f"{ctx}: requires exact_match_ar=true")
+    req("index_v1" in q_entry, f"{ctx}: requires index_v1 FIRE Score v1")
+    iv = q_entry["index_v1"]
+    req(isinstance(iv, dict) and set(iv) == {"protocol_sha256", "weights_revision", "quantization"},
+        f"{ctx}.quality.index_v1: invalid keys")
+    req(isinstance(iv["protocol_sha256"], str) and bool(HEX64.match(iv["protocol_sha256"])), f"{ctx}.quality.index_v1.protocol_sha256 invalid")
+    req(isinstance(iv["weights_revision"], str) and bool(HEX40.match(iv["weights_revision"])) and iv["weights_revision"] != ZERO_SHA, f"{ctx}.quality.index_v1.weights_revision invalid")
+    req(isinstance(iv["quantization"], str) and len(iv["quantization"]) > 0, f"{ctx}.quality.index_v1.quantization invalid")
+    ev_sha = q_entry["source"]["sha256"]
+    sp_sha = sp_entry["source"]["sha256"]
+    legacy_pair = LEGACY_PUBLISHED_READY_PAIRS.get((profile_key, rev))
+    is_legacy_pair = (
+        not is_variant
+        and effort == "none"
+        and legacy_pair is not None
+        and legacy_pair[0] == ev_sha
+        and legacy_pair[1] == sp_sha
+    )
+
+    proto_sha = iv["protocol_sha256"]
+    if is_legacy_pair:
+        manifests = allowed_protocol_manifests_for_effort(effort)
+        req(proto_sha in manifests, f"{ctx}: protocol_sha256 mismatch for effort {effort}")
+        proto_obj = json.loads(manifests[proto_sha].read_text(encoding="utf-8"))
+    else:
+        v15_sha, v15_path = v15_protocol_manifest_for_effort(effort)
+        req(proto_sha == v15_sha, f"{ctx}: protocol_sha256 must match quality_v1_5 for effort {effort}")
+        proto_obj = json.loads(v15_path.read_text(encoding="utf-8"))
+
+    scores = q_entry.get("scores")
+    req(isinstance(scores, dict), f"{ctx}: missing quality scores")
+    check_score_map(scores, f"{ctx}.quality.scores", allow_pct=False)
+    for suite_k in ("mmlu_pro", "gpqa", "livecodebench", "ifeval"):
+        sv = scores.get(suite_k)
+        req(isinstance(sv, list) and len(sv) == 2 and sv[1] == 60, f"{ctx}: missing 60-item FIRE suite {suite_k}")
+    # Stage 1 diagnostics (GSM8K/40, HumanEval/20) and 5/5 AR parity are required for every ready run,
+    # including Thinking variants (reusing Stage 1 from the same setup and engine_revision with effort='none').
+    for diag_k, diag_tot in (("gsm8k", 40), ("humaneval", 20)):
+        dv = scores.get(diag_k)
+        req(isinstance(dv, list) and len(dv) == 2 and dv[1] == diag_tot, f"{ctx}: missing diagnostic {diag_k}/{diag_tot}")
+    if stage1_registry is not None:
+        st1_key = (profile_key, rev)
+        st1_scores = (tuple(scores["gsm8k"]), tuple(scores["humaneval"]))
+        if st1_key in stage1_registry:
+            req(stage1_registry[st1_key] == st1_scores,
+                f"{ctx}: Stage 1 scores {st1_scores} conflict with existing ready run for {st1_key} ({stage1_registry[st1_key]})")
+        else:
+            stage1_registry[st1_key] = st1_scores
+    ev_art_rel = q_entry["source"].get("artifact")
+    req(bool(ev_art_rel), f"{ctx}: requires quality artifact")
+    ev_art = json.loads((ROOT / ev_art_rel).read_text(encoding="utf-8"))
+    req(ev_art.get("model") == expected_model, f"{ctx}: eval artifact missing or mismatched model")
+    req(ev_art.get("topology") == topo_k, f"{ctx}: eval artifact missing or mismatched topology")
+    req(ev_art.get("gsm8k_total") == 40 and ev_art.get("humaneval_total") == 20,
+        f"{ctx}: eval artifact must record gsm8k_total=40 and humaneval_total=20")
+    if not is_legacy_pair:
+        req(set(ev_art) <= ALLOWED_EVAL_KEYS,
+            f"{ctx}: eval artifact contains unexpected keys {sorted(set(ev_art) - ALLOWED_EVAL_KEYS)}")
+        req(ev_art.get("engine_revision") == rev, f"{ctx}: eval artifact requires engine_revision matching source.revision")
+        st1 = ev_art.get("stage1")
+        req(isinstance(st1, dict) and set(st1) == {"artifact", "sha256"},
+            f"{ctx}: eval artifact requires stage1 with artifact and sha256")
+        st1_rel = st1["artifact"]
+        st1_sha = st1["sha256"]
+        req(isinstance(st1_sha, str) and bool(HEX64.match(st1_sha)), f"{ctx}: invalid stage1.sha256")
+        st1_path = resolve_repo_artifact(st1_rel, f"{ctx}.stage1")
+        req(hashlib.sha256(st1_path.read_bytes()).hexdigest() == st1_sha, f"{ctx}: stage1 artifact sha256 mismatch")
+        st1_art = json.loads(st1_path.read_text(encoding="utf-8"))
+        req(isinstance(st1_art, dict) and set(st1_art) <= ALLOWED_STAGE1_KEYS,
+            f"{ctx}: stage1 artifact contains unexpected keys {sorted(set(st1_art) - ALLOWED_STAGE1_KEYS) if isinstance(st1_art, dict) else type(st1_art)}")
+        expected_mode = f"tp{PROFILES[profile_key][1]}-dflash2" if model_k == "muse" else f"ds1214-tp4-{topo_k}-dspark"
+        req(st1_art.get("model") == expected_model, f"{ctx}: stage1 artifact model mismatch")
+        req(st1_art.get("topology") == topo_k, f"{ctx}: stage1 artifact topology mismatch")
+        req(st1_art.get("mode") == expected_mode, f"{ctx}: stage1 artifact mode mismatch")
+        req(st1_art.get("reasoning_effort") == "none", f"{ctx}: stage1 artifact reasoning_effort must be 'none'")
+        req(st1_art.get("engine_revision") == rev, f"{ctx}: stage1 artifact engine_revision must match source.revision")
+        req(st1_art.get("gsm8k_total") == 40 and st1_art.get("humaneval_total") == 20,
+            f"{ctx}: stage1 artifact must record gsm8k_total=40 and humaneval_total=20")
+        req(st1_art.get("parity_matched") == 5 and st1_art.get("parity_total") == 5 and st1_art.get("exact_match_ar") is True,
+            f"{ctx}: stage1 artifact must record 5/5 exact_match_ar=true")
+        if "parity_tokens" in st1_art:
+            req(st1_art["parity_tokens"] == 64, f"{ctx}: stage1 artifact parity_tokens must be 64")
+        req(st1_art.get("gsm8k_correct") == ev_art.get("gsm8k_correct") == scores["gsm8k"][0],
+            f"{ctx}: stage1 artifact gsm8k_correct disagrees with eval.json")
+        req(st1_art.get("humaneval_pass") == ev_art.get("humaneval_pass") == scores["humaneval"][0],
+            f"{ctx}: stage1 artifact humaneval_pass disagrees with eval.json")
+        pos_int(st1_art.get("total_completion_tokens"), f"{ctx}.stage1.total_completion_tokens")
+        pos(st1_art.get("total_decode_s"), f"{ctx}.stage1.total_decode_s")
+        pos(st1_art.get("sustained_tok_per_sec"), f"{ctx}.stage1.sustained_tok_per_sec")
+        req(
+            abs(st1_art["total_completion_tokens"] / float(st1_art["total_decode_s"]) - float(st1_art["sustained_tok_per_sec"]))
+            <= 0.05 + 0.002 * float(st1_art["sustained_tok_per_sec"]),
+            f"{ctx}: stage1 sustained_tok_per_sec disagrees with total_completion_tokens/total_decode_s",
+        )
+    req(ev_art.get("protocol_sha256") == proto_sha, f"{ctx}: eval artifact missing or mismatched protocol_sha256")
+    expected_task_ids = {sk: proto_obj["suites"][sk]["task_ids_sha256"] for sk in FIRE_SUITES}
+    req(ev_art.get("task_ids_sha256") == expected_task_ids, f"{ctx}: eval artifact task_ids_sha256 mismatch")
+    req(ev_art.get("parity_matched") == 5 and ev_art.get("parity_total") == 5,
+        f"{ctx}: eval artifact must record parity_matched=5, parity_total=5")
+    req(
+        ev_art.get("reasoning_effort") == effort,
+        f"{ctx}: eval artifact reasoning_effort mismatch (expected {effort!r}, got {ev_art.get('reasoning_effort')!r})",
+    )
+    ru = ev_art.get("reasoning_usage")
+    req(isinstance(ru, dict) and set(ru) == {"requests", "reported", "nonzero", "total_tokens", "max_tokens"},
+        f"{ctx}: eval artifact missing or malformed reasoning_usage")
+    req(ru["requests"] == 240 and ru["reported"] == 240, f"{ctx}: reasoning_usage must report all 240 items")
+    for rk in ("nonzero", "total_tokens", "max_tokens"):
+        req(type(ru[rk]) is int and ru[rk] >= 0, f"{ctx}: invalid reasoning_usage.{rk}")
+    req(ru["nonzero"] <= 240 and ru["max_tokens"] <= ru["total_tokens"], f"{ctx}: inconsistent reasoning_usage bounds")
+    if ru["nonzero"] == 0:
+        req(ru["total_tokens"] == 0 and ru["max_tokens"] == 0, f"{ctx}: nonzero=0 requires 0 reasoning tokens")
+    else:
+        req(
+            ru["total_tokens"] >= ru["max_tokens"] + (ru["nonzero"] - 1)
+            and ru["total_tokens"] <= ru["nonzero"] * ru["max_tokens"]
+            and ru["max_tokens"] >= 1,
+            f"{ctx}: impossible reasoning_usage totals ({ru})",
+        )
+    if effort == "none":
+        max_nonzero = legacy_pair[2] if is_legacy_pair else 0
+        req(ru["nonzero"] <= max_nonzero, f"{ctx}: effort=none observed reasoning in {ru['nonzero']}/240 items (max {max_nonzero})")
+    tu = ev_art.get("token_usage")
+    req(isinstance(tu, dict) and set(tu) == {"requests", "reported", "input_tokens", "output_tokens", "max_input_tokens"},
+        f"{ctx}: eval artifact missing or malformed token_usage")
+    req(all(type(n) is int and n >= 0 for n in tu.values()) and tu["requests"] == 240 and tu["reported"] == 240,
+        f"{ctx}: token_usage must report all 240 items")
+    peak_in = tu["max_input_tokens"]
+    req(peak_in > 0 and peak_in + 239 <= tu["input_tokens"] <= peak_in * 240, f"{ctx}: inconsistent token_usage input bounds")
+    suite_limits = proto_obj["decoding"]["max_tokens"]
+    max_req_limit = max(int(suite_limits[sk]) for sk in FIRE_SUITES)
+    total_req_limit = sum(60 * int(suite_limits[sk]) for sk in FIRE_SUITES)
+    req(ru["max_tokens"] <= max_req_limit, f"{ctx}: reasoning_usage.max_tokens ({ru['max_tokens']}) exceeds manifest limit ({max_req_limit})")
+    total_passed = sum(scores[sk][0] for sk in FIRE_SUITES)
+    req(
+        tu["output_tokens"] >= total_passed,
+        f"{ctx}: token_usage.output_tokens ({tu['output_tokens']}) cannot be less than passed answers ({total_passed})",
+    )
+    req(
+        tu["output_tokens"] + ru["total_tokens"] <= total_req_limit,
+        f"{ctx}: combined output+reasoning tokens ({tu['output_tokens'] + ru['total_tokens']}) exceeds manifest limit ({total_req_limit})",
+    )
+    req("truncated_count" in ev_art, f"{ctx}: eval artifact missing truncated_count")
+    tc = ev_art["truncated_count"]
+    req(isinstance(tc, dict) and set(tc) == set(FIRE_SUITES), f"{ctx}: bad truncated_count keys")
+    for sk in FIRE_SUITES:
+        req(type(tc[sk]) is int and 0 <= tc[sk] <= 60, f"{ctx}: invalid truncated_count.{sk}")
+    min_trunc_tokens = sum(tc[sk] * max(int(suite_limits[sk]) - 32, 0) for sk in FIRE_SUITES)
+    req(
+        tu["output_tokens"] + ru["total_tokens"] >= min_trunc_tokens,
+        f"{ctx}: truncated_count ({tc}) requires at least {min_trunc_tokens} output+reasoning tokens, got {tu['output_tokens'] + ru['total_tokens']}",
+    )
+    req("solve_time" in ev_art, f"{ctx}: eval artifact missing solve_time")
+    check_solve_time(ev_art["solve_time"], {"http_submit_to_body"}, ctx)
+
+    # Speed entry fields, artifact consistency, effort match, and full 18-trial context_sweep
+    sp_fields = set(sp_entry) - {"model", "sparks", "topology", "source"}
+    req(sp_fields == {"decode", "prefill", "concurrency", "prefix_ms", "prefix_gain"},
+        f"{ctx}.speed: incomplete sse fields")
+    check_speed_fields(sp_entry, f"{ctx}.speed")
+    check_artifact(sp_entry, profile_key, "speed", f"{ctx}.speed")
+    sp_art_rel = sp_entry["source"].get("artifact")
+    req(bool(sp_art_rel), f"{ctx}: requires speed artifact")
+    sp_art = json.loads((ROOT / sp_art_rel).read_text(encoding="utf-8"))
+    req(sp_art.get("model") == expected_model, f"{ctx}.speed: artifact missing or mismatched model")
+    req(sp_art.get("topology") == topo_k, f"{ctx}.speed: artifact missing or mismatched topology")
+    if not is_legacy_pair:
+        req(set(sp_art) <= ALLOWED_SPEED_KEYS,
+            f"{ctx}.speed: artifact contains unexpected keys {sorted(set(sp_art) - ALLOWED_SPEED_KEYS)}")
+        req(sp_art.get("engine_revision") == rev, f"{ctx}.speed: artifact requires engine_revision matching source.revision")
+        req(isinstance(sp_art.get("url"), str) and bool(LOOPBACK_URL_RE.match(sp_art["url"])),
+            f"{ctx}.speed: artifact url must be sanitized to loopback, got {sp_art.get('url')!r}")
+    req(
+        sp_art.get("reasoning_effort") == effort,
+        f"{ctx}.speed: artifact reasoning_effort mismatch (expected {effort!r}, got {sp_art.get('reasoning_effort')!r})",
+    )
+    sp_mrt = sp_art.get("max_reasoning_tokens")
+    if effort == "none":
+        req("max_reasoning_tokens" not in sp_art, f"{ctx}.speed: artifact must not set max_reasoning_tokens when effort='none'")
+    else:
+        req(type(sp_mrt) is int and 1 <= sp_mrt <= 16384, f"{ctx}.speed: artifact requires max_reasoning_tokens in 1..16384, got {sp_mrt!r}")
+    for wk, sample in sp_art["workloads"].items():
+        if not is_legacy_pair:
+            req(set(sample) <= ALLOWED_WORKLOAD_KEYS,
+                f"{ctx}.speed.workloads.{wk}: unexpected keys {sorted(set(sample) - ALLOWED_WORKLOAD_KEYS)}")
+        pos_int(sample.get("prompt_tokens"), f"{ctx}.speed.workloads.{wk}.prompt_tokens")
+        wct = sample.get("completion_tokens")
+        wrt = sample.get("reasoning_tokens")
+        req(type(wrt) is int and wrt >= 0, f"{ctx}.speed.workloads.{wk}: missing reasoning_tokens")
+        if effort == "none":
+            req(wct == 256, f"{ctx}.speed.workloads.{wk}: completion_tokens must be 256, got {wct!r}")
+            req(wrt == 0, f"{ctx}.speed.workloads.{wk}: effort=none requires reasoning_tokens=0, got {wrt!r}")
+            if "finish_reason" in sample or not is_legacy_pair:
+                req(sample.get("finish_reason") in {"length", "stop"},
+                    f"{ctx}.speed.workloads.{wk}: invalid finish_reason {sample.get('finish_reason')!r}")
+        else:
+            req(sample.get("finish_reason") == "stop", f"{ctx}.speed.workloads.{wk}: thinking workload must end with finish_reason='stop', got {sample.get('finish_reason')!r}")
+            req(type(wct) is int and 80 <= wct <= 16384, f"{ctx}.speed.workloads.{wk}: thinking completion_tokens must be in 80..16384, got {wct!r}")
+            req(wct + wrt <= 256 + sp_mrt, f"{ctx}.speed.workloads.{wk}: completion_tokens ({wct}) + reasoning_tokens ({wrt}) exceeds 256 + max_reasoning_tokens ({256 + sp_mrt})")
+        tm = sample.get("timings")
+        req(isinstance(tm, dict), f"{ctx}.speed.workloads.{wk}: missing timings")
+        if not is_legacy_pair:
+            req(set(tm) <= ALLOWED_TIMINGS_KEYS,
+                f"{ctx}.speed.workloads.{wk}.timings: unexpected keys {sorted(set(tm) - ALLOWED_TIMINGS_KEYS)}")
+            for tk, tv in tm.items():
+                req(type(tv) in (int, float, bool, str) and (not isinstance(tv, str) or len(tv) <= 64),
+                    f"{ctx}.speed.workloads.{wk}.timings.{tk}: non-scalar or oversized telemetry value")
+        req("prompt_tokens" in tm and tm["prompt_tokens"] == sample["prompt_tokens"],
+            f"{ctx}.speed.workloads.{wk}: timings.prompt_tokens missing or disagrees with prompt_tokens")
+        req("completion_tokens" in tm, f"{ctx}.speed.workloads.{wk}: timings missing completion_tokens")
+        tm_ct = tm["completion_tokens"]
+        cap = 256 if effort == "none" else 256 + sp_mrt
+        req(type(tm_ct) is int and wct + wrt <= tm_ct <= min(cap, wct + wrt + 32),
+            f"{ctx}.speed.workloads.{wk}: timings.completion_tokens ({tm_ct}) disagrees with completion+reasoning ({wct}+{wrt})")
+        if "cached_prefix_tokens" in tm:
+            tm_cached = tm["cached_prefix_tokens"]
+            req(type(tm_cached) is int and 0 <= tm_cached < sample["prompt_tokens"],
+                f"{ctx}.speed.workloads.{wk}: invalid timings.cached_prefix_tokens ({tm_cached!r})")
+        pos(sample.get("ttft_ms"), f"{ctx}.speed.workloads.{wk}.ttft_ms")
+        pos(sample.get("total_ms"), f"{ctx}.speed.workloads.{wk}.total_ms")
+        check_decode_timing(sample["total_ms"], sample["ttft_ms"], wct, sample["decode_tps"], f"{ctx}.speed.workloads.{wk}")
+    if "avg_decode_tps" in sp_art:
+        pos(sp_art["avg_decode_tps"], f"{ctx}.speed.avg_decode_tps")
+        mean_dec = sum(w["decode_tps"] for w in sp_art["workloads"].values()) / len(sp_art["workloads"])
+        req(abs(mean_dec - float(sp_art["avg_decode_tps"])) <= 0.02,
+            f"{ctx}.speed: avg_decode_tps ({sp_art['avg_decode_tps']}) disagrees with workload mean ({mean_dec:.2f})")
+    for pl, pf in sp_art["prefill"].items():
+        if not is_legacy_pair:
+            req(set(pf) <= ALLOWED_PREFILL_KEYS, f"{ctx}.speed.prefill.{pl}: unexpected keys")
+            pos_int(pf.get("completion_tokens"), f"{ctx}.speed.prefill.{pl}.completion_tokens")
+            pf_cap = 4 if effort == "none" else 4 + sp_mrt
+            req(pf["completion_tokens"] <= pf_cap,
+                f"{ctx}.speed.prefill.{pl}: completion_tokens ({pf['completion_tokens']}) exceeds budget ({pf_cap})")
+            req(pf.get("finish_reason") in {"length", "stop"},
+                f"{ctx}.speed.prefill.{pl}: invalid finish_reason {pf.get('finish_reason')!r}")
+        pos(pf.get("prefill_ms"), f"{ctx}.speed.prefill.{pl}.prefill_ms")
+        pos(pf.get("ttft_ms"), f"{ctx}.speed.prefill.{pl}.ttft_ms")
+        req(float(pf["ttft_ms"]) >= float(pf["prefill_ms"]) - 0.02,
+            f"{ctx}.speed.prefill.{pl}: ttft_ms ({pf['ttft_ms']}) cannot be less than prefill_ms ({pf['prefill_ms']})")
+        req(
+            abs(float(pf["prefill_ms"]) * float(pf["prefill_tps"]) - 1000.0 * pf["prompt_tokens"])
+            <= 0.006 * float(pf["prefill_tps"]) + 0.06 * float(pf["prefill_ms"]),
+            f"{ctx}.speed.prefill.{pl}: prefill_tps disagrees with prompt_tokens/prefill_ms",
+        )
+    pc = sp_art["prefix_cache"]
+    if not is_legacy_pair:
+        req(set(pc) <= ALLOWED_PREFIX_CACHE_KEYS, f"{ctx}.speed.prefix_cache: unexpected keys")
+        for turn in ("turn1", "turn2"):
+            pos_int(pc.get(f"{turn}_completion_tokens"), f"{ctx}.speed.prefix_cache.{turn}_completion_tokens")
+            fr = pc.get(f"{turn}_finish_reason")
+            if effort == "none":
+                req(pc[f"{turn}_completion_tokens"] <= 32,
+                    f"{ctx}.speed.prefix_cache.{turn}_completion_tokens ({pc[f'{turn}_completion_tokens']}) exceeds 32")
+                req(fr in {"length", "stop"}, f"{ctx}.speed.prefix_cache.{turn}_finish_reason: invalid {fr!r}")
+                if f"{turn}_reasoning_tokens" in pc:
+                    req(pc[f"{turn}_reasoning_tokens"] == 0, f"{ctx}.speed.prefix_cache.{turn}_reasoning_tokens must be 0")
+            else:
+                req(fr == "stop", f"{ctx}.speed.prefix_cache.{turn}_finish_reason must be 'stop' for thinking runs, got {fr!r}")
+                trt = pc.get(f"{turn}_reasoning_tokens")
+                req(type(trt) is int and trt >= 0, f"{ctx}.speed.prefix_cache.{turn}_reasoning_tokens missing")
+                req(pc[f"{turn}_completion_tokens"] + trt <= 32 + sp_mrt,
+                    f"{ctx}.speed.prefix_cache.{turn}: completion+reasoning exceeds 32 + max_reasoning_tokens")
+    pos(pc.get("turn1_ttft_ms"), f"{ctx}.speed.prefix_cache.turn1_ttft_ms")
+    pos(pc.get("turn2_ttft_ms"), f"{ctx}.speed.prefix_cache.turn2_ttft_ms")
+    pos_int(pc.get("turn1_prompt_tokens"), f"{ctx}.speed.prefix_cache.turn1_prompt_tokens")
+    pos_int(pc.get("turn2_prompt_tokens"), f"{ctx}.speed.prefix_cache.turn2_prompt_tokens")
+    req(pc["turn2_prompt_tokens"] > pc["turn1_prompt_tokens"], f"{ctx}.speed.prefix_cache: turn2_prompt_tokens must exceed turn1")
+    t2c = pc.get("turn2_cached_tokens")
+    req(type(t2c) is int and 0 <= t2c < pc["turn2_prompt_tokens"],
+        f"{ctx}.speed.prefix_cache: invalid turn2_cached_tokens ({t2c!r})")
+    req(abs(float(pc["turn1_ttft_ms"]) / max(float(pc["turn2_ttft_ms"]), 0.1) - float(pc["speedup_x"])) <= 0.02,
+        f"{ctx}.speed.prefix_cache: speedup_x disagrees with turn1/turn2 ttft")
+    for c_str, cv in sp_art["concurrency"].items():
+        if not is_legacy_pair:
+            req(set(cv) <= ALLOWED_CONCURRENCY_KEYS, f"{ctx}.speed.concurrency.{c_str}: unexpected keys")
+        req(cv.get("users") == int(c_str), f"{ctx}.speed.concurrency.{c_str}: users must match level {c_str}")
+        pos_int(cv.get("total_tokens"), f"{ctx}.speed.concurrency.{c_str}.total_tokens")
+        conc_per_user_cap = 128 if effort == "none" else 128 + sp_mrt
+        req(cv["users"] <= cv["total_tokens"] <= cv["users"] * conc_per_user_cap,
+            f"{ctx}.speed.concurrency.{c_str}: total_tokens ({cv['total_tokens']}) outside {cv['users']}..{cv['users'] * conc_per_user_cap}")
+        pos(cv.get("wall_s"), f"{ctx}.speed.concurrency.{c_str}.wall_s")
+        pos(cv.get("per_user_tps"), f"{ctx}.speed.concurrency.{c_str}.per_user_tps")
+        pos(cv.get("avg_ttft_ms"), f"{ctx}.speed.concurrency.{c_str}.avg_ttft_ms")
+        req(float(cv["avg_ttft_ms"]) <= float(cv["wall_s"]) * 1000.0 + 1.0,
+            f"{ctx}.speed.concurrency.{c_str}: avg_ttft_ms ({cv['avg_ttft_ms']}) exceeds wall_s ({cv['wall_s']}s)")
+        req(
+            abs(float(cv["wall_s"]) * float(cv["agg_tps"]) - cv["total_tokens"])
+            <= 0.0006 * float(cv["agg_tps"]) + 0.006 * float(cv["wall_s"]),
+            f"{ctx}.speed.concurrency.{c_str}: agg_tps disagrees with total_tokens/wall_s",
+        )
+    req("context_sweep" in sp_art, f"{ctx}: speed artifact must include 18-trial context_sweep")
+    check_context_sweep(
+        sp_art["context_sweep"],
+        f"{ctx}.speed",
+        is_ready=True,
+        expected_effort=effort,
+        profile_key=profile_key,
+        expected_revision=rev,
+        expected_max_reasoning_tokens=sp_mrt,
+        require_mode=not is_legacy_pair,
+    )
+
+
 def check_score_map(scores, ctx, allow_pct=False):
     req(isinstance(scores, dict) and len(scores) > 0, f"{ctx}: scores must be non-empty object")
     req(set(scores) <= SUITES, f"{ctx}: unknown suites {set(scores) - SUITES}")
@@ -158,6 +803,109 @@ def check_score_map(scores, ctx, allow_pct=False):
             pass
         else:
             raise ValueError(f"{ctx}.{suite}: invalid score format")
+
+
+def check_concurrency_sweep_meta(meta, profile_key, ctx, expected_effort="none", expected_revision=None, anchor_speed=None):
+    model_k, _, topo_k = PROFILES[profile_key]
+    expected_model = {"muse": "muse-glimmer-1.5-30b-nvfp4", "deep": "deepseek-v4.1-flash"}[model_k]
+    req(isinstance(meta, dict) and set(meta) == {"artifact", "sha256", "revision", "measured_at"},
+        f"{ctx}: invalid keys")
+    req(isinstance(meta["sha256"], str) and bool(HEX64.match(meta["sha256"])), f"{ctx}: invalid sha256")
+    req(isinstance(meta["revision"], str) and bool(HEX40.match(meta["revision"])) and meta["revision"] != ZERO_SHA, f"{ctx}: invalid revision")
+    if expected_revision is not None:
+        req(meta["revision"] == expected_revision, f"{ctx}: revision must match speed revision")
+    req(isinstance(meta["measured_at"], str) and bool(ISO_UTC.match(meta["measured_at"])), f"{ctx}: invalid measured_at")
+    art = resolve_repo_artifact(meta["artifact"], ctx)
+    req(hashlib.sha256(art.read_bytes()).hexdigest() == meta["sha256"], f"{ctx}: sha256 mismatch")
+    art_obj = json.loads(art.read_text(encoding="utf-8"))
+    req(isinstance(art_obj, dict) and set(art_obj) <= ALLOWED_STAGE4_KEYS,
+        f"{ctx}: artifact contains unexpected keys {sorted(set(art_obj) - ALLOWED_STAGE4_KEYS) if isinstance(art_obj, dict) else type(art_obj)}")
+    req(art_obj.get("setup") == profile_key and art_obj.get("engine_revision") == meta["revision"],
+        f"{ctx}: artifact setup/revision mismatch")
+    req(art_obj.get("model") == expected_model, f"{ctx}: artifact model mismatch")
+    req(art_obj.get("topology") == topo_k, f"{ctx}: artifact topology mismatch")
+    req(art_obj.get("reasoning_effort") == expected_effort,
+        f"{ctx}: artifact reasoning_effort mismatch (expected {expected_effort!r}, got {art_obj.get('reasoning_effort')!r})")
+    req(art_obj.get("output_budget") == 256, f"{ctx}: output_budget must be 256")
+    req(type(art_obj.get("max_concurrent_slots")) is int and art_obj["max_concurrent_slots"] > 0,
+        f"{ctx}: missing positive max_concurrent_slots")
+    req(isinstance(art_obj.get("sizes"), dict) and len(art_obj["sizes"]) > 0,
+        f"{ctx}: sizes must be non-empty")
+    anchor_sizes = None
+    if anchor_speed is not None:
+        req(anchor_speed.get("source", {}).get("revision") == meta["revision"],
+            f"{ctx}: revision disagrees with anchor speed revision")
+        anchor_rel = anchor_speed.get("source", {}).get("artifact")
+        anchor_path = resolve_repo_artifact(anchor_rel, f"{ctx}.anchor")
+        anchor_sp = json.loads(anchor_path.read_text(encoding="utf-8"))
+        anchor_cs = anchor_sp.get("context_sweep")
+        req(isinstance(anchor_cs, dict), f"{ctx}: anchor speed artifact missing context_sweep")
+        req(anchor_cs.get("model") == art_obj["model"] and anchor_cs.get("topology") == art_obj["topology"]
+            and anchor_cs.get("setup") == art_obj["setup"]
+            and anchor_cs.get("reasoning_effort") == art_obj["reasoning_effort"]
+            and anchor_cs.get("engine_revision") == art_obj["engine_revision"],
+            f"{ctx}: sweep metadata disagrees with Stage 3 context_sweep anchor")
+        anchor_sizes = anchor_cs.get("sizes") if isinstance(anchor_cs.get("sizes"), dict) else anchor_cs
+    for sz_k, sz_obj in art_obj["sizes"].items():
+        req(sz_k in {"1024", "8192", "32768"}, f"{ctx}: invalid size {sz_k}")
+        req(isinstance(sz_obj, dict) and set(sz_obj) <= ALLOWED_STAGE4_SIZE_KEYS,
+            f"{ctx}.{sz_k}: unexpected keys")
+        if anchor_sizes is not None:
+            req(sz_k in anchor_sizes, f"{ctx}: size {sz_k} missing from Stage 3 context_sweep anchor")
+        req(sz_obj.get("stop_reason") in {"decline", "useful_decline", "capacity_exceeded", "safety_limit"},
+            f"{ctx}.{sz_k}: invalid stop_reason")
+        req(type(sz_obj.get("peak_confirmed")) is bool, f"{ctx}.{sz_k}: missing peak_confirmed")
+        if sz_obj["stop_reason"] == "safety_limit":
+            req(sz_obj["peak_confirmed"] is False, f"{ctx}.{sz_k}: safety_limit must have peak_confirmed=false")
+        lvls = sz_obj.get("levels")
+        req(isinstance(lvls, dict) and "1" in lvls, f"{ctx}.{sz_k}: missing level 1")
+        req(lvls["1"].get("status") == "ok" and lvls["1"].get("source") == "context_sweep_anchor",
+            f"{ctx}.{sz_k}: level 1 must be context_sweep_anchor")
+        if sz_obj["stop_reason"] in {"decline", "useful_decline", "safety_limit"}:
+            req({"1", "2", "4", "8"} <= set(lvls), f"{ctx}.{sz_k}: {sz_obj['stop_reason']} sweep must cover at least 1, 2, 4, 8")
+        if "peak_concurrency" in sz_obj:
+            pk = sz_obj["peak_concurrency"]
+            req(type(pk) is int and pk >= 1 and str(pk) in lvls and lvls[str(pk)].get("status") == "ok",
+                f"{ctx}.{sz_k}: peak_concurrency ({pk!r}) must match a tested ok level")
+            req(pk <= art_obj["max_concurrent_slots"],
+                f"{ctx}.{sz_k}: peak_concurrency ({pk}) exceeds max_concurrent_slots ({art_obj['max_concurrent_slots']})")
+        sz_int = int(sz_k)
+        for c_str, lv in lvls.items():
+            req(isinstance(lv, dict) and set(lv) <= ALLOWED_STAGE4_LEVEL_KEYS, f"{ctx}.{sz_k}.c{c_str}: unexpected keys")
+            st = lv.get("status")
+            req(st in {"ok", "capacity_exceeded"}, f"{ctx}.{sz_k}.c{c_str}: invalid status")
+            if st == "capacity_exceeded":
+                req(c_str != "1" and lv.get("reason") == "server_capacity" and lv.get("confirmed") is True,
+                    f"{ctx}.{sz_k}.c{c_str}: capacity_exceeded must have reason=server_capacity and confirmed=true")
+            elif c_str != "1":
+                reps = lv.get("repeats")
+                req(isinstance(reps, list) and len(reps) == 3, f"{ctx}.{sz_k}.c{c_str}: expected 3 repeats")
+                for ri, rep in enumerate(reps):
+                    req(isinstance(rep, dict) and set(rep) <= ALLOWED_STAGE4_REPEAT_KEYS,
+                        f"{ctx}.{sz_k}.c{c_str}.repeats[{ri}]: unexpected keys")
+                    pos(rep.get("wall_ms"), f"{ctx}.{sz_k}.c{c_str}.repeats[{ri}].wall_ms")
+                    reqs = rep.get("requests")
+                    req(isinstance(reqs, list) and len(reqs) == int(c_str),
+                        f"{ctx}.{sz_k}.c{c_str}.repeats[{ri}]: expected {c_str} slot requests")
+                    for si, rq in enumerate(reqs):
+                        rctx = f"{ctx}.{sz_k}.c{c_str}.repeats[{ri}].requests[{si}]"
+                        req(isinstance(rq, dict) and set(rq) <= ALLOWED_STAGE4_REQ_KEYS, f"{rctx}: unexpected keys")
+                        req(rq.get("ok") is True, f"{rctx}: request must have ok=true")
+                        req(isinstance(rq.get("prompt_id"), str) and len(rq["prompt_id"]) > 0, f"{rctx}: missing prompt_id")
+                        pos_int(rq.get("prompt_tokens"), f"{rctx}.prompt_tokens")
+                        req(abs(rq["prompt_tokens"] - sz_int) <= 32, f"{rctx}: prompt_tokens outside {sz_int}+/-32")
+                        rct = rq.get("cached_prefix_tokens")
+                        req(type(rct) is int and (rct == 0 or (model_k != "deep" and rct == 68)),
+                            f"{rctx}: invalid cached_prefix_tokens {rct!r}")
+                        pos_int(rq.get("completion_tokens"), f"{rctx}.completion_tokens")
+                        rrt = rq.get("reasoning_tokens")
+                        req(type(rrt) is int and rrt >= 0, f"{rctx}: missing reasoning_tokens")
+                        if expected_effort == "none":
+                            req(rrt == 0, f"{rctx}: effort=none requires reasoning_tokens=0")
+                        pos(rq.get("ttft_ms"), f"{rctx}.ttft_ms")
+                        pos(rq.get("total_ms"), f"{rctx}.total_ms")
+                        pos(rq.get("decode_tps"), f"{rctx}.decode_tps")
+                        check_decode_timing(rq["total_ms"], rq["ttft_ms"], rq["completion_tokens"], rq["decode_tps"], rctx)
 
 
 def validate():
@@ -199,48 +947,21 @@ def validate():
         check_source(run["source"], {"sse"}, f"speed.{key}")
         req(fields == {"decode", "prefill", "concurrency", "prefix_ms", "prefix_gain"},
             f"speed.{key}: incomplete sse fields")
-        req(set(run["decode"]) == WORKLOADS, f"speed.{key}: incomplete workloads")
-        req(set(run["prefill"]) == {"512", "1024", "2048", "4096"}, f"speed.{key}: incomplete prefill")
-        req({"1", "4"} <= set(run["concurrency"]), f"speed.{key}: missing concurrency levels")
-        for c, sample in run["concurrency"].items():
-            req(set(sample) == {"aggregate", "ttft_ms"}, f"speed.{key}.concurrency.{c}: bad keys")
-            pos(sample["aggregate"], f"speed.{key}.concurrency.{c}.aggregate")
-            pos(sample["ttft_ms"], f"speed.{key}.concurrency.{c}.ttft_ms")
-        pos(run["prefix_ms"], f"speed.{key}.prefix_ms")
-        pos(run["prefix_gain"], f"speed.{key}.prefix_gain")
-        for wk, rate in run["decode"].items():
-            pos(rate, f"speed.{key}.decode.{wk}")
-        for pl, pf in run.get("prefill", {}).items():
-            req(pl in {"512", "1024", "2048", "4096"} and set(pf) == {"tokens", "tps"}, f"speed.{key}.prefill.{pl}")
-            pos_int(pf["tokens"], f"speed.{key}.prefill.{pl}.tokens")
-            pos(pf["tps"], f"speed.{key}.prefill.{pl}.tps")
+        check_speed_fields(run, f"speed.{key}")
         check_artifact(run, key, "speed", f"speed.{key}")
         art_rel = run.get("source", {}).get("artifact")
         if art_rel:
             art_data = json.loads((ROOT / art_rel).read_text(encoding="utf-8"))
             if "context_sweep" in art_data:
-                cs = art_data["context_sweep"]
-                req(isinstance(cs, dict), f"speed.{key}: context_sweep must be object")
-                sz_map = cs.get("sizes") if isinstance(cs.get("sizes"), dict) else {
-                    k: cs[k] for k in ("1024", "8192", "32768") if k in cs
-                }
-                req(set(sz_map) == {"1024", "8192", "32768"}, f"speed.{key}: context_sweep must contain 1024, 8192, 32768 (got {sorted(sz_map)})")
-                for sz_k in ("1024", "8192", "32768"):
-                    entry = sz_map[sz_k]
-                    req(isinstance(entry, dict), f"speed.{key}.context_sweep.{sz_k}: must be object")
-                    for kind in ("fresh", "followup"):
-                        trials = entry.get(kind)
-                        req(isinstance(trials, list) and len(trials) == 3, f"speed.{key}.context_sweep.{sz_k}.{kind}: expected 3 trials")
-                        for ti, tr in enumerate(trials):
-                            req(tr.get("completion_tokens") == 256, f"speed.{key}.context_sweep.{sz_k}.{kind}[{ti}]: completion_tokens must be 256")
-                            pos(tr.get("ttft_ms"), f"speed.{key}.context_sweep.{sz_k}.{kind}[{ti}].ttft_ms")
-                            pos(tr.get("decode_tps"), f"speed.{key}.context_sweep.{sz_k}.{kind}[{ti}].decode_tps")
-                            pos(tr.get("total_ms"), f"speed.{key}.context_sweep.{sz_k}.{kind}[{ti}].total_ms")
-                            if status.get(key) == "ready" and cs.get("engine_revision") != "949a7f0131be04e5971aac006130ddaf66b24d58":
-                                rt = tr.get("reasoning_tokens")
-                                req(type(rt) is int and rt >= 0, f"speed.{key}.context_sweep.{sz_k}.{kind}[{ti}]: missing reasoning_tokens")
-                                if cs.get("reasoning_effort") == "none":
-                                    req(rt == 0, f"speed.{key}.context_sweep.{sz_k}.{kind}[{ti}]: effort=none requires reasoning_tokens=0")
+                is_ready = status.get(key) == "ready"
+                check_context_sweep(
+                    art_data["context_sweep"],
+                    f"speed.{key}",
+                    is_ready=is_ready,
+                    expected_effort="none" if is_ready else None,
+                    profile_key=key,
+                    expected_revision=run["source"].get("revision") if is_ready else None,
+                )
 
     # Quality
     quality = data["quality"]
@@ -263,8 +984,8 @@ def validate():
             iv = run["index_v1"]
             req(isinstance(iv, dict) and set(iv) == {"protocol_sha256", "weights_revision", "quantization"},
                 f"quality.{key}.index_v1: invalid keys")
-            req(bool(HEX64.match(str(iv["protocol_sha256"]))), f"quality.{key}.index_v1.protocol_sha256 invalid")
-            req(bool(HEX40.match(str(iv["weights_revision"]))), f"quality.{key}.index_v1.weights_revision invalid")
+            req(isinstance(iv["protocol_sha256"], str) and bool(HEX64.match(iv["protocol_sha256"])), f"quality.{key}.index_v1.protocol_sha256 invalid")
+            req(isinstance(iv["weights_revision"], str) and bool(HEX40.match(iv["weights_revision"])), f"quality.{key}.index_v1.weights_revision invalid")
             req(isinstance(iv["quantization"], str) and len(iv["quantization"]) > 0, f"quality.{key}.index_v1.quantization invalid")
             req("revision" in run["source"], f"quality.{key}: index_v1 requires source.revision")
 
@@ -273,83 +994,22 @@ def validate():
         cs_map = data["concurrency_sweep"]
         req(isinstance(cs_map, dict) and set(cs_map) <= set(PROFILES), "concurrency_sweep contains unknown profile")
         for key, meta in cs_map.items():
-            req(isinstance(meta, dict) and set(meta) == {"artifact", "sha256", "revision", "measured_at"},
-                f"concurrency_sweep.{key}: invalid keys")
-            req(bool(HEX64.match(str(meta["sha256"]))), f"concurrency_sweep.{key}: invalid sha256")
-            req(bool(HEX40.match(str(meta["revision"]))), f"concurrency_sweep.{key}: invalid revision")
-            req(bool(ISO_UTC.match(str(meta["measured_at"]))), f"concurrency_sweep.{key}: invalid measured_at")
-            rel = meta["artifact"]
-            req(isinstance(rel, str) and not rel.startswith("/") and ".." not in Path(rel).parts, f"concurrency_sweep.{key}: bad artifact path")
-            art = ROOT / rel
-            req(art.is_file(), f"concurrency_sweep.{key}: missing artifact {rel}")
-            req(hashlib.sha256(art.read_bytes()).hexdigest() == meta["sha256"], f"concurrency_sweep.{key}: sha256 mismatch")
-            art_obj = json.loads(art.read_text(encoding="utf-8"))
-            req(art_obj.get("setup") == key and art_obj.get("engine_revision") == meta["revision"],
-                f"concurrency_sweep.{key}: artifact setup/revision mismatch")
-            req(isinstance(art_obj.get("max_concurrent_slots"), int) and art_obj["max_concurrent_slots"] > 0,
-                f"concurrency_sweep.{key}: missing positive max_concurrent_slots")
-            req(isinstance(art_obj.get("sizes"), dict) and len(art_obj["sizes"]) > 0,
-                f"concurrency_sweep.{key}: sizes must be non-empty")
-            for sz_k, sz_obj in art_obj["sizes"].items():
-                req(sz_k in {"1024", "8192", "32768"}, f"concurrency_sweep.{key}: invalid size {sz_k}")
-                req(sz_obj.get("stop_reason") in {"decline", "useful_decline", "capacity_exceeded", "safety_limit"},
-                    f"concurrency_sweep.{key}.{sz_k}: invalid stop_reason")
-                req(type(sz_obj.get("peak_confirmed")) is bool, f"concurrency_sweep.{key}.{sz_k}: missing peak_confirmed")
-                if sz_obj["stop_reason"] == "safety_limit":
-                    req(sz_obj["peak_confirmed"] is False, f"concurrency_sweep.{key}.{sz_k}: safety_limit must have peak_confirmed=false")
-                lvls = sz_obj.get("levels")
-                req(isinstance(lvls, dict) and "1" in lvls, f"concurrency_sweep.{key}.{sz_k}: missing level 1")
-                if sz_obj["stop_reason"] == "decline":
-                    req({"1", "2", "4", "8"} <= set(lvls), f"concurrency_sweep.{key}.{sz_k}: decline sweep must cover at least 1, 2, 4, 8")
-                for c_str, lv in lvls.items():
-                    st = lv.get("status")
-                    req(st in {"ok", "capacity_exceeded"}, f"concurrency_sweep.{key}.{sz_k}.c{c_str}: invalid status")
-                    if st == "capacity_exceeded":
-                        req(c_str != "1" and lv.get("reason") == "server_capacity" and lv.get("confirmed") is True,
-                            f"concurrency_sweep.{key}.{sz_k}.c{c_str}: capacity_exceeded must have reason=server_capacity and confirmed=true")
-                    elif c_str != "1":
-                        reps = lv.get("repeats")
-                        req(isinstance(reps, list) and len(reps) == 3, f"concurrency_sweep.{key}.{sz_k}.c{c_str}: expected 3 repeats")
+            check_concurrency_sweep_meta(
+                meta, key, f"concurrency_sweep.{key}",
+                expected_effort="none",
+                expected_revision=speed[key]["source"].get("revision") if key in speed else None,
+                anchor_speed=speed.get(key),
+            )
 
     # Readiness Gate (Stages 1-3 strictly enforced for every ready profile)
-    proto_path = ROOT / "bench/results/quality_v1_protocol.json"
-    pinned_proto_sha = hashlib.sha256(proto_path.read_bytes()).hexdigest() if proto_path.is_file() else None
+    stage1_registry: dict[tuple[str, str], tuple[tuple[int, int], tuple[int, int]]] = {}
     for key, st in status.items():
         if st == "ready":
             req(key in speed, f"ready profile {key} missing speed")
             req(key in quality and quality[key].get("scores"), f"ready profile {key} missing quality scores")
             model = PROFILES[key][0]
             req(model in refs, f"ready profile {key} missing references")
-            sp_entry = speed[key]
-            q_entry = quality[key]
-            req(q_entry.get("exact_match_ar") is True, f"ready profile {key}: requires exact_match_ar=true")
-            req("revision" in sp_entry["source"] and "revision" in q_entry["source"], f"ready profile {key}: requires source.revision on speed and quality")
-            req(sp_entry["source"]["revision"] == q_entry["source"]["revision"], f"ready profile {key}: speed and quality revisions must match")
-            req("index_v1" in q_entry, f"ready profile {key}: requires index_v1 FIRE Score v1")
-            if pinned_proto_sha:
-                req(q_entry["index_v1"]["protocol_sha256"] in allowed_protocol_shas_for_effort("none"), f"ready profile {key}: protocol_sha256 mismatch")
-            for suite_k in ("mmlu_pro", "gpqa", "livecodebench", "ifeval"):
-                sv = q_entry["scores"].get(suite_k)
-                req(isinstance(sv, list) and len(sv) == 2 and sv[1] == 60, f"ready profile {key}: missing 60-item FIRE suite {suite_k}")
-            for diag_k, diag_tot in (("gsm8k", 40), ("humaneval", 20)):
-                dv = q_entry["scores"].get(diag_k)
-                req(isinstance(dv, list) and len(dv) == 2 and dv[1] == diag_tot, f"ready profile {key}: missing diagnostic {diag_k}/{diag_tot}")
-            ev_art_rel = q_entry["source"].get("artifact")
-            req(bool(ev_art_rel), f"ready profile {key}: requires quality artifact")
-            ev_art = json.loads((ROOT / ev_art_rel).read_text(encoding="utf-8"))
-            req(ev_art.get("parity_matched") == 5 and ev_art.get("parity_total") == 5,
-                f"ready profile {key}: eval artifact must record parity_matched=5, parity_total=5")
-            if "truncated_count" in ev_art:
-                tc = ev_art["truncated_count"]
-                req(isinstance(tc, dict) and set(tc) == set(FIRE_SUITES), f"ready profile {key}: bad truncated_count keys")
-                for sk in FIRE_SUITES:
-                    req(type(tc[sk]) is int and 0 <= tc[sk] <= 60, f"ready profile {key}: invalid truncated_count.{sk}")
-            if "solve_time" in ev_art:
-                check_solve_time(ev_art["solve_time"], {"http_submit_to_body"}, f"ready profile {key}")
-            sp_art_rel = sp_entry["source"].get("artifact")
-            req(bool(sp_art_rel), f"ready profile {key}: requires speed artifact")
-            sp_art = json.loads((ROOT / sp_art_rel).read_text(encoding="utf-8"))
-            req("context_sweep" in sp_art, f"ready profile {key}: speed artifact must include 18-trial context_sweep")
+            check_ready_run(speed[key], quality[key], key, "none", f"ready profile {key}", stage1_registry=stage1_registry)
 
     # Optional multi-effort local variants
     if "variants" in data:
@@ -365,34 +1025,34 @@ def validate():
             eff = var["reasoning_effort"]
             vst = var["status"]
             req(prof in PROFILES, f"variants.{slug}: unknown profile {prof}")
-            req(eff in EFFORTS, f"variants.{slug}: invalid reasoning_effort {eff}")
+            model_p, sparks_p, topo_p = PROFILES[prof]
+            req(eff in MODEL_EFFORTS[model_p], f"variants.{slug}: reasoning_effort {eff!r} is not supported by {model_p}")
             req(vst in STATUSES, f"variants.{slug}: invalid status {vst}")
             req((prof, eff) not in seen_pe, f"variants.{slug}: duplicate (profile, reasoning_effort) {(prof, eff)}")
             seen_pe.add((prof, eff))
             for section in ("speed", "quality"):
                 if section in var:
-                    check_source(var[section].get("source"), {"sse" if section == "speed" else "eval"}, f"variants.{slug}.{section}")
-                    check_artifact(var[section], prof, section, f"variants.{slug}.{section}")
+                    sec = var[section]
+                    req(isinstance(sec, dict), f"variants.{slug}.{section}: must be object")
+                    for hw_k, hw_exp in (("model", model_p), ("sparks", sparks_p), ("topology", topo_p)):
+                        if hw_k in sec:
+                            req(sec[hw_k] == hw_exp, f"variants.{slug}.{section}: hardware/model mismatch")
+                    check_source(sec.get("source"), {"sse" if section == "speed" else "eval"}, f"variants.{slug}.{section}")
+                    check_artifact(sec, prof, section, f"variants.{slug}.{section}")
+                    if section == "quality" and "scores" in sec:
+                        check_score_map(sec["scores"], f"variants.{slug}.quality.scores", allow_pct=False)
+            if "concurrency_sweep" in var:
+                exp_rev = var["speed"]["source"].get("revision") if "speed" in var else None
+                check_concurrency_sweep_meta(
+                    var["concurrency_sweep"], prof, f"variants.{slug}.concurrency_sweep",
+                    expected_effort=eff,
+                    expected_revision=exp_rev,
+                    anchor_speed=var.get("speed"),
+                )
             if vst == "ready":
                 req("speed" in var and "quality" in var, f"variants.{slug}: ready variant requires speed and quality")
-                expected_proto = pinned_protocol_sha_for_effort(eff)
-                q = var["quality"]
-                sp = var["speed"]
-                check_source(sp["source"], {"sse"}, f"variants.{slug}.speed")
-                check_source(q["source"], {"eval"}, f"variants.{slug}.quality")
-                req(sp["source"].get("revision") == q["source"].get("revision"), f"variants.{slug}: speed/quality revision mismatch")
-                req(q.get("exact_match_ar") is True, f"variants.{slug}: requires exact_match_ar=true")
-                req(q.get("index_v1", {}).get("protocol_sha256") in allowed_protocol_shas_for_effort(eff), f"variants.{slug}: protocol_sha256 mismatch for effort {eff}")
-                ev_rel = q["source"].get("artifact")
-                if ev_rel:
-                    ev_obj = json.loads((ROOT / ev_rel).read_text(encoding="utf-8"))
-                    if "truncated_count" in ev_obj:
-                        tc = ev_obj["truncated_count"]
-                        req(isinstance(tc, dict) and set(tc) == set(FIRE_SUITES), f"variants.{slug}: bad truncated_count keys")
-                        for sk in FIRE_SUITES:
-                            req(type(tc[sk]) is int and 0 <= tc[sk] <= 60, f"variants.{slug}: invalid truncated_count.{sk}")
-                    if "solve_time" in ev_obj:
-                        check_solve_time(ev_obj["solve_time"], {"http_submit_to_body"}, f"variants.{slug}")
+                req(model_p in refs, f"variants.{slug}: missing references for {model_p}")
+                check_ready_run(var["speed"], var["quality"], prof, eff, f"variants.{slug}", is_variant=True, stage1_registry=stage1_registry)
 
     print(f"OK: {REPORT.relative_to(ROOT)} validated ({len(speed)} speed, {len(quality)} quality, ready={[k for k,v in status.items() if v=='ready']})")
 

@@ -57,6 +57,8 @@ Start a Fuego server (see [README.md](README.md) for 1, 2, or 4 Spark commands),
 python3 bench/test_engine_contract.py --url http://127.0.0.1:18080
 ```
 
+The DeepSeek contract needs a server whose prefill chunk is at least 300 tokens and whose context holds one chunk plus 300 tokens and the reserve; the defaults do.
+
 This checks live HTTP/SSE invariants and prints how many checks ran and passed, including SSE/non-stream parity, reasoning-off zero thinking tokens, mid-thought truncation isolation, HTTP 400 overflow, C=4 batched greedy correctness, multi-turn prefix cache reuse, forced-prefix `temperature` + `top_p` sampling past token 1, deterministic seed repeatability, `tool_calls` parsing, and 8K long-context needle retrieval.
 
 ### 4. Spark Hardware + SparkModelBench CI Gate
