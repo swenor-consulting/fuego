@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Table-driven verification of every claim in bench/TESTING_PROTOCOL.md.
+"""Table-driven verification of every claim and every named condition in bench/TESTING_PROTOCOL.md.
 
-Parses the "## What the program checks" table directly from bench/TESTING_PROTOCOL.md
-and requires a 1-to-1 mapping between:
-- Every semicolon-separated claim in "Checked by `validate.py`" and a minimal failing
-  mutation of a valid new entry in VALIDATE_CLAIM_CASES.
-- Every semicolon-separated claim in "Stopped by the measuring program" and a bad
-  mock-server answer or bad CLI/fixture input in PROGRAM_CLAIM_CASES.
-
-Nobody can add or edit a claim in the protocol table without a matching test case.
+Parses "## What the program checks" directly from bench/TESTING_PROTOCOL.md and requires a
+1-to-1 match between:
+- Every semicolon-separated claim in "Checked by `validate.py`" and a list of
+  (condition_name, mutate_fn, expected_error_regex) tuples in VALIDATE_CLAIM_CASES.
+  Every condition is tested on a fresh valid new entry and must fail with assertRaisesRegex
+  matching the exact reason for that claim (never an accidental checksum mismatch).
+- Every semicolon-separated claim in "Stopped by the measuring program" and a list of
+  (condition_name, check_fn) checks in PROGRAM_CLAIM_CASES, each asserting the specific
+  refusal message via assertRaisesRegex (or exact return/output assertion for behavioral rules).
 """
 import copy
 import hashlib
@@ -38,6 +39,7 @@ import validate  # noqa: E402
 
 PROTOCOL_DOC = REPO_ROOT / "bench/TESTING_PROTOCOL.md"
 NEW_REV = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+DEEP_REV = "c1d2e3f4a5b6c1d2e3f4a5b6c1d2e3f4a5b6c1d2"
 WEIGHTS_REV = "10be8b0abc62ea899ac715f7d9ad29517b203604"
 
 
@@ -137,8 +139,11 @@ def _sha256_bytes(raw: bytes) -> str:
 
 
 class FixtureEnv:
-    """Isolated temp copy of the repo containing a valid NEW ready profile, Thinking variant,
-    Stage 4 concurrency sweep (and tuning profile sweep), and Cloud reference entry.
+    """Isolated temp copy of the repo containing valid NEW entries for:
+    - muse1 (ready, effort=none) + stage1 + stage4 concurrency sweep
+    - muse1-medium (ready variant, effort=medium)
+    - deep4-switch (ready, effort=none) + stage1 + stage4 concurrency sweep
+    - test-cloud-none (ready cloud streamed) & test-cloud-buf (ready cloud buffered)
     """
 
     def __init__(self):
@@ -153,15 +158,6 @@ class FixtureEnv:
 
         self.v1 = json.loads(validate.REPORT.read_text(encoding="utf-8"))
         self.cloud = json.loads((self.root / "bench/results/cloud_v1.json").read_text(encoding="utf-8"))
-        self.stage1_art: dict = {}
-        self.speed_none_art: dict = {}
-        self.eval_none_art: dict = {}
-        self.speed_med_art: dict = {}
-        self.eval_med_art: dict = {}
-        self.stage4_art: dict = {}
-        self.cloud_slug = "test-cloud-none"
-        self.cloud_eval_art: dict = {}
-        self.cloud_speed_art: dict = {}
         self._install_new_valid_entries()
 
     def close(self):
@@ -282,12 +278,7 @@ class FixtureEnv:
                     "finish_reason": wfr,
                 })
                 fu_pt = f_pt + f_ct + 32
-                if model_k == "deep":
-                    fu_cached = f_pt
-                elif is_think:
-                    fu_cached = f_pt
-                else:
-                    fu_cached = f_pt + f_ct
+                fu_cached = f_pt if (model_k == "deep" or is_think) else (f_pt + f_ct)
                 followup.append({
                     "prompt_id": f"{profile}_{effort}_{sz_k}_u_{i}",
                     "prompt_tokens": fu_pt,
@@ -518,13 +509,17 @@ class FixtureEnv:
         }
 
     def _install_new_valid_entries(self):
-        # Replace muse1 with a brand-new (non-legacy) v1.5 ready profile + Stage 1 + Stage 4 + medium variant
         self.stage1_rel = "bench/results/runs/muse1/stage1_new.json"
         self.speed_none_rel = "bench/results/runs/muse1/speed_new.json"
         self.eval_none_rel = "bench/results/runs/muse1/eval_new.json"
         self.speed_med_rel = "bench/results/runs/muse1/speed_med_new.json"
         self.eval_med_rel = "bench/results/runs/muse1/eval_med_new.json"
         self.stage4_rel = "bench/results/runs/muse1/concurrency_sweep_new.json"
+
+        self.deep_stage1_rel = "bench/results/runs/deep4-switch/stage1_new.json"
+        self.deep_speed_rel = "bench/results/runs/deep4-switch/speed_new.json"
+        self.deep_eval_rel = "bench/results/runs/deep4-switch/eval_new.json"
+        self.deep_stage4_rel = "bench/results/runs/deep4-switch/concurrency_sweep_new.json"
 
         self.stage1_art = self._make_stage1_art("muse1", NEW_REV)
         self.speed_none_art = self._make_speed_art("muse1", "none", NEW_REV)
@@ -535,7 +530,14 @@ class FixtureEnv:
         self.eval_none_art = self._make_eval_art("muse1", "none", NEW_REV, self.stage1_rel, st1_sha)
         self.eval_med_art = self._make_eval_art("muse1", "medium", NEW_REV, self.stage1_rel, st1_sha)
 
-        # Build a clean ready cloud entry too
+        self.deep_stage1_art = self._make_stage1_art("deep4-switch", DEEP_REV)
+        self.deep_speed_art = self._make_speed_art("deep4-switch", "none", DEEP_REV)
+        self.deep_stage4_art = self._make_stage4_art("deep4-switch", DEEP_REV)
+        deep_st1_sha = self._write_json(self.deep_stage1_rel, self.deep_stage1_art)
+        self.deep_eval_art = self._make_eval_art("deep4-switch", "none", DEEP_REV, self.deep_stage1_rel, deep_st1_sha)
+
+        self.cloud_slug = "test-cloud-none"
+        self.cloud_buf_slug = "test-cloud-buf"
         cloud_proto = validate.pinned_protocol_sha_for_effort("none")
         self.cloud_eval_art = {
             "model_id": "test-model-v1",
@@ -596,9 +598,47 @@ class FixtureEnv:
             "measured_at": "2026-12-26T12:00:00Z",
             "protocol_sha256": cloud_proto,
         }
+        self.cloud_buf_eval_art = copy.deepcopy(self.cloud_eval_art)
+        self.cloud_buf_eval_art["model_id"] = "test-model-buf"
+        self.cloud_buf_eval_art["solve_time"]["clock"] = "codex_turn_to_exit"
+        self.cloud_buf_speed_art = {
+            "model_id": "test-model-buf",
+            "reasoning_effort": "none",
+            "output_budget": 256,
+            "sizes": {
+                "8192": {
+                    "fresh": [
+                        {
+                            "prompt_id": f"cb_8192_{i}",
+                            "prompt_tokens": 8192,
+                            "completion_tokens": 120,
+                            "reasoning_tokens": 0,
+                            "token_source": "provider",
+                            "delivery": "buffered",
+                            "total_ms": 2200.0,
+                        }
+                        for i in range(3)
+                    ]
+                }
+            },
+        }
+        self.cloud_buf_entry = {
+            "provider": "OpenAI",
+            "status": "ready",
+            "model_id": "test-model-buf",
+            "model_version": "test-model-buf-202612",
+            "display_name": "Test Cloud Buffered",
+            "access_path": "subscription-cli",
+            "tools_enabled": False,
+            "web_search_enabled": False,
+            "is_default": True,
+            "reasoning_effort": "none",
+            "measured_at": "2026-12-26T12:00:00Z",
+            "protocol_sha256": cloud_proto,
+        }
         self.sync_all()
 
-    def sync_all(self):
+    def sync_all(self, *, keep_sources: bool = False):
         """Re-write all modified artifacts, refresh hashes, and write v1.json and cloud_v1.json."""
         st1_sha = self._write_json(self.stage1_rel, self.stage1_art)
         if isinstance(self.eval_none_art.get("stage1"), dict) and self.eval_none_art["stage1"].get("artifact") == self.stage1_rel:
@@ -612,373 +652,1713 @@ class FixtureEnv:
         ev_med_sha = self._write_json(self.eval_med_rel, self.eval_med_art)
         st4_sha = self._write_json(self.stage4_rel, self.stage4_art)
 
-        self.v1["status"]["muse1"] = "ready"
-        self.v1["speed"]["muse1"] = self._speed_summary("muse1", self.speed_none_art, self.speed_none_rel, sp_none_sha)
-        self.v1["quality"]["muse1"] = self._quality_summary("muse1", self.eval_none_art, self.eval_none_rel, ev_none_sha)
-        self.v1.setdefault("concurrency_sweep", {})["muse1"] = {
-            "artifact": self.stage4_rel,
-            "sha256": st4_sha,
-            "revision": NEW_REV,
-            "measured_at": "2026-12-26T12:00:00Z",
-        }
-        self.v1["variants"] = {
-            "muse1-medium": {
-                "profile": "muse1",
-                "reasoning_effort": "medium",
-                "status": "ready",
-                "speed": self._speed_summary("muse1", self.speed_med_art, self.speed_med_rel, sp_med_sha),
-                "quality": self._quality_summary("muse1", self.eval_med_art, self.eval_med_rel, ev_med_sha),
+        deep_st1_sha = self._write_json(self.deep_stage1_rel, self.deep_stage1_art)
+        if isinstance(self.deep_eval_art.get("stage1"), dict) and self.deep_eval_art["stage1"].get("artifact") == self.deep_stage1_rel:
+            self.deep_eval_art["stage1"]["sha256"] = deep_st1_sha
+        deep_sp_sha = self._write_json(self.deep_speed_rel, self.deep_speed_art)
+        deep_ev_sha = self._write_json(self.deep_eval_rel, self.deep_eval_art)
+        deep_st4_sha = self._write_json(self.deep_stage4_rel, self.deep_stage4_art)
+
+        if not keep_sources:
+            self.v1["status"]["muse1"] = "ready"
+            self.v1["speed"]["muse1"] = self._speed_summary("muse1", self.speed_none_art, self.speed_none_rel, sp_none_sha)
+            self.v1["quality"]["muse1"] = self._quality_summary("muse1", self.eval_none_art, self.eval_none_rel, ev_none_sha)
+            self.v1.setdefault("concurrency_sweep", {})["muse1"] = {
+                "artifact": self.stage4_rel,
+                "sha256": st4_sha,
+                "revision": self.speed_none_art["engine_revision"],
+                "measured_at": "2026-12-26T12:00:00Z",
             }
-        }
+            self.v1["status"]["deep4-switch"] = "ready"
+            self.v1["speed"]["deep4-switch"] = self._speed_summary("deep4-switch", self.deep_speed_art, self.deep_speed_rel, deep_sp_sha)
+            self.v1["quality"]["deep4-switch"] = self._quality_summary("deep4-switch", self.deep_eval_art, self.deep_eval_rel, deep_ev_sha)
+            self.v1["concurrency_sweep"]["deep4-switch"] = {
+                "artifact": self.deep_stage4_rel,
+                "sha256": deep_st4_sha,
+                "revision": self.deep_speed_art["engine_revision"],
+                "measured_at": "2026-12-26T12:00:00Z",
+            }
+            self.v1["variants"] = {
+                "muse1-medium": {
+                    "profile": "muse1",
+                    "reasoning_effort": "medium",
+                    "status": "ready",
+                    "speed": self._speed_summary("muse1", self.speed_med_art, self.speed_med_rel, sp_med_sha),
+                    "quality": self._quality_summary("muse1", self.eval_med_art, self.eval_med_rel, ev_med_sha),
+                }
+            }
         self.write_registries()
 
-    def write_registries(self):
-        cev_sha = self._write_json(f"bench/results/runs/cloud/{self.cloud_slug}/eval.json", self.cloud_eval_art)
-        csp_sha = self._write_json(f"bench/results/runs/cloud/{self.cloud_slug}/speed.json", self.cloud_speed_art)
-        self.cloud_entry["eval_sha256"] = cev_sha
-        self.cloud_entry["speed_sha256"] = csp_sha
+    def write_registries(self, *, refresh_cloud_shas: bool = True):
+        if refresh_cloud_shas:
+            self.cloud_entry["eval_sha256"] = self._write_json(f"bench/results/runs/cloud/{self.cloud_slug}/eval.json", self.cloud_eval_art)
+            self.cloud_entry["speed_sha256"] = self._write_json(f"bench/results/runs/cloud/{self.cloud_slug}/speed.json", self.cloud_speed_art)
+            self.cloud_buf_entry["eval_sha256"] = self._write_json(f"bench/results/runs/cloud/{self.cloud_buf_slug}/eval.json", self.cloud_buf_eval_art)
+            self.cloud_buf_entry["speed_sha256"] = self._write_json(f"bench/results/runs/cloud/{self.cloud_buf_slug}/speed.json", self.cloud_buf_speed_art)
         self.cloud["models"][self.cloud_slug] = self.cloud_entry
+        self.cloud["models"][self.cloud_buf_slug] = self.cloud_buf_entry
         validate.REPORT.write_text(json.dumps(self.v1, indent=2) + "\n", encoding="utf-8")
         (self.root / "bench/results/cloud_v1.json").write_text(json.dumps(self.cloud, indent=2) + "\n", encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
-# Column 1: Checked by validate.py — one small mutation per claim
+# Column 1: Checked by validate.py — every condition named in every claim,
+# each with its own small mutation AND expected refusal regex (THE RIGHT REASON).
 # ---------------------------------------------------------------------------
 
-def _m_profile_keys_and_hw(f: FixtureEnv):
+def _mut_v1_extra_top_key(f: FixtureEnv):
+    f.v1["unexpected"] = True
+    f.write_registries()
+
+def _mut_v1_bad_version(f: FixtureEnv):
+    f.v1["version"] = 2
+    f.write_registries()
+
+def _mut_unknown_status_profile(f: FixtureEnv):
+    f.v1["status"]["muse8"] = "planned"
+    f.write_registries()
+
+def _mut_missing_speed_profile(f: FixtureEnv):
+    f.v1["speed"].pop("deep4-ring")
+    f.write_registries()
+
+def _mut_unknown_quality_profile(f: FixtureEnv):
+    f.v1["quality"]["muse8"] = copy.deepcopy(f.v1["quality"]["muse1"])
+    f.write_registries()
+
+def _mut_speed_wrong_model(f: FixtureEnv):
+    f.v1["speed"]["muse1"]["model"] = "deep"
+    f.write_registries()
+
+def _mut_speed_wrong_sparks(f: FixtureEnv):
     f.v1["speed"]["muse1"]["sparks"] = 2
     f.write_registries()
 
-def _m_status_enum(f: FixtureEnv):
+def _mut_speed_wrong_topology(f: FixtureEnv):
+    f.v1["speed"]["muse1"]["topology"] = "switch"
+    f.write_registries()
+
+def _mut_quality_wrong_hw(f: FixtureEnv):
+    f.v1["quality"]["muse1"]["sparks"] = 4
+    f.write_registries()
+
+def _mut_status_bad_profile(f: FixtureEnv):
     f.v1["status"]["deep4-ring"] = "broken"
     f.write_registries()
 
-def _m_references_and_harness(f: FixtureEnv):
-    f.v1["references"]["muse"]["harness"]["speed"] = "bench/does_not_exist.py"
+def _mut_status_bad_variant(f: FixtureEnv):
+    f.v1["variants"]["muse1-medium"]["status"] = "beta"
     f.write_registries()
 
-def _m_model_efforts_and_unique_variants(f: FixtureEnv):
+def _mut_ref_bad_model_card(f: FixtureEnv):
+    f.v1["references"]["muse"]["model_card"]["url"] = "http://insecure.example.com"
+    f.write_registries()
+
+def _mut_ref_bad_drafter_card(f: FixtureEnv):
+    f.v1["references"]["muse"]["drafter_card"]["url"] = "ftp://example.com"
+    f.write_registries()
+
+def _mut_ref_missing_speed_harness(f: FixtureEnv):
+    f.v1["references"]["muse"]["harness"]["speed"] = "bench/no_such_speed.py"
+    f.write_registries()
+
+def _mut_ref_missing_quality_harness(f: FixtureEnv):
+    f.v1["references"]["muse"]["harness"]["quality"] = "scripts/no_such_eval.py"
+    f.write_registries()
+
+def _mut_disallowed_muse_effort(f: FixtureEnv):
+    f.v1["variants"]["muse1-medium"]["reasoning_effort"] = "enabled"
+    f.write_registries()
+
+def _mut_disallowed_deep_effort(f: FixtureEnv):
+    f.v1["variants"]["deep-bad"] = {"profile": "deep4-switch", "reasoning_effort": "medium", "status": "tuning"}
+    f.write_registries()
+
+def _mut_duplicate_variant_pe(f: FixtureEnv):
     f.v1["variants"]["muse1-dup"] = copy.deepcopy(f.v1["variants"]["muse1-medium"])
     f.write_registries()
 
-def _m_engine_revision_across_stages(f: FixtureEnv):
+def _mut_zero_source_rev(f: FixtureEnv):
+    f.v1["speed"]["muse1"]["source"]["revision"] = "0" * 40
+    f.write_registries()
+
+def _mut_short_source_rev(f: FixtureEnv):
+    f.v1["speed"]["muse1"]["source"]["revision"] = "deadbeef"
+    f.write_registries()
+
+def _mut_speed_quality_rev_mismatch(f: FixtureEnv):
     f.eval_none_art["engine_revision"] = "b" * 40
+    f.stage1_art["engine_revision"] = "b" * 40
+    f.eval_med_art["engine_revision"] = "b" * 40
+    f.speed_med_art["engine_revision"] = "b" * 40
+    f.speed_med_art["context_sweep"]["engine_revision"] = "b" * 40
     f.sync_all()
 
-def _m_model_topology_mode_across_stages(f: FixtureEnv):
+def _mut_eval_art_rev_mismatch(f: FixtureEnv):
+    f.eval_none_art["engine_revision"] = "b" * 40
+    ev_sha = f._write_json(f.eval_none_rel, f.eval_none_art)
+    f.v1["quality"]["muse1"]["source"]["sha256"] = ev_sha
+    f.write_registries()
+
+def _mut_speed_art_rev_mismatch(f: FixtureEnv):
+    f.speed_none_art["engine_revision"] = "b" * 40
+    sp_sha = f._write_json(f.speed_none_rel, f.speed_none_art)
+    f.v1["speed"]["muse1"]["source"]["sha256"] = sp_sha
+    f.write_registries()
+
+def _mut_cs_art_rev_mismatch(f: FixtureEnv):
+    f.speed_none_art["context_sweep"]["engine_revision"] = "b" * 40
+    sp_sha = f._write_json(f.speed_none_rel, f.speed_none_art)
+    f.v1["speed"]["muse1"]["source"]["sha256"] = sp_sha
+    f.write_registries()
+
+def _mut_stage1_rev_mismatch(f: FixtureEnv):
+    f.stage1_art["engine_revision"] = "b" * 40
+    f.sync_all()
+
+def _mut_stage4_rev_mismatch(f: FixtureEnv):
+    f.stage4_art["engine_revision"] = "b" * 40
+    f.sync_all()
+
+def _mut_eval_model_mismatch(f: FixtureEnv):
+    f.eval_none_art["model"] = "deepseek-v4.1-flash"
+    f.sync_all()
+
+def _mut_eval_topology_mismatch(f: FixtureEnv):
+    f.eval_none_art["topology"] = "switch"
+    f.sync_all()
+
+def _mut_eval_mode_mismatch(f: FixtureEnv):
+    f.eval_none_art["mode"] = "tp2-dflash2"
+    f.sync_all()
+
+def _mut_speed_model_mismatch(f: FixtureEnv):
+    f.speed_none_art["model"] = "deepseek-v4.1-flash"
+    f.sync_all()
+
+def _mut_speed_topology_mismatch(f: FixtureEnv):
+    f.speed_none_art["topology"] = "switch"
+    f.sync_all()
+
+def _mut_speed_mode_mismatch(f: FixtureEnv):
     f.speed_none_art["workloads"]["code_python"]["timings"]["mode"] = "tp2-dflash2"
     f.sync_all()
 
-def _m_non_symlink_and_sha(f: FixtureEnv):
+def _mut_cs_mode_mismatch(f: FixtureEnv):
+    f.speed_none_art["context_sweep"]["mode"] = "tp2-dflash2"
+    f.sync_all()
+
+def _mut_artifact_symlink(f: FixtureEnv):
+    link = f.root / "bench/results/runs/muse1/speed_sym.json"
+    os.symlink(f.root / f.speed_none_rel, link)
+    f.v1["speed"]["muse1"]["source"]["artifact"] = "bench/results/runs/muse1/speed_sym.json"
+    f.write_registries()
+
+def _mut_artifact_escape(f: FixtureEnv):
+    f.v1["speed"]["muse1"]["source"]["artifact"] = "../escape.json"
+    f.write_registries()
+
+def _mut_artifact_sha_mismatch(f: FixtureEnv):
     f.v1["speed"]["muse1"]["source"]["sha256"] = "0" * 64
     f.write_registries()
 
-def _m_required_measured_at(f: FixtureEnv):
+def _mut_missing_speed_measured_at(f: FixtureEnv):
     f.v1["speed"]["muse1"]["source"].pop("measured_at")
     f.write_registries()
 
-def _m_weights_rev_and_quant(f: FixtureEnv):
+def _mut_missing_quality_measured_at(f: FixtureEnv):
+    f.v1["quality"]["muse1"]["source"].pop("measured_at")
+    f.write_registries()
+
+def _mut_non_utc_measured_at(f: FixtureEnv):
+    f.v1["speed"]["muse1"]["source"]["measured_at"] = "2026-12-26T12:00:00+00:00"
+    f.write_registries()
+
+def _mut_stage4_bad_measured_at(f: FixtureEnv):
+    f.v1["concurrency_sweep"]["muse1"]["measured_at"] = "2026-12-26"
+    f.write_registries()
+
+def _mut_cloud_bad_measured_at(f: FixtureEnv):
+    f.cloud_entry["measured_at"] = "2026-12-26 12:00:00"
+    f.write_registries()
+
+def _mut_weights_rev_zero(f: FixtureEnv):
     f.eval_none_art["index_v1"]["weights_revision"] = "0" * 40
     f.sync_all()
 
-def _m_max_seq_reserve(f: FixtureEnv):
-    # Largest prompt in muse1-none is 32768 + 256 + 32 = 33056; budget = 256; reserve = 32 -> needs 33344
+def _mut_weights_rev_short(f: FixtureEnv):
+    f.eval_none_art["index_v1"]["weights_revision"] = "abcd1234"
+    f.sync_all()
+
+def _mut_quantization_empty(f: FixtureEnv):
+    f.eval_none_art["index_v1"]["quantization"] = ""
+    f.sync_all()
+
+def _mut_max_seq_speed_nonpositive(f: FixtureEnv):
+    f.speed_none_art["max_seq"] = 0
+    f.sync_all()
+
+def _mut_max_seq_cs_nonpositive(f: FixtureEnv):
+    f.speed_none_art["context_sweep"]["max_seq"] = 0
+    f.sync_all()
+
+def _mut_max_seq_mismatch_cs(f: FixtureEnv):
+    f.speed_none_art["context_sweep"]["max_seq"] = 40000
+    f.sync_all()
+
+def _mut_max_seq_none_below_reserve(f: FixtureEnv):
+    # Largest prompt in muse1-none is 32768 + 256 + 32 = 33056; + 256 + 32 = 33344; 33343 fails
     f.speed_none_art["max_seq"] = 33343
     f.speed_none_art["context_sweep"]["max_seq"] = 33343
     f.sync_all()
 
-def _m_stage1_ref(f: FixtureEnv):
+def _mut_max_seq_think_below_reserve(f: FixtureEnv):
+    # Largest prompt in muse1-medium is 32768 + 180 + 32 = 32980; + 256 + 4096 + 32 = 37364; 37363 fails
+    f.speed_med_art["max_seq"] = 37363
+    f.speed_med_art["context_sweep"]["max_seq"] = 37363
+    f.sync_all()
+
+def _mut_stage1_missing_ref(f: FixtureEnv):
+    f.eval_none_art.pop("stage1")
+    f.sync_all()
+
+def _mut_stage1_symlink(f: FixtureEnv):
     link = f.root / "bench/results/runs/muse1/stage1_link.json"
     os.symlink(f.root / f.stage1_rel, link)
     f.eval_none_art["stage1"] = {"artifact": "bench/results/runs/muse1/stage1_link.json", "sha256": _sha256_bytes(link.read_bytes())}
     f.sync_all()
 
-def _m_stage1_meta(f: FixtureEnv):
+def _mut_stage1_sha_mismatch(f: FixtureEnv):
+    f.eval_none_art["stage1"]["sha256"] = "0" * 64
+    ev_sha = f._write_json(f.eval_none_rel, f.eval_none_art)
+    f.v1["quality"]["muse1"]["source"]["sha256"] = ev_sha
+    f.write_registries()
+
+def _mut_stage1_wrong_model(f: FixtureEnv):
+    f.stage1_art["model"] = "deepseek-v4.1-flash"
+    f.sync_all()
+
+def _mut_stage1_wrong_topology(f: FixtureEnv):
+    f.stage1_art["topology"] = "switch"
+    f.sync_all()
+
+def _mut_stage1_wrong_mode(f: FixtureEnv):
     f.stage1_art["mode"] = "tp2-dflash2"
     f.sync_all()
 
-def _m_stage1_parity_and_temp(f: FixtureEnv):
+def _mut_stage1_wrong_effort(f: FixtureEnv):
+    f.stage1_art["reasoning_effort"] = "medium"
+    f.sync_all()
+
+def _mut_stage1_wrong_temp(f: FixtureEnv):
+    f.stage1_art["temperature"] = 0.1
+    f.sync_all()
+
+def _mut_stage1_wrong_parity_tokens(f: FixtureEnv):
     f.stage1_art["parity_tokens"] = 32
     f.sync_all()
 
-def _m_stage1_diag_counts_match(f: FixtureEnv):
-    # Mismatch between ready profile and ready variant sharing (muse1, NEW_REV)
+def _mut_stage1_wrong_parity_matched(f: FixtureEnv):
+    f.stage1_art["parity_matched"] = 4
+    f.sync_all()
+
+def _mut_stage1_wrong_parity_total(f: FixtureEnv):
+    f.stage1_art["parity_total"] = 4
+    f.sync_all()
+
+def _mut_stage1_exact_match_false(f: FixtureEnv):
+    f.stage1_art["exact_match_ar"] = False
+    f.sync_all()
+
+def _mut_stage1_gsm8k_total(f: FixtureEnv):
+    f.stage1_art["gsm8k_total"] = 39
+    f.sync_all()
+
+def _mut_stage1_humaneval_total(f: FixtureEnv):
+    f.stage1_art["humaneval_total"] = 19
+    f.sync_all()
+
+def _mut_stage1_gsm8k_disagrees_eval(f: FixtureEnv):
+    f.stage1_art["gsm8k_correct"] = 37
+    f.sync_all()
+
+def _mut_stage1_humaneval_disagrees_eval(f: FixtureEnv):
+    f.stage1_art["humaneval_pass"] = 17
+    f.sync_all()
+
+def _mut_v1_gsm8k_disagrees_eval(f: FixtureEnv):
+    f.v1["quality"]["muse1"]["scores"]["gsm8k"] = [37, 40]
+    f.write_registries()
+
+def _mut_variant_stage1_conflicts_profile(f: FixtureEnv):
+    alt_st1 = copy.deepcopy(f.stage1_art)
+    alt_st1["gsm8k_correct"] = 37
+    alt_rel = "bench/results/runs/muse1/stage1_alt.json"
+    alt_sha = f._write_json(alt_rel, alt_st1)
+    f.eval_med_art["stage1"] = {"artifact": alt_rel, "sha256": alt_sha}
     f.eval_med_art["gsm8k_correct"] = 37
     f.eval_med_art["scores"]["gsm8k"] = [37, 40]
     f.sync_all()
 
-def _m_stage1_rate_crosscheck(f: FixtureEnv):
+def _mut_stage1_tokens_nonpos(f: FixtureEnv):
+    f.stage1_art["total_completion_tokens"] = 0
+    f.sync_all()
+
+def _mut_stage1_decode_s_nonpos(f: FixtureEnv):
+    f.stage1_art["total_decode_s"] = 0.0
+    f.sync_all()
+
+def _mut_stage1_rate_nonpos(f: FixtureEnv):
+    f.stage1_art["sustained_tok_per_sec"] = 0.0
+    f.sync_all()
+
+def _mut_stage1_rate_disagrees(f: FixtureEnv):
     f.stage1_art["sustained_tok_per_sec"] = 250.0
     f.sync_all()
 
-def _m_v15_protocol_sha(f: FixtureEnv):
-    # Point a new ready entry at an old quality_v1_4 protocol manifest instead of quality_v1_5
+def _mut_proto_non_v15(f: FixtureEnv):
     old_sha = validate.pinned_protocol_sha_for_effort("none")
     f.eval_none_art["protocol_sha256"] = old_sha
     f.eval_none_art["index_v1"]["protocol_sha256"] = old_sha
     f.sync_all()
 
-def _m_eval_reasoning_effort(f: FixtureEnv):
+def _mut_proto_wrong_effort_v15(f: FixtureEnv):
+    none_sha, _ = validate.v15_protocol_manifest_for_effort("none")
+    f.eval_med_art["protocol_sha256"] = none_sha
+    f.eval_med_art["index_v1"]["protocol_sha256"] = none_sha
+    f.sync_all()
+
+def _mut_proto_eval_vs_index_mismatch(f: FixtureEnv):
+    f.eval_none_art["protocol_sha256"] = "0" * 64
+    f.sync_all()
+
+def _mut_v15_manifest_drifted(f: FixtureEnv):
+    mp = f.root / "bench/results/quality_v1_5_protocol.json"
+    obj = json.loads(mp.read_text(encoding="utf-8"))
+    obj["decoding"]["temperature"] = 0.2
+    mp.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+
+def _mut_eval_effort_mismatch_variant(f: FixtureEnv):
     f.eval_med_art["reasoning_effort"] = "high"
     f.sync_all()
 
-def _m_fire_pillars_60(f: FixtureEnv):
-    f.eval_none_art["scores"]["gpqa"] = [35, 59]
+def _mut_eval_effort_mismatch_profile(f: FixtureEnv):
+    f.eval_none_art["reasoning_effort"] = "medium"
     f.sync_all()
 
-def _m_task_ids_sha256(f: FixtureEnv):
-    f.eval_none_art["task_ids_sha256"]["gpqa"] = "0" * 64
+def _mut_fire_denom(suite: str):
+    def _fn(f: FixtureEnv):
+        f.eval_none_art["scores"][suite] = [30, 59]
+        f.sync_all()
+    return _fn
+
+def _mut_fire_v1_mismatch(f: FixtureEnv):
+    f.v1["quality"]["muse1"]["scores"]["gpqa"] = [34, 60]
+    f.write_registries()
+
+def _mut_task_id(suite: str):
+    def _fn(f: FixtureEnv):
+        f.eval_none_art["task_ids_sha256"][suite] = "0" * 64
+        f.sync_all()
+    return _fn
+
+def _mut_ru_requests_239(f: FixtureEnv):
+    f.eval_none_art["reasoning_usage"]["requests"] = 239
     f.sync_all()
 
-def _m_reasoning_usage(f: FixtureEnv):
-    f.eval_none_art["reasoning_usage"]["nonzero"] = 1
-    f.eval_none_art["reasoning_usage"]["total_tokens"] = 10
-    f.eval_none_art["reasoning_usage"]["max_tokens"] = 10
+def _mut_ru_reported_239(f: FixtureEnv):
+    f.eval_none_art["reasoning_usage"]["reported"] = 239
     f.sync_all()
 
-def _m_token_usage(f: FixtureEnv):
+def _mut_ru_bounds_max_gt_total(f: FixtureEnv):
+    f.eval_med_art["reasoning_usage"] = {"requests": 240, "reported": 240, "nonzero": 2, "total_tokens": 100, "max_tokens": 200}
+    f.sync_all()
+
+def _mut_ru_impossible_total(f: FixtureEnv):
+    f.eval_med_art["reasoning_usage"] = {"requests": 240, "reported": 240, "nonzero": 2, "total_tokens": 500, "max_tokens": 100}
+    f.sync_all()
+
+def _mut_ru_nonzero_on_none(f: FixtureEnv):
+    f.eval_none_art["reasoning_usage"] = {"requests": 240, "reported": 240, "nonzero": 1, "total_tokens": 10, "max_tokens": 10}
+    f.sync_all()
+
+def _mut_ru_exceeds_manifest_limit(f: FixtureEnv):
+    f.eval_med_art["reasoning_usage"] = {"requests": 240, "reported": 240, "nonzero": 1, "total_tokens": 100000, "max_tokens": 100000}
+    f.sync_all()
+
+def _mut_tu_reported_239(f: FixtureEnv):
+    f.eval_none_art["token_usage"]["reported"] = 239
+    f.sync_all()
+
+def _mut_tu_input_bounds(f: FixtureEnv):
+    f.eval_none_art["token_usage"]["input_tokens"] = 1000
+    f.eval_none_art["token_usage"]["max_input_tokens"] = 1000
+    f.sync_all()
+
+def _mut_tu_output_lt_passed(f: FixtureEnv):
     f.eval_none_art["token_usage"]["output_tokens"] = 10
     f.sync_all()
 
-def _m_truncated_count(f: FixtureEnv):
+def _mut_tu_combined_exceeds_limit(f: FixtureEnv):
+    f.eval_none_art["token_usage"]["output_tokens"] = 10_000_000
+    f.sync_all()
+
+def _mut_tc_missing_suite(f: FixtureEnv):
+    f.eval_none_art["truncated_count"].pop("gpqa")
+    f.sync_all()
+
+def _mut_tc_gt_60(f: FixtureEnv):
+    f.eval_none_art["truncated_count"]["gpqa"] = 61
+    f.sync_all()
+
+def _mut_tc_exceeds_tokens(f: FixtureEnv):
     f.eval_none_art["truncated_count"]["gpqa"] = 60
     f.sync_all()
 
-def _m_solve_time(f: FixtureEnv):
-    f.eval_none_art["solve_time"]["median_ms"] = 2000.0
-    f.eval_none_art["solve_time"]["p90_ms"] = 1500.0
+def _mut_st_wrong_clock(f: FixtureEnv):
+    f.eval_none_art["solve_time"]["clock"] = "claude_launch_to_exit"
     f.sync_all()
 
-def _m_stage3_shape_and_summary(f: FixtureEnv):
+def _mut_st_reported_239(f: FixtureEnv):
+    f.eval_none_art["solve_time"]["reported"] = 239
+    f.sync_all()
+
+def _mut_st_mean_mismatch(f: FixtureEnv):
+    f.eval_none_art["solve_time"]["mean_ms"] = 1200.0
+    f.sync_all()
+
+def _mut_st_suite_avg_mismatch(f: FixtureEnv):
+    f.eval_none_art["solve_time"]["by_suite_mean_ms"]["gpqa"] = 2000.0
+    f.sync_all()
+
+def _mut_st_median_gt_p90(f: FixtureEnv):
+    f.eval_none_art["solve_time"]["median_ms"] = 1200.0
+    f.eval_none_art["solve_time"]["p90_ms"] = 1000.0
+    f.sync_all()
+
+def _mut_st_total_below_quantile(f: FixtureEnv):
+    f.eval_none_art["solve_time"]["median_ms"] = 2000.0
+    f.eval_none_art["solve_time"]["p90_ms"] = 3000.0
+    f.sync_all()
+
+def _mut_st_joint_suite_infeasible(f: FixtureEnv):
+    # Suite means: 100, 100, 100, 3700 -> average 1000, total 240000.
+    # For median=1000 and p90=1000: first 3 suites can hold at most 6 each = 18 items >= 1000,
+    # 4th suite has 60 items -> max 78 items >= 1000 < 120!
+    f.eval_none_art["solve_time"]["by_suite_mean_ms"] = {
+        "mmlu_pro": 100.0, "gpqa": 100.0, "livecodebench": 100.0, "ifeval": 3700.0,
+    }
+    f.eval_none_art["solve_time"]["median_ms"] = 1000.0
+    f.eval_none_art["solve_time"]["p90_ms"] = 1000.0
+    f.sync_all()
+
+def _mut_missing_workload(f: FixtureEnv):
+    f.speed_none_art["workloads"].pop("chat_tech")
+    f.sync_all()
+
+def _mut_missing_prefill_size(f: FixtureEnv):
+    f.speed_none_art["prefill"].pop("4096")
+    f.sync_all()
+
+def _mut_missing_conc_4(f: FixtureEnv):
+    f.speed_none_art["concurrency"].pop("4")
+    f.sync_all()
+
+def _mut_v1_speed_summary_mismatch(f: FixtureEnv):
     f.v1["speed"]["muse1"]["prefix_ms"] = 999.0
     f.write_registries()
 
-def _m_stage3_effort_and_mrt(f: FixtureEnv):
+def _mut_speed_effort_mismatch(f: FixtureEnv):
+    f.speed_med_art["reasoning_effort"] = "high"
+    f.sync_all()
+
+def _mut_speed_mrt_on_none(f: FixtureEnv):
     f.speed_none_art["max_reasoning_tokens"] = 512
     f.sync_all()
 
-def _m_workload_tokens_rsn_fr(f: FixtureEnv):
+def _mut_speed_mrt_out_of_range(f: FixtureEnv):
+    f.speed_med_art["max_reasoning_tokens"] = 20000
+    f.speed_med_art["context_sweep"]["max_reasoning_tokens"] = 20000
+    f.sync_all()
+
+def _mut_cs_mrt_mismatch_speed(f: FixtureEnv):
+    f.speed_med_art["context_sweep"]["max_reasoning_tokens"] = 2048
+    f.sync_all()
+
+def _mut_cs_mrt_on_none(f: FixtureEnv):
+    f.speed_none_art["context_sweep"]["max_reasoning_tokens"] = 512
+    f.sync_all()
+
+def _mut_wl_none_ct_255(f: FixtureEnv):
+    w = f.speed_none_art["workloads"]["code_python"]
+    w["completion_tokens"] = 255
+    w["timings"]["completion_tokens"] = 255
+    w["decode_tps"] = round(1000.0 * 254 / (w["total_ms"] - w["ttft_ms"]), 2)
+    f.sync_all()
+
+def _mut_wl_none_rt_nonzero(f: FixtureEnv):
+    w = f.speed_none_art["workloads"]["code_python"]
+    w["reasoning_tokens"] = 2
+    f.sync_all()
+
+def _mut_wl_none_bad_fr(f: FixtureEnv):
+    f.speed_none_art["workloads"]["code_python"]["finish_reason"] = "other"
+    f.sync_all()
+
+def _mut_wl_think_ct_lt_80(f: FixtureEnv):
+    w = f.speed_med_art["workloads"]["code_python"]
+    w["completion_tokens"] = 79
+    w["timings"]["completion_tokens"] = 119
+    f.sync_all()
+
+def _mut_wl_think_fr_length(f: FixtureEnv):
     f.speed_med_art["workloads"]["code_python"]["finish_reason"] = "length"
     f.sync_all()
 
-def _m_workload_timings_and_avg(f: FixtureEnv):
+def _mut_wl_think_over_budget(f: FixtureEnv):
+    w = f.speed_med_art["workloads"]["code_python"]
+    w["reasoning_tokens"] = 4300
+    f.sync_all()
+
+def _mut_wl_timings_pt_mismatch(f: FixtureEnv):
+    f.speed_none_art["workloads"]["code_python"]["timings"]["prompt_tokens"] = 99
+    f.sync_all()
+
+def _mut_wl_timings_ct_mismatch(f: FixtureEnv):
+    f.speed_none_art["workloads"]["code_python"]["timings"]["completion_tokens"] = 200
+    f.sync_all()
+
+def _mut_wl_timings_cached_bad(f: FixtureEnv):
+    f.speed_none_art["workloads"]["code_python"]["timings"]["cached_prefix_tokens"] = 999
+    f.sync_all()
+
+def _mut_wl_decode_tps_mismatch(f: FixtureEnv):
+    f.speed_none_art["workloads"]["code_python"]["decode_tps"] = 500.0
+    f.speed_none_art["avg_decode_tps"] = round(sum(w["decode_tps"] for w in f.speed_none_art["workloads"].values()) / 5.0, 2)
+    f.sync_all()
+
+def _mut_wl_avg_decode_tps_mismatch(f: FixtureEnv):
     f.speed_none_art["avg_decode_tps"] = 999.0
     f.sync_all()
 
-def _m_prefill_bounds_and_formula(f: FixtureEnv):
+def _mut_pf_ct_exceeds_budget(f: FixtureEnv):
+    f.speed_none_art["prefill"]["512"]["completion_tokens"] = 8
+    f.sync_all()
+
+def _mut_pf_bad_fr(f: FixtureEnv):
+    f.speed_none_art["prefill"]["512"]["finish_reason"] = "error"
+    f.sync_all()
+
+def _mut_pf_ttft_lt_prefill(f: FixtureEnv):
     f.speed_none_art["prefill"]["512"]["ttft_ms"] = 1.0
     f.sync_all()
 
-def _m_prefix_cache_rules(f: FixtureEnv):
+def _mut_pf_tps_mismatch(f: FixtureEnv):
+    f.speed_none_art["prefill"]["512"]["prefill_tps"] = 99999.0
+    f.sync_all()
+
+def _mut_pc_none_ct_gt_32(f: FixtureEnv):
+    f.speed_none_art["prefix_cache"]["turn1_completion_tokens"] = 40
+    f.sync_all()
+
+def _mut_pc_none_rt_nonzero(f: FixtureEnv):
+    f.speed_none_art["prefix_cache"]["turn2_reasoning_tokens"] = 3
+    f.sync_all()
+
+def _mut_pc_none_bad_fr(f: FixtureEnv):
+    f.speed_none_art["prefix_cache"]["turn1_finish_reason"] = "bad"
+    f.sync_all()
+
+def _mut_pc_think_fr_length(f: FixtureEnv):
+    f.speed_med_art["prefix_cache"]["turn2_finish_reason"] = "length"
+    f.sync_all()
+
+def _mut_pc_think_over_budget(f: FixtureEnv):
+    f.speed_med_art["prefix_cache"]["turn1_reasoning_tokens"] = 4120
+    f.sync_all()
+
+def _mut_pc_t2_le_t1(f: FixtureEnv):
     f.speed_none_art["prefix_cache"]["turn2_prompt_tokens"] = 900
     f.sync_all()
 
-def _m_baseline_concurrency_rules(f: FixtureEnv):
+def _mut_pc_t2_cached_oob(f: FixtureEnv):
+    f.speed_none_art["prefix_cache"]["turn2_cached_tokens"] = 2000
+    f.sync_all()
+
+def _mut_pc_speedup_mismatch(f: FixtureEnv):
+    f.speed_none_art["prefix_cache"]["speedup_x"] = 9.9
+    f.sync_all()
+
+def _mut_conc_users_mismatch(f: FixtureEnv):
+    f.speed_none_art["concurrency"]["4"]["users"] = 2
+    f.sync_all()
+
+def _mut_conc_total_tokens_gt_cap(f: FixtureEnv):
+    c = f.speed_none_art["concurrency"]["4"]
+    c["total_tokens"] = 4 * 129
+    c["agg_tps"] = round(c["total_tokens"] / c["wall_s"], 2)
+    f.sync_all()
+
+def _mut_conc_ttft_gt_wall(f: FixtureEnv):
+    f.speed_none_art["concurrency"]["4"]["avg_ttft_ms"] = 5000.0
+    f.sync_all()
+
+def _mut_conc_agg_tps_mismatch(f: FixtureEnv):
     f.speed_none_art["concurrency"]["4"]["agg_tps"] = 9999.0
     f.sync_all()
 
-def _m_cs_shape_pids_budget(f: FixtureEnv):
-    f.speed_none_art["context_sweep"]["sizes"]["1024"]["fresh"][1]["prompt_id"] = (
-        f.speed_none_art["context_sweep"]["sizes"]["1024"]["fresh"][0]["prompt_id"]
-    )
+def _mut_cs_missing_size(f: FixtureEnv):
+    f.speed_none_art["context_sweep"]["sizes"].pop("32768")
     f.sync_all()
 
-def _m_cs_fresh_prompt_and_cache(f: FixtureEnv):
+def _mut_cs_only_2_fresh(f: FixtureEnv):
+    f.speed_none_art["context_sweep"]["sizes"]["1024"]["fresh"].pop()
+    f.sync_all()
+
+def _mut_cs_only_2_followup(f: FixtureEnv):
+    f.speed_none_art["context_sweep"]["sizes"]["1024"]["followup"].pop()
+    f.sync_all()
+
+def _mut_cs_dup_pid(f: FixtureEnv):
+    fr = f.speed_none_art["context_sweep"]["sizes"]["1024"]["fresh"]
+    fr[1]["prompt_id"] = fr[0]["prompt_id"]
+    f.sync_all()
+
+def _mut_cs_bad_budget(f: FixtureEnv):
+    f.speed_none_art["context_sweep"]["output_budget"] = 128
+    f.sync_all()
+
+def _mut_cs_fresh_pt_oob(f: FixtureEnv):
     f.speed_none_art["context_sweep"]["sizes"]["1024"]["fresh"][0]["prompt_tokens"] = 900
     f.sync_all()
 
-def _m_cs_followup_rules(f: FixtureEnv):
+def _mut_cs_fresh_cached_muse_bad(f: FixtureEnv):
+    f.speed_none_art["context_sweep"]["sizes"]["1024"]["fresh"][0]["cached_prefix_tokens"] = 12
+    f.sync_all()
+
+def _mut_cs_fresh_cached_deep_68(f: FixtureEnv):
+    f.deep_speed_art["context_sweep"]["sizes"]["1024"]["fresh"][0]["cached_prefix_tokens"] = 68
+    f.sync_all()
+
+def _mut_cs_fu_muse_off(f: FixtureEnv):
     f.speed_none_art["context_sweep"]["sizes"]["1024"]["followup"][0]["cached_prefix_tokens"] = 0
     f.sync_all()
 
-def _m_cs_trial_tokens_and_formula(f: FixtureEnv):
+def _mut_cs_fu_muse_think_intact(f: FixtureEnv):
+    f.speed_med_art["context_sweep"]["sizes"]["1024"]["followup"][0]["cached_prefix_tokens"] = 0
+    f.sync_all()
+
+def _mut_cs_fu_muse_think_wrapped(f: FixtureEnv):
+    # At 8192: swa_limit = (8192 - 2048) + 4096 = 10240. prev_pt + prev_rt + prev_out + 16 = 8192 + 2200 + 180 + 16 = 10588 -> wrapped!
+    fr = f.speed_med_art["context_sweep"]["sizes"]["8192"]["fresh"][0]
+    fu = f.speed_med_art["context_sweep"]["sizes"]["8192"]["followup"][0]
+    fr["reasoning_tokens"] = 2200
+    fu["cached_prefix_tokens"] = 8192
+    f.sync_all()
+
+def _mut_cs_fu_muse_think_zero_rt(f: FixtureEnv):
+    # prev_rt=0, prev_out=180 at 8192: cannot wrap SWA (8192+180+16 << 10240-256), so cached=0 must fail
+    fr = f.speed_med_art["context_sweep"]["sizes"]["8192"]["fresh"][0]
+    fu = f.speed_med_art["context_sweep"]["sizes"]["8192"]["followup"][0]
+    fr["reasoning_tokens"] = 0
+    fu["cached_prefix_tokens"] = 0
+    f.sync_all()
+
+def _mut_cs_fu_deep_bad_cache(f: FixtureEnv):
+    # DeepSeek requires even cached_prefix_tokens within prev_pt-2..prev_pt
+    f.deep_speed_art["context_sweep"]["sizes"]["1024"]["followup"][0]["cached_prefix_tokens"] = 1023
+    f.sync_all()
+
+def _mut_cs_trial_none_ct_255(f: FixtureEnv):
+    tr = f.speed_none_art["context_sweep"]["sizes"]["1024"]["fresh"][0]
+    tr["completion_tokens"] = 255
+    tr["decode_tps"] = round(1000.0 * 254 / (tr["total_ms"] - tr["ttft_ms"]), 2)
+    f.sync_all()
+
+def _mut_cs_trial_none_rt_nonzero(f: FixtureEnv):
+    f.speed_none_art["context_sweep"]["sizes"]["1024"]["fresh"][0]["reasoning_tokens"] = 1
+    f.sync_all()
+
+def _mut_cs_trial_none_bad_fr(f: FixtureEnv):
+    f.speed_none_art["context_sweep"]["sizes"]["1024"]["fresh"][0]["finish_reason"] = "bad"
+    f.sync_all()
+
+def _mut_cs_trial_think_ct_lt_80(f: FixtureEnv):
+    tr = f.speed_med_art["context_sweep"]["sizes"]["1024"]["fresh"][0]
+    tr["completion_tokens"] = 79
+    tr["decode_tps"] = round(1000.0 * 78 / (tr["total_ms"] - tr["ttft_ms"]), 2)
+    f.sync_all()
+
+def _mut_cs_trial_think_fr_length(f: FixtureEnv):
+    f.speed_med_art["context_sweep"]["sizes"]["1024"]["fresh"][0]["finish_reason"] = "length"
+    f.sync_all()
+
+def _mut_cs_trial_think_over_budget(f: FixtureEnv):
+    f.speed_med_art["context_sweep"]["sizes"]["1024"]["fresh"][0]["reasoning_tokens"] = 4300
+    f.sync_all()
+
+def _mut_cs_trial_decode_tps_mismatch(f: FixtureEnv):
     f.speed_none_art["context_sweep"]["sizes"]["1024"]["fresh"][0]["decode_tps"] = 999.0
     f.sync_all()
 
-def _m_stage4_refused_in_variant(f: FixtureEnv):
+def _mut_stage4_in_variant(f: FixtureEnv):
     f.v1["variants"]["muse1-medium"]["concurrency_sweep"] = copy.deepcopy(f.v1["concurrency_sweep"]["muse1"])
     f.write_registries()
 
-def _m_stage4_main_meta(f: FixtureEnv):
+def _mut_stage4_sha_mismatch(f: FixtureEnv):
+    f.v1["concurrency_sweep"]["muse1"]["sha256"] = "0" * 64
+    f.write_registries()
+
+def _mut_stage4_symlink(f: FixtureEnv):
+    link = f.root / "bench/results/runs/muse1/cs4_sym.json"
+    os.symlink(f.root / f.stage4_rel, link)
+    f.v1["concurrency_sweep"]["muse1"]["artifact"] = "bench/results/runs/muse1/cs4_sym.json"
+    f.write_registries()
+
+def _mut_stage4_meta_rev_mismatch(f: FixtureEnv):
+    f.v1["concurrency_sweep"]["muse1"]["revision"] = "b" * 40
+    f.write_registries()
+
+def _mut_stage4_setup_mismatch(f: FixtureEnv):
+    f.stage4_art["setup"] = "muse2"
+    f.sync_all()
+
+def _mut_stage4_model_mismatch(f: FixtureEnv):
+    f.stage4_art["model"] = "deepseek-v4.1-flash"
+    f.sync_all()
+
+def _mut_stage4_topology_mismatch(f: FixtureEnv):
+    f.stage4_art["topology"] = "switch"
+    f.sync_all()
+
+def _mut_stage4_effort_mismatch(f: FixtureEnv):
+    f.stage4_art["reasoning_effort"] = "medium"
+    f.sync_all()
+
+def _mut_stage4_budget_mismatch(f: FixtureEnv):
+    f.stage4_art["output_budget"] = 128
+    f.sync_all()
+
+def _mut_stage4_slots_nonpos(f: FixtureEnv):
     f.stage4_art["max_concurrent_slots"] = 0
     f.sync_all()
 
-def _m_stage4_anchor_checked_even_when_tuning(f: FixtureEnv):
-    # Finding (a): set profile status to "tuning" and corrupt an anchor fresh trial;
-    # Stage 4 must STILL reject it via the shared Stage 3 fresh-trial validator.
+def _mut_stage4_invalid_size(f: FixtureEnv):
+    f.stage4_art["sizes"]["2048"] = copy.deepcopy(f.stage4_art["sizes"]["1024"])
+    f.sync_all()
+
+def _mut_stage4_bad_level1(f: FixtureEnv):
+    f.stage4_art["sizes"]["1024"]["levels"]["1"] = {"status": "ok", "source": "manual"}
+    f.sync_all()
+
+def _mut_stage4_tuning_anchor_budget_mismatch(f: FixtureEnv):
+    # Profile is "tuning", so Stage 3 does not enforce output_budget; Stage 4 must catch it!
+    f.speed_none_art["context_sweep"]["output_budget"] = 128
+    f.sync_all()
+    f.v1["status"]["muse1"] = "tuning"
+    f.write_registries()
+
+def _mut_stage4_tuning_anchor_fresh_pt(f: FixtureEnv):
+    # Finding (a): profile is "tuning", anchor fresh trial has bad prompt_tokens; Stage 4 must catch it!
     f.speed_none_art["context_sweep"]["sizes"]["1024"]["fresh"][0]["prompt_tokens"] = 900
     f.sync_all()
     f.v1["status"]["muse1"] = "tuning"
     f.write_registries()
 
-def _m_stage4_stop_reason_and_coverage(f: FixtureEnv):
+def _mut_stage4_tuning_anchor_fresh_deep_cached_68(f: FixtureEnv):
+    # Finding (a) on deep4-switch set to "tuning": cached_prefix_tokens=68 refused by shared Stage 3 check!
+    f.deep_speed_art["context_sweep"]["sizes"]["1024"]["fresh"][0]["cached_prefix_tokens"] = 68
+    f.sync_all()
+    f.v1["status"]["deep4-switch"] = "tuning"
+    f.write_registries()
+
+def _mut_stage4_tuning_anchor_fresh_tps(f: FixtureEnv):
+    f.speed_none_art["context_sweep"]["sizes"]["1024"]["fresh"][0]["decode_tps"] = 999.0
+    f.sync_all()
+    f.v1["status"]["muse1"] = "tuning"
+    f.write_registries()
+
+def _mut_stage4_bad_stop_reason(f: FixtureEnv):
+    f.stage4_art["sizes"]["1024"]["stop_reason"] = "stopped"
+    f.sync_all()
+
+def _mut_stage4_missing_peak_confirmed(f: FixtureEnv):
+    f.stage4_art["sizes"]["1024"].pop("peak_confirmed")
+    f.sync_all()
+
+def _mut_stage4_safety_limit_peak_confirmed_true(f: FixtureEnv):
+    f.stage4_art["sizes"]["1024"]["stop_reason"] = "safety_limit"
+    f.stage4_art["sizes"]["1024"]["peak_confirmed"] = True
+    f.sync_all()
+
+def _mut_stage4_decline_missing_8(f: FixtureEnv):
     f.stage4_art["sizes"]["1024"]["levels"].pop("8")
     f.sync_all()
 
-def _m_stage4_capacity_exceeded_requires_level(f: FixtureEnv):
-    # Finding (d): stop_reason == "capacity_exceeded" with zero capacity_exceeded levels must fail.
+def _mut_stage4_cap_exceeded_zero_levels(f: FixtureEnv):
+    # Finding (d): stop_reason="capacity_exceeded" with no capacity_exceeded level refused!
     f.stage4_art["sizes"]["1024"]["stop_reason"] = "capacity_exceeded"
     f.stage4_art["sizes"]["1024"]["levels"] = {"1": {"status": "ok", "source": "context_sweep_anchor"}}
     f.stage4_art["sizes"]["1024"]["peak_concurrency"] = 1
     f.sync_all()
 
-def _m_stage4_slots_and_timing(f: FixtureEnv):
+def _mut_stage4_cap_bad_reason(f: FixtureEnv):
+    f.stage4_art["sizes"]["1024"]["stop_reason"] = "capacity_exceeded"
+    f.stage4_art["sizes"]["1024"]["levels"] = {
+        "1": {"status": "ok", "source": "context_sweep_anchor"},
+        "2": {"status": "capacity_exceeded", "reason": "timeout", "confirmed": True},
+    }
+    f.stage4_art["sizes"]["1024"]["peak_concurrency"] = 1
+    f.sync_all()
+
+def _mut_stage4_cap_unconfirmed(f: FixtureEnv):
+    f.stage4_art["sizes"]["1024"]["stop_reason"] = "capacity_exceeded"
+    f.stage4_art["sizes"]["1024"]["levels"] = {
+        "1": {"status": "ok", "source": "context_sweep_anchor"},
+        "2": {"status": "capacity_exceeded", "reason": "server_capacity", "confirmed": False},
+    }
+    f.stage4_art["sizes"]["1024"]["peak_concurrency"] = 1
+    f.sync_all()
+
+def _mut_stage4_only_2_repeats(f: FixtureEnv):
+    f.stage4_art["sizes"]["1024"]["levels"]["2"]["repeats"].pop()
+    f.sync_all()
+
+def _mut_stage4_wrong_slot_count(f: FixtureEnv):
+    f.stage4_art["sizes"]["1024"]["levels"]["2"]["repeats"][0]["requests"].pop()
+    f.sync_all()
+
+def _mut_stage4_slot_ok_false(f: FixtureEnv):
+    f.stage4_art["sizes"]["1024"]["levels"]["2"]["repeats"][0]["requests"][0]["ok"] = False
+    f.sync_all()
+
+def _mut_stage4_slot_empty_pid(f: FixtureEnv):
+    f.stage4_art["sizes"]["1024"]["levels"]["2"]["repeats"][0]["requests"][0]["prompt_id"] = ""
+    f.sync_all()
+
+def _mut_stage4_slot_pt_oob(f: FixtureEnv):
+    f.stage4_art["sizes"]["1024"]["levels"]["2"]["repeats"][0]["requests"][0]["prompt_tokens"] = 900
+    f.sync_all()
+
+def _mut_stage4_slot_cached_bad(f: FixtureEnv):
     f.stage4_art["sizes"]["1024"]["levels"]["2"]["repeats"][0]["requests"][0]["cached_prefix_tokens"] = 12
     f.sync_all()
 
-def _m_stage4_peak_recomputation(f: FixtureEnv):
+def _mut_stage4_slot_deep_cached_68(f: FixtureEnv):
+    f.deep_stage4_art["sizes"]["1024"]["levels"]["2"]["repeats"][0]["requests"][0]["cached_prefix_tokens"] = 68
+    f.sync_all()
+
+def _mut_stage4_slot_rt_nonzero(f: FixtureEnv):
+    f.stage4_art["sizes"]["1024"]["levels"]["2"]["repeats"][0]["requests"][0]["reasoning_tokens"] = 3
+    f.sync_all()
+
+def _mut_stage4_slot_tps_mismatch(f: FixtureEnv):
+    f.stage4_art["sizes"]["1024"]["levels"]["2"]["repeats"][0]["requests"][0]["decode_tps"] = 999.0
+    f.sync_all()
+
+def _mut_stage4_peak_wrong(f: FixtureEnv):
     f.stage4_art["sizes"]["1024"]["peak_concurrency"] = 2
     f.sync_all()
 
-def _m_cloud_top_level(f: FixtureEnv):
+def _mut_stage4_peak_tie_prefers_smaller_c(f: FixtureEnv):
+    # c=2: 512 tokens / 2000ms = 256 tok/s; c=4: 1024 tokens / 4000ms = 256 tok/s -> exact tie, must pick c=2!
+    for rep in f.stage4_art["sizes"]["1024"]["levels"]["2"]["repeats"]:
+        rep["wall_ms"] = 2000.0
+    for rep in f.stage4_art["sizes"]["1024"]["levels"]["4"]["repeats"]:
+        rep["wall_ms"] = 4000.0
+    f.stage4_art["sizes"]["1024"]["peak_concurrency"] = 4
+    f.sync_all()
+
+def _mut_cloud_extra_top_key(f: FixtureEnv):
+    f.cloud["extra"] = 1
+    f.write_registries()
+
+def _mut_cloud_bad_version(f: FixtureEnv):
     f.cloud["version"] = 2
     f.write_registries()
 
-def _m_cloud_slug_provider_status(f: FixtureEnv):
+def _mut_cloud_bad_top_proto(f: FixtureEnv):
+    f.cloud["protocol_sha256"] = "0" * 64
+    f.write_registries()
+
+def _mut_cloud_bad_slug(f: FixtureEnv):
+    f.cloud["models"]["BAD_SLUG"] = copy.deepcopy(f.cloud_entry)
+    f.write_registries()
+
+def _mut_cloud_bad_provider(f: FixtureEnv):
     f.cloud_entry["provider"] = "OtherProvider"
     f.write_registries()
 
-def _m_cloud_access_and_flags(f: FixtureEnv):
+def _mut_cloud_bad_status(f: FixtureEnv):
+    f.cloud_entry["status"] = "broken"
+    f.write_registries()
+
+def _mut_cloud_empty_model_id(f: FixtureEnv):
+    f.cloud_entry["model_id"] = ""
+    f.write_registries()
+
+def _mut_cloud_empty_display_name(f: FixtureEnv):
+    f.cloud_entry["display_name"] = ""
+    f.write_registries()
+
+def _mut_cloud_bad_access_path(f: FixtureEnv):
+    f.cloud_entry["access_path"] = "api"
+    f.write_registries()
+
+def _mut_cloud_tools_true(f: FixtureEnv):
     f.cloud_entry["tools_enabled"] = True
     f.write_registries()
 
-def _m_cloud_measured_at_effort_proto(f: FixtureEnv):
-    f.cloud_entry["measured_at"] = "2026-12-26 12:00:00"
+def _mut_cloud_web_search_true(f: FixtureEnv):
+    f.cloud_entry["web_search_enabled"] = True
     f.write_registries()
 
-def _m_cloud_unique_ident_and_default(f: FixtureEnv):
+def _mut_cloud_bad_effort(f: FixtureEnv):
+    f.cloud_entry["reasoning_effort"] = "ultra"
+    f.write_registries()
+
+def _mut_cloud_bad_entry_proto(f: FixtureEnv):
+    f.cloud_entry["protocol_sha256"] = "0" * 64
+    f.write_registries()
+
+def _mut_cloud_dup_ident(f: FixtureEnv):
+    # Set is_default=False so duplicate identity is what triggers (NOT duplicate is_default)!
     dup = copy.deepcopy(f.cloud_entry)
-    f.cloud["models"]["test-cloud-dup"] = dup
+    dup["is_default"] = False
+    f.cloud["models"]["test-cloud-dup-ident"] = dup
     f.write_registries()
 
-def _m_cloud_context_limit_and_url(f: FixtureEnv):
+def _mut_cloud_dup_default(f: FixtureEnv):
+    # Use a different reasoning_effort so duplicate is_default is what triggers (NOT duplicate identity)!
+    dup = copy.deepcopy(f.cloud_entry)
+    dup["reasoning_effort"] = "high"
+    dup["protocol_sha256"] = validate.pinned_protocol_sha_for_effort("high")
+    dup["status"] = "planned"
+    dup.pop("eval_sha256", None)
+    dup.pop("speed_sha256", None)
+    f.cloud["models"]["test-cloud-dup-default"] = dup
+    f.write_registries()
+
+def _mut_cloud_context_limit_zero(f: FixtureEnv):
+    f.cloud_entry["context_limit"] = 0
+    f.write_registries()
+
+def _mut_cloud_context_url_http(f: FixtureEnv):
     f.cloud_entry["context_source_url"] = "http://insecure.example.com"
     f.write_registries()
 
-def _m_cloud_eval_checks(f: FixtureEnv):
+def _mut_cloud_eval_symlink(f: FixtureEnv):
+    p = f.root / f"bench/results/runs/cloud/{f.cloud_slug}/eval.json"
+    real = f.root / f"bench/results/runs/cloud/{f.cloud_slug}/eval_real.json"
+    p.rename(real)
+    os.symlink(real, p)
+    f.write_registries(refresh_cloud_shas=False)
+
+def _mut_cloud_eval_sha_mismatch(f: FixtureEnv):
+    f.cloud_entry["eval_sha256"] = "0" * 64
+    f.write_registries(refresh_cloud_shas=False)
+
+def _mut_cloud_eval_bad_suite_denom(f: FixtureEnv):
+    f.cloud_eval_art["scores"]["gpqa"] = [40, 59]
+    f.write_registries()
+
+def _mut_cloud_eval_ru_reported_239(f: FixtureEnv):
+    f.cloud_eval_art["reasoning_usage"]["reported"] = 239
+    f.write_registries()
+
+def _mut_cloud_eval_ru_nonzero_on_none(f: FixtureEnv):
     f.cloud_eval_art["reasoning_usage"]["nonzero"] = 1
     f.write_registries()
 
-def _m_cloud_speed_checks(f: FixtureEnv):
-    f.cloud_speed_art["sizes"]["1024"]["fresh"][0]["completion_tokens"] = 50
+def _mut_cloud_eval_ru_total_nonzero_on_none(f: FixtureEnv):
+    f.cloud_eval_art["reasoning_usage"]["total_tokens"] = 5
     f.write_registries()
 
-def _m_speed_loopback_url(f: FixtureEnv):
+def _mut_cloud_eval_wrong_provider_clock(f: FixtureEnv):
+    f.cloud_eval_art["solve_time"]["clock"] = "codex_turn_to_exit"
+    f.write_registries()
+
+def _mut_cloud_speed_symlink(f: FixtureEnv):
+    p = f.root / f"bench/results/runs/cloud/{f.cloud_slug}/speed.json"
+    real = f.root / f"bench/results/runs/cloud/{f.cloud_slug}/speed_real.json"
+    p.rename(real)
+    os.symlink(real, p)
+    f.write_registries(refresh_cloud_shas=False)
+
+def _mut_cloud_speed_sha_mismatch(f: FixtureEnv):
+    f.cloud_entry["speed_sha256"] = "0" * 64
+    f.write_registries(refresh_cloud_shas=False)
+
+def _mut_cloud_speed_bad_budget(f: FixtureEnv):
+    f.cloud_speed_art["output_budget"] = 128
+    f.write_registries()
+
+def _mut_cloud_speed_2_trials(f: FixtureEnv):
+    f.cloud_speed_art["sizes"]["1024"]["fresh"].pop()
+    f.write_registries()
+
+def _mut_cloud_speed_bad_size(f: FixtureEnv):
+    f.cloud_speed_art["sizes"]["2048"] = copy.deepcopy(f.cloud_speed_art["sizes"]["1024"])
+    f.write_registries()
+
+def _mut_cloud_speed_dup_pid(f: FixtureEnv):
+    fr = f.cloud_speed_art["sizes"]["1024"]["fresh"]
+    fr[1]["prompt_id"] = fr[0]["prompt_id"]
+    f.write_registries()
+
+def _mut_cloud_speed_mixed_delivery(f: FixtureEnv):
+    tr = f.cloud_speed_art["sizes"]["1024"]["fresh"][0]
+    tr["delivery"] = "buffered"
+    tr.pop("ttft_ms")
+    tr.pop("decode_tps")
+    f.write_registries()
+
+def _mut_cloud_speed_streamed_bad_tps(f: FixtureEnv):
+    f.cloud_speed_art["sizes"]["1024"]["fresh"][0]["decode_tps"] = 999.0
+    f.write_registries()
+
+def _mut_cloud_speed_buffered_has_ttft(f: FixtureEnv):
+    f.cloud_buf_speed_art["sizes"]["8192"]["fresh"][0]["ttft_ms"] = 100.0
+    f.write_registries()
+
+def _mut_cloud_speed_ct_lt_80(f: FixtureEnv):
+    f.cloud_speed_art["sizes"]["1024"]["fresh"][0]["completion_tokens"] = 79
+    f.write_registries()
+
+def _mut_cloud_speed_bad_token_source(f: FixtureEnv):
+    f.cloud_speed_art["sizes"]["1024"]["fresh"][0]["token_source"] = "estimated"
+    f.write_registries()
+
+def _mut_cloud_speed_rt_neg(f: FixtureEnv):
+    f.cloud_speed_art["sizes"]["1024"]["fresh"][0]["reasoning_tokens"] = -1
+    f.write_registries()
+
+def _mut_cloud_speed_rt_nonzero_none(f: FixtureEnv):
+    f.cloud_speed_art["sizes"]["1024"]["fresh"][0]["reasoning_tokens"] = 5
+    f.write_registries()
+
+def _mut_cloud_speed_pt_oob(f: FixtureEnv):
+    f.cloud_speed_art["sizes"]["1024"]["fresh"][0]["prompt_tokens"] = 900
+    f.write_registries()
+
+def _mut_url_rfc1918(f: FixtureEnv):
     f.speed_none_art["url"] = "http://192.168.1.50:18080"
     f.sync_all()
 
-def _m_unified_typed_schema(f: FixtureEnv):
-    # Finding (c): object under a number field (avg_tok_per_round in stage1.json) must be refused.
+def _mut_url_public(f: FixtureEnv):
+    f.speed_none_art["url"] = "https://example.com"
+    f.sync_all()
+
+def _mut_schema_unknown_key_eval(f: FixtureEnv):
+    f.eval_none_art["raw_prompts"] = ["secret"]
+    f.sync_all()
+
+def _mut_schema_unknown_key_speed(f: FixtureEnv):
+    f.speed_none_art["preview"] = "secret"
+    f.sync_all()
+
+def _mut_schema_unknown_key_stage1(f: FixtureEnv):
+    f.stage1_art["extra"] = 1
+    f.sync_all()
+
+def _mut_schema_unknown_key_stage4(f: FixtureEnv):
+    f.stage4_art["extra"] = 1
+    f.sync_all()
+
+def _mut_schema_obj_under_number(f: FixtureEnv):
     f.stage1_art["avg_tok_per_round"] = {"leaked": "object"}
     f.sync_all()
 
-def _m_committed_validate_exits_0(f: FixtureEnv):
-    # Corrupting v1.json makes validate.py fail (complemented by explicit committed-repo exit-0 test).
-    f.v1["version"] = 99
-    f.write_registries()
+def _mut_schema_obj_under_int(f: FixtureEnv):
+    f.stage4_art["sizes"]["1024"]["levels"]["2"]["repeats"][0]["requests"][0]["slot"] = {"x": 1}
+    f.sync_all()
+
+def _mut_schema_bool_under_number(f: FixtureEnv):
+    f.speed_none_art["concurrency"]["1"]["avg_acc"] = True
+    f.sync_all()
+
+def _mut_schema_str_under_bool(f: FixtureEnv):
+    f.stage4_art["sizes"]["1024"]["levels"]["2"]["rechecked"] = "yes"
+    f.sync_all()
+
+def _mut_schema_overlong_short_text(f: FixtureEnv):
+    f.eval_none_art["label"] = "x" * (validate.MAX_SHORT_TEXT + 1)
+    f.sync_all()
+
+def _mut_schema_non_object_container(f: FixtureEnv):
+    f.eval_none_art["solve_time"] = []
+    f.sync_all()
 
 
-VALIDATE_CLAIM_CASES: list[tuple[str, object]] = [
+VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
     # Row 1
-    ("fixed local profile keys (`muse1`, `muse2`, `muse4`, `deep4-switch`, `deep4-ring`) and `(model, sparks, topology)` match", _m_profile_keys_and_hw),
-    ("`status` enum (`ready`, `tuning`, `planned`)", _m_status_enum),
-    ("valid `references` (`model_card`, optional `drafter_card`) and existing `harness` paths", _m_references_and_harness),
-    ("model-allowed `reasoning_effort` and unique `(profile, reasoning_effort)` variants", _m_model_efforts_and_unique_variants),
-    ("identical non-zero 40-char `engine_revision` across `v1.json` sources and all stage artifacts", _m_engine_revision_across_stages),
-    ("exact `model`, `topology`, and `mode` across stages", _m_model_topology_mode_across_stages),
-    ("non-symlink in-repo artifacts with matching SHA-256", _m_non_symlink_and_sha),
-    ("required UTC `measured_at` on new ready `speed`/`quality` sources (and Stage 4 / cloud)", _m_required_measured_at),
-    ("`index_v1.weights_revision` (non-zero 40-char) and non-empty `quantization`", _m_weights_rev_and_quant),
-    ("matching positive `max_seq` in `speed.json` and `context_sweep` `>= largest prompt + whole budget + 32` (one 32-token reserve for Muse 32 and DeepSeek 16)", _m_max_seq_reserve),
+    (
+        "top-level keys and `version == 1`",
+        [
+            ("extra top-level key", _mut_v1_extra_top_key, r"Unexpected top-level keys"),
+            ("version != 1", _mut_v1_bad_version, r"version must be 1"),
+        ],
+    ),
+    (
+        "fixed local profile keys (`muse1`, `muse2`, `muse4`, `deep4-switch`, `deep4-ring`) and `(model, sparks, topology)` match",
+        [
+            ("unknown status profile", _mut_unknown_status_profile, r"status must define every profile"),
+            ("missing speed profile", _mut_missing_speed_profile, r"speed must cover every profile"),
+            ("unknown quality profile", _mut_unknown_quality_profile, r"quality contains unknown profile"),
+            ("speed wrong model", _mut_speed_wrong_model, r"speed\.muse1: hardware/model mismatch"),
+            ("speed wrong sparks", _mut_speed_wrong_sparks, r"speed\.muse1: hardware/model mismatch"),
+            ("speed wrong topology", _mut_speed_wrong_topology, r"speed\.muse1: hardware/model mismatch"),
+            ("quality wrong sparks", _mut_quality_wrong_hw, r"quality\.muse1: hardware/model mismatch"),
+        ],
+    ),
+    (
+        "`status` enum (`ready`, `tuning`, `planned`)",
+        [
+            ("invalid profile status", _mut_status_bad_profile, r"status\.deep4-ring: invalid status"),
+            ("invalid variant status", _mut_status_bad_variant, r"variants\.muse1-medium: invalid status"),
+        ],
+    ),
+    (
+        "valid `references` (`model_card`, optional `drafter_card`) and existing `harness` paths",
+        [
+            ("non-https model_card", _mut_ref_bad_model_card, r"references\.muse\.model_card invalid"),
+            ("non-https drafter_card", _mut_ref_bad_drafter_card, r"references\.muse\.drafter_card invalid"),
+            ("missing harness.speed", _mut_ref_missing_speed_harness, r"references\.muse\.harness\.speed missing file"),
+            ("missing harness.quality", _mut_ref_missing_quality_harness, r"references\.muse\.harness\.quality missing file"),
+        ],
+    ),
+    (
+        "model-allowed `reasoning_effort` and unique `(profile, reasoning_effort)` variants",
+        [
+            ("disallowed effort for muse", _mut_disallowed_muse_effort, r"reasoning_effort 'enabled' is not supported by muse"),
+            ("disallowed effort for deep", _mut_disallowed_deep_effort, r"reasoning_effort 'medium' is not supported by deep"),
+            ("duplicate (profile, reasoning_effort)", _mut_duplicate_variant_pe, r"duplicate \(profile, reasoning_effort\)"),
+        ],
+    ),
+    (
+        "identical non-zero 40-char `engine_revision` across `v1.json` sources and all stage artifacts",
+        [
+            ("all-zero source.revision", _mut_zero_source_rev, r"non-zero 40-char git SHA"),
+            ("short source.revision", _mut_short_source_rev, r"non-zero 40-char git SHA"),
+            ("speed vs quality revision mismatch", _mut_speed_quality_rev_mismatch, r"speed and quality revisions must match"),
+            ("eval.json engine_revision mismatch", _mut_eval_art_rev_mismatch, r"artifact mismatch engine_revision"),
+            ("speed.json engine_revision mismatch", _mut_speed_art_rev_mismatch, r"artifact mismatch engine_revision"),
+            ("context_sweep engine_revision mismatch", _mut_cs_art_rev_mismatch, r"artifact mismatch engine_revision"),
+            ("stage1.json engine_revision mismatch", _mut_stage1_rev_mismatch, r"stage1 artifact engine_revision must match"),
+            ("concurrency_sweep.json engine_revision mismatch", _mut_stage4_rev_mismatch, r"artifact setup/revision mismatch"),
+        ],
+    ),
+    (
+        "exact `model`, `topology`, and `mode` across stages",
+        [
+            ("eval.json wrong model", _mut_eval_model_mismatch, r"artifact mismatch model"),
+            ("eval.json wrong topology", _mut_eval_topology_mismatch, r"artifact mismatch topology"),
+            ("eval.json wrong mode", _mut_eval_mode_mismatch, r"artifact mismatch mode"),
+            ("speed.json wrong model", _mut_speed_model_mismatch, r"artifact mismatch model"),
+            ("speed.json wrong topology", _mut_speed_topology_mismatch, r"artifact mismatch topology"),
+            ("speed.json workload wrong mode", _mut_speed_mode_mismatch, r"artifact mismatch mode"),
+            ("context_sweep wrong mode", _mut_cs_mode_mismatch, r"context_sweep missing or mismatched mode"),
+        ],
+    ),
+    (
+        "non-symlink in-repo artifacts with matching SHA-256",
+        [
+            ("symlink artifact", _mut_artifact_symlink, r"must not traverse symlink"),
+            ("repo-escaping path", _mut_artifact_escape, r"bad artifact path"),
+            ("SHA-256 mismatch", _mut_artifact_sha_mismatch, r"artifact sha256 mismatch"),
+        ],
+    ),
+    (
+        "required UTC `measured_at` on new ready `speed`/`quality` sources (and Stage 4 / cloud)",
+        [
+            ("missing speed.source.measured_at", _mut_missing_speed_measured_at, r"requires source\.measured_at"),
+            ("missing quality.source.measured_at", _mut_missing_quality_measured_at, r"requires source\.measured_at"),
+            ("non-UTC speed.source.measured_at", _mut_non_utc_measured_at, r"measured_at must be ISO-8601 UTC"),
+            ("invalid Stage 4 measured_at", _mut_stage4_bad_measured_at, r"concurrency_sweep\.muse1: invalid measured_at"),
+            ("invalid cloud measured_at", _mut_cloud_bad_measured_at, r"cloud\.test-cloud-none: invalid measured_at"),
+        ],
+    ),
+    (
+        "`index_v1.weights_revision` (non-zero 40-char) and non-empty `quantization`",
+        [
+            ("all-zero weights_revision", _mut_weights_rev_zero, r"index_v1\.weights_revision invalid"),
+            ("short weights_revision", _mut_weights_rev_short, r"index_v1\.weights_revision invalid"),
+            ("empty quantization", _mut_quantization_empty, r"index_v1\.quantization invalid"),
+        ],
+    ),
+    (
+        "matching positive `max_seq` in `speed.json` and `context_sweep` `>= largest prompt + whole budget + 32` (one 32-token reserve for Muse 32 and DeepSeek 16)",
+        [
+            ("speed.json max_seq <= 0", _mut_max_seq_speed_nonpositive, r"speed\.max_seq: must be positive int"),
+            ("context_sweep max_seq <= 0", _mut_max_seq_cs_nonpositive, r"context_sweep\.max_seq: must be positive int"),
+            ("context_sweep max_seq != speed", _mut_max_seq_mismatch_cs, r"context_sweep max_seq .* != speed artifact"),
+            ("effort=none max_seq below +32 reserve", _mut_max_seq_none_below_reserve, r"must be >= largest prompt .* \+ reserve \(32\)"),
+            ("Thinking On max_seq below +32 reserve", _mut_max_seq_think_below_reserve, r"must be >= largest prompt .* \+ reserve \(32\)"),
+        ],
+    ),
     # Row 2
-    ("`eval.json` references non-symlink `stage1.json` (`artifact` + `sha256`)", _m_stage1_ref),
-    ("`stage1.json` matching `model`, `topology`, `mode`, and `engine_revision`", _m_stage1_meta),
-    ('`stage1.json` `reasoning_effort == "none"`, `temperature == 0`, `parity_tokens == 64`, `parity_matched == 5`, `parity_total == 5`, and `exact_match_ar == true`', _m_stage1_parity_and_temp),
-    ("`gsm8k_total == 40` and `humaneval_total == 20` with matching counts across `stage1.json`, `eval.json`, `v1.json`, and ready entries sharing `(profile, engine_revision)`", _m_stage1_diag_counts_match),
-    ("`stage1.json` positive `total_completion_tokens`, `total_decode_s`, and `sustained_tok_per_sec` cross-check", _m_stage1_rate_crosscheck),
+    (
+        "`eval.json` references non-symlink `stage1.json` (`artifact` + `sha256`)",
+        [
+            ("missing stage1 reference", _mut_stage1_missing_ref, r"eval artifact requires stage1"),
+            ("symlink stage1.json", _mut_stage1_symlink, r"must not traverse symlink"),
+            ("stage1.sha256 mismatch", _mut_stage1_sha_mismatch, r"stage1 artifact sha256 mismatch"),
+        ],
+    ),
+    (
+        "`stage1.json` matching `model`, `topology`, `mode`, and `engine_revision`",
+        [
+            ("wrong model", _mut_stage1_wrong_model, r"stage1 artifact model mismatch"),
+            ("wrong topology", _mut_stage1_wrong_topology, r"stage1 artifact topology mismatch"),
+            ("wrong mode", _mut_stage1_wrong_mode, r"stage1 artifact mode mismatch"),
+            ("wrong engine_revision", _mut_stage1_rev_mismatch, r"stage1 artifact engine_revision must match"),
+        ],
+    ),
+    (
+        '`stage1.json` `reasoning_effort == "none"`, `temperature == 0`, `parity_tokens == 64`, `parity_matched == 5`, `parity_total == 5`, and `exact_match_ar == true`',
+        [
+            ("reasoning_effort != none", _mut_stage1_wrong_effort, r"stage1 artifact reasoning_effort must be 'none'"),
+            ("temperature != 0", _mut_stage1_wrong_temp, r"stage1 artifact requires temperature=0"),
+            ("parity_tokens != 64", _mut_stage1_wrong_parity_tokens, r"stage1 artifact requires parity_tokens=64"),
+            ("parity_matched != 5", _mut_stage1_wrong_parity_matched, r"stage1 artifact must record 5/5 exact_match_ar=true"),
+            ("parity_total != 5", _mut_stage1_wrong_parity_total, r"stage1 artifact must record 5/5 exact_match_ar=true"),
+            ("exact_match_ar == false", _mut_stage1_exact_match_false, r"stage1 artifact must record 5/5 exact_match_ar=true"),
+        ],
+    ),
+    (
+        "`gsm8k_total == 40` and `humaneval_total == 20` with matching counts across `stage1.json`, `eval.json`, `v1.json`, and ready entries sharing `(profile, engine_revision)`",
+        [
+            ("stage1 gsm8k_total != 40", _mut_stage1_gsm8k_total, r"stage1 artifact must record gsm8k_total=40"),
+            ("stage1 humaneval_total != 20", _mut_stage1_humaneval_total, r"stage1 artifact must record gsm8k_total=40 and humaneval_total=20"),
+            ("stage1 gsm8k_correct != eval.json", _mut_stage1_gsm8k_disagrees_eval, r"stage1 artifact gsm8k_correct disagrees with eval\.json"),
+            ("stage1 humaneval_pass != eval.json", _mut_stage1_humaneval_disagrees_eval, r"stage1 artifact humaneval_pass disagrees with eval\.json"),
+            ("v1.json gsm8k != eval.json", _mut_v1_gsm8k_disagrees_eval, r"artifact mismatch scores"),
+            ("variant conflicts with profile sharing (profile, rev)", _mut_variant_stage1_conflicts_profile, r"Stage 1 scores .* conflict with existing ready run"),
+        ],
+    ),
+    (
+        "`stage1.json` positive `total_completion_tokens`, `total_decode_s`, and `sustained_tok_per_sec` cross-check",
+        [
+            ("total_completion_tokens <= 0", _mut_stage1_tokens_nonpos, r"stage1\.total_completion_tokens: must be positive int"),
+            ("total_decode_s <= 0", _mut_stage1_decode_s_nonpos, r"stage1\.total_decode_s: must be finite > 0"),
+            ("sustained_tok_per_sec <= 0", _mut_stage1_rate_nonpos, r"stage1\.sustained_tok_per_sec: must be finite > 0"),
+            ("sustained_tok_per_sec disagrees with ratio", _mut_stage1_rate_disagrees, r"sustained_tok_per_sec disagrees"),
+        ],
+    ),
     # Row 3
-    ("`protocol_sha256` in `v1.json` `index_v1` and `eval.json` matches the pinned `quality_v1_5` manifest for the entry's `reasoning_effort` (on-disk manifest verified against `V15_MANIFEST_SHAS`)", _m_v15_protocol_sha),
-    ("matching `reasoning_effort` in `eval.json`", _m_eval_reasoning_effort),
-    ("all 4 FIRE pillars (`mmlu_pro`, `gpqa`, `livecodebench`, `ifeval`) have denominator `60` and match `eval.json`", _m_fire_pillars_60),
-    ("all 4 `task_ids_sha256` in `eval.json` match the manifest", _m_task_ids_sha256),
-    ("`reasoning_usage` (`240/240`, internal bounds, `nonzero == 0` for `none`, `max_tokens <= manifest limit`)", _m_reasoning_usage),
-    ("`token_usage` (`240/240`, input/output/combined bounds against manifest limit)", _m_token_usage),
-    ("`truncated_count` (`4` suites in `0..60`, lower-bounded by output+reasoning tokens)", _m_truncated_count),
-    ("`solve_time` (`http_submit_to_body`, `240/240`, necessary bounds for mean, median and p90)", _m_solve_time),
+    (
+        "`protocol_sha256` in `v1.json` `index_v1` and `eval.json` matches the pinned `quality_v1_5` manifest for the entry's `reasoning_effort` (on-disk manifest verified against `V15_MANIFEST_SHAS`)",
+        [
+            ("non-v1.5 protocol_sha256", _mut_proto_non_v15, r"protocol_sha256 must match quality_v1_5"),
+            ("wrong-effort v1.5 protocol_sha256", _mut_proto_wrong_effort_v15, r"protocol_sha256 must match quality_v1_5"),
+            ("eval.json vs index_v1 protocol_sha256 mismatch", _mut_proto_eval_vs_index_mismatch, r"artifact mismatch protocol_sha256"),
+            ("on-disk quality_v1_5 manifest drifted", _mut_v15_manifest_drifted, r"manifest SHA-256 drifted"),
+        ],
+    ),
+    (
+        "matching `reasoning_effort` in `eval.json`",
+        [
+            ("variant eval.json effort mismatch", _mut_eval_effort_mismatch_variant, r"eval artifact reasoning_effort mismatch"),
+            ("profile eval.json effort mismatch", _mut_eval_effort_mismatch_profile, r"eval artifact reasoning_effort mismatch"),
+        ],
+    ),
+    (
+        "all 4 FIRE pillars (`mmlu_pro`, `gpqa`, `livecodebench`, `ifeval`) have denominator `60` and match `eval.json`",
+        [
+            ("mmlu_pro denom != 60", _mut_fire_denom("mmlu_pro"), r"missing 60-item FIRE suite mmlu_pro"),
+            ("gpqa denom != 60", _mut_fire_denom("gpqa"), r"missing 60-item FIRE suite gpqa"),
+            ("livecodebench denom != 60", _mut_fire_denom("livecodebench"), r"missing 60-item FIRE suite livecodebench"),
+            ("ifeval denom != 60", _mut_fire_denom("ifeval"), r"missing 60-item FIRE suite ifeval"),
+            ("v1.json score != eval.json", _mut_fire_v1_mismatch, r"artifact mismatch scores"),
+        ],
+    ),
+    (
+        "all 4 `task_ids_sha256` in `eval.json` match the manifest",
+        [
+            ("mmlu_pro task_ids_sha256", _mut_task_id("mmlu_pro"), r"task_ids_sha256 mismatch"),
+            ("gpqa task_ids_sha256", _mut_task_id("gpqa"), r"task_ids_sha256 mismatch"),
+            ("livecodebench task_ids_sha256", _mut_task_id("livecodebench"), r"task_ids_sha256 mismatch"),
+            ("ifeval task_ids_sha256", _mut_task_id("ifeval"), r"task_ids_sha256 mismatch"),
+        ],
+    ),
+    (
+        "`reasoning_usage` (`240/240`, internal bounds, `nonzero == 0` for `none`, `max_tokens <= manifest limit`)",
+        [
+            ("requests != 240", _mut_ru_requests_239, r"reasoning_usage must report all 240 items"),
+            ("reported != 240", _mut_ru_reported_239, r"reasoning_usage must report all 240 items"),
+            ("max_tokens > total_tokens", _mut_ru_bounds_max_gt_total, r"inconsistent reasoning_usage bounds"),
+            ("total_tokens > nonzero * max_tokens", _mut_ru_impossible_total, r"impossible reasoning_usage totals"),
+            ("nonzero > 0 on effort=none", _mut_ru_nonzero_on_none, r"effort=none observed reasoning"),
+            ("max_tokens > manifest limit", _mut_ru_exceeds_manifest_limit, r"reasoning_usage\.max_tokens .* exceeds manifest limit"),
+        ],
+    ),
+    (
+        "`token_usage` (`240/240`, input/output/combined bounds against manifest limit)",
+        [
+            ("reported != 240", _mut_tu_reported_239, r"token_usage must report all 240 items"),
+            ("inconsistent input bounds", _mut_tu_input_bounds, r"inconsistent token_usage input bounds"),
+            ("output_tokens < total_passed", _mut_tu_output_lt_passed, r"cannot be less than passed answers"),
+            ("combined output+reasoning > limit", _mut_tu_combined_exceeds_limit, r"combined output\+reasoning tokens .* exceeds manifest limit"),
+        ],
+    ),
+    (
+        "`truncated_count` (`4` suites in `0..60`, lower-bounded by output+reasoning tokens)",
+        [
+            ("missing suite key", _mut_tc_missing_suite, r"bad truncated_count keys"),
+            ("count > 60", _mut_tc_gt_60, r"invalid truncated_count\.gpqa"),
+            ("exceeds token lower bound", _mut_tc_exceeds_tokens, r"truncated_count .* requires at least"),
+        ],
+    ),
+    (
+        "`solve_time` (`http_submit_to_body`, `240/240`, necessary bounds for mean, median and p90)",
+        [
+            ("wrong clock", _mut_st_wrong_clock, r"invalid solve_time\.clock"),
+            ("reported != 240", _mut_st_reported_239, r"solve_time\.reported must be 240"),
+            ("total_ms/240 != mean_ms", _mut_st_mean_mismatch, r"solve_time total_ms/240 != mean_ms"),
+            ("suite mean average != mean_ms", _mut_st_suite_avg_mismatch, r"solve_time suite mean average != mean_ms"),
+            ("median_ms > p90_ms", _mut_st_median_gt_p90, r"median_ms cannot exceed p90_ms"),
+            ("total_ms below quantile bound", _mut_st_total_below_quantile, r"impossibly below quantile lower bound"),
+            ("suite means cannot jointly support median/p90", _mut_st_joint_suite_infeasible, r"suite means cannot jointly support"),
+        ],
+    ),
     # Row 4
-    ('exact 5 workloads, 4 prefill sizes (`512/1024/2048/4096`), `prefix_cache`, baseline `concurrency` (`{"1", "4"} <= keys`), and `v1.json` summary match', _m_stage3_shape_and_summary),
-    ("`reasoning_effort` and `max_reasoning_tokens` (`1..16384` Thinking On, forbidden for `none`, matching `context_sweep`)", _m_stage3_effort_and_mrt),
-    ('workload tokens/reasoning/`finish_reason` (`256` & `rt == 0` for `none`, or `80..16384` + `finish_reason == "stop"` + `ct + rt <= 256 + mrt` for Thinking On)', _m_workload_tokens_rsn_fr),
-    ("workload `timings` reconciliation (`prompt_tokens`, `completion_tokens`, `cached_prefix_tokens`), `decode_tps` formula, and `avg_decode_tps`", _m_workload_timings_and_avg),
-    ("prefill `completion_tokens`/`finish_reason` bounds, `ttft_ms >= prefill_ms`, and `prefill_tps` formula", _m_prefill_bounds_and_formula),
-    ("`prefix_cache` per-turn tokens/reasoning/`finish_reason`, `turn2_prompt_tokens > turn1_prompt_tokens`, `turn2_cached_tokens`, and `speedup_x`", _m_prefix_cache_rules),
-    ("baseline `concurrency` `users`, `total_tokens` cap, `avg_ttft_ms <= wall_s`, and `agg_tps` formula", _m_baseline_concurrency_rules),
-    ("`context_sweep` `1024/8192/32768` x `3` fresh + `3` followup (`18` trials), unique `prompt_id`, and `output_budget == 256`", _m_cs_shape_pids_budget),
-    ("`context_sweep` fresh `prompt_tokens` (`+/- 32`) and `cached_prefix_tokens` (`0`, or `0`/`68` Muse)", _m_cs_fresh_prompt_and_cache),
-    ("`context_sweep` follow-up prompt/cache rules (DeepSeek, Muse Off, Muse Thinking On SWA intact/wrapped & zero-reasoning)", _m_cs_followup_rules),
-    ("`context_sweep` per-trial token/reasoning/`finish_reason` rules and `decode_tps` formula", _m_cs_trial_tokens_and_formula),
+    (
+        'exact 5 workloads, 4 prefill sizes (`512/1024/2048/4096`), `prefix_cache`, baseline `concurrency` (`{"1", "4"} <= keys`), and `v1.json` summary match',
+        [
+            ("missing workload", _mut_missing_workload, r"incomplete workloads"),
+            ("missing prefill size", _mut_missing_prefill_size, r"incomplete prefill"),
+            ("missing concurrency level 4", _mut_missing_conc_4, r"missing concurrency levels"),
+            ("v1.json summary disagrees with artifact", _mut_v1_speed_summary_mismatch, r"artifact mismatch prefix_ms"),
+        ],
+    ),
+    (
+        "`reasoning_effort` and `max_reasoning_tokens` (`1..16384` Thinking On, forbidden for `none`, matching `context_sweep`)",
+        [
+            ("speed reasoning_effort mismatch", _mut_speed_effort_mismatch, r"speed: artifact reasoning_effort mismatch"),
+            ("speed max_reasoning_tokens set for none", _mut_speed_mrt_on_none, r"must not set max_reasoning_tokens when effort='none'"),
+            ("speed max_reasoning_tokens out of 1..16384", _mut_speed_mrt_out_of_range, r"requires max_reasoning_tokens in 1\.\.16384"),
+            ("context_sweep max_reasoning_tokens != speed", _mut_cs_mrt_mismatch_speed, r"context_sweep max_reasoning_tokens .* != speed artifact"),
+            ("context_sweep max_reasoning_tokens set for none", _mut_cs_mrt_on_none, r"context_sweep must not set max_reasoning_tokens"),
+        ],
+    ),
+    (
+        'workload tokens/reasoning/`finish_reason` (`256` & `rt == 0` for `none`, or `80..16384` + `finish_reason == "stop"` + `ct + rt <= 256 + mrt` for Thinking On)',
+        [
+            ("none completion_tokens != 256", _mut_wl_none_ct_255, r"completion_tokens must be 256"),
+            ("none reasoning_tokens != 0", _mut_wl_none_rt_nonzero, r"effort=none requires reasoning_tokens=0"),
+            ("none invalid finish_reason", _mut_wl_none_bad_fr, r"invalid finish_reason"),
+            ("Thinking On completion_tokens < 80", _mut_wl_think_ct_lt_80, r"thinking completion_tokens must be in 80\.\.16384"),
+            ("Thinking On finish_reason != stop", _mut_wl_think_fr_length, r"thinking workload must end with finish_reason='stop'"),
+            ("Thinking On ct + rt > 256 + mrt", _mut_wl_think_over_budget, r"exceeds 256 \+ max_reasoning_tokens"),
+        ],
+    ),
+    (
+        "workload `timings` reconciliation (`prompt_tokens`, `completion_tokens`, `cached_prefix_tokens`), `decode_tps` formula, and `avg_decode_tps`",
+        [
+            ("timings.prompt_tokens disagrees", _mut_wl_timings_pt_mismatch, r"timings\.prompt_tokens missing or disagrees"),
+            ("timings.completion_tokens disagrees", _mut_wl_timings_ct_mismatch, r"timings\.completion_tokens .* disagrees"),
+            ("timings.cached_prefix_tokens invalid", _mut_wl_timings_cached_bad, r"invalid timings\.cached_prefix_tokens"),
+            ("decode_tps formula disagrees", _mut_wl_decode_tps_mismatch, r"decode_tps .* disagrees with elapsed time"),
+            ("avg_decode_tps disagrees", _mut_wl_avg_decode_tps_mismatch, r"avg_decode_tps .* disagrees with workload mean"),
+        ],
+    ),
+    (
+        "prefill `completion_tokens`/`finish_reason` bounds, `ttft_ms >= prefill_ms`, and `prefill_tps` formula",
+        [
+            ("prefill completion_tokens > budget", _mut_pf_ct_exceeds_budget, r"completion_tokens .* exceeds budget"),
+            ("prefill invalid finish_reason", _mut_pf_bad_fr, r"invalid finish_reason"),
+            ("ttft_ms < prefill_ms", _mut_pf_ttft_lt_prefill, r"ttft_ms .* cannot be less than prefill_ms"),
+            ("prefill_tps disagrees", _mut_pf_tps_mismatch, r"prefill_tps disagrees"),
+        ],
+    ),
+    (
+        "`prefix_cache` per-turn tokens/reasoning/`finish_reason`, `turn2_prompt_tokens > turn1_prompt_tokens`, `turn2_cached_tokens`, and `speedup_x`",
+        [
+            ("none turn1_completion_tokens > 32", _mut_pc_none_ct_gt_32, r"turn1_completion_tokens .* exceeds 32"),
+            ("none turn2_reasoning_tokens != 0", _mut_pc_none_rt_nonzero, r"turn2_reasoning_tokens must be present and 0"),
+            ("none turn1_finish_reason invalid", _mut_pc_none_bad_fr, r"turn1_finish_reason: invalid"),
+            ("Thinking On turn2_finish_reason != stop", _mut_pc_think_fr_length, r"turn2_finish_reason must be 'stop'"),
+            ("Thinking On turn1 ct+rt > 32+mrt", _mut_pc_think_over_budget, r"completion\+reasoning exceeds 32 \+ max_reasoning_tokens"),
+            ("turn2_prompt_tokens <= turn1_prompt_tokens", _mut_pc_t2_le_t1, r"turn2_prompt_tokens must exceed turn1"),
+            ("turn2_cached_tokens >= turn2_prompt_tokens", _mut_pc_t2_cached_oob, r"invalid turn2_cached_tokens"),
+            ("speedup_x disagrees", _mut_pc_speedup_mismatch, r"speedup_x disagrees"),
+        ],
+    ),
+    (
+        "baseline `concurrency` `users`, `total_tokens` cap, `avg_ttft_ms <= wall_s`, and `agg_tps` formula",
+        [
+            ("users != concurrency level", _mut_conc_users_mismatch, r"users must match level"),
+            ("total_tokens exceeds cap", _mut_conc_total_tokens_gt_cap, r"total_tokens .* outside"),
+            ("avg_ttft_ms > wall_s", _mut_conc_ttft_gt_wall, r"avg_ttft_ms .* exceeds wall_s"),
+            ("agg_tps disagrees with total_tokens/wall_s", _mut_conc_agg_tps_mismatch, r"agg_tps disagrees"),
+        ],
+    ),
+    (
+        "`context_sweep` `1024/8192/32768` x `3` fresh + `3` followup (`18` trials), unique `prompt_id`, and `output_budget == 256`",
+        [
+            ("missing size 32768", _mut_cs_missing_size, r"context_sweep must contain 1024, 8192, 32768"),
+            ("only 2 fresh trials", _mut_cs_only_2_fresh, r"fresh: expected 3 trials"),
+            ("only 2 followup trials", _mut_cs_only_2_followup, r"followup: expected 3 trials"),
+            ("duplicate prompt_id", _mut_cs_dup_pid, r"missing or duplicate prompt_id"),
+            ("output_budget != 256", _mut_cs_bad_budget, r"context_sweep output_budget must be 256"),
+        ],
+    ),
+    (
+        "`context_sweep` fresh `prompt_tokens` (`+/- 32`) and `cached_prefix_tokens` (`0`, or `0`/`68` Muse)",
+        [
+            ("fresh prompt_tokens outside +/- 32", _mut_cs_fresh_pt_oob, r"fresh prompt_tokens 900 outside 1024\+/-32"),
+            ("Muse fresh cached_prefix_tokens not 0/68", _mut_cs_fresh_cached_muse_bad, r"fresh cached_prefix_tokens must be 0 or 68"),
+            ("DeepSeek fresh cached_prefix_tokens == 68", _mut_cs_fresh_cached_deep_68, r"fresh cached_prefix_tokens must be 0"),
+        ],
+    ),
+    (
+        "`context_sweep` follow-up prompt/cache rules (DeepSeek, Muse Off, Muse Thinking On SWA intact/wrapped & zero-reasoning)",
+        [
+            ("Muse Off followup cache inconsistent", _mut_cs_fu_muse_off, r"followup prompt/cache .* inconsistent"),
+            ("Muse Thinking On SWA intact cache == 0", _mut_cs_fu_muse_think_intact, r"when SWA window is intact"),
+            ("Muse Thinking On SWA wrapped cache != 0", _mut_cs_fu_muse_think_wrapped, r"must be 0 when SWA ring wrapped"),
+            ("Muse Thinking On zero-reasoning cache inconsistent", _mut_cs_fu_muse_think_zero_rt, r"inconsistent with zero-reasoning fresh trial"),
+            ("DeepSeek followup cache odd/inconsistent", _mut_cs_fu_deep_bad_cache, r"followup prompt/cache .* inconsistent"),
+        ],
+    ),
+    (
+        "`context_sweep` per-trial token/reasoning/`finish_reason` rules and `decode_tps` formula",
+        [
+            ("none completion_tokens != 256", _mut_cs_trial_none_ct_255, r"completion_tokens must be 256"),
+            ("none reasoning_tokens != 0", _mut_cs_trial_none_rt_nonzero, r"effort=none requires reasoning_tokens=0"),
+            ("none invalid finish_reason", _mut_cs_trial_none_bad_fr, r"invalid finish_reason"),
+            ("Thinking On completion_tokens < 80", _mut_cs_trial_think_ct_lt_80, r"thinking completion_tokens must be in 80\.\.16384"),
+            ("Thinking On finish_reason != stop", _mut_cs_trial_think_fr_length, r"thinking trial must end with finish_reason='stop'"),
+            ("Thinking On ct + rt > 256 + mrt", _mut_cs_trial_think_over_budget, r"exceeds 256 \+ max_reasoning_tokens"),
+            ("decode_tps formula mismatch", _mut_cs_trial_decode_tps_mismatch, r"decode_tps .* disagrees with elapsed time"),
+        ],
+    ),
     # Row 5
-    ('refuses `"concurrency_sweep"` in any variant (`planned: TASK-35`)', _m_stage4_refused_in_variant),
-    ('main-profile artifact SHA-256, non-symlink path, matching `revision`, `setup`, `model`, `topology`, `reasoning_effort == "none"`, `output_budget == 256`, and positive `max_concurrent_slots`', _m_stage4_main_meta),
-    ("sizes subset of `1024/8192/32768` and Level 1 `context_sweep_anchor` verified against registered Stage 3 speed artifact (labels, `engine_revision`, `output_budget`, and all 3 fresh trials via the Stage 3 fresh-trial validator regardless of profile status)", _m_stage4_anchor_checked_even_when_tuning),
-    ('valid `stop_reason` and `peak_confirmed` (`false` on `safety_limit`) with `1, 2, 4, 8` coverage unless `stop_reason == "capacity_exceeded"`', _m_stage4_stop_reason_and_coverage),
-    ('`stop_reason == "capacity_exceeded"` requires at least one confirmed `capacity_exceeded` level (`c != 1`, `reason == "server_capacity"`, `confirmed == true`)', _m_stage4_capacity_exceeded_requires_level),
-    ("`3` repeats x `c` slots with `ok == true`, non-empty `prompt_id`, `prompt_tokens` (`+/- 32`), `cached_prefix_tokens` (`0`, or `0`/`68` Muse), `reasoning_tokens == 0`, and `decode_tps` formula", _m_stage4_slots_and_timing),
-    ("recomputed `peak_concurrency` across all `ok` levels by unrounded `(median_total_tps, -c)`", _m_stage4_peak_recomputation),
+    (
+        'refuses `"concurrency_sweep"` in any variant (`planned: TASK-35`)',
+        [
+            ("variant includes concurrency_sweep", _mut_stage4_in_variant, r"concurrency_sweep is not supported for variants"),
+        ],
+    ),
+    (
+        'main-profile artifact SHA-256, non-symlink path, matching `revision`, `setup`, `model`, `topology`, `reasoning_effort == "none"`, `output_budget == 256`, and positive `max_concurrent_slots`',
+        [
+            ("artifact SHA-256 mismatch", _mut_stage4_sha_mismatch, r"concurrency_sweep\.muse1: sha256 mismatch"),
+            ("symlink artifact", _mut_stage4_symlink, r"must not traverse symlink"),
+            ("meta.revision != speed revision", _mut_stage4_meta_rev_mismatch, r"revision must match speed revision"),
+            ("artifact setup mismatch", _mut_stage4_setup_mismatch, r"artifact setup/revision mismatch"),
+            ("artifact model mismatch", _mut_stage4_model_mismatch, r"artifact model mismatch"),
+            ("artifact topology mismatch", _mut_stage4_topology_mismatch, r"artifact topology mismatch"),
+            ("artifact reasoning_effort != none", _mut_stage4_effort_mismatch, r"artifact reasoning_effort mismatch"),
+            ("artifact output_budget != 256", _mut_stage4_budget_mismatch, r"output_budget must be 256"),
+            ("max_concurrent_slots <= 0", _mut_stage4_slots_nonpos, r"missing positive max_concurrent_slots"),
+        ],
+    ),
+    (
+        "sizes subset of `1024/8192/32768` and Level 1 `context_sweep_anchor` verified against registered Stage 3 speed artifact (labels, `engine_revision`, `output_budget`, and all 3 fresh trials via the Stage 3 fresh-trial validator regardless of profile status)",
+        [
+            ("invalid size 2048", _mut_stage4_invalid_size, r"invalid size 2048"),
+            ("level 1 not context_sweep_anchor", _mut_stage4_bad_level1, r"level 1 must be context_sweep_anchor"),
+            ("tuning profile anchor output_budget mismatch", _mut_stage4_tuning_anchor_budget_mismatch, r"sweep metadata disagrees with Stage 3 context_sweep anchor"),
+            ("tuning profile anchor fresh prompt_tokens oob", _mut_stage4_tuning_anchor_fresh_pt, r"concurrency_sweep\.muse1\.1024\.anchor\.fresh\[0\]: fresh prompt_tokens 900 outside 1024\+/-32"),
+            ("tuning DeepSeek anchor fresh cached == 68", _mut_stage4_tuning_anchor_fresh_deep_cached_68, r"concurrency_sweep\.deep4-switch\.1024\.anchor\.fresh\[0\]: fresh cached_prefix_tokens must be 0"),
+            ("tuning profile anchor fresh decode_tps mismatch", _mut_stage4_tuning_anchor_fresh_tps, r"concurrency_sweep\.muse1\.1024\.anchor\.fresh\[0\]: decode_tps .* disagrees with elapsed time"),
+        ],
+    ),
+    (
+        'valid `stop_reason` and `peak_confirmed` (`false` on `safety_limit`) with `1, 2, 4, 8` coverage unless `stop_reason == "capacity_exceeded"`',
+        [
+            ("invalid stop_reason", _mut_stage4_bad_stop_reason, r"invalid stop_reason"),
+            ("missing peak_confirmed", _mut_stage4_missing_peak_confirmed, r"missing peak_confirmed"),
+            ("safety_limit with peak_confirmed=true", _mut_stage4_safety_limit_peak_confirmed_true, r"safety_limit must have peak_confirmed=false"),
+            ("decline missing level 8", _mut_stage4_decline_missing_8, r"decline sweep must cover at least 1, 2, 4, 8"),
+        ],
+    ),
+    (
+        '`stop_reason == "capacity_exceeded"` requires at least one confirmed `capacity_exceeded` level (`c != 1`, `reason == "server_capacity"`, `confirmed == true`)',
+        [
+            ("capacity_exceeded with zero capacity_exceeded levels", _mut_stage4_cap_exceeded_zero_levels, r"requires at least one confirmed capacity_exceeded level"),
+            ("capacity_exceeded wrong reason", _mut_stage4_cap_bad_reason, r"must have reason=server_capacity and confirmed=true"),
+            ("capacity_exceeded confirmed=false", _mut_stage4_cap_unconfirmed, r"must have reason=server_capacity and confirmed=true"),
+        ],
+    ),
+    (
+        "`3` repeats x `c` slots with `ok == true`, non-empty `prompt_id`, `prompt_tokens` (`+/- 32`), `cached_prefix_tokens` (`0`, or `0`/`68` Muse), `reasoning_tokens == 0`, and `decode_tps` formula",
+        [
+            ("only 2 repeats", _mut_stage4_only_2_repeats, r"expected 3 repeats"),
+            ("wrong slot count", _mut_stage4_wrong_slot_count, r"expected 2 slot requests"),
+            ("slot ok == false", _mut_stage4_slot_ok_false, r"request must have ok=true"),
+            ("slot empty prompt_id", _mut_stage4_slot_empty_pid, r"missing prompt_id"),
+            ("slot prompt_tokens oob", _mut_stage4_slot_pt_oob, r"prompt_tokens outside 1024\+/-32"),
+            ("Muse slot cached_prefix_tokens == 12", _mut_stage4_slot_cached_bad, r"invalid cached_prefix_tokens"),
+            ("DeepSeek slot cached_prefix_tokens == 68", _mut_stage4_slot_deep_cached_68, r"invalid cached_prefix_tokens"),
+            ("slot reasoning_tokens != 0", _mut_stage4_slot_rt_nonzero, r"effort=none requires reasoning_tokens=0"),
+            ("slot decode_tps formula mismatch", _mut_stage4_slot_tps_mismatch, r"decode_tps .* disagrees with elapsed time"),
+        ],
+    ),
+    (
+        "recomputed `peak_concurrency` across all `ok` levels by unrounded `(median_total_tps, -c)`",
+        [
+            ("wrong peak_concurrency", _mut_stage4_peak_wrong, r"peak_concurrency \(2\) disagrees with best ok level \(4\)"),
+            ("tie must prefer smaller c", _mut_stage4_peak_tie_prefers_smaller_c, r"peak_concurrency \(4\) disagrees with best ok level \(2\)"),
+        ],
+    ),
     # Row 6
-    ("top-level keys, `version == 1`, and `none` `protocol_sha256`", _m_cloud_top_level),
-    ("valid slug, provider, `status`, `model_id`, and `display_name`", _m_cloud_slug_provider_status),
-    ('`access_path == "subscription-cli"`, `tools_enabled == false`, and `web_search_enabled == false`', _m_cloud_access_and_flags),
-    ("UTC `measured_at`, valid `reasoning_effort`, and matching per-effort `protocol_sha256`", _m_cloud_measured_at_effort_proto),
-    ("unique `(provider, model_id, model_version, reasoning_effort)` and unique `is_default: true` per `(provider, model_id)`", _m_cloud_unique_ident_and_default),
-    ("optional positive `context_limit` and `https://` `context_source_url`", _m_cloud_context_limit_and_url),
-    ("cloud `eval.json` non-symlink SHA-256, 4x60 suites, `reasoning_usage` (`240/240`, `nonzero == 0` & `total_tokens == 0` for `none`), and optional provider-matched `solve_time`", _m_cloud_eval_checks),
-    ('cloud ready `speed.json` non-symlink SHA-256, `output_budget == 256`, 3 fresh trials per size (`short/1024/8192/32768`), unique `prompt_id` per size, uniform `delivery` (`streamed` with decode timing or `buffered` omitting `ttft_ms`/`decode_tps`), `completion_tokens >= 80`, `token_source == "provider"`, `reasoning_tokens >= 0` (`0` for `none`), and `prompt_tokens` (`+/- 32` non-`short`)', _m_cloud_speed_checks),
+    (
+        "top-level keys, `version == 1`, and `none` `protocol_sha256`",
+        [
+            ("unexpected top-level key", _mut_cloud_extra_top_key, r"cloud_v1\.json: unexpected top-level keys"),
+            ("version != 1", _mut_cloud_bad_version, r"cloud_v1\.json: version must be 1"),
+            ("top-level protocol_sha256 mismatch", _mut_cloud_bad_top_proto, r"top-level protocol_sha256 must match none protocol"),
+        ],
+    ),
+    (
+        "valid slug, provider, `status`, `model_id`, and `display_name`",
+        [
+            ("invalid slug", _mut_cloud_bad_slug, r"cloud\.BAD_SLUG: invalid slug"),
+            ("invalid provider", _mut_cloud_bad_provider, r"invalid provider"),
+            ("invalid status", _mut_cloud_bad_status, r"invalid status"),
+            ("empty model_id", _mut_cloud_empty_model_id, r"missing model_id"),
+            ("empty display_name", _mut_cloud_empty_display_name, r"missing display_name"),
+        ],
+    ),
+    (
+        '`access_path == "subscription-cli"`, `tools_enabled == false`, and `web_search_enabled == false`',
+        [
+            ("wrong access_path", _mut_cloud_bad_access_path, r"access_path must be subscription-cli"),
+            ("tools_enabled == true", _mut_cloud_tools_true, r"tools and web_search must be false"),
+            ("web_search_enabled == true", _mut_cloud_web_search_true, r"tools and web_search must be false"),
+        ],
+    ),
+    (
+        "UTC `measured_at`, valid `reasoning_effort`, and matching per-effort `protocol_sha256`",
+        [
+            ("non-UTC measured_at", _mut_cloud_bad_measured_at, r"invalid measured_at"),
+            ("invalid reasoning_effort", _mut_cloud_bad_effort, r"missing/invalid reasoning_effort"),
+            ("mismatched protocol_sha256", _mut_cloud_bad_entry_proto, r"protocol_sha256 mismatch for effort"),
+        ],
+    ),
+    (
+        "unique `(provider, model_id, model_version, reasoning_effort)` and unique `is_default: true` per `(provider, model_id)`",
+        [
+            ("duplicate (provider, model_id, version, effort)", _mut_cloud_dup_ident, r"duplicate \(provider, model_id, version, effort\)"),
+            ("duplicate is_default=true", _mut_cloud_dup_default, r"duplicate is_default=true"),
+        ],
+    ),
+    (
+        "optional positive `context_limit` and `https://` `context_source_url`",
+        [
+            ("context_limit <= 0", _mut_cloud_context_limit_zero, r"context_limit: must be positive int"),
+            ("http context_source_url", _mut_cloud_context_url_http, r"invalid context_source_url"),
+        ],
+    ),
+    (
+        "cloud `eval.json` non-symlink SHA-256, 4x60 suites, `reasoning_usage` (`240/240`, `nonzero == 0` & `total_tokens == 0` for `none`), and optional provider-matched `solve_time`",
+        [
+            ("symlink cloud eval.json", _mut_cloud_eval_symlink, r"must not traverse symlink"),
+            ("eval_sha256 mismatch", _mut_cloud_eval_sha_mismatch, r"eval_sha256 mismatch"),
+            ("suite denominator != 60", _mut_cloud_eval_bad_suite_denom, r"eval missing gpqa/60"),
+            ("reasoning_usage reported != 240", _mut_cloud_eval_ru_reported_239, r"reasoning_usage must report all 240 items"),
+            ("reasoning_usage nonzero != 0 for none", _mut_cloud_eval_ru_nonzero_on_none, r"effort=none requires 0 observed reasoning tokens"),
+            ("reasoning_usage total_tokens != 0 for none", _mut_cloud_eval_ru_total_nonzero_on_none, r"effort=none requires 0 observed reasoning tokens"),
+            ("wrong provider solve_time clock", _mut_cloud_eval_wrong_provider_clock, r"invalid solve_time\.clock"),
+        ],
+    ),
+    (
+        'cloud ready `speed.json` non-symlink SHA-256, `output_budget == 256`, 3 fresh trials per size (`short/1024/8192/32768`), unique `prompt_id` per size, uniform `delivery` (`streamed` with decode timing or `buffered` omitting `ttft_ms`/`decode_tps`), `completion_tokens >= 80`, `token_source == "provider"`, `reasoning_tokens >= 0` (`0` for `none`), and `prompt_tokens` (`+/- 32` non-`short`)',
+        [
+            ("symlink cloud speed.json", _mut_cloud_speed_symlink, r"must not traverse symlink"),
+            ("speed_sha256 mismatch", _mut_cloud_speed_sha_mismatch, r"speed_sha256 mismatch"),
+            ("output_budget != 256", _mut_cloud_speed_bad_budget, r"speed metadata mismatch"),
+            ("only 2 fresh trials", _mut_cloud_speed_2_trials, r"expected 3 fresh trials"),
+            ("invalid speed size 2048", _mut_cloud_speed_bad_size, r"bad speed size 2048"),
+            ("duplicate prompt_id", _mut_cloud_speed_dup_pid, r"missing or duplicate prompt_id"),
+            ("mixed delivery modes", _mut_cloud_speed_mixed_delivery, r"mixed delivery modes"),
+            ("streamed decode_tps mismatch", _mut_cloud_speed_streamed_bad_tps, r"decode_tps .* disagrees with elapsed time"),
+            ("buffered includes ttft_ms", _mut_cloud_speed_buffered_has_ttft, r"buffered delivery must omit ttft_ms and decode_tps"),
+            ("completion_tokens < 80", _mut_cloud_speed_ct_lt_80, r">=80 visible tokens and provider provenance required"),
+            ("token_source != provider", _mut_cloud_speed_bad_token_source, r">=80 visible tokens and provider provenance required"),
+            ("reasoning_tokens < 0", _mut_cloud_speed_rt_neg, r"reasoning_tokens must be non-negative int"),
+            ("reasoning_tokens != 0 for none", _mut_cloud_speed_rt_nonzero_none, r"effort=none trial must have reasoning_tokens=0"),
+            ("prompt_tokens outside +/- 32", _mut_cloud_speed_pt_oob, r"prompt_tokens outside \+/-32"),
+        ],
+    ),
     # Row 7
-    ("loopback-sanitized `url` on new ready `speed.json`", _m_speed_loopback_url),
-    ("one typed schema check across every allowed field of every new local artifact (int, finite number, bool, short text `<= 128` chars, or named container, refusing unknown keys and wrong types such as objects under number fields)", _m_unified_typed_schema),
-    ("`python3 bench/results/validate.py` exits 0 on committed registries", _m_committed_validate_exits_0),
+    (
+        "loopback-sanitized `url` on new ready `speed.json`",
+        [
+            ("RFC1918 LAN IP", _mut_url_rfc1918, r"artifact url must be sanitized to loopback"),
+            ("public hostname", _mut_url_public, r"artifact url must be sanitized to loopback"),
+        ],
+    ),
+    (
+        "one typed schema check across every allowed field of every new local artifact (int, finite number, bool, short text `<= 128` chars, or named container, refusing unknown keys and wrong types such as objects under number fields)",
+        [
+            ("unknown key in eval.json", _mut_schema_unknown_key_eval, r"\.eval: unexpected keys \['raw_prompts'\]"),
+            ("unknown key in speed.json", _mut_schema_unknown_key_speed, r"\.speed: unexpected keys \['preview'\]"),
+            ("unknown key in stage1.json", _mut_schema_unknown_key_stage1, r"\.stage1: unexpected keys \['extra'\]"),
+            ("unknown key in concurrency_sweep.json", _mut_schema_unknown_key_stage4, r"unexpected keys \['extra'\]"),
+            ("object under number field", _mut_schema_obj_under_number, r"avg_tok_per_round: expected finite number, got dict"),
+            ("object under int field", _mut_schema_obj_under_int, r"slot: expected int, got dict"),
+            ("bool under number field", _mut_schema_bool_under_number, r"avg_acc: expected finite number, got bool"),
+            ("str under bool field", _mut_schema_str_under_bool, r"rechecked: expected bool, got str"),
+            ("overlong string under short_text", _mut_schema_overlong_short_text, r"label: expected short text"),
+            ("list under named container", _mut_schema_non_object_container, r"solve_time: expected object \(solve_time\), got list"),
+        ],
+    ),
 ]
 
 
 # ---------------------------------------------------------------------------
-# Column 2: Stopped by the measuring program — bad mock-server answer / input
+# Column 2: Stopped by the measuring program — every condition named in every
+# claim, each asserting the exact refusal reason via assertRaisesRegex.
 # ---------------------------------------------------------------------------
 
 def _p_reject_bad_engine_rev(tc: unittest.TestCase, tmp: Path):
-    for mod, argv in (
-        (eval_fuego, ["eval_fuego.py", "--engine-revision", "0" * 40, "--gsm8k", "0", "--humaneval", "0", "--parity-prompts", "0"]),
-        (ds1214_head_to_head, ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--out", str(tmp / "a.json"), "--engine-revision", "0" * 40]),
-        (muse_context_sweep, ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--out", str(tmp / "b.json"), "--engine-revision", "not-a-sha"]),
-    ):
-        with mock.patch.object(sys, "argv", argv):
-            with tc.assertRaises(ValueError):
-                mod.main()
+    for bad in ("0" * 40, "not-a-sha"):
+        for mod, argv in (
+            (eval_fuego, ["eval_fuego.py", "--engine-revision", bad, "--gsm8k", "0", "--humaneval", "0", "--parity-prompts", "0"]),
+            (ds1214_head_to_head, ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--out", str(tmp / "a.json"), "--engine-revision", bad]),
+            (muse_context_sweep, ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--out", str(tmp / "b.json"), "--engine-revision", bad]),
+        ):
+            with mock.patch.object(sys, "argv", argv):
+                with tc.assertRaisesRegex(ValueError, r"--engine-revision must be a non-zero 40-char"):
+                    mod.main()
 
 def _p_stage3_max_model_len(tc: unittest.TestCase, tmp: Path):
     for mod in (ds1214_head_to_head, muse_context_sweep):
-        with mock.patch.object(mod.urllib.request, "urlopen", return_value=_FakeJsonResp({"data": [{"id": "m", "max_model_len": 0}]})):
-            with tc.assertRaises(RuntimeError):
-                mod.detect_model_info("http://127.0.0.1:18080")
+        for bad_entry in ({"id": "m"}, {"id": "m", "max_model_len": 0}, {"id": "m", "max_model_len": "36864"}, {"id": "m", "max_model_len": True}):
+            with mock.patch.object(mod.urllib.request, "urlopen", return_value=_FakeJsonResp({"data": [bad_entry]})):
+                with tc.assertRaisesRegex(RuntimeError, r"missing valid max_model_len"):
+                    mod.detect_model_info("http://127.0.0.1:18080")
+        with mock.patch.object(mod.urllib.request, "urlopen", return_value=_FakeJsonResp({"data": [{"id": "m", "max_model_len": 36864}]})):
+            tc.assertEqual(mod.detect_model_info("http://127.0.0.1:18080"), ("m", 36864))
 
 def _p_cs_timings_mode(tc: unittest.TestCase, tmp: Path):
-    modes = iter(["tp1-dflash2", "tp2-dflash2"])
-    def fake_sse(url, model, msgs, max_tokens=256, reasoning_effort="none", max_reasoning_tokens=None, allow_empty_completion=False):
-        if allow_empty_completion:
-            return {"prompt_tokens": 6, "cached_prefix_tokens": 0, "completion_tokens": 2, "reasoning_tokens": 0, "ttft_ms": 1.0, "decode_tps": 10.0, "total_ms": 2.0, "finish_reason": "stop", "mode": "tp1-dflash2", "_text": "ok"}
-        return {"prompt_tokens": 1024, "cached_prefix_tokens": 0, "completion_tokens": 256, "reasoning_tokens": 0, "ttft_ms": 50.0, "decode_tps": 100.0, "total_ms": 2600.0, "finish_reason": "length", "mode": next(modes, "tp1-dflash2"), "_text": "answer"}
-    with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", NEW_REV, "--sizes", "1024", "--reps", "1", "--out", str(tmp / "cs_mode.json")]), \
-         mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("m", 36864)), \
-         mock.patch.object(muse_context_sweep, "build_prompt_for_target", return_value="CAL\nbody"), \
-         mock.patch.object(muse_context_sweep, "sse_chat", side_effect=fake_sse):
-        with tc.assertRaisesRegex(RuntimeError, "Inconsistent timings.mode"):
-            muse_context_sweep.main()
+    # Call 1 is warmup (ignores mode); calls 2+ are the reset/fresh/followup trials.
+    for trial_modes, pat in (
+        ([""], r"missing timings\.mode"),
+        (["tp1-dflash2", "tp2-dflash2"], r"Inconsistent timings\.mode"),
+    ):
+        call_n = [0]
+        modes = iter(trial_modes)
+        def fake_sse(url, model, msgs, max_tokens=256, reasoning_effort="none", max_reasoning_tokens=None, allow_empty_completion=False, _m=modes, _n=call_n):
+            _n[0] += 1
+            if _n[0] == 1 or allow_empty_completion:
+                return {"prompt_tokens": 6, "cached_prefix_tokens": 0, "completion_tokens": 2, "reasoning_tokens": 0, "ttft_ms": 1.0, "decode_tps": 10.0, "total_ms": 2.0, "finish_reason": "stop", "mode": "tp1-dflash2", "_text": "ok"}
+            return {"prompt_tokens": 1024, "cached_prefix_tokens": 0, "completion_tokens": 256, "reasoning_tokens": 0, "ttft_ms": 50.0, "decode_tps": 100.0, "total_ms": 2600.0, "finish_reason": "length", "mode": next(_m, "tp1-dflash2"), "_text": "answer"}
+        with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", NEW_REV, "--sizes", "1024", "--reps", "1", "--out", str(tmp / "cs_mode.json")]), \
+             mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("m", 36864)), \
+             mock.patch.object(muse_context_sweep, "build_prompt_for_target", return_value="CAL\nbody"), \
+             mock.patch.object(muse_context_sweep, "sse_chat", side_effect=fake_sse):
+            with tc.assertRaisesRegex(RuntimeError, pat):
+                muse_context_sweep.main()
 
 def _p_eval_fuego_bad_temp(tc: unittest.TestCase, tmp: Path):
-    with mock.patch.object(sys, "argv", ["eval_fuego.py", "--temperature", "-0.1", "--gsm8k", "0", "--humaneval", "0", "--parity-prompts", "0"]):
-        with tc.assertRaises(ValueError):
-            eval_fuego.main()
+    for bad in ("-0.1", "nan", "inf"):
+        with mock.patch.object(sys, "argv", ["eval_fuego.py", "--temperature", bad, "--gsm8k", "0", "--humaneval", "0", "--parity-prompts", "0"]):
+            with tc.assertRaisesRegex(ValueError, r"--temperature must be finite >= 0"):
+                eval_fuego.main()
 
 def _p_eval_fuego_parity_empty_or_mismatch(tc: unittest.TestCase, tmp: Path):
     out_p = tmp / "ef_parity.json"
@@ -987,71 +2367,80 @@ def _p_eval_fuego_parity_empty_or_mismatch(tc: unittest.TestCase, tmp: Path):
         calls.append((temperature, use_spec))
         content = "" if len(calls) <= 2 else ("a" if not use_spec else "b")
         return {"choices": [{"message": {"content": content}}], "timings": {"mode": "tp1-dflash2"}}
-    with mock.patch.object(sys, "argv", ["eval_fuego.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--gsm8k", "0", "--humaneval", "0", "--parity-prompts", "2", "--parity-tokens", "64", "--out", str(out_p)]), \
+    with mock.patch.object(sys, "argv", ["eval_fuego.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--temperature", "0.5", "--gsm8k", "0", "--humaneval", "0", "--parity-prompts", "2", "--parity-tokens", "64", "--out", str(out_p)]), \
          mock.patch.object(eval_fuego, "post_chat", side_effect=fake_post):
         eval_fuego.main()
     summary = json.loads(out_p.read_text(encoding="utf-8"))
-    tc.assertEqual(summary["temperature"], 0.0)
+    tc.assertEqual(summary["temperature"], 0.5)
     tc.assertEqual(summary["parity_tokens"], 64)
     tc.assertFalse(summary["exact_match_ar"])
     tc.assertEqual(summary["parity_matched"], 0)
-    tc.assertTrue(all(t == 0.0 for t, _ in calls))
+    tc.assertEqual(calls, [(0.0, False), (0.0, True), (0.0, False), (0.0, True)])
 
 def _p_eval_fuego_short_dataset(tc: unittest.TestCase, tmp: Path):
     ed = tmp / "evaldata"
     ed.mkdir(exist_ok=True)
     (ed / "gsm8k_test.jsonl").write_text(json.dumps({"question": "1+1", "answer": "#### 2"}) + "\n", encoding="utf-8")
+    (ed / "humaneval.jsonl").write_text(json.dumps({"prompt": "def f():", "test": "", "entry_point": "f"}) + "\n", encoding="utf-8")
     with mock.patch.object(sys, "argv", ["eval_fuego.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--evaldata", str(ed), "--gsm8k", "5", "--humaneval", "0", "--parity-prompts", "0"]):
-        with tc.assertRaisesRegex(ValueError, "has only 1 rows"):
+        with tc.assertRaisesRegex(ValueError, r"gsm8k_test\.jsonl has only 1 rows"):
+            eval_fuego.main()
+    with mock.patch.object(sys, "argv", ["eval_fuego.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--evaldata", str(ed), "--gsm8k", "0", "--humaneval", "5", "--parity-prompts", "0"]):
+        with tc.assertRaisesRegex(ValueError, r"humaneval\.jsonl has only 1 rows"):
             eval_fuego.main()
 
 def _p_eval_broad_harness_sha(tc: unittest.TestCase, tmp: Path):
     proto = json.loads((REPO_ROOT / "bench/results/quality_v1_5_protocol.json").read_text(encoding="utf-8"))
     proto["harness_sha256"] = "0" * 64
     args = mock.MagicMock(reasoning_effort="none", temperature=0.0, top_p=1.0, mmlu_pro=60, gpqa=60, livecodebench=60, ifeval=60)
-    with tc.assertRaisesRegex(RuntimeError, "harness_sha256 mismatch"):
+    with tc.assertRaisesRegex(RuntimeError, r"harness_sha256 mismatch"):
         eval_broad.enforce_protocol(proto, args)
 
 def _p_eval_broad_deps(tc: unittest.TestCase, tmp: Path):
     proto = json.loads((REPO_ROOT / "bench/results/quality_v1_5_protocol.json").read_text(encoding="utf-8"))
     args = mock.MagicMock(reasoning_effort="none", temperature=0.0, top_p=1.0, mmlu_pro=60, gpqa=60, livecodebench=60, ifeval=60)
-    with mock.patch.object(eval_broad, "langdetect", None):
-        with tc.assertRaisesRegex(RuntimeError, "langdetect and nltk"):
-            eval_broad.enforce_protocol(proto, args)
+    for dep in ("langdetect", "nltk"):
+        with mock.patch.object(eval_broad, dep, None):
+            with tc.assertRaisesRegex(RuntimeError, r"langdetect and nltk"):
+                eval_broad.enforce_protocol(proto, args)
 
 def _p_eval_broad_decoding_and_counts(tc: unittest.TestCase, tmp: Path):
     proto = json.loads((REPO_ROOT / "bench/results/quality_v1_5_protocol.json").read_text(encoding="utf-8"))
     with mock.patch.object(eval_broad, "langdetect", object()), mock.patch.object(eval_broad, "nltk", object()):
-        for bad_kwargs in (
-            {"reasoning_effort": "medium"},
-            {"temperature": 0.5},
-            {"top_p": 0.9},
-            {"gpqa": 59},
+        for bad_kwargs, pat in (
+            ({"reasoning_effort": "medium"}, r"reasoning_effort .* != protocol"),
+            ({"temperature": 0.5}, r"temperature .* != protocol"),
+            ({"top_p": 0.9}, r"top_p .* != protocol"),
+            ({"mmlu_pro": 59}, r"requires mmlu_pro=60"),
+            ({"gpqa": 59}, r"requires gpqa=60"),
+            ({"livecodebench": 59}, r"requires livecodebench=60"),
+            ({"ifeval": 59}, r"requires ifeval=60"),
         ):
             base = dict(reasoning_effort="none", temperature=0.0, top_p=1.0, mmlu_pro=60, gpqa=60, livecodebench=60, ifeval=60)
             base.update(bad_kwargs)
-            with tc.assertRaises(RuntimeError):
+            with tc.assertRaisesRegex(RuntimeError, pat):
                 eval_broad.enforce_protocol(proto, mock.MagicMock(**base))
 
 def _p_eval_broad_task_ids(tc: unittest.TestCase, tmp: Path):
     proto = json.loads((REPO_ROOT / "bench/results/quality_v1_5_protocol.json").read_text(encoding="utf-8"))
     bad_rows = [{"question_id": str(i)} for i in range(60)]
-    with tc.assertRaisesRegex(RuntimeError, "task_ids_sha256"):
+    with tc.assertRaisesRegex(RuntimeError, r"task_ids_sha256 .* != protocol"):
         eval_broad.verify_task_ids_digest("mmlu_pro", bad_rows, proto)
-    with tc.assertRaisesRegex(RuntimeError, "count 1 != protocol total 60"):
+    with tc.assertRaisesRegex(RuntimeError, r"count 1 != protocol total 60"):
         eval_broad.verify_task_ids_digest("mmlu_pro", bad_rows[:1], proto)
 
 def _p_eval_broad_empty_ifeval(tc: unittest.TestCase, tmp: Path):
-    tc.assertFalse(eval_broad.check_ifeval_instruction("punctuation:no_comma", {}, "   "))
+    tc.assertFalse(eval_broad.check_ifeval_instruction("punctuation:no_comma", {}, ""))
+    tc.assertFalse(eval_broad.check_ifeval_instruction("punctuation:no_comma", {}, "   \n\t "))
+    tc.assertTrue(eval_broad.check_ifeval_instruction("punctuation:no_comma", {}, "hello world"))
 
 def _p_eval_broad_lcb_isolated(tc: unittest.TestCase, tmp: Path):
-    row = {
-        "public_test_cases": json.dumps([{"input": "2\n", "output": "4\n", "testtype": "stdin"}]),
-        "private_test_cases": "[]",
-        "metadata": "{}",
-    }
-    tc.assertTrue(eval_broad.check_livecodebench(row, "print(int(input()) * 2)"))
-    tc.assertFalse(eval_broad.check_livecodebench(row, "print(int(input()) + 1)"))
+    stdin_row = {"public_test_cases": json.dumps([{"input": "2\n", "output": "4\n", "testtype": "stdin"}]), "private_test_cases": "[]", "metadata": "{}"}
+    tc.assertTrue(eval_broad.check_livecodebench(stdin_row, "print(int(input()) * 2)"))
+    tc.assertFalse(eval_broad.check_livecodebench(stdin_row, "print(int(input()) + 1)"))
+    func_row = {"public_test_cases": json.dumps([{"input": "3\n", "output": "9\n", "testtype": "functional"}]), "private_test_cases": "[]", "metadata": json.dumps({"func_name": "sq"})}
+    tc.assertTrue(eval_broad.check_livecodebench(func_row, "def sq(x): return x * x"))
+    tc.assertFalse(eval_broad.check_livecodebench(func_row, "def sq(x): return x + 1"))
 
 def _p_eval_broad_no_mrt(tc: unittest.TestCase, tmp: Path):
     sent = []
@@ -1059,9 +2448,11 @@ def _p_eval_broad_no_mrt(tc: unittest.TestCase, tmp: Path):
         sent.append(json.loads(req.data.decode("utf-8")))
         return _FakeJsonResp({"choices": [{"message": {"content": "ok"}}]})
     with mock.patch.object(eval_broad.urllib.request, "urlopen", side_effect=fake_urlopen):
+        eval_broad.post_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], reasoning_effort="none")
         eval_broad.post_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], reasoning_effort="high")
-    tc.assertEqual(len(sent), 1)
-    tc.assertNotIn("max_reasoning_tokens", sent[0])
+    tc.assertEqual(len(sent), 2)
+    for payload in sent:
+        tc.assertNotIn("max_reasoning_tokens", payload)
 
 def _p_stage3_temp_and_effort_args(tc: unittest.TestCase, tmp: Path):
     sent = []
@@ -1073,117 +2464,155 @@ def _p_stage3_temp_and_effort_args(tc: unittest.TestCase, tmp: Path):
     with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=cap):
         muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="none")
     tc.assertEqual([p["temperature"] for p in sent], [0.0, 0.0])
-    for argv, mod in (
-        (["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--out", str(tmp / "x.json"), "--engine-revision", NEW_REV, "--reasoning-effort", "none", "--max-reasoning-tokens", "100"], ds1214_head_to_head),
-        (["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--out", str(tmp / "y.json"), "--engine-revision", NEW_REV, "--reasoning-effort", "medium"], muse_context_sweep),
-    ):
-        with mock.patch.object(sys, "argv", argv):
-            with tc.assertRaises(ValueError):
-                mod.main()
+
+    h2h_base = ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--out", str(tmp / "x.json"), "--engine-revision", NEW_REV]
+    cs_base = ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--out", str(tmp / "y.json"), "--engine-revision", NEW_REV]
+    for mod, base in ((ds1214_head_to_head, h2h_base), (muse_context_sweep, cs_base)):
+        for extra_args, pat in (
+            (["--reasoning-effort", "ultra"], r"--reasoning-effort must be one of"),
+            (["--reasoning-effort", "none", "--max-reasoning-tokens", "100"], r"--max-reasoning-tokens must not be set when --reasoning-effort is 'none'"),
+            (["--reasoning-effort", "medium"], r"--max-reasoning-tokens .* is required"),
+            (["--reasoning-effort", "medium", "--max-reasoning-tokens", "0"], r"--max-reasoning-tokens .* is required"),
+            (["--reasoning-effort", "medium", "--max-reasoning-tokens", "16385"], r"--max-reasoning-tokens .* is required"),
+        ):
+            with mock.patch.object(sys, "argv", base + extra_args):
+                with tc.assertRaisesRegex(ValueError, pat):
+                    mod.main()
 
 def _p_sse_malformed_json(tc: unittest.TestCase, tmp: Path):
-    for bad in ([b"data: {bad\n", b"data: [DONE]\n"], [b"data: [1,2]\n", b"data: [DONE]\n"]):
+    for bad, pat in (
+        ([b"data: {bad\n", b"data: [DONE]\n"], r"Malformed JSON in SSE data line"),
+        ([b"data: [1,2]\n", b"data: [DONE]\n"], r"Expected JSON object in SSE data line"),
+    ):
         with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-            with tc.assertRaises(RuntimeError):
+            with tc.assertRaisesRegex(RuntimeError, pat):
                 ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra={"reasoning_effort": "none"})
         with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-            with tc.assertRaises(RuntimeError):
+            with tc.assertRaisesRegex(RuntimeError, pat):
                 muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="none")
 
 def _p_sse_premature_eof(tc: unittest.TestCase, tmp: Path):
     bad = _sse_lines(include_done=False)
     with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-        with tc.assertRaisesRegex(RuntimeError, r"without \[DONE\]"):
+        with tc.assertRaisesRegex(RuntimeError, r"prematurely without \[DONE\]"):
             ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra={"reasoning_effort": "none"})
     with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-        with tc.assertRaisesRegex(RuntimeError, r"without \[DONE\]"):
+        with tc.assertRaisesRegex(RuntimeError, r"prematurely without \[DONE\]"):
             muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="none")
 
 def _p_sse_zero_visible(tc: unittest.TestCase, tmp: Path):
     bad = _sse_lines(content=None)
     with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-        with tc.assertRaisesRegex(RuntimeError, "No visible content tokens"):
+        with tc.assertRaisesRegex(RuntimeError, r"No visible content tokens received in SSE stream"):
             ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra={"reasoning_effort": "none"})
     with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-        with tc.assertRaisesRegex(RuntimeError, "No visible content tokens"):
+        with tc.assertRaisesRegex(RuntimeError, r"No visible content tokens received in SSE stream"):
             muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="none")
 
 def _p_sse_missing_usage_or_fr(tc: unittest.TestCase, tmp: Path):
-    for kw in (
-        {"prompt_tokens": "__MISSING__"},
-        {"completion_tokens": "__MISSING__"},
-        {"rt": "__MISSING__"},
-        {"finish_reason": "__MISSING__"},
+    for kw, pat in (
+        ({"prompt_tokens": "__MISSING__"}, r"Missing prompt_tokens"),
+        ({"prompt_tokens": 0}, r"Expected positive prompt_tokens"),
+        ({"completion_tokens": "__MISSING__"}, r"Missing completion_tokens"),
+        ({"completion_tokens": 0}, r"Expected (?:positive|valid) completion_tokens"),
+        ({"rt": "__MISSING__"}, r"Missing reasoning_tokens"),
+        ({"rt": -1}, r"Invalid reasoning_tokens"),
+        ({"finish_reason": "__MISSING__"}, r"Missing finish_reason"),
+        ({"finish_reason": 123}, r"Missing finish_reason"),
     ):
         bad = _sse_lines(**kw)
         with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-            with tc.assertRaises(RuntimeError):
+            with tc.assertRaisesRegex(RuntimeError, pat):
                 ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra={"reasoning_effort": "none"})
         with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-            with tc.assertRaises(RuntimeError):
+            with tc.assertRaisesRegex(RuntimeError, pat):
                 muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="none")
 
 def _p_sse_none_reasoning_forbidden(tc: unittest.TestCase, tmp: Path):
-    for bad in (_sse_lines(reasoning_content="thought"), _sse_lines(rt=4)):
+    for bad, pat in (
+        (_sse_lines(reasoning_content="thought"), r"Unexpected reasoning_content emitted"),
+        (_sse_lines(rt=4), r"Emitted reasoning_tokens=4 while reasoning_effort='none'"),
+    ):
         with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-            with tc.assertRaises(RuntimeError):
+            with tc.assertRaisesRegex(RuntimeError, pat):
                 ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra={"reasoning_effort": "none"})
         with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-            with tc.assertRaises(RuntimeError):
+            with tc.assertRaisesRegex(RuntimeError, pat):
                 muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="none")
 
 def _p_sse_thinking_over_budget(tc: unittest.TestCase, tmp: Path):
     bad = _sse_lines(completion_tokens=40, rt=100)
     with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-        with tc.assertRaisesRegex(RuntimeError, "exceeds"):
+        with tc.assertRaisesRegex(RuntimeError, r"Token total \(40 \+ 100\) exceeds 96"):
             ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra={"reasoning_effort": "medium", "max_reasoning_tokens": 64})
     with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-        with tc.assertRaisesRegex(RuntimeError, "exceeds"):
+        with tc.assertRaisesRegex(RuntimeError, r"Token total \(40 \+ 100\) exceeds 96"):
             muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="medium", max_reasoning_tokens=64)
 
 def _p_cached_prefix_required(tc: unittest.TestCase, tmp: Path):
-    # Context sweep sse_chat requires timings.cached_prefix_tokens on every request
+    # 1. Context sweep sse_chat requires timings.cached_prefix_tokens
     bad = _sse_lines(cached_prefix_tokens="__MISSING__")
     with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-        with tc.assertRaisesRegex(RuntimeError, "cached_prefix_tokens"):
+        with tc.assertRaisesRegex(RuntimeError, r"Missing cached_prefix_tokens in timings"):
             muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="none")
-    # ds1214_head_to_head workload requires timings.cached_prefix_tokens
-    calls = [0]
-    def h2h_http(req, timeout=None):
-        calls[0] += 1
-        return _FakeSSEResp(_sse_lines(cached_prefix_tokens="__MISSING__" if calls[0] == 2 else 0, completion_tokens=256))
-    with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", NEW_REV, "--concurrency", "1", "--out", str(tmp / "c.json")]), \
-         mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864)), \
-         mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=h2h_http):
-        with tc.assertRaisesRegex(RuntimeError, "cached_prefix_tokens"):
-            ds1214_head_to_head.main()
+    # 2. ds1214_head_to_head workloads (call 2) and prefix probe Turn 2 (call 12) require timings.cached_prefix_tokens
+    for target_call, pat in (
+        (2, r"Workload .* missing measured timings\.cached_prefix_tokens"),
+        (12, r"Prefix probe turn2 missing measured timings\.cached_prefix_tokens"),
+    ):
+        calls = [0]
+        def h2h_http(req, timeout=None, _t=target_call):
+            calls[0] += 1
+            return _FakeSSEResp(_sse_lines(cached_prefix_tokens="__MISSING__" if calls[0] == _t else 0, completion_tokens=256))
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", NEW_REV, "--concurrency", "1", "--out", str(tmp / "c.json")]), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864)), \
+             mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=h2h_http):
+            with tc.assertRaisesRegex(RuntimeError, pat):
+                ds1214_head_to_head.main()
 
 def _p_prefill_ms_required(tc: unittest.TestCase, tmp: Path):
-    calls = [0]
-    def h2h_http(req, timeout=None):
-        calls[0] += 1
-        return _FakeSSEResp(_sse_lines(prefill_ms="__MISSING__" if calls[0] == 7 else 50.0, completion_tokens=256))
-    with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", NEW_REV, "--concurrency", "1", "--out", str(tmp / "p.json")]), \
-         mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864)), \
-         mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=h2h_http):
-        with tc.assertRaisesRegex(RuntimeError, "timings.prefill_ms"):
-            ds1214_head_to_head.main()
+    for bad_pf in ("__MISSING__", 0.0):
+        calls = [0]
+        def h2h_http(req, timeout=None, _pf=bad_pf):
+            calls[0] += 1
+            return _FakeSSEResp(_sse_lines(prefill_ms=_pf if calls[0] == 7 else 50.0, completion_tokens=256))
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", NEW_REV, "--concurrency", "1", "--out", str(tmp / "p.json")]), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864)), \
+             mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=h2h_http):
+            with tc.assertRaisesRegex(RuntimeError, r"missing measured timings\.prefill_ms"):
+                ds1214_head_to_head.main()
 
 def _p_thinking_finish_reason_stop(tc: unittest.TestCase, tmp: Path):
-    calls = [0]
-    def h2h_http(req, timeout=None):
-        calls[0] += 1
-        rt = 0 if calls[0] == 1 else 10
-        fr = "length" if calls[0] == 2 else "stop"
-        return _FakeSSEResp(_sse_lines(completion_tokens=120, rt=rt, finish_reason=fr))
-    with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", NEW_REV, "--reasoning-effort", "medium", "--max-reasoning-tokens", "512", "--concurrency", "1", "--out", str(tmp / "th.json")]), \
-         mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 49152)), \
-         mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=h2h_http):
-        with tc.assertRaisesRegex(RuntimeError, "finish_reason='length'"):
-            ds1214_head_to_head.main()
+    # 1. Workload (call 2) and prefix probe Turn 1/2 (calls 11, 12) in ds1214_head_to_head
+    for target_call, pat in (
+        (2, r"Workload .* ended with finish_reason='length'"),
+        (11, r"Prefix probe turn1 ended with finish_reason='length'"),
+        (12, r"Prefix probe turn2 ended with finish_reason='length'"),
+    ):
+        calls = [0]
+        def h2h_http(req, timeout=None, _t=target_call):
+            calls[0] += 1
+            rt = 0 if calls[0] == 1 else 10
+            fr = "length" if calls[0] == _t else "stop"
+            return _FakeSSEResp(_sse_lines(completion_tokens=120, rt=rt, finish_reason=fr))
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", NEW_REV, "--reasoning-effort", "medium", "--max-reasoning-tokens", "512", "--concurrency", "1", "--out", str(tmp / "th.json")]), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 49152)), \
+             mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=h2h_http):
+            with tc.assertRaisesRegex(RuntimeError, pat):
+                ds1214_head_to_head.main()
+    # 2. Context-sweep fresh trial in muse_context_sweep
+    def cs_sse(url, model, msgs, max_tokens=256, reasoning_effort="none", max_reasoning_tokens=None, allow_empty_completion=False):
+        if allow_empty_completion:
+            return {"prompt_tokens": 6, "cached_prefix_tokens": 0, "completion_tokens": 2, "reasoning_tokens": 0, "ttft_ms": 1.0, "decode_tps": 10.0, "total_ms": 2.0, "finish_reason": "stop", "mode": "tp1-dflash2", "_text": "ok"}
+        return {"prompt_tokens": 1024, "cached_prefix_tokens": 0, "completion_tokens": 120, "reasoning_tokens": 20, "ttft_ms": 50.0, "decode_tps": 100.0, "total_ms": 2600.0, "finish_reason": "length", "mode": "tp1-dflash2", "_text": "cut"}
+    with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", NEW_REV, "--reasoning-effort", "medium", "--max-reasoning-tokens", "512", "--sizes", "1024", "--reps", "1", "--out", str(tmp / "cs_cut.json")]), \
+         mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("m", 49152)), \
+         mock.patch.object(muse_context_sweep, "build_prompt_for_target", return_value="CAL\nbody"), \
+         mock.patch.object(muse_context_sweep, "sse_chat", side_effect=cs_sse):
+        with tc.assertRaisesRegex(RuntimeError, r"Trial .* ended with finish_reason='length'"):
+            muse_context_sweep.main()
 
-def _p_prefix_full_turn2_and_zero_conc(tc: unittest.TestCase, tmp: Path):
-    # Verify Turn 2 sends full Turn 1 text (> 600 chars) and zero concurrency tokens stops
+def _p_prefix_full_turn2(tc: unittest.TestCase, tmp: Path):
     long_reply = "A" * 700
     seen_msgs = []
     calls = [0]
@@ -1193,54 +2622,85 @@ def _p_prefix_full_turn2_and_zero_conc(tc: unittest.TestCase, tmp: Path):
         seen_msgs.append(body["messages"])
         if calls[0] == 11:
             return _FakeSSEResp(_sse_lines(completion_tokens=32, content=long_reply))
-        if calls[0] == 13:
-            return _FakeSSEResp(_sse_lines(completion_tokens=0))
         return _FakeSSEResp(_sse_lines(completion_tokens=256 if 2 <= calls[0] <= 6 else 32))
     with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", NEW_REV, "--concurrency", "1", "--out", str(tmp / "pc.json")]), \
          mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864)), \
          mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=h2h_http):
-        with tc.assertRaises(RuntimeError):
-            ds1214_head_to_head.main()
-    # Call 12 (index 11) is Turn 2 of prefix probe
+        ds1214_head_to_head.main()
     tc.assertEqual(seen_msgs[11][1]["role"], "assistant")
     tc.assertEqual(seen_msgs[11][1]["content"], long_reply)
 
 def _p_stage4_routes_through_sse_chat(tc: unittest.TestCase, tmp: Path):
-    calls = [0]
-    def bad_http(req, timeout=None):
-        calls[0] += 1
-        if calls[0] == 2:
-            return _FakeSSEResp(_sse_lines(rt=2, prompt_tokens=1024, completion_tokens=256))
-        return _FakeSSEResp(_sse_lines(prompt_tokens=1024, completion_tokens=256))
-    with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=bad_http):
-        with tc.assertRaisesRegex(RuntimeError, "Emitted reasoning_tokens=2"):
-            muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256)
+    for bad_lines, pat in (
+        ([b"data: {broken\n", b"data: [DONE]\n"], r"Malformed JSON in SSE data line"),
+        (_sse_lines(prompt_tokens=1024, completion_tokens=256, include_done=False), r"prematurely without \[DONE\]"),
+        (_sse_lines(prompt_tokens=1024, completion_tokens=256, finish_reason="__MISSING__"), r"Missing finish_reason"),
+        (_sse_lines(prompt_tokens=1024, completion_tokens=256, rt="__MISSING__"), r"Missing reasoning_tokens"),
+        (_sse_lines(prompt_tokens=1024, completion_tokens=256, reasoning_content="secret"), r"Unexpected reasoning_content emitted"),
+        (_sse_lines(prompt_tokens=1024, completion_tokens=256, rt=2), r"Emitted reasoning_tokens=2 while reasoning_effort='none'"),
+    ):
+        sent_temps = []
+        calls = [0]
+        def bad_http(req, timeout=None, _b=bad_lines, _st=sent_temps):
+            calls[0] += 1
+            _st.append(json.loads(req.data.decode("utf-8"))["temperature"])
+            if calls[0] == 2:
+                return _FakeSSEResp(_b)
+            return _FakeSSEResp(_sse_lines(prompt_tokens=1024, completion_tokens=256))
+        with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=bad_http):
+            with tc.assertRaisesRegex(RuntimeError, pat):
+                muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256)
+        tc.assertTrue(all(t == 0.0 for t in sent_temps))
 
 def _p_stage4_anchor_meta_and_count(tc: unittest.TestCase, tmp: Path):
-    bad_anchor = tmp / "anchor.json"
-    bad_anchor.write_text(json.dumps({"model": "m", "topology": "local", "context_sweep": {"setup": "muse1", "topology": "local", "engine_revision": NEW_REV, "sizes": {"1024": {"fresh": [{"completion_tokens": 256, "total_ms": 1000.0}]}}}}), encoding="utf-8")
-    with tc.assertRaisesRegex(RuntimeError, "expected 3 trials"):
-        muse_concurrency_sweep.load_level1_anchor_tps(str(bad_anchor), "muse1", "m", "local", NEW_REV, "1024")
+    base = {
+        "model": "m",
+        "topology": "local",
+        "context_sweep": {
+            "setup": "muse1",
+            "topology": "local",
+            "model": "m",
+            "engine_revision": NEW_REV,
+            "sizes": {"1024": {"fresh": [{"completion_tokens": 256, "total_ms": 1000.0} for _ in range(3)]}},
+        },
+    }
+    cases = [
+        (lambda d: d.update({"model": "other"}), r"Anchor speed\.json model mismatch"),
+        (lambda d: d.update({"topology": "switch"}), r"Anchor speed\.json topology mismatch"),
+        (lambda d: d["context_sweep"].update({"engine_revision": "b" * 40}), r"Anchor context_sweep metadata mismatch"),
+        (lambda d: d["context_sweep"].update({"model": "other"}), r"Anchor context_sweep model mismatch"),
+        (lambda d: d["context_sweep"]["sizes"]["1024"]["fresh"].pop(), r"expected 3 trials"),
+    ]
+    for idx, (mut, pat) in enumerate(cases):
+        d = copy.deepcopy(base)
+        mut(d)
+        p = tmp / f"anchor_{idx}.json"
+        p.write_text(json.dumps(d), encoding="utf-8")
+        with tc.assertRaisesRegex(RuntimeError, pat):
+            muse_concurrency_sweep.load_level1_anchor_tps(str(p), "muse1", "m", "local", NEW_REV, "1024")
 
 def _p_stage4_checkpoint_binding(tc: unittest.TestCase, tmp: Path):
     ckpt = tmp / "ckpt.json"
     muse_concurrency_sweep.load_or_init_checkpoint(ckpt, {"setup": "muse1", "harness_sha256": "aaa"})
-    with tc.assertRaisesRegex(RuntimeError, "Checkpoint metadata mismatch"):
-        muse_concurrency_sweep.load_or_init_checkpoint(ckpt, {"setup": "muse1", "harness_sha256": "bbb"})
+    for bad_meta in (
+        {"setup": "muse2", "harness_sha256": "aaa"},
+        {"setup": "muse1", "harness_sha256": "bbb"},
+    ):
+        with tc.assertRaisesRegex(RuntimeError, r"Checkpoint metadata mismatch"):
+            muse_concurrency_sweep.load_or_init_checkpoint(ckpt, bad_meta)
 
 def _p_stage4_capacity_reproducible_and_noncap(tc: unittest.TestCase, tmp: Path):
-    # First attempt gets 429 capacity, second attempt succeeds -> non-reproducible capacity error aborts
-    attempts = [0]
-    def fake_repeat(*args, **kwargs):
-        attempts[0] += 1
-        if attempts[0] == 1:
-            return None, True
-        return {"repeat": 1, "wall_ms": 1000.0, "requests": [{"completion_tokens": 256, "total_ms": 1000.0}]}, False
-    ckpt = {"_meta": {}, "sizes": {}}
-    with mock.patch.object(muse_concurrency_sweep, "run_level_repeat", side_effect=fake_repeat):
-        with tc.assertRaisesRegex(RuntimeError, "Non-reproducible capacity error"):
-            muse_concurrency_sweep.measure_pass_resumable("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 2, 1, 3, 256, ckpt, None)
-    # Non-capacity HTTP 500 aborts immediately
+    # 1. Two consecutive capacity hits -> confirmed capacity_exceeded
+    with mock.patch.object(muse_concurrency_sweep, "run_level_repeat", side_effect=[(None, True), (None, True)]):
+        entry, tps = muse_concurrency_sweep.measure_pass_resumable("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 2, 1, 3, 256, {"_meta": {}, "sizes": {}}, None)
+    tc.assertEqual(entry, {"status": "capacity_exceeded", "reason": "server_capacity", "confirmed": True})
+    tc.assertEqual(tps, 0.0)
+    # 2. First capacity hit then ok -> non-reproducible aborts
+    ok_rep = ({"repeat": 1, "wall_ms": 1000.0, "requests": [{"completion_tokens": 256, "total_ms": 1000.0}]}, False)
+    with mock.patch.object(muse_concurrency_sweep, "run_level_repeat", side_effect=[(None, True), ok_rep]):
+        with tc.assertRaisesRegex(RuntimeError, r"Non-reproducible capacity error"):
+            muse_concurrency_sweep.measure_pass_resumable("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 2, 1, 3, 256, {"_meta": {}, "sizes": {}}, None)
+    # 3. Non-capacity HTTP 500 aborts immediately
     calls = [0]
     def err500(req, timeout=None):
         calls[0] += 1
@@ -1248,14 +2708,16 @@ def _p_stage4_capacity_reproducible_and_noncap(tc: unittest.TestCase, tmp: Path)
             raise urllib.error.HTTPError("http://127.0.0.1:18080/v1/chat/completions", 500, "Internal", {}, BytesIO(b"boom"))
         return _FakeSSEResp(_sse_lines(prompt_tokens=1024, completion_tokens=256))
     with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=err500):
-        with tc.assertRaisesRegex(RuntimeError, "HTTP Error 500"):
+        with tc.assertRaisesRegex(RuntimeError, r"HTTP Error 500"):
             muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256)
 
 def _p_stage4_invalid_slot_fields(tc: unittest.TestCase, tmp: Path):
-    for bad_kw in (
-        {"prompt_tokens": 1024, "completion_tokens": 200, "cached_prefix_tokens": 0},
-        {"prompt_tokens": 900, "completion_tokens": 256, "cached_prefix_tokens": 0},
-        {"prompt_tokens": 1024, "completion_tokens": 256, "cached_prefix_tokens": 12},
+    for allow_nat, bad_kw, pat in (
+        (False, {"prompt_tokens": 1024, "completion_tokens": 200, "cached_prefix_tokens": 0}, r"completion_tokens=200 != 256"),
+        (True, {"prompt_tokens": 1024, "completion_tokens": 50, "finish_reason": "stop", "cached_prefix_tokens": 0}, r"completion_tokens=50 finish_reason=stop invalid"),
+        (True, {"prompt_tokens": 1024, "completion_tokens": 120, "finish_reason": "length", "cached_prefix_tokens": 0}, r"completion_tokens=120 finish_reason=length invalid"),
+        (False, {"prompt_tokens": 900, "completion_tokens": 256, "cached_prefix_tokens": 0}, r"prompt_tokens=900 outside 1024\+/-32"),
+        (False, {"prompt_tokens": 1024, "completion_tokens": 256, "cached_prefix_tokens": 12}, r"cached_prefix_tokens=12 not in \{0, 68\}"),
     ):
         calls = [0]
         def bad_slot(req, timeout=None, _kw=bad_kw):
@@ -1264,12 +2726,10 @@ def _p_stage4_invalid_slot_fields(tc: unittest.TestCase, tmp: Path):
                 return _FakeSSEResp(_sse_lines(prompt_tokens=10, completion_tokens=2))
             return _FakeSSEResp(_sse_lines(**_kw))
         with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=bad_slot):
-            with tc.assertRaises(RuntimeError):
-                muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256)
+            with tc.assertRaisesRegex(RuntimeError, pat):
+                muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256, allow_natural_stop=allow_nat)
 
 def _p_stage4_recheck_doubling_midpoint(tc: unittest.TestCase, tmp: Path):
-    # Anchor L1 = 100 tok/s; c=2 gets 200, c=4 gets 150 (dip -> recheck -> still 150, STILL doubles to c=8!),
-    # c=8 gets 120 (dip -> recheck -> stops with decline); midpoint between best=2 and neighbors (1, 4) -> tests c=3!
     anchor = tmp / "s4_anchor.json"
     anchor.write_text(json.dumps({
         "model": "m",
@@ -1297,6 +2757,8 @@ def _p_stage4_recheck_doubling_midpoint(tc: unittest.TestCase, tmp: Path):
     tc.assertEqual(res["stop_reason"], "decline")
     tc.assertEqual(set(res["levels"]), {"1", "2", "3", "4", "8"})
     tc.assertTrue(res["levels"]["4"].get("rechecked"))
+    tc.assertEqual(len(res["levels"]["4"]["recheck_initial_repeats"]), 3)
+    tc.assertEqual(len(res["levels"]["4"]["repeats"]), 3)
     tc.assertTrue(res["levels"]["8"].get("rechecked"))
     tc.assertEqual(res["peak_concurrency"], 2)
 
@@ -1304,6 +2766,7 @@ def _p_scripts_omit_text_and_preview(tc: unittest.TestCase, tmp: Path):
     secret = "SECRET_GENERATED_TEXT_MARKER"
     out_h2h = tmp / "priv_h2h.json"
     out_cs = tmp / "priv_cs.json"
+    out_s4 = tmp / "priv_s4.json"
     def fake_http(req, timeout=None):
         return _FakeSSEResp(_sse_lines(prompt_tokens=1024, completion_tokens=256, content=secret))
     with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", NEW_REV, "--concurrency", "1", "--out", str(out_h2h)]), \
@@ -1315,7 +2778,11 @@ def _p_scripts_omit_text_and_preview(tc: unittest.TestCase, tmp: Path):
          mock.patch.object(muse_context_sweep, "build_prompt_for_target", return_value="CAL\nbody"), \
          mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=fake_http):
         muse_context_sweep.main()
-    for p in (out_h2h, out_cs):
+    with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=fake_http):
+        rep_rec, cap = muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256)
+    tc.assertFalse(cap)
+    out_s4.write_text(json.dumps(rep_rec), encoding="utf-8")
+    for p in (out_h2h, out_cs, out_s4):
         raw = p.read_text(encoding="utf-8")
         tc.assertNotIn(secret, raw)
         tc.assertNotIn('"preview"', raw)
@@ -1350,7 +2817,7 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     ("`timings.cached_prefix_tokens` is required in workloads, prefix probe Turn 2, and every context-sweep request", _p_cached_prefix_required),
     ("`timings.prefill_ms` is required in every prefill request", _p_prefill_ms_required),
     ('Thinking On `finish_reason != "stop"` stops in workloads, prefix probe, and context-sweep trials', _p_thinking_finish_reason_stop),
-    ("prefix probe Turn 2 sends the full Turn 1 answer, and zero baseline concurrency tokens stops", _p_prefix_full_turn2_and_zero_conc),
+    ("prefix probe Turn 2 sends the full Turn 1 answer", _p_prefix_full_turn2),
     # Row 5
     ("`muse_concurrency_sweep.py` routes every request through `muse_context_sweep.sse_chat` (`temperature = 0.0`, stopping on malformed SSE JSON, premature EOF, missing/invalid usage or `finish_reason`, `reasoning_content`, or non-zero `reasoning_tokens`)", _p_stage4_routes_through_sse_chat),
     ("`muse_concurrency_sweep.py` verifies Level 1 anchor metadata and 3-trial count", _p_stage4_anchor_meta_and_count),
@@ -1373,25 +2840,30 @@ class TestProtocolTableClaims(unittest.TestCase):
         self.assertEqual(val_claims, val_listed, "Column 1 claims in TESTING_PROTOCOL.md must match VALIDATE_CLAIM_CASES 1-to-1")
         self.assertEqual(prog_claims, prog_listed, "Column 2 claims in TESTING_PROTOCOL.md must match PROGRAM_CLAIM_CASES 1-to-1")
 
-    def test_every_validate_claim_has_failing_mutation(self):
-        # Verify unmutated baseline passes once, then mutate a fresh fixture for every claim.
+    def test_every_validate_claim_condition_fails_for_the_right_reason(self):
         base = FixtureEnv()
         try:
             validate.validate()
         finally:
             base.close()
 
-        for claim, mutate_fn in VALIDATE_CLAIM_CASES:
-            with self.subTest(claim=claim):
-                env = FixtureEnv()
-                try:
-                    mutate_fn(env)
-                    with self.assertRaises(ValueError, msg=f"validate.py did NOT reject mutation for claim: {claim}"):
-                        validate.validate()
-                finally:
-                    env.close()
+        for claim, conditions in VALIDATE_CLAIM_CASES:
+            self.assertGreater(len(conditions), 0, f"Claim has no mutations: {claim}")
+            for cond_name, mutate_fn, expected_regex in conditions:
+                with self.subTest(claim=claim, condition=cond_name):
+                    env = FixtureEnv()
+                    try:
+                        mutate_fn(env)
+                        with self.assertRaisesRegex(
+                            ValueError,
+                            expected_regex,
+                            msg=f"Wrong or missing refusal for [{claim}] ({cond_name})",
+                        ):
+                            validate.validate()
+                    finally:
+                        env.close()
 
-    def test_every_program_claim_stops_on_bad_input(self):
+    def test_every_program_claim_stops_for_the_right_reason(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             for claim, check_fn in PROGRAM_CLAIM_CASES:
@@ -1399,19 +2871,18 @@ class TestProtocolTableClaims(unittest.TestCase):
                     check_fn(self, tmp)
 
     def test_unified_schema_refuses_objects_and_long_strings_across_all_artifacts(self):
-        # Every allowed field in ARTIFACT_SCHEMAS is typed; objects under scalar fields and >128-char text are refused.
         for schema_name, fields in validate.ARTIFACT_SCHEMAS.items():
             for field, spec in fields.items():
                 if isinstance(spec, str):
                     with self.subTest(schema=schema_name, field=field):
-                        with self.assertRaises(ValueError):
-                            validate.check_artifact_schema({field: {"bad": 1}}, schema_name, f"{schema_name}")
+                        with self.assertRaisesRegex(ValueError, r"expected .*, got dict"):
+                            validate.check_artifact_schema({field: {"bad": 1}}, schema_name, schema_name)
                         if spec == "short_text":
-                            with self.assertRaises(ValueError):
-                                validate.check_artifact_schema({field: "x" * (validate.MAX_SHORT_TEXT + 1)}, schema_name, f"{schema_name}")
+                            with self.assertRaisesRegex(ValueError, r"expected short text"):
+                                validate.check_artifact_schema({field: "x" * (validate.MAX_SHORT_TEXT + 1)}, schema_name, schema_name)
                         elif spec in ("int", "number"):
-                            with self.assertRaises(ValueError):
-                                validate.check_artifact_schema({field: True}, schema_name, f"{schema_name}")
+                            with self.assertRaisesRegex(ValueError, r"expected .*, got bool"):
+                                validate.check_artifact_schema({field: True}, schema_name, schema_name)
 
     def test_stage4_capacity_exceeded_passes_with_confirmed_level(self):
         env = FixtureEnv()

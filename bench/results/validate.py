@@ -531,8 +531,11 @@ def check_artifact(run, key, section, ctx):
             if field in obj:
                 match(field, obj[field], expected)
     if section == "speed":
+        for container_k in ("workloads", "prefill", "concurrency", "prefix_cache"):
+            req(isinstance(art.get(container_k), dict), f"{ctx}: artifact {container_k} must be object")
         for sample in art["workloads"].values():
-            match("mode", sample["timings"]["mode"], mode)
+            req(isinstance(sample, dict) and isinstance(sample.get("timings"), dict), f"{ctx}: workload entry missing timings object")
+            match("mode", sample["timings"].get("mode"), mode)
         values = {
             "decode": {k: v["decode_tps"] for k, v in art["workloads"].items()},
             "prefill": {k: {"tokens": v["prompt_tokens"], "tps": v["prefill_tps"]} for k, v in art["prefill"].items()},
@@ -622,7 +625,8 @@ def check_context_sweep_fresh_trials(trials, sz: int, ctx: str, is_ready: bool, 
             ct = tr.get("cached_prefix_tokens")
             req(type(ct) is int and 0 <= ct < pt, f"{tctx}: invalid cached_prefix_tokens {ct!r}")
             req(abs(pt - sz) <= 32, f"{tctx}: fresh prompt_tokens {pt} outside {sz}+/-32")
-            req(ct == 0 or (model_k != "deep" and ct == 68), f"{tctx}: fresh cached_prefix_tokens must be 0 or 68, got {ct!r}")
+            req(ct == 0 or (model_k != "deep" and ct == 68),
+                f"{tctx}: fresh cached_prefix_tokens must be {'0' if model_k == 'deep' else '0 or 68'}, got {ct!r}")
             if eff == "none":
                 req(tr.get("finish_reason") in {"length", "stop"}, f"{tctx}: invalid finish_reason {tr.get('finish_reason')!r}")
             else:
@@ -1328,7 +1332,7 @@ def validate():
             req(isinstance(iv, dict) and set(iv) == {"protocol_sha256", "weights_revision", "quantization"},
                 f"quality.{key}.index_v1: invalid keys")
             req(isinstance(iv["protocol_sha256"], str) and bool(HEX64.match(iv["protocol_sha256"])), f"quality.{key}.index_v1.protocol_sha256 invalid")
-            req(isinstance(iv["weights_revision"], str) and bool(HEX40.match(iv["weights_revision"])), f"quality.{key}.index_v1.weights_revision invalid")
+            req(isinstance(iv["weights_revision"], str) and bool(HEX40.match(iv["weights_revision"])) and iv["weights_revision"] != ZERO_SHA, f"quality.{key}.index_v1.weights_revision invalid")
             req(isinstance(iv["quantization"], str) and len(iv["quantization"]) > 0, f"quality.{key}.index_v1.quantization invalid")
             req("revision" in run["source"], f"quality.{key}: index_v1 requires source.revision")
 
@@ -1472,11 +1476,13 @@ def validate_cloud(cloud_path: Path):
             req(isinstance(sp.get("sizes"), dict) and len(sp["sizes"]) > 0, f"cloud.{slug}: speed sizes empty")
             for sz_k, sz_v in sp["sizes"].items():
                 req(sz_k in {"short", "1024", "8192", "32768"}, f"cloud.{slug}: bad speed size {sz_k}")
+                req(isinstance(sz_v, dict), f"cloud.{slug}.{sz_k}: size entry must be object")
                 trials = sz_v.get("fresh")
                 req(isinstance(trials, list) and len(trials) == 3, f"cloud.{slug}.{sz_k}: expected 3 fresh trials")
                 deliveries = set()
                 seen_pids = set()
                 for tr in trials:
+                    req(isinstance(tr, dict), f"cloud.{slug}.{sz_k}: trial must be object")
                     pid = tr.get("prompt_id")
                     req(isinstance(pid, str) and len(pid) > 0 and pid not in seen_pids,
                         f"cloud.{slug}.{sz_k}: missing or duplicate prompt_id {pid!r}")
