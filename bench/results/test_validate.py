@@ -1537,6 +1537,131 @@ class TestArtifactClaims(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "has only 1 rows"):
                 eval_fuego.main()
 
+    def test_rev23f_required_fields_and_stage4_peak_recomputation(self):
+        # 1. P1: removing stage1 parity_tokens (or setting != 64) on a new ready run must fail.
+        sp, q, _, ev = self._build_v15_pair("medium", "r23f_no_ptok", include_diagnostics=True)
+        st1_p = self.root / ev["stage1"]["artifact"]
+        st1_obj = json.loads(st1_p.read_text())
+        st1_obj.pop("parity_tokens")
+        st1_raw = json.dumps(st1_obj).encode()
+        st1_p.write_bytes(st1_raw)
+        ev["stage1"]["sha256"] = hashlib.sha256(st1_raw).hexdigest()
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_r23f_no_ptok.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("stage1 artifact requires parity_tokens=64")
+
+        st1_obj["parity_tokens"] = 32
+        st1_raw2 = json.dumps(st1_obj).encode()
+        st1_p.write_bytes(st1_raw2)
+        ev["stage1"]["sha256"] = hashlib.sha256(st1_raw2).hexdigest()
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_r23f_bad_ptok.json")
+        self.reject("stage1 artifact requires parity_tokens=64")
+
+        # 2. Removing timings.cached_prefix_tokens in decode on a new ready run must fail.
+        sp, q, sp_art, _ = self._build_v15_pair("medium", "r23f_no_tmcache", include_diagnostics=True)
+        sp_art["workloads"]["code_python"]["timings"].pop("cached_prefix_tokens")
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_r23f_no_tmcache.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("timings missing cached_prefix_tokens")
+
+        # 3. Removing avg_decode_tps on a new ready run must fail.
+        sp, q, sp_art, _ = self._build_v15_pair("medium", "r23f_no_avg", include_diagnostics=True)
+        sp_art.pop("avg_decode_tps")
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_r23f_no_avg.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("artifact missing avg_decode_tps")
+
+        # 4. Removing exact_match_ar from a ready profile or ready variant in v1.json must fail.
+        sp, q, _, ev = self._build_v15_pair("medium", "r23f_no_emar_var", include_diagnostics=True)
+        ev.pop("exact_match_ar", None)
+        q.pop("exact_match_ar", None)
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_r23f_no_emar_var.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("requires exact_match_ar=true")
+
+        orig_sp_m1 = copy.deepcopy(self.data["speed"]["muse1"])
+        orig_q_m1 = copy.deepcopy(self.data["quality"]["muse1"])
+        self.data.pop("variants", None)
+        sp_p, q_p, _, ev_p = self._build_v15_pair("none", "r23f_no_emar_prof", include_diagnostics=True)
+        ev_p.pop("exact_match_ar", None)
+        q_p.pop("exact_match_ar", None)
+        self._rewrite_section(q_p, ev_p, "bench/results/runs/muse1/eval_r23f_no_emar_prof.json")
+        self.data["speed"]["muse1"] = sp_p
+        self.data["quality"]["muse1"] = q_p
+        self.reject("quality.muse1: ready profile missing exact_match_ar")
+        self.data["speed"]["muse1"] = orig_sp_m1
+        self.data["quality"]["muse1"] = orig_q_m1
+
+        # 5. P2: Stage 4 peak_concurrency is required, recomputed across all ok levels (including above
+        #    max_concurrent_slots), passes with 8 live slots and best raw throughput at 16, and fails if
+        #    missing or wrong.
+        sp, q, _, _ = self._build_v15_pair("medium", "r23f_s4_peak", include_diagnostics=True)
+        cs_art = json.loads((self.root / "bench/results/runs/muse1/concurrency_sweep.json").read_text())
+        cs_art["reasoning_effort"] = "medium"
+        cs_art["engine_revision"] = sp["source"]["revision"]
+        cs_art["max_concurrent_slots"] = 8
+        cs_rel = "bench/results/runs/muse1/cs_r23f_slots8_peak16.json"
+        cs_raw = json.dumps(cs_art).encode()
+        (self.root / cs_rel).write_bytes(cs_raw)
+        self.data["variants"] = {
+            "muse1-medium": {
+                "profile": "muse1",
+                "reasoning_effort": "medium",
+                "status": "ready",
+                "speed": sp,
+                "quality": q,
+                "concurrency_sweep": {
+                    "artifact": cs_rel,
+                    "sha256": hashlib.sha256(cs_raw).hexdigest(),
+                    "revision": sp["source"]["revision"],
+                    "measured_at": "2026-12-26T12:00:00Z",
+                },
+            }
+        }
+        validate.REPORT.write_text(json.dumps(self.data))
+        validate.validate()
+
+        # Wrong peak_concurrency (claiming 8 when raw best is 16) must fail.
+        cs_wrong = copy.deepcopy(cs_art)
+        cs_wrong["sizes"]["1024"]["peak_concurrency"] = 8
+        cs_wrong_raw = json.dumps(cs_wrong).encode()
+        (self.root / cs_rel).write_bytes(cs_wrong_raw)
+        self.data["variants"]["muse1-medium"]["concurrency_sweep"]["sha256"] = hashlib.sha256(cs_wrong_raw).hexdigest()
+        self.reject("peak_concurrency \\(8\\) disagrees with best ok level \\(16\\)")
+
+        # Missing peak_concurrency must fail.
+        cs_nopk = copy.deepcopy(cs_art)
+        cs_nopk["sizes"]["1024"].pop("peak_concurrency")
+        cs_nopk_raw = json.dumps(cs_nopk).encode()
+        (self.root / cs_rel).write_bytes(cs_nopk_raw)
+        self.data["variants"]["muse1-medium"]["concurrency_sweep"]["sha256"] = hashlib.sha256(cs_nopk_raw).hexdigest()
+        self.reject("missing peak_concurrency")
+
+        # 6. Variant with concurrency_sweep missing speed or missing speed.source.revision must fail before sweep check.
+        self.data["variants"] = {
+            "muse1-medium": {
+                "profile": "muse1",
+                "reasoning_effort": "medium",
+                "status": "tuning",
+                "concurrency_sweep": {
+                    "artifact": cs_rel,
+                    "sha256": hashlib.sha256(cs_raw).hexdigest(),
+                    "revision": sp["source"]["revision"],
+                    "measured_at": "2026-12-26T12:00:00Z",
+                },
+            }
+        }
+        (self.root / cs_rel).write_bytes(cs_raw)
+        self.reject("concurrency_sweep: requires speed.source.revision")
+
+        sp_norev, _, sp_norev_art, _ = self._build_v15_pair("medium", "r23f_norev", include_diagnostics=True)
+        sp_norev["source"].pop("revision")
+        sp_norev_art.pop("engine_revision", None)
+        sp_norev_art["context_sweep"].pop("engine_revision", None)
+        self._rewrite_section(sp_norev, sp_norev_art, "bench/results/runs/muse1/speed_r23f_norev.json")
+        self.data["variants"]["muse1-medium"]["speed"] = sp_norev
+        self.reject("concurrency_sweep: requires speed.source.revision")
+
 
 if __name__ == "__main__":
     unittest.main()

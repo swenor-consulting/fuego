@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+import statistics
 import sys
 from pathlib import Path
 
@@ -489,7 +490,7 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     q_fields = set(q_entry) - {"model", "sparks", "topology", "source"}
     req(q_fields <= {"scores", "exact_match_ar", "reference_scores", "index_v1"}, f"{ctx}.quality: unexpected keys")
     check_artifact(q_entry, profile_key, "quality", f"{ctx}.quality")
-    req(q_entry.get("exact_match_ar") is True, f"{ctx}: requires exact_match_ar=true")
+    req("exact_match_ar" in q_entry and q_entry["exact_match_ar"] is True, f"{ctx}: requires exact_match_ar=true")
     req("index_v1" in q_entry, f"{ctx}: requires index_v1 FIRE Score v1")
     iv = q_entry["index_v1"]
     req(isinstance(iv, dict) and set(iv) == {"protocol_sha256", "weights_revision", "quantization"},
@@ -569,8 +570,8 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
             f"{ctx}: stage1 artifact must record gsm8k_total=40 and humaneval_total=20")
         req(st1_art.get("parity_matched") == 5 and st1_art.get("parity_total") == 5 and st1_art.get("exact_match_ar") is True,
             f"{ctx}: stage1 artifact must record 5/5 exact_match_ar=true")
-        if "parity_tokens" in st1_art:
-            req(st1_art["parity_tokens"] == 64, f"{ctx}: stage1 artifact parity_tokens must be 64")
+        req(type(st1_art.get("parity_tokens")) is int and st1_art["parity_tokens"] == 64,
+            f"{ctx}: stage1 artifact requires parity_tokens=64")
         req(st1_art.get("gsm8k_correct") == ev_art.get("gsm8k_correct") == scores["gsm8k"][0],
             f"{ctx}: stage1 artifact gsm8k_correct disagrees with eval.json")
         req(st1_art.get("humaneval_pass") == ev_art.get("humaneval_pass") == scores["humaneval"][0],
@@ -703,14 +704,17 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
         cap = 256 if effort == "none" else 256 + sp_mrt
         req(type(tm_ct) is int and wct + wrt <= tm_ct <= min(cap, wct + wrt + 32),
             f"{ctx}.speed.workloads.{wk}: timings.completion_tokens ({tm_ct}) disagrees with completion+reasoning ({wct}+{wrt})")
-        if "cached_prefix_tokens" in tm:
+        if not is_legacy_pair or "cached_prefix_tokens" in tm:
+            req("cached_prefix_tokens" in tm,
+                f"{ctx}.speed.workloads.{wk}: timings missing cached_prefix_tokens")
             tm_cached = tm["cached_prefix_tokens"]
             req(type(tm_cached) is int and 0 <= tm_cached < sample["prompt_tokens"],
                 f"{ctx}.speed.workloads.{wk}: invalid timings.cached_prefix_tokens ({tm_cached!r})")
         pos(sample.get("ttft_ms"), f"{ctx}.speed.workloads.{wk}.ttft_ms")
         pos(sample.get("total_ms"), f"{ctx}.speed.workloads.{wk}.total_ms")
         check_decode_timing(sample["total_ms"], sample["ttft_ms"], wct, sample["decode_tps"], f"{ctx}.speed.workloads.{wk}")
-    if "avg_decode_tps" in sp_art:
+    if not is_legacy_pair or "avg_decode_tps" in sp_art:
+        req("avg_decode_tps" in sp_art, f"{ctx}.speed: artifact missing avg_decode_tps")
         pos(sp_art["avg_decode_tps"], f"{ctx}.speed.avg_decode_tps")
         mean_dec = sum(w["decode_tps"] for w in sp_art["workloads"].values()) / len(sp_art["workloads"])
         req(abs(mean_dec - float(sp_art["avg_decode_tps"])) <= 0.02,
@@ -812,8 +816,9 @@ def check_concurrency_sweep_meta(meta, profile_key, ctx, expected_effort="none",
         f"{ctx}: invalid keys")
     req(isinstance(meta["sha256"], str) and bool(HEX64.match(meta["sha256"])), f"{ctx}: invalid sha256")
     req(isinstance(meta["revision"], str) and bool(HEX40.match(meta["revision"])) and meta["revision"] != ZERO_SHA, f"{ctx}: invalid revision")
-    if expected_revision is not None:
-        req(meta["revision"] == expected_revision, f"{ctx}: revision must match speed revision")
+    req(isinstance(expected_revision, str) and bool(HEX40.match(expected_revision)) and expected_revision != ZERO_SHA,
+        f"{ctx}: missing valid anchor speed revision")
+    req(meta["revision"] == expected_revision, f"{ctx}: revision must match speed revision")
     req(isinstance(meta["measured_at"], str) and bool(ISO_UTC.match(meta["measured_at"])), f"{ctx}: invalid measured_at")
     art = resolve_repo_artifact(meta["artifact"], ctx)
     req(hashlib.sha256(art.read_bytes()).hexdigest() == meta["sha256"], f"{ctx}: sha256 mismatch")
@@ -831,27 +836,34 @@ def check_concurrency_sweep_meta(meta, profile_key, ctx, expected_effort="none",
         f"{ctx}: missing positive max_concurrent_slots")
     req(isinstance(art_obj.get("sizes"), dict) and len(art_obj["sizes"]) > 0,
         f"{ctx}: sizes must be non-empty")
-    anchor_sizes = None
-    if anchor_speed is not None:
-        req(anchor_speed.get("source", {}).get("revision") == meta["revision"],
-            f"{ctx}: revision disagrees with anchor speed revision")
-        anchor_rel = anchor_speed.get("source", {}).get("artifact")
-        anchor_path = resolve_repo_artifact(anchor_rel, f"{ctx}.anchor")
-        anchor_sp = json.loads(anchor_path.read_text(encoding="utf-8"))
-        anchor_cs = anchor_sp.get("context_sweep")
-        req(isinstance(anchor_cs, dict), f"{ctx}: anchor speed artifact missing context_sweep")
-        req(anchor_cs.get("model") == art_obj["model"] and anchor_cs.get("topology") == art_obj["topology"]
-            and anchor_cs.get("setup") == art_obj["setup"]
-            and anchor_cs.get("reasoning_effort") == art_obj["reasoning_effort"]
-            and anchor_cs.get("engine_revision") == art_obj["engine_revision"],
-            f"{ctx}: sweep metadata disagrees with Stage 3 context_sweep anchor")
-        anchor_sizes = anchor_cs.get("sizes") if isinstance(anchor_cs.get("sizes"), dict) else anchor_cs
+    req(isinstance(anchor_speed, dict), f"{ctx}: missing anchor speed entry")
+    req(anchor_speed.get("source", {}).get("revision") == meta["revision"],
+        f"{ctx}: revision disagrees with anchor speed revision")
+    anchor_rel = anchor_speed.get("source", {}).get("artifact")
+    anchor_path = resolve_repo_artifact(anchor_rel, f"{ctx}.anchor")
+    anchor_sp = json.loads(anchor_path.read_text(encoding="utf-8"))
+    anchor_cs = anchor_sp.get("context_sweep")
+    req(isinstance(anchor_cs, dict), f"{ctx}: anchor speed artifact missing context_sweep")
+    req(anchor_cs.get("model") == art_obj["model"] and anchor_cs.get("topology") == art_obj["topology"]
+        and anchor_cs.get("setup") == art_obj["setup"]
+        and anchor_cs.get("reasoning_effort") == art_obj["reasoning_effort"]
+        and anchor_cs.get("engine_revision") == art_obj["engine_revision"],
+        f"{ctx}: sweep metadata disagrees with Stage 3 context_sweep anchor")
+    anchor_sizes = anchor_cs.get("sizes") if isinstance(anchor_cs.get("sizes"), dict) else anchor_cs
     for sz_k, sz_obj in art_obj["sizes"].items():
         req(sz_k in {"1024", "8192", "32768"}, f"{ctx}: invalid size {sz_k}")
         req(isinstance(sz_obj, dict) and set(sz_obj) <= ALLOWED_STAGE4_SIZE_KEYS,
             f"{ctx}.{sz_k}: unexpected keys")
-        if anchor_sizes is not None:
-            req(sz_k in anchor_sizes, f"{ctx}: size {sz_k} missing from Stage 3 context_sweep anchor")
+        req(sz_k in anchor_sizes, f"{ctx}: size {sz_k} missing from Stage 3 context_sweep anchor")
+        anchor_fresh = anchor_sizes[sz_k].get("fresh") if isinstance(anchor_sizes[sz_k], dict) else None
+        req(isinstance(anchor_fresh, list) and len(anchor_fresh) == 3,
+            f"{ctx}.{sz_k}: Stage 3 context_sweep anchor missing 3 fresh trials")
+        l1_vals = []
+        for tr in anchor_fresh:
+            pos_int(tr.get("completion_tokens"), f"{ctx}.{sz_k}.anchor.completion_tokens")
+            pos(tr.get("total_ms"), f"{ctx}.{sz_k}.anchor.total_ms")
+            l1_vals.append(1000.0 * tr["completion_tokens"] / tr["total_ms"])
+        ok_rates: list[tuple[int, float]] = [(1, float(statistics.median(l1_vals)))]
         req(sz_obj.get("stop_reason") in {"decline", "useful_decline", "capacity_exceeded", "safety_limit"},
             f"{ctx}.{sz_k}: invalid stop_reason")
         req(type(sz_obj.get("peak_confirmed")) is bool, f"{ctx}.{sz_k}: missing peak_confirmed")
@@ -863,14 +875,10 @@ def check_concurrency_sweep_meta(meta, profile_key, ctx, expected_effort="none",
             f"{ctx}.{sz_k}: level 1 must be context_sweep_anchor")
         if sz_obj["stop_reason"] in {"decline", "useful_decline", "safety_limit"}:
             req({"1", "2", "4", "8"} <= set(lvls), f"{ctx}.{sz_k}: {sz_obj['stop_reason']} sweep must cover at least 1, 2, 4, 8")
-        if "peak_concurrency" in sz_obj:
-            pk = sz_obj["peak_concurrency"]
-            req(type(pk) is int and pk >= 1 and str(pk) in lvls and lvls[str(pk)].get("status") == "ok",
-                f"{ctx}.{sz_k}: peak_concurrency ({pk!r}) must match a tested ok level")
-            req(pk <= art_obj["max_concurrent_slots"],
-                f"{ctx}.{sz_k}: peak_concurrency ({pk}) exceeds max_concurrent_slots ({art_obj['max_concurrent_slots']})")
         sz_int = int(sz_k)
         for c_str, lv in lvls.items():
+            req(isinstance(c_str, str) and c_str.isdigit() and int(c_str) >= 1 and str(int(c_str)) == c_str,
+                f"{ctx}.{sz_k}: invalid concurrency level key {c_str!r}")
             req(isinstance(lv, dict) and set(lv) <= ALLOWED_STAGE4_LEVEL_KEYS, f"{ctx}.{sz_k}.c{c_str}: unexpected keys")
             st = lv.get("status")
             req(st in {"ok", "capacity_exceeded"}, f"{ctx}.{sz_k}.c{c_str}: invalid status")
@@ -880,6 +888,7 @@ def check_concurrency_sweep_meta(meta, profile_key, ctx, expected_effort="none",
             elif c_str != "1":
                 reps = lv.get("repeats")
                 req(isinstance(reps, list) and len(reps) == 3, f"{ctx}.{sz_k}.c{c_str}: expected 3 repeats")
+                rep_rates = []
                 for ri, rep in enumerate(reps):
                     req(isinstance(rep, dict) and set(rep) <= ALLOWED_STAGE4_REPEAT_KEYS,
                         f"{ctx}.{sz_k}.c{c_str}.repeats[{ri}]: unexpected keys")
@@ -906,6 +915,15 @@ def check_concurrency_sweep_meta(meta, profile_key, ctx, expected_effort="none",
                         pos(rq.get("total_ms"), f"{rctx}.total_ms")
                         pos(rq.get("decode_tps"), f"{rctx}.decode_tps")
                         check_decode_timing(rq["total_ms"], rq["ttft_ms"], rq["completion_tokens"], rq["decode_tps"], rctx)
+                    rep_rates.append(1000.0 * sum(r["completion_tokens"] for r in reqs) / rep["wall_ms"])
+                ok_rates.append((int(c_str), float(statistics.median(rep_rates))))
+        req("peak_concurrency" in sz_obj, f"{ctx}.{sz_k}: missing peak_concurrency")
+        pk = sz_obj["peak_concurrency"]
+        req(type(pk) is int and pk >= 1 and str(pk) in lvls and lvls[str(pk)].get("status") == "ok",
+            f"{ctx}.{sz_k}: peak_concurrency ({pk!r}) must match a tested ok level")
+        expected_peak, _ = max(ok_rates, key=lambda kv: (kv[1], -kv[0]))
+        req(pk == expected_peak,
+            f"{ctx}.{sz_k}: peak_concurrency ({pk}) disagrees with best ok level ({expected_peak})")
 
 
 def validate():
@@ -976,6 +994,8 @@ def validate():
         req(fields <= {"scores", "exact_match_ar", "reference_scores", "index_v1"}, f"quality.{key}: unexpected keys")
         req("scores" in run, f"quality.{key}: missing scores")
         check_score_map(run["scores"], f"quality.{key}.scores", allow_pct=False)
+        if status.get(key) == "ready":
+            req("exact_match_ar" in run, f"quality.{key}: ready profile missing exact_match_ar")
         if "exact_match_ar" in run:
             req(type(run["exact_match_ar"]) is bool, f"quality.{key}.exact_match_ar must be bool")
         if "reference_scores" in run:
@@ -994,11 +1014,14 @@ def validate():
         cs_map = data["concurrency_sweep"]
         req(isinstance(cs_map, dict) and set(cs_map) <= set(PROFILES), "concurrency_sweep contains unknown profile")
         for key, meta in cs_map.items():
+            sp_entry = speed.get(key)
+            req(isinstance(sp_entry, dict) and isinstance(sp_entry.get("source"), dict) and "revision" in sp_entry["source"],
+                f"concurrency_sweep.{key}: requires speed.source.revision")
             check_concurrency_sweep_meta(
                 meta, key, f"concurrency_sweep.{key}",
                 expected_effort="none",
-                expected_revision=speed[key]["source"].get("revision") if key in speed else None,
-                anchor_speed=speed.get(key),
+                expected_revision=sp_entry["source"]["revision"],
+                anchor_speed=sp_entry,
             )
 
     # Readiness Gate (Stages 1-3 strictly enforced for every ready profile)
@@ -1042,12 +1065,15 @@ def validate():
                     if section == "quality" and "scores" in sec:
                         check_score_map(sec["scores"], f"variants.{slug}.quality.scores", allow_pct=False)
             if "concurrency_sweep" in var:
-                exp_rev = var["speed"]["source"].get("revision") if "speed" in var else None
+                req("speed" in var and isinstance(var["speed"], dict)
+                    and isinstance(var["speed"].get("source"), dict)
+                    and "revision" in var["speed"]["source"],
+                    f"variants.{slug}.concurrency_sweep: requires speed.source.revision")
                 check_concurrency_sweep_meta(
                     var["concurrency_sweep"], prof, f"variants.{slug}.concurrency_sweep",
                     expected_effort=eff,
-                    expected_revision=exp_rev,
-                    anchor_speed=var.get("speed"),
+                    expected_revision=var["speed"]["source"]["revision"],
+                    anchor_speed=var["speed"],
                 )
             if vst == "ready":
                 req("speed" in var and "quality" in var, f"variants.{slug}: ready variant requires speed and quality")
