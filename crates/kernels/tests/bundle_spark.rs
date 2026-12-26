@@ -95,6 +95,8 @@ fn verified_bundle_upload_and_cleanup() {
     let data: Vec<u8> = (0..FILE_BYTES).map(|i| (i % 251) as u8).collect();
     fs::write(dir.0.join("weights"), &data).unwrap();
     fs::write(dir.0.join("LICENSE"), b"Synthetic fixture only\n").unwrap();
+    let config = b"{}";
+    fs::write(dir.0.join("config.json"), config).unwrap();
     fs::write(dir.0.join("bundle.json"), format!(r#"{{
         "version":1,
         "identity":{{"recipe":"test","variant":"a","upstream_repository":"example/synthetic",
@@ -102,11 +104,12 @@ fn verified_bundle_upload_and_cleanup() {
             "license":{{"name":"Synthetic fixture","file":"LICENSE"}}}},
         "files":[
             {{"path":"weights","size":{FILE_BYTES},"sha256":"1a3c7fd31327a66b734b3e616d4dc0be793788c8363d36829855d2c40dae56ca"}},
-            {{"path":"LICENSE","size":23,"sha256":"5cd087fc9d791881160f4272694a55b575bebff2a4d4136c3ee9191680bead4b"}}
+            {{"path":"LICENSE","size":23,"sha256":"5cd087fc9d791881160f4272694a55b575bebff2a4d4136c3ee9191680bead4b"}},
+            {{"path":"config.json","size":2,"sha256":"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","config":true}}
         ],
         "tensors":[{{"file":"weights","tensor":{{"name":"fixture","dtype":"U8","shape":[{WEIGHT_BYTES}],"offset":{START},"size":{WEIGHT_BYTES}}}}}]
     }}"#)).unwrap();
-    for path in ["weights", "LICENSE"] {
+    for path in ["weights", "LICENSE", "config.json"] {
         let f = File::open(dir.0.join(path)).unwrap();
         f.sync_all().unwrap();
         const POSIX_FADV_DONTNEED: i32 = 4;
@@ -137,10 +140,15 @@ fn verified_bundle_upload_and_cleanup() {
             readback == data[START..START + WEIGHT_BYTES],
             "device bytes differ from fixture"
         );
-        assert_eq!(backend.0.peak.get() as u64, peak);
+        let config_readback: std::collections::BTreeMap<String, bool> =
+            loaded.config("config.json").unwrap();
+        assert!(config_readback.is_empty());
+        let upload_peak = backend.0.peak.get();
+        assert_eq!(upload_peak, STAGING_BYTES + WEIGHT_BYTES);
+        assert_eq!((upload_peak + config.len()) as u64, peak);
         assert_eq!(loaded.stats.max_staging_used, STAGING_BYTES);
         eprintln!(
-            "{cache}: {:?}; peak requested allocation bytes {peak}",
+            "{cache}: {:?}; peak upload allocations {upload_peak} bytes, reservation {peak} bytes including configuration",
             loaded.stats
         );
         drop(loaded);

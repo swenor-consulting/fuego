@@ -160,6 +160,43 @@ fn preflight_requires_exact_local_inventory_and_sizes() {
 }
 
 #[test]
+fn preflight_requires_a_config_even_when_inventory_matches() {
+    let mut f = Fixture::new();
+    fs::remove_file(f.root.join("config.json")).unwrap();
+    f.manifest["files"].as_array_mut().unwrap().remove(1);
+    f.write_manifest();
+    f.rejects("at least one configuration");
+}
+
+fn rejects_empty_component(index: usize, path: &str, message: &str) {
+    let mut f = Fixture::new();
+    fs::write(f.root.join(path), []).unwrap();
+    let hash = digest_hex(&Sha256::digest([])[..]);
+    f.manifest["files"][index]["size"] = json!(0);
+    f.manifest["files"][index]["sha256"] = json!(std::str::from_utf8(&hash).unwrap());
+    f.write_manifest();
+    f.rejects(message);
+}
+
+#[test]
+fn preflight_refuses_empty_config_with_matching_digest() {
+    rejects_empty_component(1, "config.json", "empty configuration file");
+}
+
+#[test]
+fn preflight_refuses_empty_licence_with_matching_digest() {
+    rejects_empty_component(2, "LICENSE", "empty licence file");
+}
+
+#[test]
+fn preflight_requires_exactly_owner_and_repo() {
+    let mut f = Fixture::new();
+    f.manifest["identity"]["upstream_repository"] = json!("example/synthetic/extra");
+    f.write_manifest();
+    f.rejects("upstream repository");
+}
+
+#[test]
 fn preflight_refuses_symlinks_hardlinks_and_escaping_paths() {
     use std::os::unix::fs::symlink;
     let mut f = Fixture::new();

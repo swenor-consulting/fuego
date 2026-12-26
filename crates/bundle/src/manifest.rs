@@ -142,8 +142,10 @@ impl PreparedBundle {
         }
         if !identifier(&identity.recipe)
             || !identifier(&identity.variant)
-            || !local_path(&identity.upstream_repository)
-            || !identity.upstream_repository.contains('/')
+            || !identity
+                .upstream_repository
+                .split_once('/')
+                .is_some_and(|(owner, repo)| identifier(owner) && identifier(repo))
             || !matches!(identity.upstream_revision.len(), 40 | 64)
             || !lower_hex(&identity.upstream_revision)
             || identity.license.name.trim().is_empty()
@@ -173,9 +175,18 @@ impl PreparedBundle {
                 }
                 parent = dir;
             }
+            if path == identity.license.file && entry.size == 0 {
+                return Err(format!("{path:?}: empty licence file"));
+            }
             if entry.config {
+                if entry.size == 0 {
+                    return Err(format!("{path:?}: empty configuration file"));
+                }
                 config_bytes = checked_config_bytes(config_bytes, entry.size)?;
             }
+        }
+        if config_bytes == 0 {
+            return Err("bundle requires at least one configuration file".into());
         }
         if inventory.get(identity.license.file.as_str()) != Some(&false)
             || identity.license.file == MANIFEST
