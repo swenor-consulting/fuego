@@ -81,6 +81,8 @@ extern "C" {
         payload_bytes: usize, seq: u64,
     ) -> i32;
     fn fuego_rdma_peer_wait(p: *mut SparkRdmaPeerRaw, slot: i32, payload_bytes: usize, seq: u64);
+    fn fuego_rdma_peer_signal_reuse(p: *mut SparkRdmaPeerRaw, seq: u64) -> i32;
+    fn fuego_rdma_peer_wait_reuse(p: *mut SparkRdmaPeerRaw, seq: u64);
     fn fuego_rdma_peer_poll(p: *mut SparkRdmaPeerRaw, slot: i32, expect_striped: i32, seq: u64) -> i32;
     fn fuego_rdma_peer_destroy(p: *mut SparkRdmaPeerRaw);
 }
@@ -746,6 +748,20 @@ impl RdmaGroup {
             self.peers[p2].as_ref().unwrap().rx_slot(slot),
             self.peers[p3].as_ref().unwrap().rx_slot(slot),
         )
+    }
+
+    /// Exchange slot-reuse credits with connected peers. Call only once all local
+    /// readers of the old payload are finished, and all old receives observed.
+    pub fn exchange_reuse_credits(&mut self) {
+        let seq = self.seq;
+        self.seq += 1;
+        for peer in self.peers.iter().flatten() {
+            let rc = unsafe { fuego_rdma_peer_signal_reuse(peer.raw, seq) };
+            assert_eq!(rc, 0, "RDMA slot reuse signal failed rc={rc}");
+        }
+        for peer in self.peers.iter().flatten() {
+            unsafe { fuego_rdma_peer_wait_reuse(peer.raw, seq) };
+        }
     }
 
     /// Execute true 1-Hop Direct Switch UMA exchange (all 3 peers in parallel, zero Hop-2 CPU memcpy or RTT!).

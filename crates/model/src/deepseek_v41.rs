@@ -1011,7 +1011,7 @@ impl DsLayerWeights {
             )
         };
 
-        let moe_is_wnat = (cfg.hidden_size & 63) == 0 && (layout.inter_local & 63) == 0 && layout.inter_local <= 576;
+        let moe_is_wnat = moe_uses_wnat(cfg.hidden_size, layout.inter_local);
         if moe_is_wnat {
             unsafe {
                 fuego_pack_mxfp4_wnat_inplace(w1_all.ptr, s1_all.ptr, n_routed_experts as i32, layout.inter_local as i32, cfg.hidden_size as i32, qstream);
@@ -1096,7 +1096,7 @@ impl DsLayerWeights {
                 self.w1_all.ptr, self.s1_all.ptr,
                 self.w3_all.ptr, self.s3_all.ptr,
                 self.w2_all.ptr, self.s2_all.ptr,
-                x_bf16, moe_ids, moe_weights, out_bf16,
+                x_bf16, moe_ids, moe_weights, out_bf16, moe_mid,
                 t as i32, self.n_routed_experts as i32, self.top_k as i32,
                 hidden as i32, inter_local as i32, swiglu_limit, if skip_memset { 1 } else { 0 }, stream,
             );
@@ -1163,15 +1163,15 @@ impl DsLayerWeights {
                 debug_assert_eq!(ok, 1);
                 return;
             }
-            let ok = fuego_launch_ds_mxfp4_moe_wnat_prefill(
+            let ok = fuego_launch_ds_mxfp4_moe_wnat_prefill_ex(
                 self.w1_all.ptr, self.s1_all.ptr,
                 self.w3_all.ptr, self.s3_all.ptr,
                 self.w2_all.ptr, self.s2_all.ptr,
-                x_bf16, moe_ids, moe_weights, out_bf16,
+                x_bf16, moe_ids, moe_weights, out_bf16, moe_mid,
                 t as i32, self.n_routed_experts as i32, self.top_k as i32,
-                hidden as i32, inter_local as i32, swiglu_limit, stream,
+                hidden as i32, inter_local as i32, swiglu_limit, 0, stream,
             );
-            debug_assert_eq!(ok, 1);
+            assert_eq!(ok, 1, "moe_wnat_prefill_ex failed for t={}", t);
             return;
         }
         if use_f16_in && !x_f16.is_null() {
@@ -1371,7 +1371,7 @@ pub struct DsScratch {
     pub gate_scores: DeviceBuf,        // [max_t, 384] F32
     pub moe_ids: DeviceBuf,        // [max_t, 6] i32
     pub moe_weights: DeviceBuf,    // [max_t, 6] F32
-    pub moe_mid: DeviceBuf,        // [max_t, 6, inter_local] BF16
+    pub moe_mid: DeviceBuf,        // Per-route W2 output for long Wnat passes; otherwise legacy gate/up intermediate
     pub sh_gate: DeviceBuf,        // [max_t, inter_local] BF16
     pub sh_up: DeviceBuf,          // [max_t, inter_local] BF16
     pub comp_kv_f32: DeviceBuf,    // [max_t, 512] F32
@@ -1416,6 +1416,10 @@ impl Drop for DsScratch {
     }
 }
 
+fn moe_uses_wnat(hidden: usize, inter_local: usize) -> bool {
+    hidden % 64 == 0 && inter_local % 64 == 0 && inter_local <= 576
+}
+
 impl DsScratch {
     #[inline]
     pub fn mapped_ids_ptr(&self) -> *mut i32 { self.mapped_host as *mut i32 }
@@ -1437,6 +1441,14 @@ impl DsScratch {
     pub fn new(cfg: &DeepSeekV41TextConfig, layout: &Ds1214TpLayout, max_t: usize, max_seq: usize) -> Self {
         let h = cfg.hidden_size;
         let n_idx_local = cfg.index_n_heads / layout.tp_size;
+        // The backbone and DSpark share this startup allocation. Each rank runs
+        // one MoE pass on the compute stream at a time (including varlen batches).
+        let routes = max_t * cfg.num_experts_per_tok;
+        let moe_mid = if max_t > 80 && moe_uses_wnat(h, layout.inter_local) {
+            DeviceBuf::alloc(routes * h * 2)
+        } else {
+            DeviceBuf::alloc_zeroed(routes * layout.inter_local * 2)
+        };
         Self {
             max_t,
             h_stream: DeviceBuf::alloc_zeroed(max_t * cfg.hc_mult * h * 2),
@@ -1461,7 +1473,7 @@ impl DsScratch {
             gate_scores: DeviceBuf::alloc_zeroed(max_t * cfg.n_routed_experts * 4),
             moe_ids: DeviceBuf::alloc_zeroed(max_t * cfg.num_experts_per_tok * 4),
             moe_weights: DeviceBuf::alloc_zeroed(max_t * cfg.num_experts_per_tok * 4),
-            moe_mid: DeviceBuf::alloc_zeroed(max_t * cfg.num_experts_per_tok * layout.inter_local * 2),
+            moe_mid,
             sh_gate: DeviceBuf::alloc_zeroed(max_t * layout.inter_local * 2),
             sh_up: DeviceBuf::alloc_zeroed(max_t * layout.inter_local * 2),
             comp_kv_f32: DeviceBuf::alloc_zeroed(max_t * cfg.head_dim * 4),
@@ -1828,6 +1840,14 @@ impl DeepSeekV41Runner {
         println!("[PROFILE {} ({} calls, sum={:.2}ms/call)] {}", label, self.prof_calls, tot * 1e-3, parts.join(" | "));
     }
 
+    fn fence_uma_if(&mut self, needs_credit: bool) {
+        if needs_credit && self.layout.tp_size == 4 {
+            if let Some(grp) = self.rdma.as_mut() {
+                crate::tp::uma_wait_for_slot_reuse(grp, self.stream);
+            }
+        }
+    }
+
     fn allreduce_bf16_inplace(&mut self, buf_ptr: *mut c_void, n_elems: usize) {
         self.allreduce_bf16_inplace_slot(buf_ptr, n_elems, 0);
     }
@@ -1952,6 +1972,7 @@ impl DeepSeekV41Runner {
 
         let use_c1_fp8 = use_c1_rdma_fp8(t);
         let mut attn_staged_in_graph = false;
+        let mut indexer_reduced = false;
         if use_attn_graph {
             let ts = t_slot.unwrap();
             let existing_a = if use_tree_attn_graph {
@@ -2628,6 +2649,7 @@ impl DeepSeekV41Runner {
                                 let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
                                 let mut bf: Vec<u16> = scores.iter().map(|&v| f32_to_bf16(v)).collect();
                                 rdma.allreduce_bf16(&mut bf, 0);
+                                indexer_reduced = true;
                                 for (s, b) in scores.iter_mut().zip(bf.iter()) {
                                     *s = bf16_to_f32(*b);
                                 }
@@ -2765,8 +2787,12 @@ impl DeepSeekV41Runner {
                             }
                         }
 
+                        let n_el = t * cmp_len;
+                        // A BW index reduction can overlap earlier FFN/Engram
+                        // slots, unlike the small slot-0 exchange.
+                        self.fence_uma_if(t > 16 || n_el >= 64 * 5120);
+                        indexer_reduced = self.layout.tp_size > 1;
                         if use_gpu_topk {
-                            let n_el = t * cmp_len;
                             let cmp_topk_len = self.cfg.index_topk.min(cmp_len);
                             if !tc_scored_bf16 {
                                 unsafe {
@@ -3301,6 +3327,9 @@ impl DeepSeekV41Runner {
             && t_slot.map(|ts| self.ffn_warmed[ts]).unwrap_or(false);
 
         let mut attn_post_deferred = false;
+        // Top-K and attention both use slot 0, with no intervening phase
+        // to acknowledge the peer's index-score reads.
+        self.fence_uma_if(t > 16 || indexer_reduced);
         if self.layout.tp_size == 4 && self.rdma.is_some() {
             // Throttled Blackwell L2 prefetch (~4.9 MB) of THIS layer's immediate FFN weights during Attn RDMA!
             let pf_ffn = {
@@ -3655,7 +3684,7 @@ impl DeepSeekV41Runner {
                                 1usize as *const c_void,
                                 self.scratch.moe_ids.ptr as *const i32,
                                 self.scratch.moe_weights.ptr as *const f32,
-                                self.scratch.sub_out.ptr,
+                                self.scratch.sub_out.ptr, self.scratch.moe_mid.ptr,
                                 t as i32, layer.n_routed_experts as i32, layer.top_k as i32,
                                 h_dim as i32, self.layout.inter_local as i32, self.cfg.swiglu_limit, 1, stream,
                             )
@@ -3707,6 +3736,7 @@ impl DeepSeekV41Runner {
         prof_lap!(9);
 
         // Zero-copy UMA GPU RDMA AllReduce + Overlapped L2 Prefetch + Fused mHC post combine for MoE FFN -> h_stream!
+        self.fence_uma_if(t > 16);
         if self.layout.tp_size == 4 && self.rdma.is_some() {
             let pf_next: Vec<(*const c_void, usize)> = if idx + 1 < self.layers.len() {
                 let nl = &self.layers[idx + 1];
@@ -4089,6 +4119,7 @@ impl DeepSeekV41Runner {
                     };
                     if self.layout.tp_size > 1 {
                         // Dedicated slots 4,5 (Switch 1-Hop Direct on Switch, 2-Hop relay on Ring!), chunked <= 4 MB!
+                        self.fence_uma_if(t > 16);
                         let grp = self.rdma.as_mut().unwrap();
                         let use_1hop = crate::tp::use_switch_1hop_uma(grp);
                         const MAX_BCAST_BYTES: usize = 4 * 1024 * 1024;
@@ -4194,6 +4225,8 @@ impl DeepSeekV41Runner {
         if t >= 1 && t <= 16 {
             self.ffn_warmed[t - 1] = true;
         }
+
+        self.fence_uma_if(t > 16);
 
         // Collapse 4 HC lanes using final `pre_mix` (stays 100% on GPU for zero-stall lm_head!)
         if self.profile_enabled && self.layout.tp_rank == 0 {
@@ -4669,6 +4702,8 @@ impl DeepSeekV41Runner {
             // A. Distributed Engram gate applied ONLY on local h_stream[0..t_loc]!
             if let (Some(_), Some(host_rank)) = (&engram_hashes, self.engram_host_rank) {
                 if self.layers[idx].engram.is_some() {
+                    // The chunk acknowledgements also use slot 6 (ring AG).
+                    self.fence_uma_if(true);
                     let h_len = self.layers[idx].engram.as_ref().unwrap().hash_col_len;
                     let hd = self.cfg.engram_head_dim;
                     let sc = hd / 32;
@@ -5178,6 +5213,7 @@ impl DeepSeekV41Runner {
                                 );
                             }
                         } else {
+                            self.fence_uma_if(true);
                             if n_el >= 64 * 5120 {
                                 crate::tp::uma_allreduce_4_ring_bw_inplace(self.rdma.as_mut().unwrap(), self.scratch.idx_scores_bf16.ptr, n_el, stream);
                             } else {
@@ -5412,7 +5448,7 @@ impl DeepSeekV41Runner {
                 if use_w2_pipe {
                     let rdma_s = self.rdma_stream;
                     let evs = self.ev_pipe;
-                    let (w2_ptr, s2_ptr, top_k_i) = {
+                    let (w2_ptr, s2_ptr, experts, top_k_i) = {
                         let layer = &self.layers[idx];
                         if let (
                             DsDenseWeight::Mxfp4 { w: w1, s: s1, .. },
@@ -5429,8 +5465,8 @@ impl DeepSeekV41Runner {
                                     self.layout.inter_local as i32, h_dim as i32, t as i32, self.cfg.swiglu_limit, stream,
                                 );
                                 debug_assert_eq!(ok_sh, 1);
-                                // GU-only + fused_cold pass (skip_memset = 2): writes cold experts into sub_out
-                                // while keeping dM4, dMs, g_moe_w2_wl hot for 4-slice W2 overlapped with RDMA!
+                                // GU-only + fused cold W2 (skip_memset = 2): stage slots, leaving the
+                                // shared MLP result in sub_out until the per-slice reduction.
                                 let ok_gu = fuego_launch_ds_mxfp4_moe_wnat_prefill_packed(
                                     layer.w1_all.ptr, layer.s1_all.ptr,
                                     layer.w3_all.ptr, layer.s3_all.ptr,
@@ -5438,13 +5474,13 @@ impl DeepSeekV41Runner {
                                     1usize as *const c_void,
                                     self.scratch.moe_ids.ptr as *const i32,
                                     self.scratch.moe_weights.ptr as *const f32,
-                                    self.scratch.sub_out.ptr,
+                                    self.scratch.sub_out.ptr, self.scratch.moe_mid.ptr,
                                     t as i32, layer.n_routed_experts as i32, layer.top_k as i32,
                                     h_dim as i32, self.layout.inter_local as i32, self.cfg.swiglu_limit, 2, stream,
                                 );
-                                debug_assert_eq!(ok_gu, 1);
+                                assert_eq!(ok_gu, 1, "MoE slice preparation failed for t={t}");
                             }
-                            (layer.w2_all.ptr, layer.s2_all.ptr, layer.top_k as i32)
+                            (layer.w2_all.ptr, layer.s2_all.ptr, layer.n_routed_experts as i32, layer.top_k as i32)
                         } else {
                             unreachable!()
                         }
@@ -5454,10 +5490,11 @@ impl DeepSeekV41Runner {
                         for s_idx in 0..4usize {
                             let ok_s = fuego_launch_ds_mxfp4_moe_wnat_prefill_w2_slice(
                                 w2_ptr, s2_ptr, self.scratch.sub_out.ptr,
-                                top_k_i, h_dim as i32, self.layout.inter_local as i32,
+                                self.scratch.moe_mid.ptr, self.scratch.moe_ids.ptr as *const i32,
+                                t as i32, experts, top_k_i, h_dim as i32, self.layout.inter_local as i32,
                                 (s_idx * 20) as i32, 20, stream,
                             );
-                            debug_assert_eq!(ok_s, 1);
+                            assert_eq!(ok_s, 1, "MoE W2 slice {s_idx} failed for t={t}");
                             spark_cuda_event_record(evs[s_idx], stream);
                         }
                     }
@@ -5500,11 +5537,11 @@ impl DeepSeekV41Runner {
                                 1usize as *const c_void, // already unpacked into (dX4, dXs) by shared_mlp_packed!
                                 self.scratch.moe_ids.ptr as *const i32,
                                 self.scratch.moe_weights.ptr as *const f32,
-                                self.scratch.sub_out.ptr,
+                                self.scratch.sub_out.ptr, self.scratch.moe_mid.ptr,
                                 t as i32, layer.n_routed_experts as i32, layer.top_k as i32,
                                 h_dim as i32, self.layout.inter_local as i32, self.cfg.swiglu_limit, 1, stream,
                             );
-                            debug_assert_eq!(ok_moe, 1);
+                            assert_eq!(ok_moe, 1, "Packed MoE prefill failed for t={t}");
                         }
                         prof_lap!(8);
                     }
@@ -5584,6 +5621,8 @@ impl DeepSeekV41Runner {
             }
             crate::tp::uma_allgather_4_fp8(self.rdma.as_mut().unwrap(), self.scratch.x_norm.ptr, h_off, h_len_el, stream);
         }
+        // Scoring and the next request can immediately reuse these same slots.
+        crate::tp::uma_wait_for_slot_reuse(self.rdma.as_mut().unwrap(), stream);
         if self.profile_enabled && rank == 0 {
             let p = &self.prof_us;
             let tot: f64 = p.iter().sum::<f64>() * 1e-3;
@@ -6887,6 +6926,7 @@ impl DeepSeekV41Runner {
         slot_of_tok: &[usize],
         pos_of_tok: &[usize],
         eval_indices: &[usize],
+        prefill: bool,
     ) -> Result<Vec<(u32, f32)>, String> {
         let b = slots.len();
         let t = token_ids.len();
@@ -7082,6 +7122,7 @@ impl DeepSeekV41Runner {
                         vec![0u8; n_rows * row_bytes]
                     };
                     if self.layout.tp_size > 1 {
+                        self.fence_uma_if(prefill);
                         let grp = self.rdma.as_mut().unwrap();
                         let use_1hop = crate::tp::use_switch_1hop_uma(grp);
                         const MAX_BC: usize = 4 * 1024 * 1024;
@@ -7344,6 +7385,7 @@ impl DeepSeekV41Runner {
             }
 
             // 3b. Per-Slot GPU Sparse Top-512 Indexer (zero overhead when max_cmp_len <= index_topk; unlocks exact 8K+ batching!)
+            let mut indexer_reduced = false;
             if compress_ratio == 0 {
                 has_varlen_topk = false;
             } else if is_index_source {
@@ -7392,7 +7434,9 @@ impl DeepSeekV41Runner {
                         }
                     }
                     let n_el = t * max_cmp_len;
+                    self.fence_uma_if(prefill || n_el >= 64 * 5120);
                     if self.layout.tp_size == 4 && self.rdma.is_some() {
+                        indexer_reduced = true;
                         if n_el >= 64 * 5120 {
                             crate::tp::uma_allreduce_4_ring_bw_inplace(
                                 self.rdma.as_mut().unwrap(), self.scratch.idx_scores_bf16.ptr, n_el, stream,
@@ -7458,6 +7502,8 @@ impl DeepSeekV41Runner {
 
             // 5. Attn RDMA + Post Combine (reusing pre-captured ffn_graphs[t-1] ONLY for t <= 8 stragglers;
             //    t >= 9 uses grouped MoE + Switch 1-Hop FP8-wire which is -12 to -15 ms faster at c=4!)
+            // Same slot-0 indexer→attention transition as ordinary decode.
+            self.fence_uma_if(prefill || indexer_reduced);
             let use_varlen_ffn_graph = !self.profile_enabled
                 && self.layout.tp_size == 4
                 && self.rdma.is_some()
@@ -7638,7 +7684,7 @@ impl DeepSeekV41Runner {
                                     1usize as *const c_void,
                                     self.scratch.moe_ids.ptr as *const i32,
                                     self.scratch.moe_weights.ptr as *const f32,
-                                    self.scratch.sub_out.ptr,
+                                    self.scratch.sub_out.ptr, self.scratch.moe_mid.ptr,
                                     t as i32, layer.n_routed_experts as i32, layer.top_k as i32,
                                     h_dim as i32, self.layout.inter_local as i32, self.cfg.swiglu_limit, 1, stream,
                                 )
@@ -7669,6 +7715,7 @@ impl DeepSeekV41Runner {
             prof_lap!(8);
 
             // 7. FFN RDMA + Post Combine
+            self.fence_uma_if(prefill);
             if self.layout.tp_size == 4 && self.rdma.is_some() {
                 let use_1hop_fp8 = t >= 9 && t <= 96 && crate::tp::use_switch_1hop_uma(self.rdma.as_ref().unwrap());
                 if use_1hop_fp8 {
@@ -7751,7 +7798,16 @@ impl DeepSeekV41Runner {
                 }
             }
         }
-        self.batched_lm_head_argmax(eval_indices.len())
+        self.fence_uma_if(prefill);
+        let tokens = self.batched_lm_head_argmax(eval_indices.len())?;
+        if prefill && self.layout.tp_size == 4 {
+            if let Some(grp) = self.rdma.as_mut() {
+                // Argmax has read the host RX slots. Release them before
+                // returning the admitted slots to the decode scheduler.
+                grp.exchange_reuse_credits();
+            }
+        }
+        Ok(tokens)
     }
 
     /// Commit accepted Batched DSpark verification results for one slot (exact ratio-2 rollback + Engram truncate + pending main_hiddens).

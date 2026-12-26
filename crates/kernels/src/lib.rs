@@ -736,7 +736,7 @@ extern "C" {
         w3_nat: *const c_void, s3_nat: *const c_void,
         w2_nat: *const c_void, s2_nat: *const c_void,
         x_packed_mxf4: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
-        out_bf16: *mut c_void,
+        out_bf16: *mut c_void, slot_scratch: *mut c_void,
         t: i32, n_experts: i32, top_k: i32, hidden: i32, inter_local: i32, swiglu_limit: f32, skip_memset: i32, stream: CudaStream,
     ) -> i32;
     pub fn fuego_launch_ds_quant_bf16_to_mxf4_packed(
@@ -784,7 +784,8 @@ extern "C" {
     );
     pub fn fuego_launch_ds_mxfp4_moe_wnat_prefill_w2_slice(
         w2_nat: *const c_void, s2_nat: *const c_void, out_bf16: *mut c_void,
-        top_k: i32, hidden: i32, inter_local: i32, m_start_blk: i32, m_blks: i32, stream: CudaStream,
+        slot_scratch: *mut c_void, topk_ids: *const i32,
+        t: i32, n_experts: i32, top_k: i32, hidden: i32, inter_local: i32, m_start_blk: i32, m_blks: i32, stream: CudaStream,
     ) -> i32;
     pub fn fuego_launch_ds_slice_cols_f32(
         src: *const f32, dst: *mut f32, rows: i32, src_cols: i32, col_off: i32, dst_cols: i32, stream: CudaStream,
@@ -836,16 +837,8 @@ extern "C" {
         w3_nat: *const c_void, s3_nat: *const c_void,
         w2_nat: *const c_void, s2_nat: *const c_void,
         x_bf16: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
-        out_bf16: *mut c_void,
+        out_bf16: *mut c_void, slot_scratch: *mut c_void,
         t: i32, n_experts: i32, top_k: i32, hidden: i32, inter_local: i32, swiglu_limit: f32, skip_memset: i32, stream: CudaStream,
-    ) -> i32;
-    pub fn fuego_launch_ds_mxfp4_moe_wnat_prefill(
-        w1_nat: *const c_void, s1_nat: *const c_void,
-        w3_nat: *const c_void, s3_nat: *const c_void,
-        w2_nat: *const c_void, s2_nat: *const c_void,
-        x_bf16: *const c_void, topk_ids: *const i32, topk_weights: *const f32,
-        out_bf16: *mut c_void,
-        t: i32, n_experts: i32, top_k: i32, hidden: i32, inter_local: i32, swiglu_limit: f32, stream: CudaStream,
     ) -> i32;
     pub fn fuego_cublaslt_mxfp4_gemm_pair(
         w1: *const u8, s1: *const u8, m1: i32, y1: *mut c_void,
@@ -1367,7 +1360,7 @@ mod tests {
             ), 1);
             assert_eq!(fuego_launch_ds_mxfp4_moe_wnat_prefill_ex(
                 dw1.ptr, ds1.ptr, dw3.ptr, ds3.ptr, dw2.ptr, ds2.ptr,
-                d_xm.ptr, d_ids.ptr as *const i32, d_wts.ptr as *const f32, d_o_p.ptr,
+                d_xm.ptr, d_ids.ptr as *const i32, d_wts.ptr as *const f32, d_o_p.ptr, std::ptr::null_mut(),
                 t_moe as i32, ne as i32, topk as i32, hid as i32, inter as i32, 10.0, 0, stream,
             ), 1);
             spark_cuda_stream_sync(stream);
@@ -1403,7 +1396,7 @@ mod tests {
             fuego_launch_ds_quant_bf16_to_mxf4_packed(d_xm.ptr, d_xpk.ptr, t_moe as i32, hid as i32, stream);
             assert_eq!(fuego_launch_ds_mxfp4_moe_wnat_prefill_packed(
                 dw1.ptr, ds1.ptr, dw3.ptr, ds3.ptr, dw2.ptr, ds2.ptr,
-                d_xpk.ptr, d_ids.ptr as *const i32, d_wts.ptr as *const f32, d_o_pk.ptr,
+                d_xpk.ptr, d_ids.ptr as *const i32, d_wts.ptr as *const f32, d_o_pk.ptr, std::ptr::null_mut(),
                 t_moe as i32, ne as i32, topk as i32, hid as i32, inter as i32, 10.0, 0, stream,
             ), 1);
             spark_cuda_stream_sync(stream);
@@ -1414,7 +1407,7 @@ mod tests {
         println!("[W_nat MoE FP4-Wire Packed T=49] cos={:.6}", cos_pk);
         assert!(cos_pk > 0.995, "FP4-Wire packed MoE cosine too low: {}", cos_pk);
 
-        // 6b. Verify Zero-Spill GU v3 + 4-Slice Column-Pipelined W2 v3 (T = 112 > 96) + Column-Sliced Wire-FP8!
+        // 6b. Compare the full and four-slice long-pass W2 reductions.
         let t_v3 = 112usize;
         let mut h_xm3 = vec![0u8; t_v3 * hid * 2];
         for i in 0..t_v3 * hid {
@@ -1435,23 +1428,29 @@ mod tests {
         d_ids3.copy_from_slice(unsafe { std::slice::from_raw_parts(h_ids3.as_ptr() as *const u8, h_ids3.len() * 4) });
         let d_wts3 = DeviceBuf::alloc(h_wts3.len() * 4);
         d_wts3.copy_from_slice(unsafe { std::slice::from_raw_parts(h_wts3.as_ptr() as *const u8, h_wts3.len() * 4) });
-        let d_o_full = DeviceBuf::alloc_zeroed(t_v3 * hid * 2);
-        let d_o_sl = DeviceBuf::alloc_zeroed(t_v3 * hid * 2);
+        // Both paths start with the shared MLP already in the output.
+        let d_o_full = DeviceBuf::alloc(h_xm3.len());
+        let d_o_sl = DeviceBuf::alloc(h_xm3.len());
+        d_o_full.copy_from_slice(&h_xm3);
+        d_o_sl.copy_from_slice(&h_xm3);
+        let full_slots = DeviceBuf::alloc(t_v3 * topk * hid * 2);
+        let slice_slots = DeviceBuf::alloc(t_v3 * topk * hid * 2);
         unsafe {
             assert_eq!(fuego_launch_ds_mxfp4_moe_wnat_prefill_ex(
                 dw1.ptr, ds1.ptr, dw3.ptr, ds3.ptr, dw2.ptr, ds2.ptr,
-                d_xm3.ptr, d_ids3.ptr as *const i32, d_wts3.ptr as *const f32, d_o_full.ptr,
-                t_v3 as i32, ne as i32, topk as i32, hid as i32, inter as i32, 10.0, 0, stream,
+                d_xm3.ptr, d_ids3.ptr as *const i32, d_wts3.ptr as *const f32, d_o_full.ptr, full_slots.ptr,
+                t_v3 as i32, ne as i32, topk as i32, hid as i32, inter as i32, 10.0, 1, stream,
             ), 1);
             // GU-only + 4-slice W2 v3 (hid=512 -> 8 m64 blocks = 4 slices of 2 m64 blocks!)
             assert_eq!(fuego_launch_ds_mxfp4_moe_wnat_prefill_ex(
                 dw1.ptr, ds1.ptr, dw3.ptr, ds3.ptr, dw2.ptr, ds2.ptr,
-                d_xm3.ptr, d_ids3.ptr as *const i32, d_wts3.ptr as *const f32, std::ptr::null_mut(),
-                t_v3 as i32, ne as i32, topk as i32, hid as i32, inter as i32, 10.0, 1, stream,
+                d_xm3.ptr, d_ids3.ptr as *const i32, d_wts3.ptr as *const f32, d_o_sl.ptr, slice_slots.ptr,
+                t_v3 as i32, ne as i32, topk as i32, hid as i32, inter as i32, 10.0, 2, stream,
             ), 1);
             for sl in 0..4i32 {
                 assert_eq!(fuego_launch_ds_mxfp4_moe_wnat_prefill_w2_slice(
-                    dw2.ptr, ds2.ptr, d_o_sl.ptr, topk as i32, hid as i32, inter as i32, sl * 2, 2, stream,
+                    dw2.ptr, ds2.ptr, d_o_sl.ptr, slice_slots.ptr, d_ids3.ptr as *const i32,
+                    t_v3 as i32, ne as i32, topk as i32, hid as i32, inter as i32, sl * 2, 2, stream,
                 ), 1);
             }
             spark_cuda_stream_sync(stream);
@@ -1460,15 +1459,8 @@ mod tests {
         let mut osl = vec![0u8; t_v3 * hid * 2];
         d_o_full.copy_to_slice(&mut ofull);
         d_o_sl.copy_to_slice(&mut osl);
-        let (mut dv3, mut nav3, mut nbv3) = (0.0f64, 0.0f64, 0.0f64);
-        for i in 0..t_v3 * hid {
-            let a = bf16_to_f32(u16::from_le_bytes([ofull[2 * i], ofull[2 * i + 1]])) as f64;
-            let b = bf16_to_f32(u16::from_le_bytes([osl[2 * i], osl[2 * i + 1]])) as f64;
-            dv3 += a * b; nav3 += a * a; nbv3 += b * b;
-        }
-        let cos_v3 = dv3 / (nav3.sqrt() * nbv3.sqrt()).max(1e-12);
-        println!("[W_nat MoE v3 4-Slice W2 T=112] cos={:.6}", cos_v3);
-        assert!(cos_v3 > 0.9999, "MoE v3 4-slice W2 cosine too low: {}", cos_v3);
+        assert!(ofull != h_xm3, "Full W2 left the shared MLP unchanged");
+        assert!(ofull == osl, "Sliced W2 did not match the full MoE result");
 
         // 6c. Verify Column-Sliced Wire-FP8 pack -> reduce1_and_repack -> reduce_bf16 (sum of 3 copies = 3*x)
         let d_wire1 = DeviceBuf::alloc(t_v3 * 128 * 2);
