@@ -92,12 +92,32 @@ export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
 
 ### 4 Sparks (DeepSeek-V4.1-Flash, Switch 1-Hop Direct)
 
+Prepare the official `DeepSeek-V4.1-Flash-1214` snapshot as a TP4 pack.
+The sharder requires Python `numpy` and `tokenizers==0.22.2`:
+
+```bash
+python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-ds1214 \
+  --out-root /models/ds1214-tp4 --engram-rank 0
+```
+
+Deploy `r0`–`r3` to their corresponding ranks. Every rank needs the small Engram
+weights and its token map. Only `--engram-rank` needs the two large table shards.
+They are symlinked to the official files by default; keep the snapshot accessible
+at that path on the owner, or pass `--copy-engram-tables` to copy them onto that
+rank. For an existing TP4 pack, add `--repair-engram` to the command above to
+fix just the Engram files and index, without rewriting the backbone weights.
+If a host has only its local rank directory, also pass `--repair-rank R`. Use
+the same `--engram-rank` on every host.
+
+Startup fails if any rank lacks valid Engram data, or if there is not exactly
+one table owner. Pass `--no-engram` on **all** ranks to intentionally run without it.
+
 ```bash
 export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
 
 # Ranks 0..3 (pass --http-bind only on rank 0):
 ./target/release/fuego serve-ds1214 \
-  --model-dir /path/to/deepseek-v4.1-flash-tp4 \
+  --model-dir /models/ds1214-tp4/r0 \
   --rank 0 --topo switch --max-seq 36864 \
   --http-bind 0.0.0.0:18080
 ```
@@ -106,6 +126,8 @@ export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
 
 Both servers expose `/health`, `/v1/models`, `/tokenize`, `/v1/completions`, and `/v1/chat/completions`.
 DeepSeek’s `/health` includes `prefill_chunk_tokens`, the maximum number of prompt tokens processed per prefill chunk.
+DeepSeek’s `/health` and `/v1/models` report `engram: true` when Engram is loaded and `engram: false` when it is off.
+The DeepSeek contract harness expects Engram by default; pass `--no-engram` to the harness only when testing an intentionally disabled server.
 
 - `POST /tokenize` takes `prompt` text and optional `add_special_tokens` (default `true`). On DeepSeek this prepends BOS. The response includes `tokens`, `count`, and `max_model_len`.
 - `POST /v1/completions` accepts text or a nonempty array of vocabulary token IDs as `prompt`. IDs are used exactly as supplied, with no automatic BOS. Empty text, empty arrays, and invalid numeric IDs (negative, fractional, or outside the vocabulary) return HTTP 400. Arrays with nonnumeric elements are rejected during JSON deserialization with HTTP 422.

@@ -113,13 +113,110 @@ pub fn build_engram_layout(cfg: &DeepSeekV41TextConfig) -> Vec<EngramLayerMeta> 
     out
 }
 
-/// Optional JSON sidecar (`engram_token_map.json`) generated once from `tokenizer.json`
+/// JSON sidecar (`engram_token_map.json`) generated from `tokenizer.json`
 /// so Rust's compressed token IDs match `engram.py:build_compressed_token_map` 100% bit-for-bit.
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct EngramTokenMapFile {
     pub compressed_vocab_size: usize,
     pub pad_id: i64,
     pub token_map: Vec<i64>,
+}
+
+pub(crate) const ENGRAM_REPAIR: &str =
+    "repair with python3 scripts/shard_ds1214_tp4.py --src-dir OFFICIAL --out-root PACK --repair-engram (add --repair-rank R on a single-rank host and use the same --engram-rank N everywhere)";
+
+#[derive(Debug)]
+pub(crate) struct EngramCheckpoint {
+    pub layers: Vec<EngramLayerMeta>,
+    pub map: EngramTokenMapFile,
+    pub has_table: bool,
+}
+
+impl EngramCheckpoint {
+    pub(crate) fn inspect(
+        cfg: &DeepSeekV41TextConfig,
+        store: &SafetensorsStore,
+        model_dir: &std::path::Path,
+        enabled: bool,
+    ) -> Result<Option<Self>, String> {
+        if !enabled || cfg.engram_layer_ids.is_empty() {
+            return Ok(None);
+        }
+        let rows = cfg.hc_mult.checked_add(1).and_then(|n| n.checked_mul(cfg.hidden_size));
+        let cols = cfg.engram_max_ngram_size.checked_sub(1)
+            .and_then(|n| n.checked_mul(cfg.engram_n_heads))
+            .and_then(|n| n.checked_mul(cfg.engram_head_dim));
+        let (Some(rows), Some(cols)) = (rows, cols) else {
+            return Err("config.json: invalid Engram WKV dimensions".into());
+        };
+        if rows == 0 || cols == 0 || rows % 32 != 0 || cfg.engram_head_dim % 32 != 0 {
+            return Err("config.json: invalid Engram WKV dimensions for 32×32 FP8 blocks".into());
+        }
+        let layers = build_engram_layout(cfg);
+        let has_table = layers.iter().any(|l| {
+            let prefix = format!("layers.{}.engram.embed", l.layer_id);
+            store.has(&format!("{prefix}.weight")) || store.has(&format!("{prefix}.scale"))
+        });
+        for l in &layers {
+            let prefix = format!("layers.{}.engram", l.layer_id);
+            let validate = |suffix, dtype, shape: &[_], item_bytes| {
+                validate_engram_tensor(store, &format!("{prefix}.{suffix}"), dtype, shape, item_bytes)
+            };
+            validate("wkv.weight", "F8_E4M3", &[rows, cols], 1)?;
+            validate("wkv.scale", "F8_E8M0", &[rows / 32, cols / 32], 1)?;
+            for name in ["q_weight", "k_weight"] {
+                validate(name, "BF16", &[cfg.hc_mult, cfg.hidden_size], 2)?;
+            }
+            if has_table {
+                let n = l.num_embeddings;
+                validate("embed.weight", "F8_E4M3", &[n, cfg.engram_head_dim], 1)?;
+                validate("embed.scale", "F8_E8M0", &[n, cfg.engram_head_dim / 32], 1)?;
+            }
+        }
+
+        let map_name = "engram_token_map.json";
+        let txt = std::fs::read_to_string(model_dir.join(map_name))
+            .map_err(|e| format!("{map_name}: {e}"))?;
+        let map: EngramTokenMapFile =
+            serde_json::from_str(&txt).map_err(|e| format!("{map_name}: {e}"))?;
+        if map.token_map.len() != cfg.vocab_size {
+            return Err(format!("{map_name}: expected {} token IDs, got {}", cfg.vocab_size, map.token_map.len()));
+        }
+        if map.compressed_vocab_size != cfg.engram_compressed_vocab_size {
+            return Err(format!("{map_name}: expected compressed vocabulary size {}, got {}", cfg.engram_compressed_vocab_size, map.compressed_vocab_size));
+        }
+        if let Some((id, &mapped)) = map.token_map.iter().enumerate().find(|(_, v)| {
+            **v < 0 || **v as usize >= map.compressed_vocab_size
+        }) {
+            return Err(format!("{map_name}: token {id} maps to out-of-range compressed ID {mapped}"));
+        }
+        if map.token_map.get(cfg.engram_pad_token_id as usize) != Some(&map.pad_id) {
+            return Err(format!("{map_name}: pad_id does not match the mapping for token {}", cfg.engram_pad_token_id));
+        }
+        Ok(Some(Self { layers, map, has_table }))
+    }
+}
+
+fn validate_engram_tensor(
+    store: &SafetensorsStore,
+    name: &str,
+    dtype: &str,
+    shape: &[usize],
+    item_bytes: usize,
+) -> Result<(), String> {
+    let (path, start, meta) = store.locate(name)?;
+    if meta.dtype != dtype || meta.shape != shape {
+        return Err(format!("{name}: expected {dtype} {shape:?}, got {} {:?}", meta.dtype, meta.shape));
+    }
+    let bytes = shape.iter().try_fold(item_bytes, |n, &d| n.checked_mul(d))
+        .ok_or_else(|| format!("{name}: tensor shape is too large"))?;
+    let file_bytes = std::fs::metadata(&path).map_err(|e| format!("{name}: {e}"))?.len();
+    if meta.data_offsets[1].checked_sub(meta.data_offsets[0]) != Some(bytes)
+        || start.checked_add(bytes as u64).is_none_or(|end| end > file_bytes)
+    {
+        return Err(format!("{name}: invalid or truncated tensor payload (expected {bytes} bytes)"));
+    }
+    Ok(())
 }
 
 struct AlignedIoBuf {
@@ -652,6 +749,120 @@ impl EngramHashState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{io::Write, path::{Path, PathBuf}};
+
+    struct CheckpointDir(PathBuf);
+
+    impl Drop for CheckpointDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_checkpoint(
+        dir: &Path,
+        table: bool,
+        omit: &str,
+        change: Option<(&str, &str, &[usize])>,
+    ) {
+        let tensors = [
+            ("wkv.weight", "F8_E4M3", [160, 32], 1),
+            ("wkv.scale", "F8_E8M0", [5, 1], 1),
+            ("q_weight", "BF16", [4, 32], 2),
+            ("k_weight", "BF16", [4, 32], 2),
+            ("embed.weight", "F8_E4M3", [5, 32], 1),
+            ("embed.scale", "F8_E8M0", [5, 1], 1),
+        ];
+        let mut header = serde_json::Map::new();
+        let mut size = 0;
+        for (layer, n) in [(1, 5), (14, 7)] {
+            for (suffix, dtype, mut shape, width) in tensors {
+                let name = format!("layers.{layer}.engram.{suffix}");
+                if name == omit || (!table && suffix.starts_with("embed.")) {
+                    continue;
+                }
+                if suffix.starts_with("embed.") {
+                    shape[0] = n;
+                }
+                let end = size + shape[0] * shape[1] * width;
+                let (dtype, shape) = match change {
+                    Some((target, dtype, shape)) if name == target => (dtype, shape),
+                    _ => (dtype, &shape[..]),
+                };
+                header.insert(name, serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [size, end]}));
+                size = end;
+            }
+        }
+        let data = serde_json::to_vec(&header).unwrap();
+        let mut f = File::create(dir.join("model.safetensors")).unwrap();
+        f.write_all(&(data.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&data).unwrap();
+        f.set_len(8 + data.len() as u64 + size as u64).unwrap();
+    }
+
+    #[test]
+    fn engram_preflight_requires_each_rank_to_have_valid_tensors_and_map() {
+        let path = std::env::temp_dir().join(format!("fuego-engram-preflight-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let root = CheckpointDir(path);
+        let mut cfg = DeepSeekV41TextConfig::ds1214_default();
+        cfg.vocab_size = 4;
+        cfg.hidden_size = 32;
+        cfg.engram_head_dim = 32;
+        cfg.engram_n_heads = 1;
+        cfg.engram_max_ngram_size = 2;
+        cfg.engram_vocab_size = 5;
+        cfg.engram_num_embeddings = vec![5, 7];
+        cfg.engram_compressed_vocab_size = 3;
+        let valid_map = r#"{"compressed_vocab_size":3,"pad_id":1,"token_map":[0,1,1,2]}"#;
+
+        for rank in 0..4 {
+            let dir = root.0.join(format!("r{rank}"));
+            std::fs::create_dir(&dir).unwrap();
+            let map_path = dir.join("engram_token_map.json");
+            let inspect = |enabled| {
+                EngramCheckpoint::inspect(&cfg, &SafetensorsStore::open(&dir).unwrap(), &dir, enabled)
+            };
+
+            // Exercise the non-owner and the owner paths at every rank.
+            for table in [false, true] {
+                write_checkpoint(&dir, table, "", None);
+                std::fs::write(&map_path, valid_map).unwrap();
+                assert_eq!(inspect(true).unwrap().unwrap().has_table, table);
+                for suffix in ["wkv.weight", "wkv.scale", "q_weight", "k_weight", "embed.weight", "embed.scale"] {
+                    if !table && suffix.starts_with("embed.") {
+                        continue;
+                    }
+                    for layer in [1, 14] {
+                        let name = format!("layers.{layer}.engram.{suffix}");
+                        write_checkpoint(&dir, table, &name, None);
+                        let err = inspect(true).unwrap_err();
+                        assert!(err.contains(&name), "rank {rank}: {err}");
+                    }
+                }
+            }
+
+            write_checkpoint(&dir, true, "", Some(("layers.14.engram.embed.scale", "F8_E8M0", &[5, 1])));
+            assert!(inspect(true).unwrap_err().contains("expected F8_E8M0 [7, 1]"));
+            write_checkpoint(&dir, false, "", Some(("layers.1.engram.k_weight", "F16", &[4, 32])));
+            assert!(inspect(true).unwrap_err().contains("expected BF16 [4, 32]"));
+            write_checkpoint(&dir, false, "", None);
+            std::fs::remove_file(&map_path).unwrap();
+            assert!(inspect(true).unwrap_err().contains("engram_token_map.json"));
+            assert!(inspect(false).unwrap().is_none());
+
+            for (map, err) in [
+                (r#"{"compressed_vocab_size":3,"pad_id":1,"token_map":[0,1,1]}"#, "expected 4 token IDs"),
+                (r#"{"compressed_vocab_size":4,"pad_id":1,"token_map":[0,1,1,2]}"#, "expected compressed vocabulary size 3"),
+                (r#"{"compressed_vocab_size":3,"pad_id":1,"token_map":[0,-1,1,2]}"#, "out-of-range"),
+                (r#"{"compressed_vocab_size":3,"pad_id":1,"token_map":[0,1,1,3]}"#, "out-of-range"),
+                (r#"{"compressed_vocab_size":3,"pad_id":0,"token_map":[0,1,1,2]}"#, "pad_id does not match"),
+            ] {
+                std::fs::write(&map_path, map).unwrap();
+                assert!(inspect(true).unwrap_err().contains(err), "rank {rank}: {err}");
+            }
+        }
+    }
 
     #[test]
     fn test_ds1214_engram_primes_match_exact_num_embeddings() {
