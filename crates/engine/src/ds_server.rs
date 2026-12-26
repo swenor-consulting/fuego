@@ -2326,7 +2326,7 @@ fn worker_reply_dropped() -> Response {
 
 fn encode_text(tokenizer: &Tokenizer, text: &str, add_special_tokens: bool) -> tokenizers::Result<Vec<u32>> {
     let enc = tokenizer.encode(text, false)?;
-    let mut ids = Vec::with_capacity(enc.get_ids().len() + usize::from(add_special_tokens));
+    let mut ids = Vec::new();
     if add_special_tokens {
         ids.push(DS_BOS);
     }
@@ -2847,6 +2847,14 @@ mod tests {
         ] {
             let response = post("/v1/completions", serde_json::json!({"prompt": prompt, "max_tokens": 1})).await.unwrap();
             assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+        }
+
+        for prompt in [
+            serde_json::json!([1, "2"]), serde_json::json!([true]), serde_json::json!([null]),
+            serde_json::json!([{}]), serde_json::json!([[1]]),
+        ] {
+            let response = post("/v1/completions", serde_json::json!({"prompt": prompt, "max_tokens": 1})).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 422 "), "{response}");
         }
 
         for (prompt, expected) in [

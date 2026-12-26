@@ -926,14 +926,23 @@ def run_suite(url: str, skip_batch: bool = False):
             "sampled": http_sse(url, "/v1/chat/completions", dict(forced, temperature=0.8, seed=7)),
         }
         status, buffered = http_json(url, chat_path, forced)
-        ready = threading.Barrier(5)
+        ready = threading.Barrier(4 if deepseek else 5)
+        forced_started = threading.Event()
 
-        def forced_worker(i: int):
-            ready.wait(timeout=30)
-            return http_sse(url, chat_path, dict(forced, max_tokens=want + i, ignore_eos=i < 4))
+        def mixed_worker(i: int):
+            if deepseek and i == 4:
+                # Send the stopping request into active forced generation, not after it.
+                if not forced_started.wait(timeout=30):
+                    return None
+            else:
+                ready.wait(timeout=30)
+            return http_sse(
+                url, chat_path, dict(forced, max_tokens=want + i, ignore_eos=i < 4),
+                started=forced_started if deepseek and i < 4 else None,
+            )
 
         with ThreadPoolExecutor(max_workers=5) as pool:
-            *slots, natural = pool.map(forced_worker, range(5))
+            *slots, natural = pool.map(mixed_worker, range(5))
         counts = {k: r["usage"].get("completion_tokens") for k, r in runs.items()}
         counts["batched"] = [r["usage"].get("completion_tokens") for r in slots]
         greedy = [runs["speculative"], runs["plain"], *slots]
@@ -944,9 +953,11 @@ def run_suite(url: str, skip_batch: bool = False):
             and all(r["content"].startswith(plain["content"]) for r in greedy)
             and status == 200 and buffered["usage"]["completion_tokens"] == want
             and buffered["choices"][0]["finish_reason"] == "length"
+            and natural is not None and natural["saw_done"]
             and natural["finish_reason"] == "stop" and natural["content"] == plain["content"]
-            and (not deepseek or any(in_ds_batch(r) for r in slots)),
-            f"counts={counts} modes={[r['timings'].get('mode') for r in slots]} natural={natural['finish_reason']}",
+            and (not deepseek or (in_ds_batch(natural) and any(in_ds_batch(r) for r in slots))),
+            f"counts={counts} forced_modes={[r['timings'].get('mode') for r in slots]} "
+            f"natural={None if natural is None else (natural['finish_reason'], natural['timings'].get('mode'))}",
         )
 
         def cached(salt):
