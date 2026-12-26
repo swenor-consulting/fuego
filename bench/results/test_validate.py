@@ -313,6 +313,7 @@ class TestArtifactClaims(unittest.TestCase):
             "mode": "tp1-dflash2",
             "topology": "local",
             "reasoning_effort": "none",
+            "temperature": 0.0,
             "engine_revision": rev,
             "gsm8k_correct": ev_art["gsm8k_correct"],
             "gsm8k_total": 40,
@@ -345,8 +346,10 @@ class TestArtifactClaims(unittest.TestCase):
                 ev_art.pop(dk, None)
 
         sp_art["engine_revision"] = rev
+        sp_art["max_seq"] = 36864 if effort == "none" else 49152
         sp_art["reasoning_effort"] = effort
         sp_art["context_sweep"]["engine_revision"] = rev
+        sp_art["context_sweep"]["max_seq"] = 36864 if effort == "none" else 49152
         sp_art["context_sweep"]["reasoning_effort"] = effort
         sp_art["context_sweep"]["mode"] = "tp1-dflash2"
         if effort == "none":
@@ -1004,28 +1007,31 @@ class TestArtifactClaims(unittest.TestCase):
             "finish_reason": "length", "timings": {"mode": "tp1-dflash2", "cached_prefix_tokens": 0}, "mode": "tp1-dflash2", "_text": "x",
         }
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "medium", "--max-reasoning-tokens", "4096"]), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 49152)), \
              mock.patch.object(ds1214_head_to_head, "sse_chat", return_value=dict(cut_resp)):
             with self.assertRaisesRegex(RuntimeError, "must be 'stop'"):
                 ds1214_head_to_head.main()
         with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", rev, "--sizes", "1024", "--reps", "1", "--out", "/tmp/x.json", "--reasoning-effort", "medium", "--max-reasoning-tokens", "4096"]), \
-             mock.patch.object(muse_context_sweep, "detect_model", return_value="m"), \
+             mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("m", 49152)), \
              mock.patch.object(muse_context_sweep, "build_prompt_for_target", return_value="tag\nbody"), \
              mock.patch.object(muse_context_sweep, "sse_chat", return_value=dict(cut_resp)):
             with self.assertRaisesRegex(RuntimeError, "must be 'stop'"):
                 muse_context_sweep.main()
 
-        # Valid ds1214_head_to_head run writes top-level engine_revision (P1.3).
+        # Valid ds1214_head_to_head run writes top-level engine_revision and max_seq (P1.3).
         ok_resp = {
             "prompt_tokens": 100, "cached_prefix_tokens": 0, "completion_tokens": 256,
             "reasoning_tokens": 0, "ttft_ms": 100.0, "decode_tps": 50.0, "total_ms": 5200.0,
-            "finish_reason": "stop", "timings": {"prefill_ms": 50.0, "cached_prefix_tokens": 100}, "preview": "ok",
+            "finish_reason": "stop", "timings": {"prefill_ms": 50.0, "cached_prefix_tokens": 100}, "_text": "ok",
         }
         out_p = self.root / "h2h_ok.json"
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
-             mock.patch.object(ds1214_head_to_head, "sse_chat", return_value=dict(ok_resp)):
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864)), \
+             mock.patch.object(ds1214_head_to_head, "sse_chat", side_effect=lambda *a, **k: dict(ok_resp)):
             ds1214_head_to_head.main()
         written = json.loads(out_p.read_text(encoding="utf-8"))
         self.assertEqual(written["engine_revision"], rev)
+        self.assertEqual(written["max_seq"], 36864)
 
     def test_p1_1_muse_thinking_followup_swa_boundary_and_real_rows(self):
         # Real observed Muse Thinking On follow-up rows (numbers only: 1K & 8K intact) + SWA boundary tests.
@@ -1107,10 +1113,12 @@ class TestArtifactClaims(unittest.TestCase):
             with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "low", "--max-reasoning-tokens", bad]):
                 with self.assertRaisesRegex(ValueError, "1..16384"):
                     muse_context_sweep.main()
-        # Upper boundary 16384 passes validator
+        # Upper boundary 16384 passes validator (with max_seq large enough for 32K followup + 256 + 16384)
         sp, q, sp_art, _ = self._build_v15_pair("low", "p2_16384", include_diagnostics=True)
         sp_art["max_reasoning_tokens"] = 16384
         sp_art["context_sweep"]["max_reasoning_tokens"] = 16384
+        sp_art["max_seq"] = 65536
+        sp_art["context_sweep"]["max_seq"] = 65536
         self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_p2_16384.json")
         self.data["variants"] = {"muse1-low": {"profile": "muse1", "reasoning_effort": "low", "status": "ready", "speed": sp, "quality": q}}
         validate.REPORT.write_text(json.dumps(self.data))
@@ -1259,7 +1267,7 @@ class TestArtifactClaims(unittest.TestCase):
         self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
         self.reject("timings.prompt_tokens missing")
 
-        # Variant concurrency_sweep pointing to missing artifact must be rejected.
+        # Variant concurrency_sweep is refused with a clear message (planned for TASK-35).
         sp, q, _, _ = self._build_v15_pair("medium", "aud_var_cs", include_diagnostics=True)
         self.data["variants"] = {
             "muse1-medium": {
@@ -1276,7 +1284,7 @@ class TestArtifactClaims(unittest.TestCase):
                 },
             }
         }
-        self.reject("missing artifact")
+        self.reject("concurrency_sweep is not supported for variants")
 
         # Zero-reasoning multi-block Muse Thinking On turn with 1900 visible tokens wrapping SWA (cached=0) passes.
         sp, q, sp_art, _ = self._build_v15_pair("low", "aud_mb_wrap", include_diagnostics=True)
@@ -1337,10 +1345,11 @@ class TestArtifactClaims(unittest.TestCase):
                 "total_ms": 2500.0,
                 "finish_reason": "stop",
                 "timings": {"prefill_ms": 50.0, "cached_prefix_tokens": 101},
-                "preview": "ok",
+                "_text": "ok",
             }
         out_p = self.root / "h2h_think_ok.json"
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--reasoning-effort", "medium", "--max-reasoning-tokens", "4096", "--concurrency", "1", "--out", str(out_p)]), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 49152)), \
              mock.patch.object(ds1214_head_to_head, "sse_chat", side_effect=fake_sse):
             ds1214_head_to_head.main()
         # Every measured call after warmup (index 1..end) must carry max_reasoning_tokens=4096 (including prefill, both prefix turns, concurrency).
@@ -1403,38 +1412,29 @@ class TestArtifactClaims(unittest.TestCase):
         validate.validate()
 
     def test_rev23e_3_stage4_concurrency_sweep_matches_anchor(self):
-        # Stage 4 concurrency_sweep whose reasoning_effort or revision disagrees with its anchor is rejected.
-        sp, q, _, _ = self._build_v15_pair("medium", "r23e_s4", include_diagnostics=True)
+        # Main-profile Stage 4 concurrency_sweep whose reasoning_effort or revision disagrees with its anchor is rejected.
+        orig_cs = copy.deepcopy(self.data["concurrency_sweep"]["muse1"])
         cs_art = json.loads((self.root / "bench/results/runs/muse1/concurrency_sweep.json").read_text())
-        # Committed muse1 concurrency_sweep has reasoning_effort='none', while variant is 'medium'.
+        cs_art["reasoning_effort"] = "medium"
         cs_rel = "bench/results/runs/muse1/cs_r23e_wrong_eff.json"
         cs_raw = json.dumps(cs_art).encode()
         (self.root / cs_rel).write_bytes(cs_raw)
-        self.data["variants"] = {
-            "muse1-medium": {
-                "profile": "muse1",
-                "reasoning_effort": "medium",
-                "status": "ready",
-                "speed": sp,
-                "quality": q,
-                "concurrency_sweep": {
-                    "artifact": cs_rel,
-                    "sha256": hashlib.sha256(cs_raw).hexdigest(),
-                    "revision": sp["source"]["revision"],
-                    "measured_at": "2026-12-26T12:00:00Z",
-                },
-            }
+        self.data["concurrency_sweep"]["muse1"] = {
+            "artifact": cs_rel,
+            "sha256": hashlib.sha256(cs_raw).hexdigest(),
+            "revision": self.data["speed"]["muse1"]["source"]["revision"],
+            "measured_at": "2026-12-26T12:00:00Z",
         }
         self.reject("artifact reasoning_effort mismatch")
 
         # Matching model/topology/effort/revision passes Stage 4 anchor validation.
-        cs_art["reasoning_effort"] = "medium"
-        cs_art["engine_revision"] = sp["source"]["revision"]
+        cs_art["reasoning_effort"] = "none"
         cs_raw_ok = json.dumps(cs_art).encode()
         (self.root / cs_rel).write_bytes(cs_raw_ok)
-        self.data["variants"]["muse1-medium"]["concurrency_sweep"]["sha256"] = hashlib.sha256(cs_raw_ok).hexdigest()
+        self.data["concurrency_sweep"]["muse1"]["sha256"] = hashlib.sha256(cs_raw_ok).hexdigest()
         validate.REPORT.write_text(json.dumps(self.data))
         validate.validate()
+        self.data["concurrency_sweep"]["muse1"] = orig_cs
 
     def test_provenance_audit_hardening_mode_symlinks_stage4_and_eof(self):
         from unittest import mock
@@ -1490,23 +1490,22 @@ class TestArtifactClaims(unittest.TestCase):
         self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
         self.reject("avg_ttft_ms .* exceeds wall_s")
 
-        # 4. Stage 4 empty slot dicts and impossible peak_concurrency rejected.
-        sp, q, _, _ = self._build_v15_pair("medium", "pa_s4_bad", include_diagnostics=True)
+        # 4. Main-profile Stage 4 empty slot dicts rejected.
+        self.data.pop("variants", None)
+        orig_cs = copy.deepcopy(self.data["concurrency_sweep"]["muse1"])
         cs_art = json.loads((self.root / "bench/results/runs/muse1/concurrency_sweep.json").read_text())
-        cs_art["reasoning_effort"] = "medium"
-        cs_art["engine_revision"] = sp["source"]["revision"]
         cs_art["sizes"]["1024"]["levels"]["2"]["repeats"][0]["requests"] = [{}, {}]
         cs_rel = "bench/results/runs/muse1/cs_pa_empty.json"
         cs_raw = json.dumps(cs_art).encode()
         (self.root / cs_rel).write_bytes(cs_raw)
-        self.data["variants"] = {
-            "muse1-medium": {
-                "profile": "muse1", "reasoning_effort": "medium", "status": "ready",
-                "speed": sp, "quality": q,
-                "concurrency_sweep": {"artifact": cs_rel, "sha256": hashlib.sha256(cs_raw).hexdigest(), "revision": sp["source"]["revision"], "measured_at": "2026-12-26T12:00:00Z"},
-            }
+        self.data["concurrency_sweep"]["muse1"] = {
+            "artifact": cs_rel,
+            "sha256": hashlib.sha256(cs_raw).hexdigest(),
+            "revision": self.data["speed"]["muse1"]["source"]["revision"],
+            "measured_at": "2026-12-26T12:00:00Z",
         }
         self.reject("request must have ok=true")
+        self.data["concurrency_sweep"]["muse1"] = orig_cs
 
         # 5. Premature EOF without [DONE] rejected in both SSE helpers; calibration allows empty completion.
         eof_lines = [
@@ -1595,31 +1594,20 @@ class TestArtifactClaims(unittest.TestCase):
         self.data["speed"]["muse1"] = orig_sp_m1
         self.data["quality"]["muse1"] = orig_q_m1
 
-        # 5. P2: Stage 4 peak_concurrency is required, recomputed across all ok levels (including above
+        # 5. P2: Main-profile Stage 4 peak_concurrency is required, recomputed across all ok levels (including above
         #    max_concurrent_slots), passes with 8 live slots and best raw throughput at 16, and fails if
         #    missing or wrong.
-        sp, q, _, _ = self._build_v15_pair("medium", "r23f_s4_peak", include_diagnostics=True)
+        orig_cs = copy.deepcopy(self.data["concurrency_sweep"]["muse1"])
         cs_art = json.loads((self.root / "bench/results/runs/muse1/concurrency_sweep.json").read_text())
-        cs_art["reasoning_effort"] = "medium"
-        cs_art["engine_revision"] = sp["source"]["revision"]
         cs_art["max_concurrent_slots"] = 8
         cs_rel = "bench/results/runs/muse1/cs_r23f_slots8_peak16.json"
         cs_raw = json.dumps(cs_art).encode()
         (self.root / cs_rel).write_bytes(cs_raw)
-        self.data["variants"] = {
-            "muse1-medium": {
-                "profile": "muse1",
-                "reasoning_effort": "medium",
-                "status": "ready",
-                "speed": sp,
-                "quality": q,
-                "concurrency_sweep": {
-                    "artifact": cs_rel,
-                    "sha256": hashlib.sha256(cs_raw).hexdigest(),
-                    "revision": sp["source"]["revision"],
-                    "measured_at": "2026-12-26T12:00:00Z",
-                },
-            }
+        self.data["concurrency_sweep"]["muse1"] = {
+            "artifact": cs_rel,
+            "sha256": hashlib.sha256(cs_raw).hexdigest(),
+            "revision": self.data["speed"]["muse1"]["source"]["revision"],
+            "measured_at": "2026-12-26T12:00:00Z",
         }
         validate.REPORT.write_text(json.dumps(self.data))
         validate.validate()
@@ -1629,7 +1617,7 @@ class TestArtifactClaims(unittest.TestCase):
         cs_wrong["sizes"]["1024"]["peak_concurrency"] = 8
         cs_wrong_raw = json.dumps(cs_wrong).encode()
         (self.root / cs_rel).write_bytes(cs_wrong_raw)
-        self.data["variants"]["muse1-medium"]["concurrency_sweep"]["sha256"] = hashlib.sha256(cs_wrong_raw).hexdigest()
+        self.data["concurrency_sweep"]["muse1"]["sha256"] = hashlib.sha256(cs_wrong_raw).hexdigest()
         self.reject("peak_concurrency \\(8\\) disagrees with best ok level \\(16\\)")
 
         # Missing peak_concurrency must fail.
@@ -1637,33 +1625,9 @@ class TestArtifactClaims(unittest.TestCase):
         cs_nopk["sizes"]["1024"].pop("peak_concurrency")
         cs_nopk_raw = json.dumps(cs_nopk).encode()
         (self.root / cs_rel).write_bytes(cs_nopk_raw)
-        self.data["variants"]["muse1-medium"]["concurrency_sweep"]["sha256"] = hashlib.sha256(cs_nopk_raw).hexdigest()
+        self.data["concurrency_sweep"]["muse1"]["sha256"] = hashlib.sha256(cs_nopk_raw).hexdigest()
         self.reject("missing peak_concurrency")
-
-        # 6. Variant with concurrency_sweep missing speed or missing speed.source.revision must fail before sweep check.
-        self.data["variants"] = {
-            "muse1-medium": {
-                "profile": "muse1",
-                "reasoning_effort": "medium",
-                "status": "tuning",
-                "concurrency_sweep": {
-                    "artifact": cs_rel,
-                    "sha256": hashlib.sha256(cs_raw).hexdigest(),
-                    "revision": sp["source"]["revision"],
-                    "measured_at": "2026-12-26T12:00:00Z",
-                },
-            }
-        }
-        (self.root / cs_rel).write_bytes(cs_raw)
-        self.reject("concurrency_sweep: requires speed.source.revision")
-
-        sp_norev, _, sp_norev_art, _ = self._build_v15_pair("medium", "r23f_norev", include_diagnostics=True)
-        sp_norev["source"].pop("revision")
-        sp_norev_art.pop("engine_revision", None)
-        sp_norev_art["context_sweep"].pop("engine_revision", None)
-        self._rewrite_section(sp_norev, sp_norev_art, "bench/results/runs/muse1/speed_r23f_norev.json")
-        self.data["variants"]["muse1-medium"]["speed"] = sp_norev
-        self.reject("concurrency_sweep: requires speed.source.revision")
+        self.data["concurrency_sweep"]["muse1"] = orig_cs
 
     def test_rev23g_no_silent_defaults_in_validator_or_producers(self):
         from unittest import mock
@@ -1691,7 +1655,7 @@ class TestArtifactClaims(unittest.TestCase):
             return {
                 "prompt_tokens": 100, "cached_prefix_tokens": 0, "completion_tokens": 256,
                 "reasoning_tokens": 0, "ttft_ms": 100.0, "decode_tps": 50.0, "total_ms": 5200.0,
-                "finish_reason": "stop", "timings": {"prefill_ms": 50.0, "cached_prefix_tokens": 100}, "preview": "ok",
+                "finish_reason": "stop", "timings": {"prefill_ms": 50.0, "cached_prefix_tokens": 100}, "_text": "ok",
             }
 
         # Missing reasoning_tokens on prefix_cache turn2 raises
@@ -1703,6 +1667,7 @@ class TestArtifactClaims(unittest.TestCase):
                 r.pop("reasoning_tokens")
             return r
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864)), \
              mock.patch.object(ds1214_head_to_head, "sse_chat", side_effect=missing_pc_rt):
             with self.assertRaisesRegex(RuntimeError, "Prefix probe turn2 missing measured reasoning_tokens"):
                 ds1214_head_to_head.main()
@@ -1716,6 +1681,7 @@ class TestArtifactClaims(unittest.TestCase):
                 r["timings"].pop("cached_prefix_tokens")
             return r
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864)), \
              mock.patch.object(ds1214_head_to_head, "sse_chat", side_effect=missing_t2_cached):
             with self.assertRaisesRegex(RuntimeError, "Prefix probe turn2 missing measured timings.cached_prefix_tokens"):
                 ds1214_head_to_head.main()
@@ -1729,6 +1695,7 @@ class TestArtifactClaims(unittest.TestCase):
                 r.pop("reasoning_tokens")
             return r
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864)), \
              mock.patch.object(ds1214_head_to_head, "sse_chat", side_effect=missing_wl_rt):
             with self.assertRaisesRegex(RuntimeError, "missing measured reasoning_tokens"):
                 ds1214_head_to_head.main()
@@ -1761,7 +1728,7 @@ class TestArtifactClaims(unittest.TestCase):
             "finish_reason": "length", "mode": "tp1-dflash2", "_text": "ok",
         }
         with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", rev, "--sizes", "1024", "--reps", "1", "--out", str(self.root / "cs_r23g.json")]), \
-             mock.patch.object(muse_context_sweep, "detect_model", return_value="m"), \
+             mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("m", 36864)), \
              mock.patch.object(muse_context_sweep, "build_prompt_for_target", return_value="tag\nbody"), \
              mock.patch.object(muse_context_sweep, "sse_chat", return_value=dict(no_rt_trial)):
             with self.assertRaisesRegex(RuntimeError, "missing measured reasoning_tokens"):
@@ -1783,6 +1750,214 @@ class TestArtifactClaims(unittest.TestCase):
         self._rewrite_section(sp_cs, sp_cs_art, "bench/results/runs/muse1/speed_r23g_prev_nort.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp_cs, "quality": q_cs}}
         self.reject("missing reasoning_tokens")
+
+    def test_rev23h_variant_cs_refused_temperature_max_seq_and_full_prefix_turn2(self):
+        from unittest import mock
+        bench_dir = validate.ROOT / "bench"
+        scripts_dir = validate.ROOT / "scripts"
+        for d in (bench_dir, scripts_dir):
+            if str(d) not in sys.path:
+                sys.path.insert(0, str(d))
+        import ds1214_head_to_head  # noqa: E402
+        import eval_fuego  # noqa: E402
+        import muse_context_sweep  # noqa: E402
+
+        # 1. Variant concurrency_sweep is refused for both tuning and ready variants.
+        for vst in ("tuning", "ready"):
+            sp, q, _, _ = self._build_v15_pair("medium", f"r23h_vcs_{vst}", include_diagnostics=True)
+            self.data["variants"] = {
+                "muse1-medium": {
+                    "profile": "muse1",
+                    "reasoning_effort": "medium",
+                    "status": vst,
+                    "speed": sp,
+                    "quality": q,
+                    "concurrency_sweep": {
+                        "artifact": "bench/results/runs/muse1/concurrency_sweep.json",
+                        "sha256": "a" * 64,
+                        "revision": sp["source"]["revision"],
+                        "measured_at": "2026-12-26T12:00:00Z",
+                    },
+                }
+            }
+            self.reject("concurrency_sweep is not supported for variants")
+
+        # 2. eval_fuego writes temperature into summary; validator requires stage1.temperature == 0 on new ready runs.
+        for temp_arg, expected_t in (("0.0", 0.0), ("0.7", 0.7)):
+            out_s1 = self.root / f"stage1_t_{temp_arg}.json"
+            with mock.patch.object(sys, "argv", ["eval_fuego.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--gsm8k", "0", "--humaneval", "0", "--parity-prompts", "0", "--temperature", temp_arg, "--out", str(out_s1)]):
+                eval_fuego.main()
+            s1_written = json.loads(out_s1.read_text(encoding="utf-8"))
+            self.assertEqual(s1_written["temperature"], expected_t)
+        with mock.patch.object(sys, "argv", ["eval_fuego.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--gsm8k", "0", "--humaneval", "0", "--temperature", "-0.1"]):
+            with self.assertRaisesRegex(ValueError, "--temperature"):
+                eval_fuego.main()
+
+        for bad_temp in ("__MISSING__", 0.1, False):
+            sp, q, _, ev = self._build_v15_pair("medium", f"r23h_t_{bad_temp}", include_diagnostics=True)
+            st1_p = self.root / ev["stage1"]["artifact"]
+            st1_obj = json.loads(st1_p.read_text(encoding="utf-8"))
+            if bad_temp == "__MISSING__":
+                st1_obj.pop("temperature")
+            else:
+                st1_obj["temperature"] = bad_temp
+            st1_raw = json.dumps(st1_obj).encode()
+            st1_p.write_bytes(st1_raw)
+            ev["stage1"]["sha256"] = hashlib.sha256(st1_raw).hexdigest()
+            self._rewrite_section(q, ev, f"bench/results/runs/muse1/eval_r23h_t_{bad_temp}.json")
+            self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+            self.reject("stage1 artifact requires temperature=0")
+
+        # 3. Both Stage 3 programs read max_model_len from /v1/models, write max_seq, and stop if missing.
+        class _JsonResp:
+            def __init__(self, obj):
+                self._raw = json.dumps(obj).encode("utf-8")
+            def read(self):
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        rev = "a" * 40
+        with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m", "max_model_len": 49152}]})):
+            self.assertEqual(ds1214_head_to_head.detect_model_info("http://127.0.0.1:18080", requested_model="m"), ("m", 49152))
+        with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m"}]})):
+            with self.assertRaisesRegex(RuntimeError, "max_model_len"):
+                ds1214_head_to_head.detect_model_info("http://127.0.0.1:18080", requested_model="m")
+        with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "other", "max_model_len": 36864}]})):
+            with self.assertRaisesRegex(RuntimeError, "not found in /v1/models"):
+                ds1214_head_to_head.detect_model_info("http://127.0.0.1:18080", requested_model="m")
+        with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m", "max_model_len": 36864}]})):
+            self.assertEqual(muse_context_sweep.detect_model_info("http://127.0.0.1:18080"), ("m", 36864))
+        with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m", "max_model_len": 0}]})):
+            with self.assertRaisesRegex(RuntimeError, "max_model_len"):
+                muse_context_sweep.detect_model_info("http://127.0.0.1:18080")
+
+        # muse_context_sweep writes max_seq from /v1/models into sweep JSON.
+        cs_out = self.root / "cs_r23h_maxseq.json"
+        cs_trial = {
+            "prompt_tokens": 1024, "cached_prefix_tokens": 0, "completion_tokens": 256,
+            "reasoning_tokens": 0, "ttft_ms": 100.0, "decode_tps": 50.0, "total_ms": 5200.0,
+            "finish_reason": "length", "mode": "tp1-dflash2", "_text": "full answer",
+        }
+        with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", rev, "--sizes", "1024", "--reps", "1", "--out", str(cs_out)]), \
+             mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m", "max_model_len": 49152}]})), \
+             mock.patch.object(muse_context_sweep, "build_prompt_for_target", return_value="tag\nbody"), \
+             mock.patch.object(muse_context_sweep, "sse_chat", side_effect=lambda *a, **k: dict(cs_trial)):
+            muse_context_sweep.main()
+        cs_written = json.loads(cs_out.read_text(encoding="utf-8"))
+        self.assertEqual(cs_written["max_seq"], 49152)
+
+        # Validator checks max_seq presence, equality between speed and context_sweep, and >= max_prompt + whole_budget.
+        sp, q, sp_art, _ = self._build_v15_pair("medium", "r23h_noms", include_diagnostics=True)
+        sp_art.pop("max_seq")
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_r23h_noms.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("speed.max_seq: must be positive int")
+
+        sp, q, sp_art, _ = self._build_v15_pair("medium", "r23h_nocsms", include_diagnostics=True)
+        sp_art["context_sweep"].pop("max_seq")
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_r23h_nocsms.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("context_sweep.max_seq: must be positive int")
+
+        sp, q, sp_art, _ = self._build_v15_pair("medium", "r23h_diffms", include_diagnostics=True)
+        sp_art["context_sweep"]["max_seq"] = 65536
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_r23h_diffms.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        self.reject("context_sweep max_seq .* != speed artifact")
+
+        # Exact boundary check on Thinking On (max_prompt + 256 + 4096 passes; -1 fails) and Off (max_prompt + 256 passes; -1 fails).
+        for eff, budget in (("medium", 256 + 4096), ("none", 256)):
+            sp, q, sp_art, _ = self._build_v15_pair(eff, f"r23h_bound_{eff}", include_diagnostics=True)
+            cs_sz = sp_art["context_sweep"]["sizes"]
+            max_p = max(
+                tr["prompt_tokens"]
+                for sz_k in ("1024", "8192", "32768")
+                for kind in ("fresh", "followup")
+                for tr in cs_sz[sz_k][kind]
+            )
+            sp_art["max_seq"] = max_p + budget
+            sp_art["context_sweep"]["max_seq"] = max_p + budget
+            self._rewrite_section(sp, sp_art, f"bench/results/runs/muse1/speed_r23h_ok_{eff}.json")
+            self.data["variants"] = {f"muse1-{eff}": {"profile": "muse1", "reasoning_effort": eff, "status": "ready", "speed": sp, "quality": q}}
+            validate.REPORT.write_text(json.dumps(self.data))
+            validate.validate()
+
+            sp_art["max_seq"] = max_p + budget - 1
+            sp_art["context_sweep"]["max_seq"] = max_p + budget - 1
+            self._rewrite_section(sp, sp_art, f"bench/results/runs/muse1/speed_r23h_short_{eff}.json")
+            self.reject("max_seq .* must be >= largest prompt")
+
+        # 4. Prefix probe Turn 2 receives the FULL Turn 1 answer (>160 chars, newlines + literal \n), and no text/preview enters the artifact.
+        long_turn1 = ("Line 1 with literal \\n token.\n" + "A" * 220 + "\nTAIL_MARKER_END")
+        self.assertGreater(len(long_turn1), 240)
+        captured_msgs = []
+        def fake_sse_full(url, model, msgs, max_tokens, extra=None, api_key=None):
+            captured_msgs.append(msgs)
+            return {
+                "prompt_tokens": 100 if len(msgs) == 1 else 260,
+                "cached_prefix_tokens": 0 if len(msgs) == 1 else 100,
+                "completion_tokens": 256 if max_tokens == 256 else 32,
+                "reasoning_tokens": 0,
+                "ttft_ms": 100.0,
+                "decode_tps": 50.0,
+                "total_ms": 5200.0,
+                "finish_reason": "stop",
+                "timings": {"prefill_ms": 50.0, "cached_prefix_tokens": 100},
+                "_text": long_turn1,
+            }
+        h2h_out = self.root / "h2h_r23h_full.json"
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(h2h_out)]), \
+             mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m", "max_model_len": 36864}]})), \
+             mock.patch.object(ds1214_head_to_head, "sse_chat", side_effect=fake_sse_full):
+            ds1214_head_to_head.main()
+        # Find the multi-turn prefix probe Turn 2 call (3 messages: user, assistant, user)
+        turn2_calls = [m for m in captured_msgs if len(m) == 3]
+        self.assertEqual(len(turn2_calls), 1)
+        self.assertEqual(turn2_calls[0][1]["role"], "assistant")
+        self.assertEqual(turn2_calls[0][1]["content"], long_turn1)
+        raw_h2h = h2h_out.read_text(encoding="utf-8")
+        self.assertNotIn("TAIL_MARKER_END", raw_h2h)
+        self.assertNotIn('"_text"', raw_h2h)
+        self.assertNotIn('"preview"', raw_h2h)
+        parsed_h2h = json.loads(raw_h2h)
+        self.assertEqual(parsed_h2h["max_seq"], 36864)
+
+        # 5. Cloud validator enforces reported==240 on Thinking entries and decode_tps formula on streamed trials.
+        self.data.pop("variants", None)
+        validate.REPORT.write_text(json.dumps(self.data))
+        cloud_p = self.root / "bench/results/cloud_v1.json"
+        cloud_data = json.loads(cloud_p.read_text(encoding="utf-8"))
+        # Pick a streamed Claude Thinking entry
+        slug = "claude-sonnet-5-6-medium"
+        ev_c_p = self.root / "bench/results/runs/cloud" / slug / "eval.json"
+        orig_ev_raw = ev_c_p.read_bytes()
+        ev_c = json.loads(orig_ev_raw.decode("utf-8"))
+        ev_c["reasoning_usage"]["reported"] = 239
+        bad_ev_raw = json.dumps(ev_c).encode("utf-8")
+        ev_c_p.write_bytes(bad_ev_raw)
+        cloud_data["models"][slug]["eval_sha256"] = hashlib.sha256(bad_ev_raw).hexdigest()
+        cloud_p.write_text(json.dumps(cloud_data))
+        with self.assertRaisesRegex(ValueError, "reasoning_usage must report all 240 items"):
+            validate.validate()
+        ev_c_p.write_bytes(orig_ev_raw)
+        cloud_data["models"][slug]["eval_sha256"] = hashlib.sha256(orig_ev_raw).hexdigest()
+
+        sp_c_p = self.root / "bench/results/runs/cloud" / slug / "speed.json"
+        orig_sp_raw = sp_c_p.read_bytes()
+        sp_c = json.loads(orig_sp_raw.decode("utf-8"))
+        sp_c["sizes"]["1024"]["fresh"][0]["decode_tps"] = 99999.0
+        bad_sp_raw = json.dumps(sp_c).encode("utf-8")
+        sp_c_p.write_bytes(bad_sp_raw)
+        cloud_data["models"][slug]["speed_sha256"] = hashlib.sha256(bad_sp_raw).hexdigest()
+        cloud_p.write_text(json.dumps(cloud_data))
+        with self.assertRaisesRegex(ValueError, "decode_tps .* disagrees"):
+            validate.validate()
+        sp_c_p.write_bytes(orig_sp_raw)
+        cloud_data["models"][slug]["speed_sha256"] = hashlib.sha256(orig_sp_raw).hexdigest()
+        cloud_p.write_text(json.dumps(cloud_data))
 
 
 if __name__ == "__main__":

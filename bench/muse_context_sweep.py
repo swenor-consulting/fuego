@@ -37,9 +37,24 @@ FOLLOWUP_Q = (
 )
 
 
-def detect_model(url: str) -> str:
+def detect_model_info(url: str) -> tuple[str, int]:
     with urllib.request.urlopen(f"{url.rstrip('/')}/v1/models", timeout=15) as r:
-        return json.loads(r.read().decode("utf-8"))["data"][0]["id"]
+        data = json.loads(r.read().decode("utf-8"))
+    entries = data.get("data")
+    if not isinstance(entries, list) or not entries or not isinstance(entries[0], dict):
+        raise RuntimeError("/v1/models returned empty data")
+    entry = entries[0]
+    model = entry.get("id")
+    if not isinstance(model, str) or not model:
+        raise RuntimeError("/v1/models entry missing model id")
+    max_seq = entry.get("max_model_len")
+    if type(max_seq) is not int or max_seq <= 0:
+        raise RuntimeError(f"/v1/models entry for {model!r} missing valid max_model_len (got {max_seq!r})")
+    return model, max_seq
+
+
+def detect_model(url: str) -> str:
+    return detect_model_info(url)[0]
 
 
 def sse_chat(
@@ -197,7 +212,7 @@ def main():
             raise ValueError("--max-reasoning-tokens (int in 1..16384) is required when --reasoning-effort != 'none'")
         max_reasoning_tokens = args.max_reasoning_tokens
 
-    model = detect_model(args.url)
+    model, max_seq = detect_model_info(args.url)
     # Warmup
     _ = sse_chat(args.url, model, [{"role": "user", "content": "Say ready in one word."}], max_tokens=8, reasoning_effort="none")
 
@@ -206,6 +221,7 @@ def main():
         "topology": args.topology,
         "model": model,
         "engine_revision": args.engine_revision,
+        "max_seq": max_seq,
         "output_budget": args.max_tokens,
         "reasoning_effort": args.reasoning_effort,
         "sizes": {},

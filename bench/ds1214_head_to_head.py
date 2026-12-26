@@ -56,6 +56,32 @@ WORKLOADS = [
 ]
 
 
+def detect_model_info(base_url, requested_model=None, api_key=None):
+    hdrs = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    mreq = urllib.request.Request(f"{base_url.rstrip('/')}/v1/models", headers=hdrs)
+    with urllib.request.urlopen(mreq, timeout=15) as r:
+        mdata = json.loads(r.read().decode("utf-8"))
+    entries = mdata.get("data")
+    if not isinstance(entries, list) or not entries:
+        raise RuntimeError("/v1/models returned empty data")
+    entry = None
+    if requested_model:
+        for item in entries:
+            if isinstance(item, dict) and item.get("id") == requested_model:
+                entry = item
+                break
+        if entry is None:
+            raise RuntimeError(f"Model {requested_model!r} not found in /v1/models")
+    else:
+        entry = entries[0]
+    if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"]:
+        raise RuntimeError("/v1/models entry missing model id")
+    max_seq = entry.get("max_model_len")
+    if type(max_seq) is not int or max_seq <= 0:
+        raise RuntimeError(f"/v1/models entry for {entry['id']!r} missing valid max_model_len (got {max_seq!r})")
+    return entry["id"], max_seq
+
+
 def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
     body = {
         "model": model,
@@ -154,7 +180,7 @@ def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
         "total_ms": round(total_ms, 2),
         "decode_tps": decode_tps_val,
         "timings": timings,
-        "preview": "".join(text_parts)[:160].replace("\n", "\\n"),
+        "_text": "".join(text_parts),
     }
     if reasoning_toks is not None:
         rec["reasoning_tokens"] = reasoning_toks
@@ -214,15 +240,9 @@ def main():
     if not workload_extra:
         workload_extra = None
 
-    # Auto-detect model id from /v1/models
-    model = args.model
-    if not model:
-        hdrs = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        mreq = urllib.request.Request(f"{args.url.rstrip('/')}/v1/models", headers=hdrs)
-        with urllib.request.urlopen(mreq, timeout=15) as r:
-            mdata = json.loads(r.read().decode("utf-8"))
-            model = mdata["data"][0]["id"]
-    print(f"=== Benchmarking [{args.label}] url={args.url} model={model} ===", flush=True)
+    # Query /v1/models for model id (when not passed) and server max_model_len
+    model, max_seq = detect_model_info(args.url, requested_model=args.model, api_key=api_key)
+    print(f"=== Benchmarking [{args.label}] url={args.url} model={model} max_seq={max_seq} ===", flush=True)
 
     # Warmup (short 16-tok request so CUDA graphs & caches are warm; always effort=none so it finishes fast with visible text)
     _ = sse_chat(args.url, model, [{"role": "user", "content": "Say hello in five words."}], 16, extra={"reasoning_effort": "none"}, api_key=api_key)
@@ -232,6 +252,7 @@ def main():
         "url": args.url,
         "model": model,
         "engine_revision": args.engine_revision,
+        "max_seq": max_seq,
         "reasoning_effort": args.reasoning_effort,
         "workloads": {},
         "prefill": {},
@@ -247,6 +268,7 @@ def main():
     tps_list = []
     for name, prompt, max_tok in WORKLOADS:
         res = sse_chat(args.url, model, [{"role": "user", "content": prompt}], max_tok, extra=workload_extra, api_key=api_key)
+        res.pop("_text", None)
         rt_val = res.get("reasoning_tokens")
         if type(rt_val) is not int or rt_val < 0:
             raise RuntimeError(f"Workload {name} missing measured reasoning_tokens (got {rt_val!r})")
@@ -309,18 +331,22 @@ def main():
     # 3. Multi-turn Prefix KV Cache Reuse (~1024-tok shared doc)
     shared_doc = f"[PREFIX_TEST_{int(time.time())}]\n" + make_filler_prompt(1024)
     t1 = sse_chat(args.url, model, [{"role": "user", "content": shared_doc}], 32, extra=workload_extra, api_key=api_key)
+    t1_text = t1.pop("_text", None)
+    if not isinstance(t1_text, str) or not t1_text:
+        raise RuntimeError("Prefix probe turn1 missing full assistant text")
     t2 = sse_chat(
         args.url,
         model,
         [
             {"role": "user", "content": shared_doc},
-            {"role": "assistant", "content": t1["preview"].replace("\\n", "\n")},
+            {"role": "assistant", "content": t1_text},
             {"role": "user", "content": "Now list three bullet points on RoCEv2 overlap."},
         ],
         32,
         extra=workload_extra,
         api_key=api_key,
     )
+    t2.pop("_text", None)
     for turn_name, turn_res in (("turn1", t1), ("turn2", t2)):
         rt_val = turn_res.get("reasoning_tokens")
         if type(rt_val) is not int or rt_val < 0:

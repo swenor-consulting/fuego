@@ -55,7 +55,7 @@ ALLOWED_EVAL_KEYS = {
     "exact_match_ar", "parity_matched", "parity_total",
 }
 ALLOWED_SPEED_KEYS = {
-    "label", "url", "model", "topology", "engine_revision", "reasoning_effort",
+    "label", "url", "model", "topology", "engine_revision", "max_seq", "reasoning_effort",
     "max_reasoning_tokens", "workloads", "avg_decode_tps", "prefill",
     "prefix_cache", "concurrency", "context_sweep",
 }
@@ -72,7 +72,7 @@ ALLOWED_PREFIX_CACHE_KEYS = {
     "turn2_cached_tokens", "speedup_x",
 }
 ALLOWED_STAGE1_KEYS = {
-    "label", "model", "mode", "topology", "reasoning_effort", "engine_revision",
+    "label", "model", "mode", "topology", "reasoning_effort", "temperature", "engine_revision",
     "gsm8k_correct", "gsm8k_total", "humaneval_pass", "humaneval_total",
     "exact_match_ar", "parity_matched", "parity_total", "parity_tokens",
     "total_completion_tokens", "total_decode_s", "sustained_tok_per_sec",
@@ -84,7 +84,7 @@ ALLOWED_CONCURRENCY_KEYS = {
     "avg_ttft_ms", "avg_acc", "avg_draft_ms", "avg_verify_ms",
 }
 ALLOWED_SWEEP_KEYS = {
-    "setup", "topology", "model", "mode", "engine_revision", "output_budget",
+    "setup", "topology", "model", "mode", "engine_revision", "max_seq", "output_budget",
     "reasoning_effort", "max_reasoning_tokens", "sizes",
 }
 ALLOWED_SWEEP_TRIAL_KEYS = {
@@ -98,7 +98,7 @@ ALLOWED_TIMINGS_KEYS = {
 }
 ALLOWED_STAGE4_KEYS = {
     "version", "setup", "model", "topology", "engine_revision", "output_budget",
-    "reasoning_effort", "max_reasoning_tokens", "max_seq", "max_concurrent_slots",
+    "reasoning_effort", "max_seq", "max_concurrent_slots",
     "stop_rule", "sizes",
 }
 ALLOWED_STAGE4_SIZE_KEYS = {"levels", "peak_concurrency", "peak_confirmed", "stop_reason"}
@@ -347,7 +347,7 @@ def check_decode_timing(total_ms, ttft_ms, completion_tokens: int, decode_tps, c
     )
 
 
-def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=None, expected_revision=None, expected_max_reasoning_tokens=None, require_mode=False):
+def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=None, expected_revision=None, expected_max_reasoning_tokens=None, require_mode=False, expected_max_seq=None):
     req(isinstance(cs, dict), f"{ctx}: context_sweep must be object")
     if expected_effort is not None:
         req(
@@ -376,6 +376,11 @@ def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=Non
                 req(cs.get("mode") == expected_mode, f"{ctx}: context_sweep missing or mismatched mode (expected {expected_mode!r}, got {cs.get('mode')!r})")
         if expected_revision is not None:
             req(cs.get("engine_revision") == expected_revision, f"{ctx}: context_sweep missing or mismatched engine_revision")
+        if expected_max_seq is not None:
+            pos_int(cs.get("max_seq"), f"{ctx}.context_sweep.max_seq")
+            req(cs["max_seq"] == expected_max_seq, f"{ctx}: context_sweep max_seq ({cs['max_seq']}) != speed artifact ({expected_max_seq})")
+        elif "max_seq" in cs:
+            pos_int(cs.get("max_seq"), f"{ctx}.context_sweep.max_seq")
     sz_map = cs.get("sizes") if isinstance(cs.get("sizes"), dict) else {
         k: cs[k] for k in ("1024", "8192", "32768") if k in cs
     }
@@ -567,6 +572,9 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
         req(st1_art.get("topology") == topo_k, f"{ctx}: stage1 artifact topology mismatch")
         req(st1_art.get("mode") == expected_mode, f"{ctx}: stage1 artifact mode mismatch")
         req(st1_art.get("reasoning_effort") == "none", f"{ctx}: stage1 artifact reasoning_effort must be 'none'")
+        st1_temp = st1_art.get("temperature")
+        req(type(st1_temp) in (int, float) and math.isfinite(st1_temp) and st1_temp == 0,
+            f"{ctx}: stage1 artifact requires temperature=0")
         req(st1_art.get("engine_revision") == rev, f"{ctx}: stage1 artifact engine_revision must match source.revision")
         req(st1_art.get("gsm8k_total") == 40 and st1_art.get("humaneval_total") == 20,
             f"{ctx}: stage1 artifact must record gsm8k_total=40 and humaneval_total=20")
@@ -658,10 +666,13 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     sp_art = json.loads((ROOT / sp_art_rel).read_text(encoding="utf-8"))
     req(sp_art.get("model") == expected_model, f"{ctx}.speed: artifact missing or mismatched model")
     req(sp_art.get("topology") == topo_k, f"{ctx}.speed: artifact missing or mismatched topology")
+    sp_max_seq = None
     if not is_legacy_pair:
         req(set(sp_art) <= ALLOWED_SPEED_KEYS,
             f"{ctx}.speed: artifact contains unexpected keys {sorted(set(sp_art) - ALLOWED_SPEED_KEYS)}")
         req(sp_art.get("engine_revision") == rev, f"{ctx}.speed: artifact requires engine_revision matching source.revision")
+        sp_max_seq = sp_art.get("max_seq")
+        pos_int(sp_max_seq, f"{ctx}.speed.max_seq")
         req(isinstance(sp_art.get("url"), str) and bool(LOOPBACK_URL_RE.match(sp_art["url"])),
             f"{ctx}.speed: artifact url must be sanitized to loopback, got {sp_art.get('url')!r}")
     req(
@@ -796,7 +807,27 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
         expected_revision=rev,
         expected_max_reasoning_tokens=sp_mrt,
         require_mode=not is_legacy_pair,
+        expected_max_seq=sp_max_seq,
     )
+    if not is_legacy_pair:
+        cs_sizes = sp_art["context_sweep"].get("sizes") if isinstance(sp_art["context_sweep"].get("sizes"), dict) else sp_art["context_sweep"]
+        all_prompts = (
+            [w["prompt_tokens"] for w in sp_art["workloads"].values()]
+            + [pf["prompt_tokens"] for pf in sp_art["prefill"].values()]
+            + [pc["turn1_prompt_tokens"], pc["turn2_prompt_tokens"]]
+            + [
+                tr["prompt_tokens"]
+                for sz_k in ("1024", "8192", "32768")
+                for kind in ("fresh", "followup")
+                for tr in cs_sizes[sz_k][kind]
+            ]
+        )
+        max_prompt = max(all_prompts)
+        whole_budget = 256 if effort == "none" else 256 + sp_mrt
+        req(
+            sp_max_seq >= max_prompt + whole_budget,
+            f"{ctx}.speed: max_seq ({sp_max_seq}) must be >= largest prompt ({max_prompt}) + budget ({whole_budget})",
+        )
 
 
 def check_score_map(scores, ctx, allow_pct=False):
@@ -1045,7 +1076,9 @@ def validate():
         for slug, var in variants.items():
             req(bool(SLUG_RE.match(slug)), f"variants.{slug}: invalid slug")
             req(isinstance(var, dict), f"variants.{slug}: must be object")
-            req({"profile", "reasoning_effort", "status"} <= set(var) <= {"profile", "reasoning_effort", "status", "speed", "quality", "concurrency_sweep"},
+            req("concurrency_sweep" not in var,
+                f"variants.{slug}: concurrency_sweep is not supported for variants yet (planned for TASK-35)")
+            req({"profile", "reasoning_effort", "status"} <= set(var) <= {"profile", "reasoning_effort", "status", "speed", "quality"},
                 f"variants.{slug}: invalid keys")
             prof = var["profile"]
             eff = var["reasoning_effort"]
@@ -1067,17 +1100,6 @@ def validate():
                     check_artifact(sec, prof, section, f"variants.{slug}.{section}")
                     if section == "quality" and "scores" in sec:
                         check_score_map(sec["scores"], f"variants.{slug}.quality.scores", allow_pct=False)
-            if "concurrency_sweep" in var:
-                req("speed" in var and isinstance(var["speed"], dict)
-                    and isinstance(var["speed"].get("source"), dict)
-                    and "revision" in var["speed"]["source"],
-                    f"variants.{slug}.concurrency_sweep: requires speed.source.revision")
-                check_concurrency_sweep_meta(
-                    var["concurrency_sweep"], prof, f"variants.{slug}.concurrency_sweep",
-                    expected_effort=eff,
-                    expected_revision=var["speed"]["source"]["revision"],
-                    anchor_speed=var["speed"],
-                )
             if vst == "ready":
                 req("speed" in var and "quality" in var, f"variants.{slug}: ready variant requires speed and quality")
                 req(model_p in refs, f"variants.{slug}: missing references for {model_p}")
@@ -1144,7 +1166,7 @@ def validate_cloud(cloud_path: Path):
             ru = ev.get("reasoning_usage")
             req(isinstance(ru, dict) and set(ru) == {"requests", "reported", "nonzero", "total_tokens", "max_tokens"},
                 f"cloud.{slug}: eval missing reasoning_usage")
-            req(ru["requests"] == 240, f"cloud.{slug}: reasoning_usage.requests must be 240")
+            req(ru["requests"] == 240 and ru["reported"] == 240, f"cloud.{slug}: reasoning_usage must report all 240 items")
             if eff == "none":
                 req(ru["reported"] == 240 and ru["nonzero"] == 0 and ru["total_tokens"] == 0,
                     f"cloud.{slug}: effort=none requires 0 observed reasoning tokens across all 240 items")
@@ -1188,6 +1210,7 @@ def validate_cloud(cloud_path: Path):
                     if deliv == "streamed":
                         pos(tr.get("ttft_ms"), f"cloud.{slug}.{sz_k}.ttft_ms")
                         pos(tr.get("decode_tps"), f"cloud.{slug}.{sz_k}.decode_tps")
+                        check_decode_timing(tr["total_ms"], tr["ttft_ms"], ct, tr["decode_tps"], f"cloud.{slug}.{sz_k}")
                     else:
                         req("ttft_ms" not in tr and "decode_tps" not in tr,
                             f"cloud.{slug}.{sz_k}: buffered delivery must omit ttft_ms and decode_tps")

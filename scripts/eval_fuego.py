@@ -6,6 +6,7 @@ measuring exact task accuracy, tok/s, avg tokens/round, draft/verify latency, an
 """
 import argparse
 import json
+import math
 import re
 import subprocess
 import sys
@@ -117,6 +118,8 @@ def main():
     if args.engine_revision is not None:
         if not re.fullmatch(r"[0-9a-f]{40}", args.engine_revision) or args.engine_revision == "0" * 40:
             raise ValueError(f"--engine-revision must be a non-zero 40-char lowercase git SHA, got {args.engine_revision!r}")
+    if not math.isfinite(args.temperature) or args.temperature < 0.0:
+        raise ValueError(f"--temperature must be finite >= 0, got {args.temperature!r}")
 
     model = args.model or detect_model(args.url)
     use_spec = bool(args.use_spec)
@@ -243,6 +246,7 @@ def main():
         "model": model,
         "mode": mode_name,
         "reasoning_effort": args.reasoning_effort,
+        "temperature": args.temperature,
         "gsm8k_correct": gsm_ok,
         "gsm8k_total": gsm_total,
         "humaneval_pass": he_ok,
