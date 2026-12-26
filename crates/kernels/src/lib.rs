@@ -2,6 +2,9 @@
 
 use std::ffi::c_void;
 
+#[cfg(feature = "bundle")]
+pub mod bundle;
+
 pub type CudaStream = *mut c_void;
 pub type CudaGraphExec = *mut c_void;
 
