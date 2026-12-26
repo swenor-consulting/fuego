@@ -65,19 +65,19 @@ jobs:
       - name: Test the Spark gate's scope and verdict rules
         run: python3 -m unittest scripts/test_ci_gate.py
 
-      - name: Verify pinned quality_v1_4 harness_sha256 matches scripts/eval_broad.py
+      - name: Verify pinned quality_v1_5 harness_sha256 matches scripts/eval_broad.py
         run: |
           python3 - <<'PY'
           import hashlib, json
           from pathlib import Path
           h = hashlib.sha256(Path("scripts/eval_broad.py").read_bytes()).hexdigest()
-          manifests = sorted(Path("bench/results").glob("quality_v1_4_protocol*.json"))
+          manifests = sorted(Path("bench/results").glob("quality_v1_5_protocol*.json"))
           if not manifests:
-              raise SystemExit("No quality_v1_4_protocol manifests found")
+              raise SystemExit("No quality_v1_5_protocol manifests found")
           for p in manifests:
               obj = json.loads(p.read_text(encoding="utf-8"))
               assert obj["harness_sha256"] == h, f"{p}: harness_sha256 {obj['harness_sha256']} != {h}"
-          print(f"OK: all {len(manifests)} quality_v1_4_protocol manifests match scripts/eval_broad.py ({h[:12]})")
+          print(f"OK: all {len(manifests)} quality_v1_5_protocol manifests match scripts/eval_broad.py ({h[:12]})")
           PY
 
       - name: Check Cargo workspace TOML manifests

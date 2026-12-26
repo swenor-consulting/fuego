@@ -596,10 +596,10 @@ def main():
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-p", type=float, default=1.0)
     ap.add_argument("--reasoning-effort", default="none")
-    ap.add_argument("--request-timeout", type=float, default=1800.0, help="Per-question HTTP timeout in seconds")
-    ap.add_argument("--checkpoint", default=None, help="Optional JSONL checkpoint file for per-question persistence")
+    ap.add_argument("--request-timeout", type=float, default=1800.0, help="Per-question socket timeout in seconds for HTTP connect/read waits (default: 1800.0)")
+    ap.add_argument("--checkpoint", default=None, help="Optional JSONL checkpoint file for per-question persistence (requires 40-char --engine-revision)")
     ap.add_argument("--resume", action="store_true", help="Resume from an existing --checkpoint file")
-    ap.add_argument("--engine-revision", default=None, help="Optional engine git SHA bound into the checkpoint header")
+    ap.add_argument("--engine-revision", default=None, help="40-char engine git SHA bound into the checkpoint header (required with --checkpoint)")
     ap.add_argument("--topology", default=None)
     ap.add_argument("--weights-revision", default=None)
     ap.add_argument("--quantization", default=None)
@@ -612,6 +612,11 @@ def main():
         raise ValueError(f"--request-timeout must be finite > 0, got {args.request_timeout}")
     if args.resume and not args.checkpoint:
         raise RuntimeError("--resume requires --checkpoint")
+    if args.checkpoint:
+        if not args.engine_revision or not re.fullmatch(r"[0-9a-f]{40}", args.engine_revision):
+            raise RuntimeError("--checkpoint requires --engine-revision to be a 40-character lowercase hex git SHA")
+        if args.out and Path(args.checkpoint).resolve() == Path(args.out).resolve():
+            raise RuntimeError("--checkpoint and --out must refer to different files")
 
     protocol = None
     protocol_sha256 = None
@@ -638,6 +643,7 @@ def main():
             "version": 1,
             "harness_sha256": self_sha,
             "protocol_sha256": protocol_sha256,
+            "url": args.url.rstrip("/"),
             "model": model,
             "topology": args.topology,
             "reasoning_effort": args.reasoning_effort,

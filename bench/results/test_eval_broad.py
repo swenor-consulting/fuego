@@ -60,6 +60,7 @@ class TestTimeoutAndCheckpoint(unittest.TestCase):
             "version": 1,
             "harness_sha256": "a" * 64,
             "protocol_sha256": None,
+            "url": "http://127.0.0.1:18080",
             "model": "muse-glimmer-1.5-30b-nvfp4",
             "topology": "local",
             "reasoning_effort": "medium",
@@ -106,6 +107,7 @@ class TestTimeoutAndCheckpoint(unittest.TestCase):
 
             # Identity mismatches must fail closed.
             for field, val in [
+                ("url", "http://127.0.0.1:18081"),
                 ("model", "deepseek-v4.1-flash"),
                 ("reasoning_effort", "high"),
                 ("engine_revision", "0" * 40),
@@ -209,6 +211,21 @@ class TestTimeoutAndCheckpoint(unittest.TestCase):
             )
             with self.assertRaises(RuntimeError):
                 run_once(base_args + ["--checkpoint", str(ckpt_bad_mode), "--resume"], [wrong_mode_resp])
+
+            # Resuming against a different endpoint URL must fail closed.
+            with self.assertRaises(RuntimeError):
+                run_once(base_args + ["--url", "http://127.0.0.1:18081", "--checkpoint", str(ckpt_bad_mode), "--resume"], canned[2:])
+
+            # Checkpoint requires a valid 40-char hex --engine-revision.
+            no_rev_args = [a for i, a in enumerate(base_args) if a != "--engine-revision" and (i == 0 or base_args[i - 1] != "--engine-revision")]
+            for bad_rev in ([], ["--engine-revision", "not-a-sha"], ["--engine-revision", "A" * 40]):
+                with self.assertRaises(RuntimeError):
+                    run_once(no_rev_args + bad_rev + ["--checkpoint", str(td_path / "norev.jsonl")], canned)
+
+            # Checkpoint and --out must not resolve to the same file.
+            same_path = td_path / "same.jsonl"
+            with self.assertRaises(RuntimeError):
+                run_once(base_args + ["--checkpoint", str(same_path), "--out", str(same_path)], canned)
 
     def test_quality_v1_5_manifests_match_harness_and_validator(self):
         harness_sha = hashlib.sha256((ROOT / "scripts/eval_broad.py").read_bytes()).hexdigest()
