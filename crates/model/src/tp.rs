@@ -60,6 +60,20 @@ pub fn register_rdma_group_uma(grp: &RdmaGroup) {
     }
 }
 
+/// Release the previous collective's RX and TX slots before packing into them.
+/// `stream` must include any cross-stream wait that joins the preceding readers.
+pub fn uma_wait_for_slot_reuse(grp: &mut RdmaGroup, stream: CudaStream) {
+    assert_eq!(unsafe { spark_cuda_stream_sync(stream) }, 0, "RDMA slot reader failed");
+    // A peer grants credit after it has seen all receives (including both rails)
+    // and finished its GPU reads. The receive flags also prove our NIC read TX.
+    grp.exchange_reuse_credits();
+    if grp.world_size == 4 && grp.peers[(grp.rank + 2) % 4].is_none() {
+        // Ring AllGather forwards directly from RX. Relay credits one more hop
+        // so the original sender cannot overwrite RX while its forward is in flight.
+        grp.exchange_reuse_credits();
+    }
+}
+
 /// Broadcast `src_gpu` (`n_elems` BF16) from GPU directly into peer UMA TX slots on `stream`,
 /// without synchronizing yet (safe to capture inside a CUDA Graph!).
 /// Uses 3-peer 1-Hop Direct on Switch and 2-neighbor 2-Hop Bidirectional on DirectRing.
@@ -389,6 +403,9 @@ fn uma_allreduce_4_ring_bw_inplace_ex(
         const MAX_SUPER_FP8: usize = 56 * 1024 * 1024;
         let mut base_el = 0usize;
         while base_el < total_elems {
+            if base_el != 0 {
+                uma_wait_for_slot_reuse(grp, stream);
+            }
             let chunk_el = (total_elems - base_el).min(MAX_SUPER_FP8);
             let half_a_el = (chunk_el / 2) & !31usize;
             let half_b_el = chunk_el - half_a_el;
@@ -600,6 +617,9 @@ fn uma_allreduce_4_ring_bw_inplace_ex(
     const MAX_SUPER_ELEMS: usize = 30 * 1024 * 1024;
     let mut base_el = 0usize;
     while base_el < total_elems {
+        if base_el != 0 {
+            uma_wait_for_slot_reuse(grp, stream);
+        }
         let chunk_el = (total_elems - base_el).min(MAX_SUPER_ELEMS);
         let half_a_el = chunk_el / 2;
         let half_b_el = chunk_el - half_a_el;
@@ -739,6 +759,7 @@ pub fn uma_reducescatter_4_fp8(
 ) {
     debug_assert_eq!(grp.world_size, 4);
     let rank = grp.rank;
+    uma_wait_for_slot_reuse(grp, stream);
     let wire_sz = |n: usize| -> usize { n + (n >> 5) };
 
     // CRS812 Switch 1-Hop Phased Non-Incast Direct Reduce-Scatter (with 2 us phase barrier!):
@@ -816,7 +837,7 @@ pub fn uma_reducescatter_4_fp8(
             }
             // 2 us 1-hop phase barrier guarantees zero phase skew / zero 2-to-1 switch incast!
             if d < 3 {
-                let _ = grp.exchange_uma_1hop(5, 8);
+                grp.exchange_reuse_credits();
             }
         }
         let tp2 = if prof { Some(std::time::Instant::now()) } else { None };
@@ -975,6 +996,8 @@ pub fn uma_reducescatter_4_fp8_colslice(
         if fp4_wire { (ne >> 1) + (ne >> 5) } else { ne + (ne >> 5) }
     };
 
+    uma_wait_for_slot_reuse(grp, stream);
+
     // CRS812 Switch 1-Hop Direct Pipelined Colslice Reduce-Scatter (zero ring hops, zero intermediate repack!):
     let max_wire = r_tok_len.iter().map(|&nr| wire_sz(nr)).max().unwrap_or(0);
     static SWITCH_1HOP_CS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1033,7 +1056,7 @@ pub fn uma_reducescatter_4_fp8_colslice(
                 rx_ptrs[d - 1] = grp.peers[src_r].as_ref().unwrap().rx_slot(sl);
             }
             if d < 3 {
-                let _ = grp.exchange_uma_1hop(5, 8);
+                grp.exchange_reuse_credits();
             }
         }
         let my_nr = r_tok_len[rank];
@@ -1151,6 +1174,7 @@ pub fn uma_allgather_4_fp8(
 ) {
     debug_assert_eq!(grp.world_size, 4);
     let rank = grp.rank;
+    uma_wait_for_slot_reuse(grp, stream);
     let left = (rank + 3) % 4;
     let right = (rank + 1) % 4;
     static USE_PREFILL_FP4_AG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1222,7 +1246,7 @@ pub fn uma_allgather_4_fp8(
                 }
             }
             if d < 3 {
-                let _ = grp.exchange_uma_1hop(5, 8);
+                grp.exchange_reuse_credits();
             }
         }
         return;
@@ -1320,6 +1344,7 @@ pub fn uma_allgather_4_raw(
 ) {
     debug_assert_eq!(grp.world_size, 4);
     let rank = grp.rank;
+    uma_wait_for_slot_reuse(grp, stream);
     let max_b = r_len_bytes.iter().copied().max().unwrap_or(0);
     static SWITCH_1HOP_AG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let allow_1hop_ag = *SWITCH_1HOP_AG.get_or_init(|| {
@@ -1387,7 +1412,7 @@ pub fn uma_allgather_4_raw(
                 }
             }
             if d < 3 {
-                let _ = grp.exchange_uma_1hop(5, 8);
+                grp.exchange_reuse_credits();
             }
         }
         if prof {
