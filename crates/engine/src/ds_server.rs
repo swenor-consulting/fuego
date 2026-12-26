@@ -590,6 +590,23 @@ fn compute_even_prefix_reuse(
     if n >= 16 { (n, false) } else { (0, false) }
 }
 
+fn take_even_prefix_reuse(
+    cached: &mut Vec<u32>,
+    snap_prompt: &[u32],
+    prompt: &[u32],
+    win: usize,
+    allow_reuse: bool,
+) -> (usize, bool) {
+    let reuse = if allow_reuse {
+        compute_even_prefix_reuse(cached, snap_prompt, prompt, win, true)
+    } else {
+        (0, false)
+    };
+    // Prefill can overwrite live KV even if decode never publishes a new prefix.
+    cached.clear();
+    reuse
+}
+
 fn emit_tok(stream_tx: &Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>, tok: u32) {
     if let Some(ref tx) = stream_tx {
         let _ = tx.send(StreamItem::Token(tok));
@@ -670,7 +687,6 @@ fn run_ds1214_worker_loop(
         let mut temperature: f32 = 0.0;
         let mut top_p: f32 = 1.0;
         let mut seed: u64 = 0;
-        let mut restore_snap: bool = false;
         let mut want_prompt_lp: bool = false;
         let mut stream_tx = None;
         let mut reply_tx = None;
@@ -715,7 +731,6 @@ fn run_ds1214_worker_loop(
                         prompt_ids = vec![DS_BOS];
                         max_tokens = 1;
                         use_spec = dspark.is_some();
-                        reuse_len = 1usize << 29; // DIRECT_BATCH_PREFILL sentinel across ranks!
                     } else {
                         let cap_p = runner.max_seq.saturating_sub(job.max_tokens.min(2048) + 16);
                         prompt_ids = if job.prompt_ids.len() > cap_p {
@@ -732,19 +747,6 @@ fn run_ds1214_worker_loop(
                         seed = job.seed;
                         want_prompt_lp = job.prompt_logprobs_tx.is_some();
                         use_spec = !want_prompt_lp && job.use_spec && dspark.is_some();
-                        let (rl, rsnap) = if use_spec {
-                            compute_even_prefix_reuse(
-                                &cached_tokens,
-                                &snap_prompt_tokens,
-                                &prompt_ids,
-                                win_size,
-                                dspark.is_some(),
-                            )
-                        } else {
-                            (0, false)
-                        };
-                        reuse_len = rl;
-                        restore_snap = rsnap;
                         stream_tx = job.stream_tx;
                         reply_tx = job.reply_tx;
                         prompt_logprobs_tx = job.prompt_logprobs_tx;
@@ -760,9 +762,22 @@ fn run_ds1214_worker_loop(
             }
         }
 
+        // Only rank 0 decides reuse, but invalidate the prior live prefix on every rank.
+        let (prefix_len, restore_snap) = take_even_prefix_reuse(
+            &mut cached_tokens,
+            &snap_prompt_tokens,
+            &prompt_ids,
+            win_size,
+            rank == 0 && use_spec && pending_batch.is_empty(),
+        );
+        reuse_len = prefix_len;
+
         // Encode restore_snap in bit 30, direct_batch in bit 29, want_prompt_lp in bit 28 of reuse_len!
-        if rank == 0 && restore_snap {
+        if restore_snap {
             reuse_len |= 1usize << 30;
+        }
+        if !pending_batch.is_empty() {
+            reuse_len |= 1usize << 29;
         }
         if rank == 0 && want_prompt_lp {
             reuse_len |= 1usize << 28;
@@ -776,7 +791,7 @@ fn run_ds1214_worker_loop(
         let is_sampled = temperature > 1e-4;
         let direct_batch = (reuse_len & (1usize << 29)) != 0;
         want_prompt_lp = (reuse_len & (1usize << 28)) != 0;
-        restore_snap = (reuse_len & (1usize << 30)) != 0;
+        let restore_snap = (reuse_len & (1usize << 30)) != 0;
         reuse_len &= !((1usize << 30) | (1usize << 29) | (1usize << 28));
 
         let mut first_tok: u32 = DS_EOS;
@@ -898,7 +913,6 @@ fn run_ds1214_worker_loop(
         }
         prefill_ms = t_pf.elapsed().as_secs_f64() * 1e3;
         if want_prompt_lp {
-            cached_tokens.clear();
             snap_prompt_tokens.clear();
             if rank == 0 {
                 if let Some(lptx) = prompt_logprobs_tx {
@@ -1623,7 +1637,6 @@ fn run_ds1214_worker_loop(
                 std::mem::swap(&mut runner.kv_states, &mut slot_pool[0].kv_states);
                 std::mem::swap(&mut runner.engram_hash, &mut slot_pool[0].engram_hash);
             }
-            cached_tokens.clear();
             snap_prompt_tokens.clear();
             continue;
         }
@@ -1956,7 +1969,7 @@ fn run_ds1214_worker_loop(
                 }
                 // Keep exact materialized prefix cached for instant multi-turn TTFT!
                 // Note: kv_len tokens are materialized in both backbone & DSpark KV caches.
-                cached_tokens = full_seq[..full_seq.len().min(kv_len)].to_vec();
+                cached_tokens.extend_from_slice(&full_seq[..full_seq.len().min(kv_len)]);
             } else {
                 while out_ids.len() < max_tokens && kv_len + 2 < runner.max_seq {
                     let tv0 = Instant::now();
@@ -1984,7 +1997,6 @@ fn run_ds1214_worker_loop(
                     }
                     cur_tok = nt;
                 }
-                cached_tokens.clear(); // DSpark KV wasn't updated during plain AR
             }
         }
 
@@ -2588,6 +2600,18 @@ mod tests {
             stream_tx: None,
             reply_tx: None,
             prompt_logprobs_tx: None,
+        }
+    }
+
+    #[test]
+    fn ds_live_prefix_is_consumed_before_prefill() {
+        let prompt = [42; 65];
+        for (allow_reuse, expected) in [(true, (64, false)), (false, (0, false))] {
+            let mut cached = prompt[..64].to_vec();
+            assert_eq!(take_even_prefix_reuse(&mut cached, &[], &prompt, 256, allow_reuse), expected);
+
+            // If decode exits without publishing a prefix, the old one must not be offered again.
+            assert_eq!(take_even_prefix_reuse(&mut cached, &[], &prompt, 256, true), (0, false));
         }
     }
 
