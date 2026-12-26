@@ -148,8 +148,9 @@ def deepseek_window_checks(url: str, model_id: str, health: dict, *, baseline_ch
     if status != 200 or not cycle or len(cycle) > chunk:
         return [("deepseek_window_fixture", False, f"{config}: tokenize_status={status} period={len(cycle)}")]
 
-    # Keep the cold control in one chunk if possible, otherwise its tail is
-    # at most 64 tokens and does not hit the continuation overwrite.
+    # Compare cached and uncached completion text. This does not check the
+    # early tail scores: the final prompt tokens can still give the same answer.
+    # Keep the cold control's second chunk, if any, at most 64 tokens.
     prefix = min(200, max(64, chunk - suffix)) & ~1
     ids = [0] + (cycle * ((size + len(cycle) - 2) // len(cycle)))[:size - 1]
     completion = "/v1/completions"
@@ -201,9 +202,10 @@ def deepseek_window_checks(url: str, model_id: str, health: dict, *, baseline_ch
     )
     delta = (sum(before) - sum(after)) / len(after) if valid else math.inf
     elapsed = time.monotonic() - started
+    # Compressed memory can recover repeated text, so damage costs only ~0.1 NLL here.
     return [
-        ("deepseek_warm_window_matches_cold", warm_ok, warm_detail),
-        ("deepseek_chunk_boundary_logprobs", valid and delta <= 0.25 and elapsed < 60,
+        ("deepseek_cached_followup_matches_cold", warm_ok, warm_detail),
+        ("deepseek_chunk_boundary_logprobs", valid and delta <= 0.03 and elapsed < 60,
          f"status={score_status} n={len(scores)} {config} tail={suffix} compared={band} "
          f"mean_nll_delta={delta:.3f} elapsed={elapsed:.1f}s"),
     ]
