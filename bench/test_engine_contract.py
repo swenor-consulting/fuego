@@ -571,8 +571,7 @@ def run_suite(url: str, skip_batch: bool = False):
     )
     check("tool_calls_parsed", tc_ok, f"finish={tc_ch.get('finish_reason')} tc={tc_list!r} content={(tc_ch.get('message') or {}).get('content')!r}")
 
-    # Muse follows its own chat template for tools. DeepSeek uses a different tool format.
-    if "muse" in model_id.lower():
+    if muse or deepseek:
         tools = [
             {
                 "type": "function",
@@ -592,21 +591,21 @@ def run_suite(url: str, skip_batch: bool = False):
             )
         ]
 
-        def tool_chat(messages, effort):
-            st, resp = http_json(
-                url,
-                "/v1/chat/completions",
-                {
-                    "model": model_id,
-                    "messages": messages,
-                    "tools": tools,
-                    "max_tokens": 1024,
-                    "temperature": 0.0,
-                    "reasoning_effort": effort,
-                },
-            )
+        def tool_request(messages, effort, **kwargs):
+            return {
+                "model": model_id,
+                "messages": messages,
+                "tools": tools,
+                "max_tokens": 1024,
+                "temperature": 0.0,
+                "reasoning_effort": effort,
+                **kwargs,
+            }
+
+        def tool_chat(messages, effort, **kwargs):
+            st, resp = http_json(url, "/v1/chat/completions", tool_request(messages, effort, **kwargs))
             ch = (resp.get("choices") or [{}])[0]
-            return st, ch.get("message") or {}, ch.get("finish_reason")
+            return st, ch.get("message") or {}, ch.get("finish_reason"), resp.get("usage") or {}
 
         def call_list(msg):
             return [
@@ -614,9 +613,11 @@ def run_suite(url: str, skip_batch: bool = False):
                 for c in msg.get("tool_calls") or []
             ]
 
-        for effort in ("none", "high"):
+        efforts = ("none", "enabled" if deepseek else "high")
+        for effort in efforts:
             ask = [{"role": "user", "content": "What is the weather in Dorado, and what time is it there?"}]
-            st_a, msg_a, fin_a = tool_chat(ask, effort)
+            salt = uuid.uuid4().hex
+            st_a, msg_a, fin_a, usage_a = tool_chat(ask, effort, cache_salt=salt)
             calls = call_list(msg_a)
             check(
                 f"tool_calls_parallel_{effort}",
@@ -631,7 +632,7 @@ def run_suite(url: str, skip_batch: bool = False):
                 {"role": "tool", "tool_call_id": c["id"], "content": results.get(c["function"]["name"], "")}
                 for c in msg_a.get("tool_calls") or []
             ]
-            st_b2, msg_b, fin_b = tool_chat(history, effort)
+            st_b2, msg_b, fin_b, usage_b = tool_chat(history, effort, cache_salt=salt)
             answer = msg_b.get("content") or ""
             check(
                 f"tool_results_used_{effort}",
@@ -639,64 +640,88 @@ def run_suite(url: str, skip_batch: bool = False):
                 f"finish={fin_b} calls={call_list(msg_b)} content={answer!r}",
             )
 
-            st_c, msg_c, fin_c = tool_chat([{"role": "user", "content": "What is 2 + 2?"}], effort)
+            if deepseek:
+                prompt_tokens = usage_a.get("prompt_tokens", 0)
+                cached_tokens = (usage_b.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+                # The ratio-2 compressor only reuses an even prefix.
+                check(
+                    f"tool_turn_reuses_prompt_{effort}",
+                    st_a == st_b2 == 200 and prompt_tokens > 0 and cached_tokens >= prompt_tokens // 2 * 2,
+                    f"first_prompt={prompt_tokens} follow_up_cached={cached_tokens}",
+                )
+
+            st_c, msg_c, fin_c, _ = tool_chat([{"role": "user", "content": "What is 2 + 2?"}], effort)
             check(
                 f"tools_offered_not_needed_{effort}",
                 st_c == 200 and fin_c == "stop" and not msg_c.get("tool_calls") and "4" in (msg_c.get("content") or ""),
                 f"finish={fin_c} calls={call_list(msg_c)} content={msg_c.get('content')!r}",
             )
 
-        sse_tc = http_sse(
-            url,
-            "/v1/chat/completions",
-            {
-                "model": model_id,
-                "messages": [{"role": "user", "content": "What is the weather in Dorado?"}],
-                "tools": tools,
-                "max_tokens": 1024,
-                "temperature": 0.0,
-                "reasoning_effort": "high",
-            },
-        )
-        names = [c["function"]["name"] for c in sse_tc["tool_calls"]]
-        check(
-            "tool_calls_streamed",
-            sse_tc["finish_reason"] == "tool_calls" and names == ["get_weather"],
-            f"finish={sse_tc['finish_reason']} calls={sse_tc['tool_calls']}",
-        )
-
-        # tool_choice: "none" gives no calls, "required" works like "auto", and an unknown value is refused.
-        choices = {}
-        for choice in ("none", "required", "unknown"):
-            st, resp = http_json(
-                url,
-                "/v1/chat/completions",
-                {
-                    "model": model_id,
-                    "messages": [{"role": "user", "content": "What is the weather in Dorado?"}],
-                    "tools": tools,
-                    "tool_choice": choice,
-                    "max_tokens": 1024,
-                    "temperature": 0.0,
-                    "reasoning_effort": "none",
-                },
+        for effort in efforts if deepseek else ("high",):
+            messages = [{"role": "user", "content": "What is the weather in Dorado?"}]
+            sse_tc = http_sse(url, "/v1/chat/completions", tool_request(messages, effort))
+            calls = {}
+            valid_deltas = True
+            for delta in sse_tc["tool_calls"]:
+                index = delta["index"]
+                fn = delta["function"]
+                if index not in calls:
+                    valid_deltas &= bool(delta.get("id") and delta.get("type") == "function" and fn.get("name"))
+                    valid_deltas &= not deepseek or not fn.get("arguments")
+                    calls[index] = {"function": {"name": fn.get("name"), "arguments": ""}}
+                else:
+                    valid_deltas &= not (delta.get("id") or delta.get("type") or fn.get("name"))
+                calls[index]["function"]["arguments"] += fn.get("arguments", "")
+            stream_ok = (
+                sse_tc["saw_done"] and sse_tc["finish_reason"] == "tool_calls" and valid_deltas
+                and list(calls) == [0] and calls[0]["function"]["name"] == "get_weather"
             )
-            choices[choice] = st, resp
-        st_none, none_resp = choices["none"]
-        none_ch = (none_resp.get("choices") or [{}])[0]
-        none_msg = none_ch.get("message") or {}
-        st_req, req_resp = choices["required"]
-        req_ch = (req_resp.get("choices") or [{}])[0]
-        st_bad, bad_resp = choices["unknown"]
-        check(
-            "tool_choice",
-            st_none == 200 and none_ch.get("finish_reason") == "stop"
-            and none_msg.get("content") and not none_msg.get("tool_calls")
-            and st_req == 200 and req_ch.get("finish_reason") == "tool_calls"
-            and [n for n, _ in call_list(req_ch.get("message") or {})] == ["get_weather"]
-            and st_bad == 400 and (bad_resp.get("error") or {}).get("param") == "tool_choice",
-            f"none={st_none} {none_ch} required={st_req} {req_ch} unknown={st_bad} {bad_resp}",
-        )
+            if deepseek and stream_ok:
+                st, msg, finish, usage = tool_chat(messages, effort)
+                stream_ok = (
+                    st == 200 and finish == "tool_calls" and call_list({"tool_calls": list(calls.values())}) == call_list(msg)
+                    and sse_tc["content"] == (msg.get("content") or "")
+                    and sse_tc["reasoning_content"] == msg.get("reasoning_content")
+                    and sse_tc["usage"].get("completion_tokens") == usage.get("completion_tokens")
+                )
+            check(
+                f"tool_calls_streamed_{effort}" if deepseek else "tool_calls_streamed",
+                stream_ok,
+                f"finish={sse_tc['finish_reason']} calls={calls}",
+            )
+
+        # "none" gives no calls; "required", "any", and named choices work like "auto".
+        for effort in efforts if deepseek else ("none",):
+            choices = {}
+            named = {"type": "function", "function": {"name": "get_weather"}}
+            for choice in ("none", "required", "any", named, "unknown"):
+                st, resp = http_json(
+                    url,
+                    "/v1/chat/completions",
+                    tool_request([{"role": "user", "content": "What is the weather in Dorado?"}], effort, tool_choice=choice),
+                )
+                choices[choice if isinstance(choice, str) else "named"] = st, resp
+            st_none, none_resp = choices["none"]
+            none_ch = (none_resp.get("choices") or [{}])[0]
+            none_msg = none_ch.get("message") or {}
+
+            def offered(choice):
+                status, resp = choices[choice]
+                ch = (resp.get("choices") or [{}])[0]
+                return (
+                    status == 200 and ch.get("finish_reason") == "tool_calls"
+                    and [n for n, _ in call_list(ch.get("message") or {})] == ["get_weather"]
+                )
+
+            st_bad, bad_resp = choices["unknown"]
+            check(
+                f"tool_choice_{effort}" if deepseek else "tool_choice",
+                st_none == 200 and none_ch.get("finish_reason") == "stop"
+                and none_msg.get("content") and not none_msg.get("tool_calls")
+                and all(offered(choice) for choice in ("required", "any", "named"))
+                and st_bad == 400 and (bad_resp.get("error") or {}).get("param") == "tool_choice",
+                f"choices={choices}",
+            )
 
     # 9. Real-world usability: 8K long-context needle retrieval accuracy
     filler = (

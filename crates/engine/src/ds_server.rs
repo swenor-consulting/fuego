@@ -6,11 +6,16 @@
 //! - Official DS1214 chat template + optional `<think>` mode + OpenAI `tools` prompt injection
 //! - DSpark 3-layer block-diffusion speculative decode with raw-logit confidence gating + copy-window
 
+mod tools;
+
 use crate::server::{
-    chat_token_usage, check_token_ids, invalid_prompt_response, parse_tool_calls, requested_effort,
-    zero_max_tokens_response, ChatCompletionReq, ChatMessage, CompletionPrompt, CompletionReq,
-    StreamItem, Timings, TokenizeReq, ToolCall,
+    chat_token_usage, check_token_ids, invalid_prompt_response, invalid_tool_choice_response,
+    offered_tools, requested_effort, zero_max_tokens_response, ChatCompletionReq, ChatMessage,
+    CompletionPrompt, CompletionReq, GenerateOut, OrderedJson, StreamItem, Timings, TokenizeReq,
+    ToolCall,
 };
+use deepseek_recipe_encoding::{dsv41::DeepseekV41Encoding, PromptTokenizer};
+use tools::{ToolOutput, ToolPrompt};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -298,9 +303,30 @@ impl BatchReq {
 struct DsAppState {
     job_tx: mpsc::Sender<DsJob>,
     tokenizer: Arc<Tokenizer>,
+    tool_encoding: DeepseekV41Encoding,
     topo_label: String,
     max_seq: usize,
     vocab_size: usize,
+}
+
+fn tool_encoding(tok: &Tokenizer) -> DeepseekV41Encoding {
+    DeepseekV41Encoding::new().with_tokenizer(PromptTokenizer::new(tok))
+}
+
+/// Which usage channel owns a generated token; EOS belongs to neither.
+fn thinking_token(in_think: &mut bool, id: u32) -> Option<bool> {
+    match id {
+        DS_EOS => None,
+        DS_THINK_START => {
+            *in_think = true;
+            Some(true)
+        }
+        DS_THINK_END if *in_think => {
+            *in_think = false;
+            Some(true)
+        }
+        _ => Some(*in_think),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,17 +377,8 @@ impl DsThinkParser {
     where
         F: Fn(&[u32]) -> String,
     {
-        if id == DS_EOS {
+        let Some(is_think_tok) = thinking_token(&mut self.in_think, id) else {
             return DsDelta::None;
-        }
-        let is_think_tok = if id == DS_THINK_START {
-            self.in_think = true;
-            true
-        } else if id == DS_THINK_END && self.in_think {
-            self.in_think = false;
-            true
-        } else {
-            self.in_think
         };
         if is_think_tok {
             self.reasoning_tokens += 1;
@@ -433,6 +450,19 @@ struct Usage {
     completion_tokens_details: CompletionTokensDetails,
 }
 
+impl Usage {
+    fn from_output(timings: &Timings, visible: usize, reasoning_tokens: usize, ignore_eos: bool) -> Self {
+        let (completion_tokens, total_tokens) = chat_token_usage(timings, visible, reasoning_tokens, ignore_eos);
+        Self {
+            prompt_tokens: timings.prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            prompt_tokens_details: PromptTokensDetails { cached_tokens: timings.cached_prefix_tokens },
+            completion_tokens_details: CompletionTokensDetails { reasoning_tokens },
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct ChatChoiceMsg {
     role: String,
@@ -480,12 +510,7 @@ struct CompletionResp {
     timings: Timings,
 }
 
-fn format_ds1214_chat(
-    tok: &Tokenizer,
-    messages: &[ChatMessage],
-    tools: &Option<Vec<serde_json::Value>>,
-    enable_thinking: bool,
-) -> Vec<u32> {
+fn format_ds1214_chat(tok: &Tokenizer, messages: &[ChatMessage], enable_thinking: bool) -> Vec<u32> {
     let mut ids = Vec::with_capacity(256);
     ids.push(DS_BOS);
 
@@ -497,15 +522,6 @@ fn format_ds1214_chat(
                     sys_parts.push(c.clone());
                 }
             }
-        }
-    }
-    if let Some(ref tlist) = tools {
-        if !tlist.is_empty() {
-            let tools_json = serde_json::to_string(tlist).unwrap_or_default();
-            sys_parts.push(format!(
-                "You have access to the following tools (JSON schema):\n{}\nWhen calling a tool, respond with a JSON object {{\"name\": ..., \"arguments\": ...}}.",
-                tools_json
-            ));
         }
     }
     if !sys_parts.is_empty() {
@@ -2129,15 +2145,24 @@ async fn handle_models(State(st): State<DsAppState>) -> impl IntoResponse {
     }))
 }
 
-async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletionReq>) -> Response {
+async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletionReq<OrderedJson>>) -> Response {
     if req.max_tokens == 0 {
         return zero_max_tokens_response();
     }
-    let enable_thinking = matches!(
-        requested_effort(req.reasoning_effort.as_deref(), req.chat_template_kwargs.as_ref()),
-        Some("enabled") | Some("on") | Some("low") | Some("medium") | Some("high")
-    );
-    let prompt_ids = format_ds1214_chat(&st.tokenizer, &req.messages, &req.tools, enable_thinking);
+    let offered = match offered_tools(req.tool_choice.as_ref(), req.tools) {
+        Ok(tools) => tools,
+        Err(error) => return invalid_tool_choice_response(&error),
+    };
+    let effort = requested_effort(req.reasoning_effort.as_deref(), req.chat_template_kwargs.as_ref());
+    let enable_thinking = matches!(effort, Some("enabled" | "on" | "low" | "medium" | "high"));
+    let (prompt_ids, tool_parsing) = if !offered.is_empty() || tools::has_history(&req.messages) {
+        match tools::prepare(&st.tool_encoding, req.messages, offered, enable_thinking, effort) {
+            Ok(ToolPrompt { ids, parsing }) => (ids, Some(parsing)),
+            Err(error) => return invalid_prompt_response(&error),
+        }
+    } else {
+        (format_ds1214_chat(&st.tokenizer, &req.messages, enable_thinking), None)
+    };
     let max_allowed = st.max_seq.saturating_sub(16);
     if prompt_ids.len().saturating_add(req.max_tokens) > max_allowed {
         return crate::server::context_overflow_response(st.max_seq, prompt_ids.len(), req.max_tokens);
@@ -2164,7 +2189,6 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
             .unwrap_or_default()
             .as_nanos() as u64
     });
-    let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
 
     if req.stream {
         let (stx, srx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
@@ -2182,10 +2206,15 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
             prompt_logprobs_tx: None,
         };
         let _ = st.job_tx.send(job);
+        let input = UnboundedReceiverStream::new(srx);
+        if let Some(parsing) = tool_parsing {
+            let output = parsing.decode(input, st.tokenizer, enable_thinking, req.ignore_eos);
+            return tool_chat_sse(output, req_id, model_name);
+        }
         let tok = st.tokenizer.clone();
         let mut parser = DsThinkParser::new(enable_thinking);
 
-        let stream = UnboundedReceiverStream::new(srx).filter_map(move |item| {
+        let stream = input.filter_map(move |item| {
             let payload_opt = match item {
                 StreamItem::Token(id) => match parser.push_token(id, |ids| tok.decode(ids, true).unwrap_or_default()) {
                     DsDelta::None => None,
@@ -2217,7 +2246,7 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
                     ),
                 },
                 StreamItem::Done(out) => {
-                    let (completion_tokens, total_tokens) = chat_token_usage(
+                    let usage = Usage::from_output(
                         &out.timings, parser.visible_tokens, parser.reasoning_tokens, req.ignore_eos,
                     );
                     Some(serde_json::json!({
@@ -2229,17 +2258,7 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
                             "delta": {},
                             "finish_reason": out.finish_reason,
                         }],
-                        "usage": {
-                            "prompt_tokens": out.timings.prompt_tokens,
-                            "completion_tokens": completion_tokens,
-                            "total_tokens": total_tokens,
-                            "prompt_tokens_details": {
-                                "cached_tokens": out.timings.cached_prefix_tokens,
-                            },
-                            "completion_tokens_details": {
-                                "reasoning_tokens": parser.reasoning_tokens,
-                            },
-                        },
+                        "usage": usage,
                         "timings": out.timings,
                     }).to_string())
                 }
@@ -2270,31 +2289,18 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
     let Ok(out) = rrx.await else {
         return worker_reply_dropped();
     };
+    if let Some(parsing) = tool_parsing {
+        let DsGenOut { token_ids, finish_reason, timings } = out;
+        let done = StreamItem::Done(GenerateOut { token_ids: Vec::new(), finish_reason, timings });
+        let input = tokio_stream::iter(token_ids.into_iter().map(StreamItem::Token).chain([done]));
+        let output = parsing.decode(input, st.tokenizer, enable_thinking, req.ignore_eos);
+        return tool_chat_json(output, req_id, model_name).await;
+    }
     let (reasoning_content, text, visible_tokens, reasoning_tokens) =
         parse_ds_tokens(&out.token_ids, enable_thinking, |ids| {
             st.tokenizer.decode(ids, true).unwrap_or_default()
         });
-    let tool_calls = if has_tools {
-        parse_tool_calls(&text, &text)
-    } else {
-        None
-    };
-    let (msg_content, finish_reason) = if tool_calls.is_some() {
-        (None, if req.ignore_eos { out.finish_reason } else { "tool_calls".to_string() })
-    } else {
-        (Some(text), out.finish_reason)
-    };
-    let (completion_tokens, total_tokens) =
-        chat_token_usage(&out.timings, visible_tokens, reasoning_tokens, req.ignore_eos);
-    let usage = Usage {
-        prompt_tokens: out.timings.prompt_tokens,
-        completion_tokens,
-        total_tokens,
-        prompt_tokens_details: PromptTokensDetails {
-            cached_tokens: out.timings.cached_prefix_tokens,
-        },
-        completion_tokens_details: CompletionTokensDetails { reasoning_tokens },
-    };
+    let usage = Usage::from_output(&out.timings, visible_tokens, reasoning_tokens, req.ignore_eos);
     Json(ChatResp {
         id: req_id,
         object: "chat.completion".to_string(),
@@ -2303,16 +2309,97 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
             index: 0,
             message: ChatChoiceMsg {
                 role: "assistant".to_string(),
-                content: msg_content,
+                content: Some(text),
                 reasoning_content,
-                tool_calls,
+                tool_calls: None,
             },
-            finish_reason,
+            finish_reason: out.finish_reason,
         }],
         usage,
         timings: out.timings,
     })
     .into_response()
+}
+
+fn tool_chat_sse(
+    mut output: tokio::sync::mpsc::UnboundedReceiver<ToolOutput>,
+    req_id: String,
+    model_name: String,
+) -> Response {
+    use serde_json::json;
+
+    let stream = async_stream::stream! {
+        let event = |delta: serde_json::Value, done: Option<(String, Usage, Timings)>| {
+            let mut chunk = json!({
+                "id": req_id,
+                "object": "chat.completion.chunk",
+                "model": model_name,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": null}],
+            });
+            if let Some((reason, usage, timings)) = done {
+                chunk["choices"][0]["finish_reason"] = json!(reason);
+                chunk["usage"] = json!(usage);
+                chunk["timings"] = json!(timings);
+            }
+            Ok::<_, Infallible>(Event::default().data(chunk.to_string()))
+        };
+        while let Some(item) = output.recv().await {
+            match item {
+                ToolOutput::Content(content) => yield event(json!({"content": content}), None),
+                ToolOutput::Reasoning(content) => yield event(json!({"reasoning_content": content}), None),
+                ToolOutput::Call(index, call) => {
+                    yield event(json!({"tool_calls": [{
+                        "index": index, "id": call.id, "type": call.kind,
+                        "function": {"name": call.function.name},
+                    }]}), None);
+                    yield event(json!({"tool_calls": [{
+                        "index": index, "function": {"arguments": call.function.arguments},
+                    }]}), None);
+                }
+                ToolOutput::Done { finish_reason, usage, timings } => {
+                    yield event(json!({}), Some((finish_reason, usage, timings)));
+                    yield Ok(Event::default().data("[DONE]"));
+                    break;
+                }
+            }
+        }
+    };
+    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+}
+
+async fn tool_chat_json(
+    mut output: tokio::sync::mpsc::UnboundedReceiver<ToolOutput>,
+    req_id: String,
+    model_name: String,
+) -> Response {
+    let (mut text, mut reasoning, mut calls) = (String::new(), String::new(), Vec::new());
+    while let Some(item) = output.recv().await {
+        match item {
+            ToolOutput::Content(content) => text.push_str(&content),
+            ToolOutput::Reasoning(content) => reasoning.push_str(&content),
+            ToolOutput::Call(_, call) => calls.push(call),
+            ToolOutput::Done { finish_reason, usage, timings } => {
+                return Json(ChatResp {
+                    id: req_id,
+                    object: "chat.completion".into(),
+                    model: model_name,
+                    choices: vec![ChatChoice {
+                        index: 0,
+                        message: ChatChoiceMsg {
+                            role: "assistant".into(),
+                            content: (!text.is_empty() || calls.is_empty()).then_some(text),
+                            reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+                            tool_calls: (!calls.is_empty()).then_some(calls),
+                        },
+                        finish_reason,
+                    }],
+                    usage,
+                    timings,
+                }).into_response();
+            }
+        }
+    }
+    worker_reply_dropped()
 }
 
 fn worker_reply_dropped() -> Response {
@@ -2692,6 +2779,7 @@ pub fn run_serve_ds1214(
 
     let state = DsAppState {
         job_tx: tx,
+        tool_encoding: tool_encoding(&tokenizer),
         tokenizer,
         topo_label,
         max_seq,
@@ -2803,9 +2891,11 @@ mod tests {
         use tokio::net::TcpListener;
 
         let (job_tx, mut job_rx) = mpsc::channel::<DsJob>();
+        let tokenizer = test_tokenizer();
         let state = DsAppState {
             job_tx,
-            tokenizer: test_tokenizer(),
+            tool_encoding: tool_encoding(&tokenizer),
+            tokenizer,
             topo_label: "switch".into(),
             max_seq: 131_089,
             vocab_size: 129_280,
@@ -3025,9 +3115,11 @@ mod tests {
     #[tokio::test]
     async fn ds_dropped_replies_return_internal_server_error() {
         let (job_tx, job_rx) = mpsc::channel::<DsJob>();
+        let tokenizer = test_tokenizer();
         let state = DsAppState {
             job_tx,
-            tokenizer: test_tokenizer(),
+            tool_encoding: tool_encoding(&tokenizer),
+            tokenizer,
             topo_label: "switch".to_owned(),
             max_seq: 1024,
             vocab_size: 128,

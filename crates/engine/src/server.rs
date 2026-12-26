@@ -49,7 +49,12 @@ where
             }
             Some(out)
         }
-        Some(other) => Some(other.to_string()),
+        Some(mut other) => {
+            // Keep the legacy prompt for object-valued input now that the
+            // DeepSeek recipe enables serde_json/preserve_order.
+            other.sort_all_objects();
+            Some(other.to_string())
+        }
     })
 }
 
@@ -71,7 +76,7 @@ pub struct ChatMessage {
 }
 
 /// JSON that keeps the caller's key order. The model was trained on schemas and arguments in their
-/// original order, and `serde_json::Value` sorts keys.
+/// original order, regardless of which features are enabled on `serde_json`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum OrderedJson {
     #[default]
@@ -102,6 +107,21 @@ impl OrderedJson {
         match self {
             Self::Array(items) => items,
             _ => &[],
+        }
+    }
+}
+
+impl From<OrderedJson> for serde_json::Value {
+    fn from(value: OrderedJson) -> Self {
+        match value {
+            OrderedJson::Null => Self::Null,
+            OrderedJson::Bool(value) => Self::Bool(value),
+            OrderedJson::Number(value) => Self::Number(value),
+            OrderedJson::String(value) => Self::String(value),
+            OrderedJson::Array(items) => Self::Array(items.into_iter().map(Self::from).collect()),
+            OrderedJson::Object(fields) => {
+                Self::Object(fields.into_iter().map(|(key, value)| (key, Self::from(value))).collect())
+            }
         }
     }
 }
@@ -201,7 +221,6 @@ pub struct ChatCompletionReq<T = serde_json::Value> {
     pub max_reasoning_tokens: Option<usize>,
     #[serde(default)]
     pub tools: Option<Vec<T>>,
-    /// Read by the Muse server only.
     #[serde(default)]
     pub tool_choice: Option<serde_json::Value>,
     #[serde(default)]
@@ -1867,140 +1886,6 @@ fn parse_muse_tool_message(body: &str, tools: &[OrderedJson], first_index: usize
     if calls.is_empty() { None } else { Some(calls) }
 }
 
-/// DeepSeek only; Muse calls are parsed by `MuseChannelParser`.
-/// Extract OpenAI `tool_calls` from native Muse `<atem:invoke>`, `<tool_call>{...}</tool_call>`,
-/// or `to=functions.<name><|message|>{...}` syntax.
-pub fn parse_tool_calls(raw: &str, content: &str) -> Option<Vec<ToolCall>> {
-    let mut calls = Vec::new();
-    // Pattern 0: Native Muse-Glimmer <atem:invoke name="..."><atem:parameter name="...">val</atem:parameter></atem:invoke>
-    let mut r0 = raw;
-    while let Some(a) = r0.find("<atem:invoke name=\"") {
-        let after = &r0[a + "<atem:invoke name=\"".len()..];
-        let Some(q) = after.find('"') else { break };
-        let fn_name = &after[..q];
-        let body_start = &after[q..];
-        let end = body_start.find("</atem:invoke>").unwrap_or(body_start.len());
-        let body = &body_start[..end];
-        let mut args_map = serde_json::Map::new();
-        let mut p_scan = body;
-        while let Some(pa) = p_scan.find("<atem:parameter name=\"") {
-            let pa_after = &p_scan[pa + "<atem:parameter name=\"".len()..];
-            let Some(pq) = pa_after.find('"') else { break };
-            let p_name = &pa_after[..pq];
-            let Some(gt) = pa_after[pq..].find('>') else { break };
-            let val_part = &pa_after[pq + gt + 1..];
-            let p_end = val_part.find("</atem:parameter>").unwrap_or(val_part.len());
-            let val_str = &val_part[..p_end];
-            let val_json = serde_json::from_str::<serde_json::Value>(val_str)
-                .unwrap_or_else(|_| serde_json::Value::String(val_str.to_string()));
-            args_map.insert(p_name.to_string(), val_json);
-            if p_end < val_part.len() {
-                p_scan = &val_part[p_end + "</atem:parameter>".len()..];
-            } else {
-                break;
-            }
-        }
-        calls.push(ToolCall {
-            id: format!("call_{}", calls.len()),
-            kind: "function".to_string(),
-            function: ToolCallFn {
-                name: fn_name.to_string(),
-                arguments: serde_json::Value::Object(args_map).to_string(),
-            },
-        });
-        if end < body_start.len() {
-            r0 = &body_start[end + "</atem:invoke>".len()..];
-        } else {
-            break;
-        }
-    }
-    // Pattern 1: <tool_call>{...}</tool_call>
-    let mut rest = content;
-    while let Some(a) = rest.find("<tool_call>") {
-        let after = &rest[a + "<tool_call>".len()..];
-        let end = after.find("</tool_call>").unwrap_or(after.len());
-        let json_str = after[..end].trim();
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
-            if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
-                let args = v
-                    .get("arguments")
-                    .map(|a| if a.is_string() { a.as_str().unwrap().to_string() } else { a.to_string() })
-                    .unwrap_or_else(|| "{}".to_string());
-                calls.push(ToolCall {
-                    id: format!("call_{}", calls.len()),
-                    kind: "function".to_string(),
-                    function: ToolCallFn {
-                        name: name.to_string(),
-                        arguments: args,
-                    },
-                });
-            }
-        }
-        if end < after.len() {
-            rest = &after[end + "</tool_call>".len()..];
-        } else {
-            break;
-        }
-    }
-    // Pattern 2: Native Muse Harmony `to=functions.<name><|message|>{...}`
-    if calls.is_empty() {
-        let mut r2 = raw;
-        while let Some(a) = r2.find("to=functions.") {
-            let after = &r2[a + "to=functions.".len()..];
-            if let Some(m) = after.find("<|message|>") {
-                let name = after[..m].trim();
-                let body = &after[m + "<|message|>".len()..];
-                let end = body.find("<|eom|>").or_else(|| body.find("<|eot|>")).unwrap_or(body.len());
-                let args = body[..end].trim();
-                if !name.is_empty() && args.starts_with('{') {
-                    calls.push(ToolCall {
-                        id: format!("call_{}", calls.len()),
-                        kind: "function".to_string(),
-                        function: ToolCallFn {
-                            name: name.to_string(),
-                            arguments: args.to_string(),
-                        },
-                    });
-                }
-                r2 = &body[end..];
-            } else {
-                break;
-            }
-        }
-    }
-    // Pattern 3: Bare or fenced JSON `{"name": "...", "arguments": ...}` (DeepSeek / generic tool prompt format)
-    if calls.is_empty() {
-        let trimmed = content.trim();
-        let json_candidate = if trimmed.starts_with("```") {
-            let after_fence = trimmed.find('\n').map(|i| &trimmed[i + 1..]).unwrap_or(trimmed);
-            after_fence.strip_suffix("```").unwrap_or(after_fence).trim()
-        } else {
-            trimmed
-        };
-        if json_candidate.starts_with('{') && json_candidate.ends_with('}') {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_candidate) {
-                if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
-                    if !name.is_empty() && v.get("arguments").is_some() {
-                        let args = v
-                            .get("arguments")
-                            .map(|a| if a.is_string() { a.as_str().unwrap().to_string() } else { a.to_string() })
-                            .unwrap_or_else(|| "{}".to_string());
-                        calls.push(ToolCall {
-                            id: format!("call_{}", calls.len()),
-                            kind: "function".to_string(),
-                            function: ToolCallFn {
-                                name: name.to_string(),
-                                arguments: args,
-                            },
-                        });
-                    }
-                }
-            }
-        }
-    }
-    if calls.is_empty() { None } else { Some(calls) }
-}
-
 async fn handle_health(State(st): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "ok",
@@ -2054,7 +1939,7 @@ async fn handle_tokenize(State(st): State<AppState>, Json(req): Json<TokenizeReq
 /// The tools to offer for this `tool_choice`, or the message of an HTTP 400. The server cannot make
 /// the model call a tool, so a choice that asks for that works like `auto`: clients such as
 /// smolagents send `required` by default.
-fn offered_tools(choice: Option<&serde_json::Value>, tools: Option<Vec<OrderedJson>>) -> Result<Vec<OrderedJson>, String> {
+pub(crate) fn offered_tools(choice: Option<&serde_json::Value>, tools: Option<Vec<OrderedJson>>) -> Result<Vec<OrderedJson>, String> {
     let known = match choice {
         None => Some("auto"),
         Some(serde_json::Value::String(s)) => Some(s.as_str()).filter(|s| ["none", "auto", "required", "any"].contains(s)),
@@ -2067,7 +1952,7 @@ fn offered_tools(choice: Option<&serde_json::Value>, tools: Option<Vec<OrderedJs
     }
 }
 
-fn invalid_tool_choice_response(message: &str) -> Response {
+pub(crate) fn invalid_tool_choice_response(message: &str) -> Response {
     let body = serde_json::json!({
         "error": {
             "message": message,
@@ -3555,20 +3440,6 @@ mod tests {
         assert_eq!(reuse(100, 31), 0);
         assert_eq!(prefix_reuse_len(&[], 0, &cached), 0);
         assert_eq!(prefix_reuse_len(&cached, 5000, &[]), 0);
-    }
-
-    #[test]
-    fn parse_tool_calls_handles_bare_and_fenced_json() {
-        let bare = r#"{"name": "get_weather", "arguments": {"city": "Dorado"}}"#;
-        let parsed = parse_tool_calls(bare, bare).expect("bare tool call");
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].function.name, "get_weather");
-        assert!(parsed[0].function.arguments.contains("Dorado"));
-
-        let fenced = "```json\n{\"name\": \"lookup\", \"arguments\": {\"id\": 7}}\n```";
-        let parsed2 = parse_tool_calls(fenced, fenced).expect("fenced tool call");
-        assert_eq!(parsed2.len(), 1);
-        assert_eq!(parsed2[0].function.name, "lookup");
     }
 
     fn chat(body: &str) -> ChatCompletionReq<OrderedJson> {
