@@ -4,7 +4,7 @@ Written by Fleet Main at adoption on 2026-12-25 from the owner's request, the RE
 
 ## Product
 
-Fuego is an opinionated multi-model inference engine and benchmark suite in Rust and CUDA C++, exclusively for NVIDIA DGX Spark (GB10, `sm_121a`). Text serving and benchmarks are available today; image, video and voice inference are planned in this repository. Results are published at enfuego.dev; the website is not part of this repository.
+Fuego is an opinionated multi-model inference engine and benchmark suite in Rust and CUDA C++, exclusively for NVIDIA DGX Spark (GB10, `sm_121a`). Text serving and benchmarks are available today; decision models for classification and routing, image, video and voice inference are planned in this repository. Results are published at enfuego.dev; the website is not part of this repository.
 
 Users are DGX Spark owners who want one tested command, power users who override flags, and operators who want to run their media models locally. Existing LLM commands and the OpenAI-compatible HTTP/SSE API stay. Fuego continues to recommend tested LLM setups by Spark count.
 
