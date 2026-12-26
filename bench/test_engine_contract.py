@@ -569,6 +569,39 @@ def run_suite(url: str, skip_batch: bool = False):
             f"finish={sse_tc['finish_reason']} calls={sse_tc['tool_calls']}",
         )
 
+        # tool_choice: "none" gives no calls, "required" works like "auto", and an unknown value is refused.
+        choices = {}
+        for choice in ("none", "required", "unknown"):
+            st, resp = http_json(
+                url,
+                "/v1/chat/completions",
+                {
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": "What is the weather in Dorado?"}],
+                    "tools": tools,
+                    "tool_choice": choice,
+                    "max_tokens": 1024,
+                    "temperature": 0.0,
+                    "reasoning_effort": "none",
+                },
+            )
+            choices[choice] = st, resp
+        st_none, none_resp = choices["none"]
+        none_ch = (none_resp.get("choices") or [{}])[0]
+        none_msg = none_ch.get("message") or {}
+        st_req, req_resp = choices["required"]
+        req_ch = (req_resp.get("choices") or [{}])[0]
+        st_bad, bad_resp = choices["unknown"]
+        check(
+            "tool_choice",
+            st_none == 200 and none_ch.get("finish_reason") == "stop"
+            and none_msg.get("content") and not none_msg.get("tool_calls")
+            and st_req == 200 and req_ch.get("finish_reason") == "tool_calls"
+            and [n for n, _ in call_list(req_ch.get("message") or {})] == ["get_weather"]
+            and st_bad == 400 and (bad_resp.get("error") or {}).get("param") == "tool_choice",
+            f"none={st_none} {none_ch} required={st_req} {req_ch} unknown={st_bad} {bad_resp}",
+        )
+
     # 9. Real-world usability: 8K long-context needle retrieval accuracy
     filler = (
         "Log line: Distributed storage telemetry recorded nominal voltage, stable thermal headroom, "
