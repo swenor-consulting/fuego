@@ -19,6 +19,10 @@ use fuego_kernels::*;
 use fuego_rdma::RdmaGroup;
 use std::ffi::c_void;
 
+/// Maximum sequence length of the varlen batch indexer: its CUDA keep bitmap
+/// holds 512 × 32 positions, and ratio-1 layers index every token.
+pub const VARLEN_BATCH_MAX_SEQ: usize = 16_384;
+
 /// Slice a row-major 2D byte matrix `[rows, row_bytes]` along rows `[r0 .. r0 + nr]`.
 fn slice_rows(data: &[u8], row_bytes: usize, r0: usize, nr: usize) -> Vec<u8> {
     let start = r0 * row_bytes;
@@ -6334,7 +6338,8 @@ impl DeepSeekV41Runner {
         }
     }
 
-    /// Allocate a lightweight per-user KV slot (`~17 MB` for `max_seq_slot=4096`) for Continuous Multi-User Batching!
+    /// Allocate per-user KV and DSpark buffers for a batch slot. The compressed
+    /// KV and index buffers grow with `max_seq_slot`.
     pub fn alloc_kv_slot(&self, max_seq_slot: usize) -> DsKvSlot {
         let mut kv_states = Vec::with_capacity(self.layers.len());
         for layer in &self.layers {
@@ -6888,6 +6893,12 @@ impl DeepSeekV41Runner {
         assert!(b >= 1 && b <= 16 && t >= 1 && t <= self.scratch.max_t);
         assert_eq!(slot_of_tok.len(), t);
         assert_eq!(pos_of_tok.len(), t);
+        let max_pos = pos_of_tok.iter().copied().max().unwrap_or(0);
+        if max_pos >= VARLEN_BATCH_MAX_SEQ {
+            return Err(format!(
+                "varlen batch position {max_pos} exceeds the {VARLEN_BATCH_MAX_SEQ}-token sequence limit"
+            ));
+        }
 
         let h_dim = self.cfg.hidden_size;
         let head_dim = self.cfg.head_dim;
@@ -6957,7 +6968,6 @@ impl DeepSeekV41Runner {
 
         // Pre-upload ALL 40 layers' per-slot window_kv, compress_kv, index_k, and ratio-2 comp state pointers ONCE
         let n_layers = self.layers.len();
-        let max_pos = pos_of_tok.iter().copied().max().unwrap_or(0);
         let mut all_win_ptrs = vec![std::ptr::null_mut::<c_void>(); n_layers * 16];
         let mut all_cmp_ptrs = vec![std::ptr::null_mut::<c_void>(); n_layers * 16];
         let mut all_idx_k_ptrs = vec![std::ptr::null_mut::<c_void>(); n_layers * 16];
