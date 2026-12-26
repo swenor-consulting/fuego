@@ -1060,6 +1060,8 @@ mod tests {
         d_wts.copy_from_slice(unsafe { std::slice::from_raw_parts(wts_h.as_ptr() as *const u8, wts_h.len() * 4) });
         let d_o_s32 = DeviceBuf::alloc(t_moe * hid * 2);
         let d_o_b = DeviceBuf::alloc(t_moe * hid * 2);
+        let d_o_p = DeviceBuf::alloc(t_moe * hid * 2);
+        let d_prefill_slots = DeviceBuf::alloc(t_moe * topk * hid * 2);
         unsafe {
             let mut off = 0usize;
             while off < t_moe {
@@ -1081,12 +1083,19 @@ mod tests {
                 d_xm.ptr, d_ids.ptr as *const i32, d_wts.ptr as *const f32, d_o_b.ptr,
                 t_moe as i32, ne as i32, topk as i32, hid as i32, inter as i32, 10.0, stream,
             ), 1);
+            assert_eq!(fuego_launch_ds_mxfp4_moe_wnat_prefill_ex(
+                dw1.ptr, ds1.ptr, dw3.ptr, ds3.ptr, dw2.ptr, ds2.ptr,
+                d_xm.ptr, d_ids.ptr as *const i32, d_wts.ptr as *const f32, d_o_p.ptr, d_prefill_slots.ptr,
+                t_moe as i32, ne as i32, topk as i32, hid as i32, inter as i32, 10.0, 0, stream,
+            ), 1);
             spark_cuda_stream_sync(stream);
         }
         let mut os32 = vec![0u8; t_moe * hid * 2];
         let mut ob = vec![0u8; t_moe * hid * 2];
+        let mut op = vec![0u8; t_moe * hid * 2];
         d_o_s32.copy_to_slice(&mut os32);
         d_o_b.copy_to_slice(&mut ob);
+        d_o_p.copy_to_slice(&mut op);
         let calc_cos = |a_b: &[u8], b_b: &[u8]| -> f64 {
             let (mut d, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
             for i in 0..t_moe * hid {
@@ -1097,8 +1106,10 @@ mod tests {
             d / (na.sqrt() * nb.sqrt()).max(1e-12)
         };
         let cos_b = calc_cos(&os32, &ob);
-        println!("[W_nat MoE T=49] k32_batch cos={:.6}", cos_b);
+        let cos_p = calc_cos(&os32, &op);
+        println!("[W_nat MoE T=49] k32_batch cos={:.6} | prefill cos={:.6}", cos_b, cos_p);
         assert!(cos_b > 0.999, "k32_batch cosine too low: {}", cos_b);
+        assert!(cos_p > 0.995, "prefill cosine too low: {}", cos_p);
 
         // 7. Verify Hybrid FP8 MLA (contiguous cuBLASLt [0..128] + Blackwell ldmatrix.b8 FP8 sparse tail [128..256]) vs BF16 reference!
         let d_o_hyb = DeviceBuf::alloc(tm * 16 * 512 * 2);
