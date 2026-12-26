@@ -104,12 +104,29 @@ Deploy `r0`–`r3` to their corresponding ranks. Every rank needs the small Engr
 weights and its token map. Only `--engram-rank` needs the two large table shards.
 They are symlinked to the official files by default; keep the snapshot accessible
 at that path on the owner, or pass `--copy-engram-tables` to copy them onto that
-rank. For an existing TP4 pack, add `--repair-engram` to the command above to
-fix just the Engram files and index, without rewriting the backbone weights.
-If a host has only its local rank directory, also pass `--repair-rank R`. Every
-repair needs access to the official snapshot, even for a non-owner: the small
-weights live in the same source files as the tables. Use the same `--engram-rank`
-on every host.
+rank.
+
+To repair an existing pack when only rank 2 has the official snapshot, stop all
+ranks. On rank 2, repair its pack, link the tables, and extract the two transfer
+files:
+
+```bash
+python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-ds1214 \
+  --out-root /models/ds1214-tp4 --repair-engram --repair-rank 2 --engram-rank 2 \
+  --export-engram-small /tmp/ds1214-engram
+```
+
+Transfer only `engram-small.safetensors` and `engram_token_map.json` from that
+directory to `/tmp/ds1214-engram` on each non-owner. On rank 0, run:
+
+```bash
+python3 scripts/shard_ds1214_tp4.py --engram-small-from /tmp/ds1214-engram \
+  --out-root /models/ds1214-tp4 --repair-engram --repair-rank 0 --engram-rank 2
+```
+
+Repeat on ranks 1 and 3 with their own `--repair-rank` and the same
+`--engram-rank 2`. The non-owners need no snapshot. Repair validates the
+transferred files before updating the index and does not rewrite any backbone shards.
 
 Startup fails if any rank lacks valid Engram data, or if there is not exactly
 one table owner. Pass `--no-engram` on **all** ranks to intentionally run without it.

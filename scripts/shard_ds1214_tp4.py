@@ -46,7 +46,12 @@ def read_json(path):
 def read_safetensors_header(path):
     # Don't read into the first tensor as a side effect of buffered header reads.
     with open(path, "rb", buffering=0) as f:
-        hlen = struct.unpack("<Q", f.read(8))[0]
+        length = f.read(8)
+        if len(length) != 8:
+            raise ValueError(f"{path}: incomplete safetensors header")
+        hlen = struct.unpack("<Q", length)[0]
+        if hlen > min(100_000_000, path.stat().st_size - 8):
+            raise ValueError(f"{path}: invalid safetensors header length {hlen}")
         hdr = json.loads(f.read(hlen))
     hdr.pop("__metadata__", None)
     return 8 + hlen, hdr
@@ -245,43 +250,60 @@ def engram_names(cfg, source):
     return names
 
 
-def engram_plan(cfg, source, active_layers):
-    """Validate metadata, and keep whole files only when they're dedicated to Engram."""
-    tensors = {}
-    if active_layers:
-        hidden = cfg["hidden_size"]
-        hc = cfg.get("hc_mult", 4)
-        head = cfg["engram_head_dim"]
-        rows = (hc + 1) * hidden
-        cols = (cfg["engram_max_ngram_size"] - 1) * cfg["engram_n_heads"] * head
-        layer_ids = cfg["engram_layer_ids"]
-        table_rows = cfg["engram_num_embeddings"]
-        if len(table_rows) != len(layer_ids):
-            raise ValueError("engram_num_embeddings must have one row count per Engram layer")
-        for lid, num_rows in zip(layer_ids, table_rows):
-            if lid not in active_layers:
-                continue
-            prefix = f"layers.{lid}.engram"
-            weight_file, scale_file = (source.weight_map[f"{prefix}.{suffix}"] for suffix in ENGRAM_TABLE)
-            if weight_file != scale_file:
-                raise ValueError(f"{prefix}: embed.weight and embed.scale must share a source file")
+def engram_specs(cfg, active_layers, *, include_tables):
+    specs = {}
+    if not active_layers:
+        return specs
+    hidden = cfg["hidden_size"]
+    hc = cfg.get("hc_mult", 4)
+    head = cfg["engram_head_dim"]
+    rows = (hc + 1) * hidden
+    cols = (cfg["engram_max_ngram_size"] - 1) * cfg["engram_n_heads"] * head
+    layer_ids = cfg["engram_layer_ids"]
+    table_rows = cfg["engram_num_embeddings"]
+    if len(table_rows) != len(layer_ids):
+        raise ValueError("engram_num_embeddings must have one row count per Engram layer")
+    for lid, num_rows in zip(layer_ids, table_rows):
+        if lid not in active_layers:
+            continue
+        specs.update({
+            f"layers.{lid}.engram.{suffix}": (dtype, shape)
             for suffix, dtype, shape in (
                 ("q_weight", "BF16", [hc, hidden]),
                 ("k_weight", "BF16", [hc, hidden]),
                 ("wkv.weight", "F8_E4M3", [rows, cols]),
                 ("wkv.scale", "F8_E8M0", [rows // 32, cols // 32]),
-                ("embed.weight", "F8_E4M3", [num_rows, head]),
-                ("embed.scale", "F8_E8M0", [num_rows, head // 32]),
-            ):
-                name = f"{prefix}.{suffix}"
-                filename, base, meta = source.locate(name)
-                start, end = meta["data_offsets"]
-                size = shape[0] * shape[1] * dtype_itemsize(dtype)
-                if (meta["dtype"], meta["shape"]) != (dtype, shape) or end - start != size:
-                    raise ValueError(f"{name}: expected {dtype} {shape} ({size} bytes), got {meta}")
-                if start < 0 or base + end > (source.directory / filename).stat().st_size:
-                    raise ValueError(f"{name}: invalid offsets in {filename}")
-                tensors[name] = filename
+            )
+        })
+        if include_tables:
+            specs[f"layers.{lid}.engram.embed.weight"] = ("F8_E4M3", [num_rows, head])
+            specs[f"layers.{lid}.engram.embed.scale"] = ("F8_E8M0", [num_rows, head // 32])
+    return specs
+
+
+def validate_tensor(name, meta, spec, payload_size):
+    dtype, shape = spec
+    start, end = meta["data_offsets"]
+    size = shape[0] * shape[1] * dtype_itemsize(dtype)
+    if (meta["dtype"], meta["shape"]) != (dtype, shape) or end - start != size:
+        raise ValueError(f"{name}: expected {dtype} {shape} ({size} bytes), got {meta}")
+    if not 0 <= start <= end <= payload_size:
+        raise ValueError(f"{name}: invalid offsets or truncated payload")
+    return start, end
+
+
+def engram_plan(cfg, source, active_layers):
+    """Validate metadata, and keep whole files only when they're dedicated to Engram."""
+    tensors = {}
+    for lid in active_layers:
+        prefix = f"layers.{lid}.engram"
+        weight_file, scale_file = (source.weight_map[f"{prefix}.{suffix}"] for suffix in ENGRAM_TABLE)
+        if weight_file != scale_file:
+            raise ValueError(f"{prefix}: embed.weight and embed.scale must share a source file")
+    for name, spec in engram_specs(cfg, active_layers, include_tables=True).items():
+        filename, base, meta = source.locate(name)
+        validate_tensor(name, meta, spec, (source.directory / filename).stat().st_size - base)
+        tensors[name] = filename
 
     tables = {name for name in tensors if ".engram.embed." in name}
     source_table_files = sorted({tensors[name] for name in tables})
@@ -341,6 +363,13 @@ def is_managed_file(filename):
     )
 
 
+def remove_stale_engram(directory, filenames):
+    for filename in filenames:
+        path = directory / filename
+        if path.is_symlink() or (path.is_file() and engram_only_shard(path)):
+            path.unlink()
+
+
 def managed_engram_files(weight_map):
     return {filename for name, filename in weight_map.items()
             if ".engram." in name and is_managed_file(filename)} - {
@@ -378,10 +407,7 @@ def install_engram(source, plan, token_map, out_dirs, indices, old_files, owner,
         if token_map is not None:
             write_json(directory / TOKEN_MAP, token_map)
         write_json(directory / INDEX, index)
-        for filename in old_files[rank] - keep:
-            path = directory / filename
-            if path.is_symlink() or (path.is_file() and engram_only_shard(path)):
-                path.unlink()
+        remove_stale_engram(directory, old_files[rank] - keep)
         if tensors:
             print(f"[shard] r{rank}: wrote Engram index ({'table owner' if rank == owner else 'no tables'})", flush=True)
 
@@ -520,6 +546,99 @@ def shard(args, cfg, source, engram):
           f"{omitted_layers} intentionally omitted (--layers excludes other backbone layers and all MTP)", flush=True)
 
 
+def repair_config(directory, rank, snapshot_config):
+    cfg = snapshot_config["text_config"]
+    path = directory / "config.json"
+    if not path.is_file():
+        return snapshot_config
+    config = read_json(path)
+    text = config["text_config"]
+    for key, default in (("hidden_size", None), ("vocab_size", None), ("hc_mult", 4), ("num_hidden_layers", None)):
+        if text.get(key, default) != cfg.get(key, default):
+            raise ValueError(f"r{rank}/config.json: {key} does not match the official snapshot")
+    corrected = {key: value for key, value in text.items() if not key.startswith("engram_")}
+    corrected.update((key, value) for key, value in cfg.items() if key.startswith("engram_"))
+    if corrected == text:
+        return None
+    config["text_config"] = corrected
+    return config
+
+
+def repair_index(directory, rank, cfg):
+    index = read_json(directory / INDEX)
+    original = index["weight_map"]
+    old_files = managed_engram_files(original)
+    index["weight_map"] = wm = {k: v for k, v in original.items() if ".engram." not in k}
+    for filename in set(wm.values()):
+        _, header = read_safetensors_header(directory / filename)
+        if is_managed_file(filename) or any(".engram." in name for name in header):
+            raise ValueError(f"cannot repair r{rank}: Engram shares backbone shard {filename}")
+    layers = {lid for lid in cfg["engram_layer_ids"] if f"layers.{lid}.attn_norm.weight" in wm}
+    return index, old_files, layers
+
+
+def export_small_engram(bundle, source, cfg, active_layers, token_map):
+    prefix_keys = {"hidden_size", "vocab_size", "hc_mult", "num_hidden_layers"}
+    snapshot = {key: val for key, val in cfg.items() if key in prefix_keys or key.startswith("engram_")}
+    tensors = {name: source.read(name) for name in engram_specs(cfg, active_layers, include_tables=False)}
+    bundle.mkdir(parents=True, exist_ok=True)
+    with atomic_output(check_engram_destination(bundle / SMALL_FILE)) as pending:
+        write_safetensors(pending, tensors)
+    write_json(bundle / TOKEN_MAP, token_map | {"repair_text_config": snapshot})
+    print(f"[shard] transfer {bundle / SMALL_FILE} and {bundle / TOKEN_MAP} to each non-owner")
+
+
+def repair_from_small_engram(args):
+    rank = args.repair_rank
+    directory = args.out_root / f"r{rank}"
+    if not (directory / "config.json").is_file():
+        raise ValueError(f"offline repair requires an existing rank pack and config.json: {directory}")
+    bundle = args.engram_small_from
+    token_map = read_json(bundle / TOKEN_MAP)
+    cfg = token_map.pop("repair_text_config")
+    config = repair_config(directory, rank, {"text_config": cfg})
+    index, old_files, layers = repair_index(directory, rank, cfg)
+    if not layers or layers != set(cfg["engram_layer_ids"]):
+        raise ValueError(f"r{rank}: the pack does not contain all configured Engram layers")
+
+    expected = engram_specs(cfg, layers, include_tables=False)
+    payload = bundle / SMALL_FILE
+    base, header = read_safetensors_header(payload)
+    if header.keys() != expected.keys():
+        raise ValueError(f"{payload}: Engram name mismatch: missing={sorted(expected.keys() - header.keys())}, "
+                         f"extra={sorted(header.keys() - expected.keys())}")
+    payload_size = payload.stat().st_size - base
+    ranges = sorted(validate_tensor(name, header[name], spec, payload_size)
+                    for name, spec in expected.items())
+    cursor = 0
+    for start, end in ranges:
+        if start != cursor:
+            raise ValueError(f"{payload}: noncontiguous Engram tensor offsets")
+        cursor = end
+    if cursor != payload_size:
+        raise ValueError(f"{payload}: unexpected extra bytes after Engram tensors")
+
+    ids = token_map["token_map"]
+    comp = cfg["engram_compressed_vocab_size"]
+    pad = cfg.get("engram_pad_token_id", 2)
+    if (type(token_map["compressed_vocab_size"]) is not int or token_map["compressed_vocab_size"] != comp
+            or not isinstance(ids, list) or len(ids) != cfg["vocab_size"]
+            or any(type(i) is not int or not 0 <= i < comp for i in ids)
+            or not 0 <= pad < len(ids) or type(token_map["pad_id"]) is not int
+            or token_map["pad_id"] != ids[pad]):
+        raise ValueError(f"{bundle / TOKEN_MAP}: invalid Engram vocabulary or pad mapping")
+
+    with atomic_output(check_engram_destination(directory / SMALL_FILE)) as pending:
+        shutil.copyfile(payload, pending)
+    write_json(directory / TOKEN_MAP, token_map)
+    if config is not None:
+        write_json(directory / "config.json", config)
+    index["weight_map"].update(dict.fromkeys(expected, SMALL_FILE))
+    write_json(directory / INDEX, index)
+    remove_stale_engram(directory, old_files - {SMALL_FILE})
+    print(f"[shard] r{rank}: repaired from {bundle} (no tables)")
+
+
 def repair_engram(args, official_config, source):
     cfg = official_config["text_config"]
     local_ranks = {
@@ -548,44 +667,30 @@ def repair_engram(args, official_config, source):
     old_files = {}
     rank_layers = []
     config_updates = {}
-    official_engram = {key: value for key, value in cfg.items() if key.startswith("engram_")}
     for rank, directory in out_dirs.items():
-        config_path = directory / "config.json"
-        if config_path.is_file():
-            conf = read_json(config_path)
-            text = conf["text_config"]
-            for key, default in (("hidden_size", None), ("vocab_size", None), ("hc_mult", 4)):
-                if text.get(key, default) != cfg.get(key, default):
-                    raise ValueError(f"r{rank}/config.json: {key} does not match the official snapshot")
-            corrected = {key: value for key, value in text.items() if not key.startswith("engram_")}
-            corrected.update(official_engram)
-            if corrected != text:
-                conf["text_config"] = corrected
-                config_updates[config_path] = conf
-        else:
-            config_updates[config_path] = official_config
-        index = read_json(directory / INDEX)
-        old_files[rank] = managed_engram_files(index["weight_map"])
-        index["weight_map"] = wm = {k: v for k, v in index["weight_map"].items() if ".engram." not in k}
-        for filename in set(wm.values()):
-            _, header = read_safetensors_header(directory / filename)
-            if is_managed_file(filename) or any(".engram." in name for name in header):
-                raise ValueError(f"cannot repair r{rank}: Engram shares backbone shard {filename}")
-        rank_layers.append({lid for lid in cfg.get("engram_layer_ids", [])
-                            if f"layers.{lid}.attn_norm.weight" in wm})
-        indices[rank] = index
+        config = repair_config(directory, rank, official_config)
+        if config is not None:
+            config_updates[directory / "config.json"] = config
+        indices[rank], old_files[rank], layers = repair_index(directory, rank, cfg)
+        rank_layers.append(layers)
     if any(layers != rank_layers[0] for layers in rank_layers[1:]):
         raise ValueError("local rank packs disagree on the presence of Engram layers")
+    if args.export_engram_small is not None and rank_layers[0] != set(cfg["engram_layer_ids"]):
+        raise ValueError("small Engram export requires all configured Engram layers")
     plan = engram_plan(cfg, source, rank_layers[0])
     token_map = build_token_map(source.directory / "tokenizer.json", cfg) if plan[0] else None
     install_engram(source, plan, token_map, out_dirs, indices, old_files, args.engram_rank, args.copy_engram_tables)
     for path, config in config_updates.items():
         write_json(path, config)
+    if args.export_engram_small is not None:
+        export_small_engram(args.export_engram_small, source, cfg, rank_layers[0], token_map)
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--src-dir", required=True, type=Path)
+    source = ap.add_mutually_exclusive_group(required=True)
+    source.add_argument("--src-dir", type=Path, help="official checkpoint snapshot")
+    source.add_argument("--engram-small-from", type=Path, help="transfer directory for offline non-owner repair")
     ap.add_argument("--out-root", required=True, type=Path)
     ap.add_argument("--tp", type=int, help="shard rank count (default: 4; repair discovers local ranks)")
     ap.add_argument("--layers", default="all", help="'all' or comma-separated backbone layers (skips MTP)")
@@ -593,6 +698,7 @@ def main(argv=None):
     ap.add_argument("--copy-engram-tables", action="store_true", help="copy tables onto their owner instead of linking")
     ap.add_argument("--repair-engram", action="store_true", help="add Engram to existing packs without rewriting backbone shards")
     ap.add_argument("--repair-rank", type=int, help="repair only this locally present rank")
+    ap.add_argument("--export-engram-small", type=Path, help="write the two transfer files while repairing the owner")
     args = ap.parse_args(argv)
     if args.tp is not None and args.tp < 1:
         ap.error("--tp must be positive")
@@ -603,8 +709,20 @@ def main(argv=None):
         ap.error("--repair-rank requires --repair-engram")
     if args.repair_engram and args.layers != "all":
         ap.error("--repair-engram uses the existing rank's layer selection, not --layers")
+    if args.export_engram_small is not None and (
+        not args.repair_engram or args.src_dir is None or args.repair_rank != args.engram_rank
+    ):
+        ap.error("--export-engram-small requires --src-dir and --repair-engram --repair-rank set to the table owner")
+    if args.engram_small_from is not None and (
+        not args.repair_engram or args.repair_rank is None or args.repair_rank == args.engram_rank
+        or args.copy_engram_tables
+    ):
+        ap.error("--engram-small-from requires --repair-engram --repair-rank set to a non-owner, without table copying")
 
     try:
+        if args.engram_small_from is not None:
+            repair_from_small_engram(args)
+            return
         official_config = read_json(args.src_dir / "config.json")
         cfg = official_config["text_config"]
         with ExitStack() as stack:

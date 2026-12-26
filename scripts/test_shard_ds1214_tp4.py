@@ -231,6 +231,76 @@ class TestDs1214Pack(unittest.TestCase):
         self.assertEqual({path.name for path in self.out.iterdir()}, {"r3"})
         self.assert_engram_visibility(3, owner=2)
 
+    def test_transferred_engram_repairs_a_nonowner_without_any_snapshot(self):
+        self.legacy_rank(2)
+        backbone = self.legacy_rank(0)
+        untouched = (backbone.stat().st_ino, backbone.stat().st_mtime_ns, backbone.read_bytes())
+        config = {k: v for k, v in self.cfg.items() if not k.startswith("engram_")}
+        config["max_position_embeddings"] = 1024
+        (backbone.parent / "config.json").write_text(json.dumps({"text_config": config}))
+
+        bundle = self.root / "transfer"
+        self.invoke("--repair-engram", "--repair-rank", "2", "--engram-rank", "2",
+                    "--export-engram-small", str(bundle))
+        self.assert_engram_visibility(2, owner=2)
+        self.assertEqual({p.name for p in bundle.iterdir()}, {pack.SMALL_FILE, pack.TOKEN_MAP})
+        owner_root = self.out
+        self.out = self.root / "satellite"
+        self.out.mkdir()
+        backbone.parent.rename(self.out / "r0")
+
+        # No usable official snapshot or owner pack on the receiving host.
+        self.src.rename(self.root / "not-accessible")
+        bundle_file = bundle / pack.SMALL_FILE
+        original_payload = bundle_file.read_bytes()
+        original_map = (bundle / pack.TOKEN_MAP).read_bytes()
+        base, header = pack.read_safetensors_header(bundle_file)
+        tensors = {}
+        for name, meta in header.items():
+            start, end = meta["data_offsets"]
+            tensors[name] = (meta["dtype"], meta["shape"], original_payload[base + start:base + end])
+        argv = ["--engram-small-from", str(bundle), "--out-root", str(self.out),
+                "--repair-engram", "--repair-rank", "0", "--engram-rank", "2"]
+        rank_dir = self.out / "r0"
+        original_index = (rank_dir / INDEX).read_bytes()
+
+        def rejects(message):
+            stderr = io.StringIO()
+            with redirect_stderr(stderr), self.assertRaises(SystemExit) as exc:
+                pack.main(argv)
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn(message, stderr.getvalue())
+            self.assertEqual((rank_dir / INDEX).read_bytes(), original_index)
+            self.assertFalse((rank_dir / pack.SMALL_FILE).exists())
+
+        target = "layers.0.engram.q_weight"
+        _, _, raw = tensors[target]
+        pack.write_safetensors(bundle_file, {k: v for k, v in tensors.items() if k != target})
+        rejects("Engram name mismatch")
+        pack.write_safetensors(bundle_file, tensors | {target: ("BF16", [32, 1], raw)})
+        rejects("expected BF16 [1, 32]")
+        pack.write_safetensors(bundle_file, tensors | {target: ("F16", [1, 32], raw)})
+        rejects("expected BF16 [1, 32]")
+        bundle_file.write_bytes(original_payload[:-1])
+        rejects("truncated payload")
+        bundle_file.write_bytes(original_payload)
+        wrong_map = json.loads(original_map)
+        wrong_map["token_map"][0] = wrong_map["compressed_vocab_size"]
+        (bundle / pack.TOKEN_MAP).write_text(json.dumps(wrong_map))
+        rejects("invalid Engram vocabulary")
+        (bundle / pack.TOKEN_MAP).write_bytes(original_map)
+
+        with redirect_stdout(io.StringIO()):
+            pack.main(argv)
+        self.assert_engram_visibility(0, owner=2)
+        installed = rank_dir / backbone.name
+        self.assertEqual((installed.stat().st_ino, installed.stat().st_mtime_ns, installed.read_bytes()), untouched)
+        self.assertEqual((rank_dir / pack.SMALL_FILE).read_bytes(), original_payload)
+        self.assertEqual(json.loads((rank_dir / "config.json").read_text())["text_config"],
+                         self.cfg | {"max_position_embeddings": 1024})
+        self.assertFalse(list(rank_dir.glob("engram-table-*")))
+        self.assertFalse((owner_root / "r0").exists())
+
     def test_refuses_near_miss_vision_name_instead_of_silently_excluding_it(self):
         name = "vision.blocks.32.norm1.weight"
         self.wm[name] = self.wm["vision.blocks.0.norm1.weight"]

@@ -123,7 +123,7 @@ pub struct EngramTokenMapFile {
 }
 
 pub(crate) const ENGRAM_REPAIR: &str =
-    "repair with python3 scripts/shard_ds1214_tp4.py --src-dir OFFICIAL --out-root PACK --repair-engram (add --repair-rank R on a single-rank host and use the same --engram-rank N everywhere)";
+    "repair with python3 scripts/shard_ds1214_tp4.py --src-dir OFFICIAL --out-root PACK --repair-engram --repair-rank R --engram-rank OWNER (non-owners without the snapshot can replace --src-dir OFFICIAL with --engram-small-from TRANSFER; see README)";
 
 #[derive(Debug)]
 pub(crate) struct EngramCheckpoint {
