@@ -106,10 +106,10 @@ def run_suite(url: str, skip_batch: bool = False):
     failures = []
     ran = []
 
-    def check(name: str, cond: bool, detail: str = ""):
+    def check(name: str, cond: bool, detail: str = "", *, show_detail: bool = False):
         ran.append(name)
         if cond:
-            print(f"PASS: {name}", flush=True)
+            print(f"PASS: {name}" + (f" ({detail})" if show_detail else ""), flush=True)
         else:
             msg = f"FAIL: {name}" + (f" ({detail})" if detail else "")
             print(msg, flush=True)
@@ -353,37 +353,53 @@ def run_suite(url: str, skip_batch: bool = False):
     )
 
     if deepseek and not skip_batch:
-        path = "/v1/completions"
-        prefix = uuid.uuid4().hex + "\n" + long_prefix
-        prime = {"model": model_id, "prompt": prefix, "max_tokens": 8, "temperature": 0.0}
-        # Warm the prefix but leave thousands of new tokens to prefill. The peers must
-        # arrive after the initial coalescing window and before the solo prefill ends.
-        extend = dict(prime, prompt=prefix + "Rack telemetry is nominal after routine maintenance.\n" * 550
-                      + "Count from one to thirty in digits, separated by commas.", max_tokens=64)
-        peers = [dict(prime, prompt=f"Count from {n} to {n + 30} in digits.", max_tokens=16) for n in (41, 71, 101)]
+        first_turn = {"role": "user", "content": uuid.uuid4().hex + "\n" + long_prefix + "Reply with OK."}
+        prime = dict(cache_req, messages=[first_turn], max_tokens=8)
+        # Leave thousands of new tokens to prefill. The peers must arrive after
+        # the initial coalescing window and before the solo prefill ends.
+        next_turn = {"role": "user", "content":
+                     "Rack telemetry is nominal after routine maintenance.\n" * 550
+                     + "Count from one to thirty in digits, separated by commas."}
+        peers = [dict(prime, messages=[{"role": "user", "content": f"Count from {n} to {n + 30} in digits."}],
+                      max_tokens=16) for n in (41, 71, 101)]
         attempts = []
         joined_ok = False
         with ThreadPoolExecutor(max_workers=4) as pool:
             for stagger in (0.03, 0.08, 0.16):
-                st_prime, primed = http_json(url, path, prime)
+                st_prime, primed = http_json(url, chat_path, prime)
                 prime_tokens = (primed.get("usage") or {}).get("prompt_tokens", 0)
-                lead = pool.submit(http_json, url, path, extend)
+                reply = ((primed.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                extend = dict(prime, messages=[first_turn, {"role": "assistant", "content": reply}, next_turn],
+                              max_tokens=64)
+                lead = pool.submit(http_json, url, chat_path, extend)
                 time.sleep(stagger)
-                others = [pool.submit(http_json, url, path, body) for body in peers]
+                others = [pool.submit(http_json, url, chat_path, body) for body in peers]
                 st_join, joined = lead.result()
                 peer_results = [other.result() for other in others]
-                attempts.append((st_join, cache_counts(joined), [
-                    (status, cache_counts(resp), in_ds_batch(resp)) for status, resp in peer_results
-                ], in_ds_batch(joined)))
+                timings = joined.get("timings") or {}
+                completion_tokens = timings.get("completion_tokens", 0)
+                lead_prompt = (joined.get("usage") or {}).get("prompt_tokens", 0)
+                cached, timing_cached = cache_counts(joined)
+                attempts.append({
+                    "stagger_s": stagger, "prime_status": st_prime, "prime_tokens": prime_tokens,
+                    "lead_status": st_join, "prompt_tokens": lead_prompt, "completion_tokens": completion_tokens,
+                    "mode": timings.get("mode"), "prefill_ms": timings.get("prefill_ms"),
+                    "cached": (cached, timing_cached), "peers": [
+                        (status, cache_counts(resp), in_ds_batch(resp)) for status, resp in peer_results
+                    ],
+                })
+                # DeepSeek rounds reuse down to an even token boundary.
                 joined_ok = (
-                    st_prime == st_join == 200 and prime_tokens > 68
-                    and in_ds_batch(joined) and warm_cache(joined, prime_tokens)
+                    st_prime == st_join == 200 and prime_tokens > 68 and bool(reply.strip())
+                    and prime_tokens < lead_prompt and lead_prompt + extend["max_tokens"] < 10_208
+                    and completion_tokens > 1 and in_ds_batch(joined)
+                    and isinstance(cached, int) and cached == timing_cached and cached >= (prime_tokens & ~1)
                     and all(status == 200 and in_ds_batch(resp) and cache_counts(resp) == (0, 0)
                             for status, resp in peer_results)
                 )
                 if joined_ok:
                     break
-        check("warm_prefix_reuse_survives_batch_join", joined_ok, f"attempts={attempts}")
+        check("warm_prefix_reuse_survives_batch_join", joined_ok, f"attempts={attempts}", show_detail=True)
 
     # 6b. Requests that finish during prefill (max_tokens=1) overwrite cached KV. A later request must not reuse it.
     def greedy_chat(prompt: str, max_tokens: int, timeout: float = 180.0):
@@ -784,12 +800,13 @@ def run_suite(url: str, skip_batch: bool = False):
 
         def abandon():
             """Close an exclusive sampled request before its first token."""
-            body = {"model": model_id, "prompt": "List every integer from 1 through 20000, one per line.",
-                    "max_tokens": 2048, "temperature": 0.7, "seed": 7}
+            body = {"model": model_id, "max_tokens": 2048, "temperature": 0.7, "seed": 7,
+                    "reasoning_effort": "none", "messages": [{"role": "user", "content":
+                        "List every integer from 1 through 20000, one per line. Do not skip any."}]}
             if muse:
                 body["ignore_eos"] = True
             try:
-                with open_sse(url, "/v1/completions", body, timeout=1.0) as response:
+                with open_sse(url, chat_path, body, timeout=1.0) as response:
                     return "started" if any(line.startswith(b"data:") for line in response) else "no data"
             except TimeoutError:
                 return "abandoned"
