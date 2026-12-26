@@ -1,0 +1,96 @@
+{
+  "version": "1.1",
+  "protocol_id": "fuego-quality-v1.1-adaptive",
+  "scoring": {
+    "method": "equal_weight_macro_average",
+    "scale": 100,
+    "require_all_suites": true,
+    "weights": {
+      "mmlu_pro": 0.25,
+      "gpqa": 0.25,
+      "livecodebench": 0.25,
+      "ifeval": 0.25
+    }
+  },
+  "decoding": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "reasoning_effort": "adaptive",
+    "use_spec": true,
+    "exact_match_ar_required": true,
+    "max_tokens": {
+      "mmlu_pro": 16384,
+      "gpqa": 16384,
+      "livecodebench": 16384,
+      "ifeval": 16384
+    }
+  },
+  "harness": "scripts/eval_broad.py",
+  "suites": {
+    "mmlu_pro": {
+      "category": "Knowledge",
+      "dataset": "TIGER-Lab/MMLU-Pro",
+      "dataset_url": "https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro",
+      "dataset_revision": "b189ec765aa7ed75c8acfea42df31fdae71f97be",
+      "split": "test",
+      "selection": "stratified_14_categories_sha256_seed (5 each math/physics/chemistry/law, 4 each other 10 categories)",
+      "total": 60,
+      "metric": "accuracy",
+      "task_ids_sha256": "3319489cb323aa94893996637ff04e59da0d92fced7f28792a7d2ff32b038884"
+    },
+    "gpqa": {
+      "category": "Reasoning",
+      "dataset": "fingertap/GPQA-Diamond",
+      "dataset_url": "https://huggingface.co/datasets/fingertap/GPQA-Diamond",
+      "dataset_revision": "68be7564497676e07a77a042fdb587deb88c51c3",
+      "split": "test",
+      "selection": "sha256_seed_60_of_198",
+      "total": 60,
+      "metric": "accuracy",
+      "task_ids_sha256": "d572f7b362f38d327facbfc450323d7d5c0dde9d7f35338bb6929e8330cac611"
+    },
+    "livecodebench": {
+      "category": "Coding",
+      "dataset": "livecodebench/code_generation_lite",
+      "dataset_url": "https://huggingface.co/datasets/livecodebench/code_generation_lite",
+      "dataset_revision": "0fe84c3912ea0c4d4a78037083943e8f0c4dd505",
+      "split": "test6",
+      "selection": "stratified_platform_difficulty_sha256_seed (30 atcoder stdin + 30 leetcode functional; 10 easy/10 medium/10 hard each; all public+private tests)",
+      "total": 60,
+      "metric": "pass@1",
+      "task_ids_sha256": "3dad33ce830fb3944414d6bb65c09feaf54632002760db05a06e0776153ac651"
+    },
+    "ifeval": {
+      "category": "Instruction Following",
+      "dataset": "google/IFEval",
+      "dataset_url": "https://huggingface.co/datasets/google/IFEval",
+      "dataset_revision": "966cd89545d6b6acfd7638bc708b98261ca58e84",
+      "split": "train",
+      "selection": "sha256_seed_60_of_541_strict_prompt",
+      "total": 60,
+      "metric": "strict_prompt_accuracy",
+      "task_ids_sha256": "46c84837737bdd42ffb8de169f464dff8e5a1e9db10e1899430a1709eeabd613"
+    }
+  },
+  "diagnostics": {
+    "gsm8k": {
+      "total": 40,
+      "metric": "accuracy",
+      "harness": "scripts/eval_fuego.py"
+    },
+    "humaneval": {
+      "total": 20,
+      "metric": "pass@1",
+      "harness": "scripts/eval_fuego.py"
+    }
+  },
+  "harness_sha256": "b87c56380feab54afd1add3f2f1f001d42b0a5d2022872d4498dd5edfeea1941",
+  "sampling_seed": "fuego-quality-v1",
+  "dependencies": {
+    "langdetect": "1.0.9",
+    "langdetect_seed": 0,
+    "nltk": "3.9.1",
+    "nltk_tokenizer": "punkt_tab"
+  },
+  "protocol": "quality_v1_5"
+}

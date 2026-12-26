@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
-"""Unit tests for FIRE answer extraction in scripts/eval_broad.py."""
+"""Unit tests for FIRE answer extraction, timeout, and checkpointing in scripts/eval_broad.py."""
+import hashlib
+import io
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import eval_broad  # noqa: E402
+sys.path.insert(0, str(ROOT / "bench/results"))
+import validate  # noqa: E402
 
 
 class TestExtractChoice(unittest.TestCase):
@@ -44,6 +51,178 @@ class TestExtractChoice(unittest.TestCase):
     def test_fallback_patterns(self):
         self.assertEqual(eval_broad.extract_choice("Therefore the final answer is **C**.", "ABCD"), "C")
         self.assertEqual(eval_broad.extract_choice("Reasoning...\n(D)", "ABCD"), "D")
+
+
+class TestTimeoutAndCheckpoint(unittest.TestCase):
+    def _base_header(self, **overrides):
+        hdr = {
+            "kind": "header",
+            "version": 1,
+            "harness_sha256": "a" * 64,
+            "protocol_sha256": None,
+            "model": "muse-glimmer-1.5-30b-nvfp4",
+            "topology": "local",
+            "reasoning_effort": "medium",
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "max_tokens": {"mmlu_pro": 16384, "gpqa": 16384, "livecodebench": 16384, "ifeval": 16384},
+            "counts": {"gpqa": 2, "mmlu_pro": 2, "ifeval": 0, "livecodebench": 0},
+            "weights_revision": None,
+            "quantization": None,
+            "engine_revision": "cf561d3332ee9adbac5552023c09247365f4e9bf",
+        }
+        hdr.update(overrides)
+        return hdr
+
+    def test_post_chat_forwards_timeout_and_rejects_nonpositive(self):
+        fake_resp = mock.MagicMock()
+        fake_resp.__enter__.return_value.read.return_value = b'{"choices":[{"message":{"content":"ok"}}]}'
+        with mock.patch("urllib.request.urlopen", return_value=fake_resp) as m_open:
+            resp, elapsed = eval_broad.post_chat(
+                "http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], timeout=1800.0
+            )
+            self.assertEqual(resp["choices"][0]["message"]["content"], "ok")
+            self.assertGreaterEqual(elapsed, 0.0)
+            self.assertEqual(m_open.call_args.kwargs["timeout"], 1800.0)
+        for bad in (0, -1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                eval_broad.post_chat("http://127.0.0.1:18080", "m", [], timeout=bad)
+
+    def test_checkpoint_identity_guards_and_trailing_trim(self):
+        with tempfile.TemporaryDirectory() as td:
+            ckpt_path = Path(td) / "run.jsonl"
+            hdr = self._base_header()
+            store = eval_broad.CheckpointStore(ckpt_path, hdr, resume=False)
+            resp = {
+                "choices": [{"finish_reason": "stop", "message": {"content": r"\boxed{A}"}}],
+                "timings": {"mode": "tp1-dflash2"},
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20, "completion_tokens_details": {"reasoning_tokens": 5}},
+            }
+            store.put("gpqa", 0, "digest_gpqa", 1234.5, True, resp)
+
+            # Overwriting without --resume must fail closed.
+            with self.assertRaises(RuntimeError):
+                eval_broad.CheckpointStore(ckpt_path, hdr, resume=False)
+
+            # Identity mismatches must fail closed.
+            for field, val in [
+                ("model", "deepseek-v4.1-flash"),
+                ("reasoning_effort", "high"),
+                ("engine_revision", "0" * 40),
+                ("temperature", 0.0),
+                ("harness_sha256", "b" * 64),
+            ]:
+                with self.assertRaises(RuntimeError):
+                    eval_broad.CheckpointStore(ckpt_path, self._base_header(**{field: val}), resume=True)
+
+            # Simulate SIGKILL mid-write on trailing line without newline.
+            with open(ckpt_path, "a", encoding="utf-8") as f:
+                f.write('{"kind":"item","suite":"gpqa","index":1')
+
+            resumed = eval_broad.CheckpointStore(ckpt_path, hdr, resume=True)
+            self.assertEqual(len(resumed.items), 1)
+            rec = resumed.get("gpqa", 0, "digest_gpqa")
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec["elapsed_ms"], 1234.5)
+            self.assertTrue(rec["passed"])
+
+            # Wrong task_ids_sha256 must fail closed.
+            with self.assertRaises(RuntimeError):
+                resumed.get("gpqa", 0, "wrong_digest")
+
+            # Subsequent put after trim writes cleanly on a new line.
+            resumed.put("gpqa", 1, "digest_gpqa", 2345.0, False, resp)
+            resumed2 = eval_broad.CheckpointStore(ckpt_path, hdr, resume=True)
+            self.assertEqual(len(resumed2.items), 2)
+
+    def test_checkpoint_resume_matches_uninterrupted_summary(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            gpqa_rows = [
+                {"problem": "Q0", "solution": r"\boxed{A}"},
+                {"problem": "Q1", "solution": r"\boxed{B}"},
+            ]
+            mmlu_rows = [
+                {"question_id": 10, "question": "M0", "options": ["x", "y"], "answer": "B"},
+                {"question_id": 11, "question": "M1", "options": ["x", "y"], "answer": "A"},
+            ]
+            (td_path / "gpqa_v1_60.jsonl").write_text("\n".join(json.dumps(r) for r in gpqa_rows) + "\n", encoding="utf-8")
+            (td_path / "mmlu_pro_v1_60.jsonl").write_text("\n".join(json.dumps(r) for r in mmlu_rows) + "\n", encoding="utf-8")
+
+            canned = [
+                ({"choices": [{"finish_reason": "stop", "message": {"content": r"\boxed{A}"}}], "timings": {"mode": "tp4-dflash2"}, "usage": {"prompt_tokens": 10, "completion_tokens": 12, "completion_tokens_details": {"reasoning_tokens": 4}}}, 100.0),
+                ({"choices": [{"finish_reason": "length", "message": {"content": r"\boxed{C}"}}], "timings": {"mode": "tp4-dflash2"}, "usage": {"prompt_tokens": 15, "completion_tokens": 50, "completion_tokens_details": {"reasoning_tokens": 20}}}, 250.0),
+                ({"choices": [{"finish_reason": "stop", "message": {"content": r"\boxed{B}"}}], "timings": {"mode": "tp4-dflash2"}, "usage": {"prompt_tokens": 20, "completion_tokens": 14, "completion_tokens_details": {"reasoning_tokens": 0}}}, 150.0),
+                ({"choices": [{"finish_reason": "stop", "message": {"content": r"\boxed{A}"}}], "timings": {"mode": "tp4-dflash2"}, "usage": {"prompt_tokens": 18, "completion_tokens": 16, "completion_tokens_details": {"reasoning_tokens": 8}}}, 200.0),
+            ]
+
+            def run_once(argv, responses):
+                it = iter(responses)
+                def fake_post(*a, **kw):
+                    return next(it)
+                with mock.patch.object(sys, "argv", ["eval_broad.py"] + argv), \
+                     mock.patch.object(eval_broad, "post_chat", side_effect=fake_post), \
+                     mock.patch("sys.stdout", new=io.StringIO()):
+                    eval_broad.main()
+
+            out_full = td_path / "full.json"
+            base_args = [
+                "--model", "muse-glimmer-1.5-30b-nvfp4",
+                "--evaldata", str(td_path),
+                "--gpqa", "2", "--mmlu-pro", "2",
+                "--temperature", "1.0", "--top-p", "0.95",
+                "--reasoning-effort", "medium", "--topology", "switch",
+                "--engine-revision", "cf561d3332ee9adbac5552023c09247365f4e9bf",
+                "--request-timeout", "1800",
+            ]
+            run_once(base_args + ["--out", str(out_full)], canned)
+
+            ckpt = td_path / "ckpt.jsonl"
+            out_resumed = td_path / "resumed.json"
+            # Crash right after 2 completed questions.
+            def crash_after_two(*a, **kw):
+                idx = crash_after_two.calls
+                crash_after_two.calls += 1
+                if idx == 2:
+                    raise TimeoutError("simulated timeout")
+                return canned[idx]
+            crash_after_two.calls = 0
+
+            with self.assertRaises(TimeoutError):
+                with mock.patch.object(sys, "argv", ["eval_broad.py"] + base_args + ["--checkpoint", str(ckpt), "--out", str(out_resumed)]), \
+                     mock.patch.object(eval_broad, "post_chat", side_effect=crash_after_two), \
+                     mock.patch("sys.stdout", new=io.StringIO()):
+                    eval_broad.main()
+
+            # Resume should only query the remaining 2 items and match uninterrupted output byte-for-byte.
+            run_once(base_args + ["--checkpoint", str(ckpt), "--resume", "--out", str(out_resumed)], canned[2:])
+            self.assertEqual(out_full.read_text(encoding="utf-8"), out_resumed.read_text(encoding="utf-8"))
+
+            # Resuming against a different server mode must fail closed.
+            ckpt_bad_mode = td_path / "ckpt_mode.jsonl"
+            with open(ckpt_bad_mode, "w", encoding="utf-8") as f:
+                lines = ckpt.read_text(encoding="utf-8").splitlines(keepends=True)
+                f.writelines(lines[:3])  # header + 2 gpqa items (tp4-dflash2)
+            wrong_mode_resp = (
+                {"choices": [{"finish_reason": "stop", "message": {"content": r"\boxed{B}"}}], "timings": {"mode": "tp1-dflash2"}, "usage": {"prompt_tokens": 20, "completion_tokens": 14}},
+                150.0,
+            )
+            with self.assertRaises(RuntimeError):
+                run_once(base_args + ["--checkpoint", str(ckpt_bad_mode), "--resume"], [wrong_mode_resp])
+
+    def test_quality_v1_5_manifests_match_harness_and_validator(self):
+        harness_sha = hashlib.sha256((ROOT / "scripts/eval_broad.py").read_bytes()).hexdigest()
+        efforts = ("none", "low", "medium", "high", "xhigh", "max", "adaptive", "enabled")
+        for eff in efforts:
+            fname = "quality_v1_5_protocol.json" if eff == "none" else f"quality_v1_5_protocol_{eff}.json"
+            p = ROOT / "bench/results" / fname
+            self.assertTrue(p.is_file(), f"missing {fname}")
+            data = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual(data["protocol"], "quality_v1_5")
+            self.assertEqual(data["harness_sha256"], harness_sha)
+            self.assertEqual(data["decoding"]["reasoning_effort"], eff)
+            digest = hashlib.sha256(p.read_bytes()).hexdigest()
+            self.assertIn(digest, validate.allowed_protocol_shas_for_effort(eff))
 
 
 if __name__ == "__main__":
