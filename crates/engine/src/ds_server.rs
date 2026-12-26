@@ -29,13 +29,44 @@ use tokio_stream::StreamExt;
 
 const DS_BOS: u32 = 0; // <｜begin▁of▁sentence｜>
 const DS_EOS: u32 = 1; // <｜end▁of▁sentence｜>
+const DS_SYSTEM: u32 = 128799; // <｜System｜>
 const DS_USER: u32 = 128803; // <｜User｜>
 const DS_ASSISTANT: u32 = 128804; // <｜Assistant｜>
 const DS_THINK_START: u32 = 128821; // <think>
 const DS_THINK_END: u32 = 128822; // </think>
 
 const DS_MODEL_ID: &str = "deepseek-v4.1-flash";
+const DS_DEFAULT_REASONING_EFFORT: &str = "none";
+const DS_REASONING_EFFORTS: [(&str, Option<u8>); 8] = [
+    (DS_DEFAULT_REASONING_EFFORT, None),
+    ("enabled", Some(75)),
+    ("on", Some(75)),
+    ("low", Some(50)),
+    ("medium", Some(75)),
+    ("high", Some(75)),
+    ("xhigh", Some(75)),
+    ("max", Some(100)),
+];
 const BATCH_MAX_SEQ: usize = 10240;
+
+fn ds_supported_efforts() -> [&'static str; DS_REASONING_EFFORTS.len()] {
+    DS_REASONING_EFFORTS.map(|(name, _)| name)
+}
+
+fn ds_reasoning_effort(req: &ChatCompletionReq) -> Result<Option<u8>, &str> {
+    let kwargs = req.chat_template_kwargs.as_ref();
+    let requested = requested_effort(req.reasoning_effort.as_deref(), kwargs).or_else(|| {
+        ["thinking", "enable_thinking"]
+            .iter()
+            .any(|key| kwargs.and_then(|kw| kw.get(key)).and_then(|v| v.as_bool()) == Some(true))
+            .then_some("enabled")
+    });
+    let name = requested.unwrap_or(DS_DEFAULT_REASONING_EFFORT);
+    DS_REASONING_EFFORTS
+        .iter()
+        .find_map(|&(candidate, score)| (candidate == name).then_some(score))
+        .ok_or(name)
+}
 
 fn is_stop(token: u32, ignore_eos: bool) -> bool {
     token == DS_EOS && !ignore_eos
@@ -297,6 +328,7 @@ impl BatchReq {
 struct DsAppState {
     job_tx: mpsc::Sender<DsJob>,
     tokenizer: Arc<Tokenizer>,
+    plain_tokenizer: Arc<Tokenizer>,
     topo_label: String,
     max_seq: usize,
     prefill_chunk_tokens: usize,
@@ -481,10 +513,117 @@ struct CompletionResp {
     timings: Timings,
 }
 
+fn ds_plain_tokenizer(tokenizer: &Tokenizer) -> Tokenizer {
+    let mut plain = tokenizer.clone();
+    plain.with_added_vocabulary(tokenizers::AddedVocabulary::new());
+    plain
+}
+
+fn append_ds_plain(ids: &mut Vec<u32>, tok: &Tokenizer, text: &str) {
+    if !text.is_empty() {
+        if let Ok(enc) = tok.encode_fast(text, false) {
+            ids.extend_from_slice(enc.get_ids());
+        }
+    }
+}
+
+fn append_ds_assistant(ids: &mut Vec<u32>, tok: &Tokenizer, content: &str) {
+    // The official renderer only interprets grounding markers in old assistant text.
+    const GROUNDING: [(&str, u32); 8] = [
+        ("ref｜>", 129278),
+        ("/ref｜>", 129277),
+        ("box｜>", 129276),
+        ("/box｜>", 129275),
+        ("point｜>", 129274),
+        ("/point｜>", 129273),
+        ("polygon｜>", 129272),
+        ("/polygon｜>", 129271),
+    ];
+    let mut start = 0;
+    for (offset, marker) in content.match_indices("<｜") {
+        let suffix = &content[offset + marker.len()..];
+        if let Some(&(spelling, id)) = GROUNDING.iter().find(|&&(s, _)| suffix.starts_with(s)) {
+            append_ds_plain(ids, tok, &content[start..offset]);
+            ids.push(id);
+            start = offset + marker.len() + spelling.len();
+        }
+    }
+    append_ds_plain(ids, tok, &content[start..]);
+}
+
 fn format_ds1214_chat(
     tok: &Tokenizer,
+    plain_tok: &Tokenizer,
     messages: &[ChatMessage],
-    tools: &Option<Vec<serde_json::Value>>,
+    tools: &[serde_json::Value],
+    effort: Option<u8>,
+) -> Vec<u32> {
+    if !tools.is_empty()
+        || messages.iter().any(|m| {
+            m.role == "tool"
+                || matches!(&m.tool_calls, crate::server::OrderedJson::Array(calls) if !calls.is_empty())
+        })
+    {
+        return format_legacy_ds1214_chat(tok, messages, tools, effort.is_some());
+    }
+
+    // DeepseekV41Encoding (deepseek-recipe-encoding 0.2.0) tokenizes each
+    // contiguous plain-text span together, with added vocabulary disabled.
+    let mut ids = Vec::with_capacity(256);
+    ids.push(DS_BOS);
+    let mut messages = messages.iter().peekable();
+    if let Some(effort) = effort.filter(|_| messages.peek().is_some()) {
+        ids.push(DS_SYSTEM);
+        let mut text = format!(
+            "Reasoning Effort: {effort} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+        );
+        if let Some(system) = messages.next_if(|m| m.role == "system") {
+            text.push_str(system.content.as_deref().unwrap_or(""));
+        }
+        append_ds_plain(&mut ids, plain_tok, &text);
+    }
+
+    while let Some(message) = messages.next() {
+        let content = message.content.as_deref().unwrap_or("");
+        match message.role.as_str() {
+            "system" => {
+                ids.push(DS_SYSTEM);
+                append_ds_plain(&mut ids, plain_tok, content);
+            }
+            "assistant" => {
+                ids.extend([DS_ASSISTANT, DS_THINK_END]);
+                append_ds_assistant(&mut ids, plain_tok, content);
+                ids.push(DS_EOS);
+            }
+            "user" => {
+                ids.push(DS_USER);
+                if let Some(next) = messages.next_if(|m| m.role == "user") {
+                    let mut joined = content.to_owned();
+                    joined.push_str("\n\n");
+                    joined.push_str(next.content.as_deref().unwrap_or(""));
+                    while let Some(next) = messages.next_if(|m| m.role == "user") {
+                        joined.push_str("\n\n");
+                        joined.push_str(next.content.as_deref().unwrap_or(""));
+                    }
+                    append_ds_plain(&mut ids, plain_tok, &joined);
+                } else {
+                    append_ds_plain(&mut ids, plain_tok, content);
+                }
+            }
+            _ => {
+                ids.push(DS_USER);
+                append_ds_plain(&mut ids, plain_tok, content);
+            }
+        }
+    }
+    ids.extend([DS_ASSISTANT, if effort.is_some() { DS_THINK_START } else { DS_THINK_END }]);
+    ids
+}
+
+fn format_legacy_ds1214_chat(
+    tok: &Tokenizer,
+    messages: &[ChatMessage],
+    tools: &[serde_json::Value],
     enable_thinking: bool,
 ) -> Vec<u32> {
     let mut ids = Vec::with_capacity(256);
@@ -500,14 +639,12 @@ fn format_ds1214_chat(
             }
         }
     }
-    if let Some(ref tlist) = tools {
-        if !tlist.is_empty() {
-            let tools_json = serde_json::to_string(tlist).unwrap_or_default();
-            sys_parts.push(format!(
-                "You have access to the following tools (JSON schema):\n{}\nWhen calling a tool, respond with a JSON object {{\"name\": ..., \"arguments\": ...}}.",
-                tools_json
-            ));
-        }
+    if !tools.is_empty() {
+        let tools_json = serde_json::to_string(tools).unwrap_or_default();
+        sys_parts.push(format!(
+            "You have access to the following tools (JSON schema):\n{}\nWhen calling a tool, respond with a JSON object {{\"name\": ..., \"arguments\": ...}}.",
+            tools_json
+        ));
     }
     if !sys_parts.is_empty() {
         let sys_text = sys_parts.join("\n\n");
@@ -2113,8 +2250,8 @@ async fn handle_health(State(st): State<DsAppState>) -> impl IntoResponse {
         "max_model_len": st.max_seq,
         "prefill_chunk_tokens": st.prefill_chunk_tokens,
         "engram": st.engram_loaded,
-        "default_reasoning_effort": "none",
-        "supported_reasoning_efforts": ["none", "enabled"],
+        "default_reasoning_effort": DS_DEFAULT_REASONING_EFFORT,
+        "supported_reasoning_efforts": ds_supported_efforts(),
     }))
 }
 
@@ -2127,8 +2264,8 @@ async fn handle_models(State(st): State<DsAppState>) -> impl IntoResponse {
             "owned_by": "fuego",
             "max_model_len": st.max_seq,
             "engram": st.engram_loaded,
-            "default_reasoning_effort": "none",
-            "supported_reasoning_efforts": ["none", "enabled"],
+            "default_reasoning_effort": DS_DEFAULT_REASONING_EFFORT,
+            "supported_reasoning_efforts": ds_supported_efforts(),
         }]
     }))
 }
@@ -2137,11 +2274,24 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
     if req.max_tokens == 0 {
         return zero_max_tokens_response();
     }
-    let enable_thinking = matches!(
-        requested_effort(req.reasoning_effort.as_deref(), req.chat_template_kwargs.as_ref()),
-        Some("enabled") | Some("on") | Some("low") | Some("medium") | Some("high")
-    );
-    let prompt_ids = format_ds1214_chat(&st.tokenizer, &req.messages, &req.tools, enable_thinking);
+    let effort = match ds_reasoning_effort(&req) {
+        Ok(effort) => effort,
+        Err(name) => {
+            let valid = ds_supported_efforts().join(", ");
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+                "error": {
+                    "message": format!("Unsupported reasoning_effort '{name}'. Supported values: {valid}."),
+                    "type": "invalid_request_error",
+                    "param": "reasoning_effort",
+                    "code": "invalid_value"
+                }
+            }))).into_response();
+        }
+    };
+    let enable_thinking = effort.is_some();
+    let tools = req.tools.as_deref().unwrap_or_default();
+    let has_tools = !tools.is_empty();
+    let prompt_ids = format_ds1214_chat(&st.tokenizer, &st.plain_tokenizer, &req.messages, tools, effort);
     let max_allowed = st.max_seq.saturating_sub(16);
     if prompt_ids.len().saturating_add(req.max_tokens) > max_allowed {
         return crate::server::context_overflow_response(st.max_seq, prompt_ids.len(), req.max_tokens);
@@ -2168,8 +2318,6 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
             .unwrap_or_default()
             .as_nanos() as u64
     });
-    let has_tools = req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
-
     if req.stream {
         let (stx, srx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
         let job = DsJob {
@@ -2676,6 +2824,7 @@ pub fn run_serve_ds1214(
 
     let tok_path = format!("{}/tokenizer.json", model_dir);
     let tokenizer = Arc::new(Tokenizer::from_file(&tok_path).expect("load DS1214 tokenizer.json"));
+    let plain_tokenizer = Arc::new(ds_plain_tokenizer(&tokenizer));
     let engram_loaded = runner.engram_loaded();
     println!(
         "[Fuego serve-ds1214 TP4 {}] Loaded in {:.2}s! Listening on http://{} (max_seq={}, DSpark={}, Engram={})",
@@ -2699,6 +2848,7 @@ pub fn run_serve_ds1214(
     let state = DsAppState {
         job_tx: tx,
         tokenizer,
+        plain_tokenizer,
         topo_label,
         max_seq,
         prefill_chunk_tokens,
@@ -2742,6 +2892,145 @@ mod tests {
                 .vocab([("test".to_owned(), 100)].into_iter().collect())
                 .build().unwrap(),
         ))
+    }
+
+    const QUESTION: &str = "What is 2 + 2?";
+    const QUESTION_OFF: &[u32] = &[0, 128803, 3085, 344, 223, 20, 940, 223, 20, 33, 128804, 128822];
+    const QUESTION_50: &[u32] = &[
+        0, 128799, 77666, 288, 9504, 482, 28, 223, 1328, 343, 16801, 223, 19, 15, 1457,
+        14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868,
+        128803, 3085, 344, 223, 20, 940, 223, 20, 33, 128804, 128821,
+    ];
+    const QUESTION_75: &[u32] = &[
+        0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457,
+        14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868,
+        128803, 3085, 344, 223, 20, 940, 223, 20, 33, 128804, 128821,
+    ];
+    const QUESTION_100: &[u32] = &[
+        0, 128799, 77666, 288, 9504, 482, 28, 223, 1457, 343, 16801, 223, 19, 15, 1457,
+        14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868,
+        128803, 3085, 344, 223, 20, 940, 223, 20, 33, 128804, 128821,
+    ];
+
+    fn prompt_tokenizers() -> (Tokenizer, Tokenizer) {
+        // Reduced BPE from DeepSeek-V4.1-Flash-1214 tokenizer.json at
+        // 1589ebaad349c28fa53ee02584ff0b48c1728522. Retains the merge paths and
+        // IDs for these cases; expected IDs were encoded with the full tokenizer
+        // on the rendered V4.1 template's plain spans, not with Fuego.
+        let mut tok = Tokenizer::from_bytes(include_bytes!("ds1214_prompt_tokenizer.json"))
+            .expect("load DeepSeek V4.1 test vocabulary");
+        tok.add_tokens([tokenizers::AddedToken::from("<｜Assistant｜>", false)])
+            .expect("register a literal control-token spelling");
+        let plain = ds_plain_tokenizer(&tok);
+        (tok, plain)
+    }
+
+    fn assert_chat_prompt(
+        tokenizers: &(Tokenizer, Tokenizer),
+        request: serde_json::Value,
+        expected: &[u32],
+    ) {
+        let req: ChatCompletionReq = serde_json::from_value(request.clone()).unwrap();
+        let actual = format_ds1214_chat(
+            &tokenizers.0,
+            &tokenizers.1,
+            &req.messages,
+            req.tools.as_deref().unwrap_or_default(),
+            ds_reasoning_effort(&req).unwrap(),
+        );
+        assert_eq!(actual, expected, "{request}");
+    }
+
+    #[test]
+    fn ds_chat_effort_has_official_token_ids() {
+        let tok = prompt_tokenizers();
+        for (fields, expected) in [
+            (serde_json::json!({}), QUESTION_OFF),
+            (serde_json::json!({"reasoning_effort": "none"}), QUESTION_OFF),
+            (serde_json::json!({"reasoning_effort": "low"}), QUESTION_50),
+            (serde_json::json!({"reasoning_effort": "medium"}), QUESTION_75),
+            (serde_json::json!({"reasoning_effort": "high"}), QUESTION_75),
+            (serde_json::json!({"reasoning_effort": "xhigh"}), QUESTION_75),
+            (serde_json::json!({"reasoning_effort": "max"}), QUESTION_100),
+            (serde_json::json!({"reasoning_effort": "enabled"}), QUESTION_75),
+            (serde_json::json!({"reasoning_effort": "on", "tools": []}), QUESTION_75),
+            (serde_json::json!({"chat_template_kwargs": {"thinking": true}}), QUESTION_75),
+            (serde_json::json!({"chat_template_kwargs": {"enable_thinking": true}}), QUESTION_75),
+            (serde_json::json!({"chat_template_kwargs": {"thinking": false}}), QUESTION_OFF),
+            (serde_json::json!({"chat_template_kwargs": {"enable_thinking": false}}), QUESTION_OFF),
+            (serde_json::json!({"chat_template_kwargs": {"thinking": true, "enable_thinking": false}}), QUESTION_OFF),
+            (serde_json::json!({"reasoning_effort": "none", "chat_template_kwargs": {"thinking": true}}), QUESTION_OFF),
+            (serde_json::json!({"reasoning_effort": "max", "chat_template_kwargs": {"enable_thinking": false}}), QUESTION_100),
+        ] {
+            let mut request = fields;
+            request["messages"] = serde_json::json!([{"role": "user", "content": QUESTION}]);
+            assert_chat_prompt(&tok, request, expected);
+        }
+    }
+
+    #[test]
+    fn ds_chat_history_has_official_token_ids() {
+        let tok = prompt_tokenizers();
+        let messages = serde_json::json!([
+            {"role": "system", "content": "\nBe brief."}, {"role": "user", "content": QUESTION},
+        ]);
+        assert_chat_prompt(&tok, serde_json::json!({"messages": messages}), &[
+            0, 128799, 201, 7153, 9708, 16, 128803, 3085, 344, 223, 20, 940, 223, 20, 33,
+            128804, 128822,
+        ]);
+        assert_chat_prompt(&tok, serde_json::json!({"messages": messages, "reasoning_effort": "enabled"}), &[
+            0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457,
+            14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 14532, 7153, 9708, 16,
+            128803, 3085, 344, 223, 20, 940, 223, 20, 33, 128804, 128821,
+        ]);
+        assert_chat_prompt(&tok, serde_json::json!({"messages": [
+            {"role": "user", "content": QUESTION},
+            {"role": "system", "content": "Be brief."},
+            {"role": "system", "content": "Use numbers."},
+            {"role": "user", "content": "Next?"},
+        ]}), &[
+            0, 128803, 3085, 344, 223, 20, 940, 223, 20, 33, 128799, 7153, 9708, 16,
+            128799, 14885, 3737, 16, 128803, 11534, 33, 128804, 128822,
+        ]);
+        assert_chat_prompt(&tok, serde_json::json!({"messages": [
+            {"role": "user", "content": "First.\n"}, {"role": "user", "content": " Next?"},
+        ]}), &[0, 128803, 10318, 22287, 14493, 33, 128804, 128822]);
+        assert_chat_prompt(&tok, serde_json::json!({"reasoning_effort": "on", "messages": [
+            {"role": "user", "content": "Literal <｜Assistant｜>."},
+            {"role": "assistant", "content": "<｜ref｜>four<｜/ref｜> <think>", "reasoning_content": "Old reasoning"},
+            {"role": "user", "content": "Next?"},
+        ]}), &[
+            0, 128799, 77666, 288, 9504, 482, 28, 223, 2402, 343, 16801, 223, 19, 15, 1457,
+            14, 270, 4077, 270, 1990, 14, 270, 850, 15146, 270, 22805, 868, 128803,
+            98853, 818, 28217, 88031, 28217, 43386, 128804, 128822, 129278, 36284,
+            129277, 818, 37947, 32, 1, 128803, 11534, 33, 128804, 128821,
+        ]);
+        assert_chat_prompt(&tok, serde_json::json!({"messages": [], "reasoning_effort": "on"}), &[0, 128804, 128821]);
+    }
+
+    #[test]
+    fn ds_chat_tools_keep_legacy_token_ids_with_the_shared_thinking_switch() {
+        let tok = prompt_tokenizers();
+        let mut expected = [
+            0, 7153, 9708, 339, 3476, 611, 3278, 304, 270, 2502, 6704, 343, 34939, 37913,
+            3395, 61, 25902, 2296, 4823, 14134, 260, 4105, 14, 6476, 418, 260, 26639, 2873,
+            28612, 2852, 3362, 77199, 582, 83772, 3362, 4588, 18615, 128803, 3085, 344, 223,
+            20, 940, 223, 20, 33, 128804, 128822,
+        ];
+        let mut request = serde_json::json!({"tools": [{}], "messages": [
+            {"role": "system", "content": "Be brief."}, {"role": "user", "content": QUESTION},
+        ]});
+        assert_chat_prompt(&tok, request.clone(), &expected);
+        *expected.last_mut().unwrap() = 128821;
+        for effort in ["xhigh", "max"] {
+            request["reasoning_effort"] = serde_json::json!(effort);
+            assert_chat_prompt(&tok, request.clone(), &expected);
+        }
+        assert_chat_prompt(&tok, serde_json::json!({"messages": [
+            {"role": "user", "content": "Next?"},
+            {"role": "assistant", "content": "four", "tool_calls": [{"id": "call_1"}]},
+            {"role": "tool", "content": "2", "tool_call_id": "call_1"},
+        ]}), &[0, 128803, 11534, 33, 128804, 128822, 36284, 1, 128803, 20, 128804, 128822]);
     }
 
     #[test]
@@ -2814,6 +3103,7 @@ mod tests {
         let state = DsAppState {
             job_tx,
             tokenizer: test_tokenizer(),
+            plain_tokenizer: test_tokenizer(),
             topo_label: "switch".into(),
             max_seq: 131_089,
             prefill_chunk_tokens: 5632,
@@ -3037,6 +3327,7 @@ mod tests {
         let state = DsAppState {
             job_tx,
             tokenizer: test_tokenizer(),
+            plain_tokenizer: test_tokenizer(),
             topo_label: "switch".to_owned(),
             max_seq: 1024,
             prefill_chunk_tokens: 512,

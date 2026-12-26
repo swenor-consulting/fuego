@@ -259,6 +259,32 @@ def run_suite(url: str, skip_batch: bool = False, *, no_engram: bool = False):
         check(name, ok, detail, show_detail=True)
         if not ok:
             finish()
+        expected = ["none", "enabled", "on", "low", "medium", "high", "xhigh", "max"]
+        defaults = [info.get("default_reasoning_effort") for info in (health, model_info)]
+        advertised = [info.get("supported_reasoning_efforts") for info in (health, model_info)]
+        check(
+            "deepseek_effort_metadata",
+            defaults == ["none", "none"] and all(
+                isinstance(names, list) and all(isinstance(name, str) for name in names)
+                and sorted(names) == sorted(expected) for names in advertised
+            ),
+            f"defaults={defaults!r} efforts={advertised!r}",
+        )
+        invalid = "not-a-reasoning-effort"
+        st_bad, bad = http_json(url, "/v1/chat/completions", {
+            "model": model_id,
+            "messages": [{"role": "user", "content": "Say hello."}],
+            "max_tokens": 1,
+            "reasoning_effort": invalid,
+        })
+        error = bad.get("error") or {}
+        check(
+            "deepseek_unknown_effort_http_400",
+            st_bad == 400 and error.get("param") == "reasoning_effort"
+            and error.get("type") == "invalid_request_error" and error.get("code") == "invalid_value"
+            and invalid in error.get("message", ""),
+            f"status={st_bad} body={bad}",
+        )
 
     # 2. Thinking-Off SSE vs non-streaming exact parity & zero reasoning leakage
     prompt_off = "List the first 5 prime numbers separated by commas, then write one short sentence."
