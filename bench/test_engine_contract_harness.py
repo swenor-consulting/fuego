@@ -46,7 +46,7 @@ class DeepSeekContractTest(unittest.TestCase):
                     if path == "/health":
                         return 200, HEALTH | fields
                     if path == "/v1/models":
-                        return 200, {"data": [{"id": MODEL, "supported_reasoning_efforts": ["none"]}]}
+                        return 200, {"data": [{"id": MODEL, "supported_reasoning_efforts": ["none"], "engram": not no_engram}]}
                     if path == "/v1/chat/completions":
                         raise SystemExit("inference reached")
                     self.fail(f"unexpected request: {path}")
@@ -56,17 +56,19 @@ class DeepSeekContractTest(unittest.TestCase):
                 self.assertEqual(code, "inference reached" if accepted else 1, output)
                 self.assertIn(f"{'PASS' if accepted else 'FAIL'}: deepseek_engram", output)
 
-    def test_models_cannot_report_conflicting_engram_state(self):
-        def reply(url, path, body=None, *, timeout=None):
-            if path == "/health":
-                return 200, HEALTH | {"engram": True}
-            if path == "/v1/models":
-                return 200, {"data": [{"id": MODEL, "supported_reasoning_efforts": ["none"], "engram": False}]}
-            self.fail(f"unexpected request: {path}")
+    def test_full_suite_requires_matching_engram_state_in_models(self):
+        for fields, detail in [({}, "'missing'"), ({"engram": False}, "False")]:
+            with self.subTest(model=fields):
+                def reply(url, path, body=None, *, timeout=None):
+                    if path == "/health":
+                        return 200, HEALTH | {"engram": True}
+                    if path == "/v1/models":
+                        return 200, {"data": [{"id": MODEL, "supported_reasoning_efforts": ["none"]} | fields]}
+                    self.fail(f"unexpected request: {path}")
 
-        code, output = self.run_cli(reply)
-        self.assertEqual(code, 1, output)
-        self.assertIn("/v1/models=False", output)
+                code, output = self.run_cli(reply)
+                self.assertEqual(code, 1, output)
+                self.assertIn(f"/v1/models={detail}", output)
 
     def window_reply(self, health, tail_delta):
         prime_salt, prime_tokens = None, 0

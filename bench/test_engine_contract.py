@@ -115,9 +115,9 @@ def deepseek_engram_check(health: dict, *, no_engram: bool, model_info: dict | N
     expected = not no_engram
     ok = health.get("engram") is expected
     detail = f"expected engram={expected!r}, /health={health.get('engram', 'missing')!r}"
-    if model_info is not None and "engram" in model_info:
-        ok = ok and model_info["engram"] is expected
-        detail += f", /v1/models={model_info['engram']!r}"
+    if model_info is not None:
+        ok = ok and model_info.get("engram") is expected
+        detail += f", /v1/models={model_info.get('engram', 'missing')!r}"
     if not ok:
         detail += "; use the harness --no-engram only when the server was started with --no-engram"
     return "deepseek_engram", ok, detail
