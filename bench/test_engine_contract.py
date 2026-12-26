@@ -16,6 +16,7 @@ Catches engine and telemetry bugs before trusting any benchmark run:
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import re
 import sys
 import threading
 import time
@@ -634,9 +635,12 @@ def run_suite(url: str, skip_batch: bool = False):
             ]
             st_b2, msg_b, fin_b, usage_b = tool_chat(history, effort, cache_salt=salt)
             answer = msg_b.get("content") or ""
+            # Accept either 24-hour time or 12-hour time with the correct meridiem.
+            used_time = re.search(r"\b(?:14:05|2:05\s*p\.?m)\b", answer, re.IGNORECASE)
             check(
                 f"tool_results_used_{effort}",
-                st_b2 == 200 and fin_b == "stop" and not msg_b.get("tool_calls") and "31" in answer,
+                st_b2 == 200 and fin_b == "stop" and not msg_b.get("tool_calls") and "31" in answer
+                and (not deepseek or bool(used_time)),
                 f"finish={fin_b} calls={call_list(msg_b)} content={answer!r}",
             )
 

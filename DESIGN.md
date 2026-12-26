@@ -43,7 +43,7 @@ These code paths are not part of any published setup:
 - **`crates/engine`**: OpenAI-compatible HTTP/SSE servers for Muse and DeepSeek (`GET /health`, `GET /v1/models`, `POST /tokenize`, `POST /v1/chat/completions`, `POST /v1/completions`).
   - **Trusted networks only:** The server has no login or TLS. Do not expose it directly to the internet.
   - Both servers separate reasoning from visible content and report `usage.completion_tokens_details.reasoning_tokens` and `usage.prompt_tokens_details.cached_tokens`. On DeepSeek, a request that starts in a batch reuses no prefix; one prefilled alone reports any reuse even if it later moves into a batch. Both reject requests that exceed the configured context with HTTP 400 `context_length_exceeded`.
-  - Muse emits structured `tool_calls` in both SSE and non-streaming chat responses. DeepSeek emits structured `tool_calls` only in non-streaming chat responses. On Muse, `tool_choice: "none"` leaves the tools out of the prompt. Muse accepts `"required"`, `"any"` and objects such as a named function or `allowed_tools`, but does not enforce them: they work like `"auto"`. DeepSeek ignores `tool_choice`.
+  - Muse and DeepSeek emit structured `tool_calls` in SSE and non-streaming chat responses. `tool_choice: "none"` leaves tools out of the prompt. `"required"`, `"any"` and objects such as a named function or `allowed_tools` work like `"auto"`; neither server enforces the choice. Unknown choices return HTTP 400.
   - Both servers support prompt logprobs for standalone, non-streaming `POST /v1/completions` requests with `echo: true` and `logprobs` set.
   - Both servers accept exact token IDs on `/v1/completions`, match `cache_salt` when reusing a prefix, and support `ignore_eos` to generate the full token budget. An explicit `reasoning_effort` takes precedence over a false `thinking` or `enable_thinking` in `chat_template_kwargs`.
   - Greedy speculative decoding preserves plain autoregressive output. Both servers run sampled and prompt-scoring requests alone after the active batch finishes; Muse does the same for FIFO requests. On Muse, later requests of the same or lower priority wait behind them; higher priorities go first and can delay them without limit. DeepSeek admits requests in arrival order, without priorities. Both servers drop requests whose clients disconnect while waiting; requests already running continue to completion.
@@ -67,5 +67,5 @@ These code paths are not part of any published setup:
 1. **Complete Solve Speed + Thinking sweeps** across DeepSeek 4-Spark (Off + On) and Muse 1/2/4-Spark (Off + Low/Medium/High) using the `quality_v1_4_protocol*.json` manifests.
 2. **SparkModelBench Protocol 4 readiness** (`Enntity/sparkmodelbench`):
    - Batched context > 16K for Staggered C4 and expanded DeepSeek context (64K/128K) for 2-hop needles.
-   - Streaming `tool_calls` on DeepSeek and multi-slot prefix cache for concurrent agent loops.
+   - Multi-slot prefix cache for concurrent agent loops.
 3. **DeepSeek 4-Spark speed optimization & 8-Spark scaling**: GPU-fused nucleus sampling, faster prefill/decode kernels, and 8-Spark fabric support.

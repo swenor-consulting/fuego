@@ -3,7 +3,7 @@
 //! - `GET /health`, `GET /v1/models`, `POST /tokenize`, `POST /v1/chat/completions`, `POST /v1/completions`
 //! - True token-by-token SSE streaming (`stream: true`) + full JSON mode (`stream: false`)
 //! - Exact multi-turn Prefix KV Cache reuse (aligned to even ratio-2 Compressor boundary!)
-//! - Official DS1214 chat template + optional `<think>` mode + OpenAI `tools` prompt injection
+//! - DeepSeek V4.1 tool prompts, replayed tool history, and structured JSON/SSE tool calls
 //! - DSpark 3-layer block-diffusion speculative decode with raw-logit confidence gating + copy-window
 
 mod tools;
@@ -2322,7 +2322,7 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
 }
 
 fn tool_chat_sse(
-    mut output: tokio::sync::mpsc::UnboundedReceiver<ToolOutput>,
+    output: impl tokio_stream::Stream<Item = ToolOutput> + Send + 'static,
     req_id: String,
     model_name: String,
 ) -> Response {
@@ -2343,7 +2343,8 @@ fn tool_chat_sse(
             }
             Ok::<_, Infallible>(Event::default().data(chunk.to_string()))
         };
-        while let Some(item) = output.recv().await {
+        let mut output = std::pin::pin!(output);
+        while let Some(item) = output.next().await {
             match item {
                 ToolOutput::Content(content) => yield event(json!({"content": content}), None),
                 ToolOutput::Reasoning(content) => yield event(json!({"reasoning_content": content}), None),
@@ -2368,12 +2369,13 @@ fn tool_chat_sse(
 }
 
 async fn tool_chat_json(
-    mut output: tokio::sync::mpsc::UnboundedReceiver<ToolOutput>,
+    output: impl tokio_stream::Stream<Item = ToolOutput> + Send + 'static,
     req_id: String,
     model_name: String,
 ) -> Response {
     let (mut text, mut reasoning, mut calls) = (String::new(), String::new(), Vec::new());
-    while let Some(item) = output.recv().await {
+    let mut output = std::pin::pin!(output);
+    while let Some(item) = output.next().await {
         match item {
             ToolOutput::Content(content) => text.push_str(&content),
             ToolOutput::Reasoning(content) => reasoning.push_str(&content),

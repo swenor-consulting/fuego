@@ -196,7 +196,7 @@ async fn decode(
     finish: &str,
 ) -> Vec<ToolOutput> {
     let done = StreamItem::Done(done(generated.len(), finish));
-    let mut parsed = ToolParsing {
+    ToolParsing {
         options: ParsingOptions::default(),
         history_ids: HashSet::new(),
     }
@@ -205,12 +205,9 @@ async fn decode(
         tok,
         false,
         ignore_eos,
-    );
-    let mut output = Vec::new();
-    while let Some(item) = parsed.recv().await {
-        output.push(item);
-    }
-    output
+    )
+    .collect()
+    .await
 }
 
 fn calls(output: &[ToolOutput]) -> Vec<&ToolCall> {
@@ -293,6 +290,72 @@ async fn ds_tool_calls_never_release_truncated_invokes() {
     let output = decode(tok, generated, false, "stop").await;
     let args: Value = serde_json::from_str(&calls(&output)[0].function.arguments).unwrap();
     assert_eq!(args["digits"], "</｜DSML｜ invoke>");
+}
+
+#[tokio::test]
+async fn ds_delivers_completed_call_with_invalid_json_arguments() {
+    let tok = tokenizer();
+    let call = CALL.replace(">2</", ">not-json</");
+    let generated = ids(&tok, &format!("{OPEN}{call}{END}"));
+    let output = decode(tok, generated, false, "stop").await;
+    let calls = calls(&output);
+    assert_eq!(calls.len(), 1);
+    let arguments = &calls[0].function.arguments;
+    assert_eq!(arguments, r#"{"digits": "007", "count": not-json}"#);
+    assert!(serde_json::from_str::<Value>(arguments).is_err());
+    assert!(
+        matches!(output.last(), Some(ToolOutput::Done { finish_reason, .. }) if finish_reason == "tool_calls")
+    );
+}
+
+#[tokio::test]
+async fn ds_tool_chat_isolates_unexpected_thinking() {
+    let tok = tokenizer();
+    let thought = "Private é.";
+    let thought_tokens = ids(&tok, thought).len() + 2;
+    let generated = ids(&tok, &format!("<think>{thought}</think>{OPEN}{CALL}{END}"));
+    let output = decode(tok, generated, false, "stop").await;
+    let (mut content, mut reasoning) = (String::new(), String::new());
+    for item in &output {
+        match item {
+            ToolOutput::Content(text) => content.push_str(text),
+            ToolOutput::Reasoning(text) => reasoning.push_str(text),
+            _ => {}
+        }
+    }
+    assert_eq!(reasoning, thought);
+    assert_eq!(content, "Answer first.");
+    assert_eq!(calls(&output).len(), 1);
+    assert!(
+        matches!(output.last(), Some(ToolOutput::Done { finish_reason, usage, .. })
+        if finish_reason == "tool_calls" && usage.completion_tokens_details.reasoning_tokens == thought_tokens)
+    );
+}
+
+#[tokio::test]
+async fn ds_dropped_tool_sse_body_abandons_job_before_first_token() {
+    let tok = tokenizer();
+    let (job_tx, jobs) = std::sync::mpsc::channel::<DsJob>();
+    let state = DsAppState {
+        job_tx,
+        tool_encoding: tool_encoding(&tok),
+        tokenizer: tok,
+        topo_label: "test".into(),
+        max_seq: 4096,
+        vocab_size: 129_280,
+    };
+    let req = serde_json::from_value::<ChatCompletionReq<OrderedJson>>(json!({
+        "messages": [{"role": "user", "content": "Look up a value."}],
+        "tools": weather_tools().into_iter().map(Value::from).collect::<Vec<_>>(),
+        "stream": true, "max_tokens": 512,
+    }))
+    .unwrap();
+    let response = handle_chat(State(state), Json(req)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let job = jobs.try_recv().unwrap();
+    assert!(!job.is_abandoned());
+    drop(response.into_body());
+    assert!(job.is_abandoned());
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 //! DeepSeek's recipe owns prompt formatting and decoding. The adapter holds a
 //! call until the recipe's JSON-close event is followed by the full invoke tag.
 
-use super::{thinking_token, Usage, DS_EOS, DS_MODEL_ID, DS_THINK_START};
+use super::{thinking_token, Usage, DS_EOS, DS_MODEL_ID, DS_THINK_END, DS_THINK_START};
 use crate::server::{ChatMessage, OrderedJson, StreamItem, Timings, ToolCall, ToolCallFn};
 use deepseek_recipe::openai::chat_completion::request::ChatCompletionRequest;
 use deepseek_recipe::request::{ConversionOptions, ModelVersion, ProtocolRequest};
@@ -12,10 +12,10 @@ use deepseek_recipe::stream::{
 use deepseek_recipe_encoding::dsv41::DeepseekV41Encoding;
 use deepseek_recipe_encoding::PromptEncoding;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use tokenizers::Tokenizer;
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_stream::{Stream, StreamExt};
 
 const DSML: &str = "｜DSML｜";
@@ -123,7 +123,7 @@ struct PendingCall {
 }
 
 struct OutputState {
-    tx: UnboundedSender<ToolOutput>,
+    output: VecDeque<ToolOutput>,
     tok: Arc<Tokenizer>,
     dsml_id: Option<u32>,
     on_dsml: bool,
@@ -168,11 +168,6 @@ impl OutputState {
             pending.invoke_end = Some(rest);
         } else if text.starts_with(suffix) {
             let call = self.pending.take().unwrap();
-            // Validate that an unquoted model value was JSON without retyping
-            // any arguments or building a second argument tree.
-            if serde_json::from_str::<serde::de::IgnoredAny>(&call.arguments).is_err() {
-                return;
-            }
             let id = loop {
                 let id = format!("call_{}", self.next_id);
                 self.next_id += 1;
@@ -180,7 +175,7 @@ impl OutputState {
                     break id;
                 }
             };
-            let _ = self.tx.send(ToolOutput::Call(
+            self.output.push_back(ToolOutput::Call(
                 self.calls,
                 ToolCall {
                     id,
@@ -197,17 +192,17 @@ impl OutputState {
         }
     }
 
-    fn parsed(&mut self, chunk: OutputChunk) {
+    fn parsed(&mut self, chunk: OutputChunk) -> bool {
         let output = match chunk {
             OutputChunk::Content { content, .. } => ToolOutput::Content(content),
             OutputChunk::Reasoning { content, .. } => ToolOutput::Reasoning(content),
             OutputChunk::ToolCallBegin => {
                 self.incomplete_call |= self.pending.replace(PendingCall::default()).is_some();
-                return;
+                return false;
             }
             OutputChunk::ToolCallNamed { tool_name } => {
                 self.pending.as_mut().unwrap().name = tool_name;
-                return;
+                return false;
             }
             OutputChunk::ToolCallArgumentsDelta { arguments } => {
                 let pending = self.pending.as_mut().unwrap();
@@ -215,11 +210,11 @@ impl OutputState {
                     pending.invoke_end = Some(INVOKE_END_SUFFIX);
                 }
                 pending.arguments.push_str(&arguments);
-                return;
+                return false;
             }
             OutputChunk::Finish { .. } => {
                 let Some((mut finish_reason, timings)) = self.done.take() else {
-                    return;
+                    return false;
                 };
                 if self.incomplete_call || self.pending.is_some() {
                     finish_reason = "length".into();
@@ -238,9 +233,10 @@ impl OutputState {
                     timings,
                 }
             }
-            OutputChunk::Start { .. } => return,
+            OutputChunk::Start { .. } => return false,
         };
-        let _ = self.tx.send(output);
+        self.output.push_back(output);
+        true
     }
 }
 
@@ -250,22 +246,25 @@ impl ChunkGenerator for OutputAdapter {
     type Chunk = ();
 
     async fn generate(&mut self, chunk: OutputChunk) -> Vec<()> {
-        self.0.lock().unwrap().parsed(chunk);
-        Vec::new()
+        // Yield control to the caller as soon as the recipe emits visible output.
+        if self.0.lock().unwrap().parsed(chunk) {
+            vec![()]
+        } else {
+            Vec::new()
+        }
     }
 }
 
 impl ToolParsing {
     pub(super) fn decode(
         self,
-        input: impl Stream<Item = StreamItem> + Send + 'static,
+        input: impl Stream<Item = StreamItem> + Send,
         tok: Arc<Tokenizer>,
         in_think: bool,
         ignore_eos: bool,
-    ) -> UnboundedReceiver<ToolOutput> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    ) -> impl Stream<Item = ToolOutput> + Send {
         let state = Arc::new(Mutex::new(OutputState {
-            tx,
+            output: VecDeque::new(),
             dsml_id: tok.token_to_id(DSML).filter(|&id| tok.is_special_token(id)),
             tok: tok.clone(),
             on_dsml: false,
@@ -283,41 +282,82 @@ impl ToolParsing {
         // Supply exactly one token per recipe step, so the guard can associate
         // that step's final argument delta with the actual DSML token. The
         // remaining plain suffix is checked before the recipe reads more input.
-        let input_state = state.clone();
-        let inference = input.filter_map(move |item| {
-            let mut state = input_state.lock().unwrap();
-            match item {
-                StreamItem::Token(id) => {
-                    state.before_token(id);
-                    (!matches!(id, DS_EOS | DS_THINK_START)).then(|| InferenceChunk::Tokens {
-                        token_ids: vec![id],
-                        logprobs: None,
-                    })
+        async_stream::stream! {
+            let mut extra_thought = None;
+            let input_state = state.clone();
+            let inference = input.filter_map(|item| {
+                let mut state = input_state.lock().unwrap();
+                match item {
+                    StreamItem::Token(id) => {
+                        // The recipe can end its initial reasoning stage but cannot
+                        // reenter it. Isolate a generated <think> in the content stage
+                        // using the same token transition as the usage counters.
+                        if id == DS_THINK_START && !state.in_think {
+                            extra_thought = Some(tok.decode_stream(true));
+                        }
+                        state.before_token(id);
+                        if let Some(decoder) = extra_thought.as_mut() {
+                            match id {
+                                DS_THINK_END => extra_thought = None,
+                                DS_EOS | DS_THINK_START => {}
+                                _ => {
+                                    if let Ok(Some(text)) = decoder.step(id) {
+                                        state.output.push_back(ToolOutput::Reasoning(text));
+                                    }
+                                }
+                            }
+                            return None;
+                        }
+                        (!matches!(id, DS_EOS | DS_THINK_START)).then(|| InferenceChunk::Tokens {
+                            token_ids: vec![id],
+                            logprobs: None,
+                        })
+                    }
+                    StreamItem::Done(out) => {
+                        state.on_dsml = false;
+                        let finish_reason = if out.finish_reason == "length" {
+                            InferenceFinishReason::Length
+                        } else {
+                            InferenceFinishReason::Stop
+                        };
+                        state.done = Some((out.finish_reason, out.timings));
+                        Some(InferenceChunk::Finish { finish_reason })
+                    }
                 }
-                StreamItem::Done(out) => {
-                    state.on_dsml = false;
-                    let finish_reason = if out.finish_reason == "length" {
-                        InferenceFinishReason::Length
-                    } else {
-                        InferenceFinishReason::Stop
-                    };
-                    state.done = Some((out.finish_reason, out.timings));
-                    Some(InferenceChunk::Finish { finish_reason })
-                }
-            }
-        });
-        tokio::spawn(async move {
-            let processor =
-                StreamProcessor::new(OutputAdapter(state), self.options).with_tokenizer(tok);
+            });
+            let processor = StreamProcessor::new(OutputAdapter(state.clone()), self.options)
+                .with_tokenizer(tok.clone());
+            // The HTTP body owns the processor and its input. Disconnecting
+            // drops the job's receiver immediately, even before the first poll.
             let mut stream = std::pin::pin!(processor.into_protocol_stream(inference));
-            while let Some(result) = stream.next().await {
-                if let Err(error) = result {
-                    eprintln!("DeepSeek tool output decoding failed: {error}");
-                    break;
+            let mut stopped = false;
+            while let Some(output) = std::future::poll_fn(|cx| {
+                loop {
+                    if let Some(output) = state.lock().unwrap().output.pop_front() {
+                        return Poll::Ready(Some(output));
+                    }
+                    if stopped {
+                        return Poll::Ready(None);
+                    }
+                    match stream.as_mut().poll_next(cx) {
+                        Poll::Ready(Some(Ok(()))) => {}
+                        Poll::Ready(Some(Err(error))) => {
+                            eprintln!("DeepSeek tool output decoding failed: {error}");
+                            stopped = true;
+                        }
+                        Poll::Ready(None) => stopped = true,
+                        Poll::Pending => {
+                            return match state.lock().unwrap().output.pop_front() {
+                                Some(output) => Poll::Ready(Some(output)),
+                                None => Poll::Pending,
+                            };
+                        }
+                    }
                 }
+            }).await {
+                yield output;
             }
-        });
-        rx
+        }
     }
 }
 
