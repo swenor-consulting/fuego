@@ -40,48 +40,60 @@
       "topology": "local",
       "source": {
         "kind": "sse",
-        "sha256": "6bac1feb828cb3029e60b671ad7ddb2917c26b0c114fdc0793aedbd3fbc47e07",
-        "revision": "949a7f0131be04e5971aac006130ddaf66b24d58",
+        "sha256": "b4676dcc705b591d9ceb4c8937383c6566c6cc95d99e18ffac212c2d7abe1bcd",
+        "revision": "19644d7eb970eb057a24af1583e890b7ed9a3726",
         "artifact": "bench/results/runs/muse1/speed.json",
-        "measured_at": "2026-12-25T06:01:58Z"
+        "measured_at": "2026-12-26T00:24:55Z"
       },
       "decode": {
-        "code_python": 51.57,
-        "code_rust": 35.17,
-        "chat_tech": 20.68,
-        "json_struct": 71.42,
-        "agentic_edit": 33.48
+        "code_python": 55.13,
+        "code_rust": 37.59,
+        "chat_tech": 22.11,
+        "json_struct": 76.3,
+        "agentic_edit": 35.79
       },
       "prefill": {
         "512": {
-          "tokens": 606,
-          "tps": 2950.8
+          "tokens": 607,
+          "tps": 3121.0
         },
         "1024": {
-          "tokens": 1111,
-          "tps": 1833.5
+          "tokens": 1112,
+          "tps": 1891.5
         },
         "2048": {
-          "tokens": 2119,
-          "tps": 1942.5
+          "tokens": 2120,
+          "tps": 1971.8
         },
         "4096": {
-          "tokens": 4135,
-          "tps": 1901.0
+          "tokens": 4136,
+          "tps": 1936.1
         }
       },
       "concurrency": {
         "1": {
-          "aggregate": 72.56,
-          "ttft_ms": 154.9
+          "aggregate": 106.06,
+          "ttft_ms": 132.7
         },
         "4": {
-          "aggregate": 96.29,
-          "ttft_ms": 219.2
+          "aggregate": 94.79,
+          "ttft_ms": 217.8
+        },
+        "8": {
+          "aggregate": 151.22,
+          "ttft_ms": 443.6
+        },
+        "12": {
+          "aggregate": 184.98,
+          "ttft_ms": 840.7
+        },
+        "16": {
+          "aggregate": 215.28,
+          "ttft_ms": 1045.7
         }
       },
-      "prefix_ms": 161.2,
-      "prefix_gain": 3.8
+      "prefix_ms": 139.19,
+      "prefix_gain": 4.29
     },
     "muse2": {
       "model": "muse",
@@ -354,27 +366,27 @@
       "topology": "local",
       "source": {
         "kind": "eval",
-        "sha256": "4ac1d58148b8f11f48eeab4b1b47253917fc6e5ec2e8daaa47ef137b7d25d38a",
-        "revision": "949a7f0131be04e5971aac006130ddaf66b24d58",
+        "sha256": "a3c712b903ef563d7423263a9bd93f81ae2cd13818a898aef26d8dbf53e73dd2",
+        "revision": "19644d7eb970eb057a24af1583e890b7ed9a3726",
         "artifact": "bench/results/runs/muse1/eval.json",
-        "measured_at": "2026-12-25T06:01:58Z"
+        "measured_at": "2026-12-26T00:24:55Z"
       },
       "exact_match_ar": true,
       "scores": {
         "gpqa": [
-          37,
+          35,
           60
         ],
         "mmlu_pro": [
-          38,
+          39,
           60
         ],
         "ifeval": [
-          44,
+          50,
           60
         ],
         "livecodebench": [
-          33,
+          34,
           60
         ],
         "gsm8k": [
@@ -387,7 +399,7 @@
         ]
       },
       "index_v1": {
-        "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
+        "protocol_sha256": "1a31e5954d7c881b5e199c60938b4b38da2927032b797757e8341ab61d5dc3d8",
         "weights_revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
         "quantization": "NVFP4"
       }
@@ -496,9 +508,9 @@
     },
     "muse1": {
       "artifact": "bench/results/runs/muse1/concurrency_sweep.json",
-      "sha256": "c05764b64306c67ceebc5642fec8fe5766aece9c6910f9e589c51177719b3600",
-      "revision": "949a7f0131be04e5971aac006130ddaf66b24d58",
-      "measured_at": "2026-12-25T06:01:58Z"
+      "sha256": "811730bb3ac75548609f31136b475d35f143a4a5bfddd50976ddbfc0e9c07613",
+      "revision": "19644d7eb970eb057a24af1583e890b7ed9a3726",
+      "measured_at": "2026-12-26T00:24:55Z"
     },
     "deep4-switch": {
       "artifact": "bench/results/runs/deep4-switch/concurrency_sweep.json",

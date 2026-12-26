@@ -253,6 +253,13 @@ class TestArtifactClaims(unittest.TestCase):
         self.reject("quality.muse1: artifact mismatch index_v1")
 
     def test_index_protocol(self):
+        src = self.data["quality"]["muse1"]["source"]
+        path = self.root / src["artifact"]
+        artifact = json.loads(path.read_text())
+        artifact.pop("protocol_sha256", None)
+        raw = json.dumps(artifact).encode()
+        path.write_bytes(raw)
+        src["sha256"] = hashlib.sha256(raw).hexdigest()
         self.data["quality"]["muse1"]["index_v1"]["protocol_sha256"] = "0" * 64
         self.reject("quality.muse1: artifact mismatch index_v1")
 
