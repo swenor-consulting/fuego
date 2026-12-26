@@ -247,6 +247,30 @@ fn corrupt_used_and_unused_bytes_refuse_and_release_uploaded_weights() {
 }
 
 #[test]
+fn malformed_config_with_matching_digest_never_hands_over_weights() {
+    let mut f = Fixture::new();
+    fs::remove_file(f.root.join("config.json")).unwrap();
+    // Sort the malformed configuration after the weights to exercise partial-load cleanup.
+    let path = "z-config.json";
+    let config = br#"{"example":}"#;
+    let hash = digest_hex(&Sha256::digest(config)[..]);
+    fs::write(f.root.join(path), config).unwrap();
+    f.manifest["files"][1] = json!({
+        "path":path,"size":config.len(),"sha256":std::str::from_utf8(&hash).unwrap(),"config":true
+    });
+    f.write_manifest();
+
+    let mut upload = HostUpload::default();
+    let err = f.open().unwrap().load(&mut upload, BUDGET).err().unwrap();
+    assert!(
+        err.starts_with("bundle configuration \"z-config.json\":"),
+        "{err}"
+    );
+    assert!(upload.writes > 0);
+    assert_eq!(upload.live.get(), 0);
+}
+
+#[test]
 fn truncation_during_load_and_transfer_failure_release_partial_weights() {
     let f = Fixture::new();
     let mut upload = HostUpload {

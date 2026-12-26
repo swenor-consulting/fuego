@@ -235,8 +235,14 @@ impl PreparedBundle {
                 return Err(format!("{path:?}: size or link count changed during load"));
             }
             if f.config {
-                // Preflight caps the sum of configuration sizes to one chunk.
-                configs.insert(path, buf[..f.size as usize].to_vec());
+                // Preflight caps configuration sizes to one chunk. Validate syntax without
+                // building a JSON tree; the backend owns the schema.
+                let bytes = &buf[..f.size as usize];
+                let json = std::str::from_utf8(bytes)
+                    .map_err(|e| format!("bundle configuration {path:?}: {e}"))?;
+                serde_json::from_str::<serde::de::IgnoredAny>(json)
+                    .map_err(|e| format!("bundle configuration {path:?}: {e}"))?;
+                configs.insert(path, bytes.to_vec());
             }
         }
         Ok(VerifiedBundle {
