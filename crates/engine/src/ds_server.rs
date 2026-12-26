@@ -17,7 +17,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use fuego_model::deepseek_v41::{DSparkDrafter, DeepSeekV41Runner, DsKvSlot};
+use fuego_model::deepseek_v41::{DSparkDrafter, DeepSeekV41Runner, DsKvSlot, VARLEN_BATCH_MAX_SEQ};
 use fuego_rdma::{RdmaGroup, Topology};
 use serde::Serialize;
 use std::convert::Infallible;
@@ -35,7 +35,8 @@ const DS_THINK_START: u32 = 128821; // <think>
 const DS_THINK_END: u32 = 128822; // </think>
 
 const DS_MODEL_ID: &str = "deepseek-v4.1-flash";
-const BATCH_MAX_SEQ: usize = 10240;
+const BATCH_MAX_SEQ: usize = 16_384;
+const _: () = assert!(BATCH_MAX_SEQ <= VARLEN_BATCH_MAX_SEQ);
 
 fn is_stop(token: u32, ignore_eos: bool) -> bool {
     token == DS_EOS && !ignore_eos
@@ -1687,7 +1688,7 @@ fn run_ds1214_worker_loop(
                 }
             }
 
-            // Restore runner's full max_seq=16384 kv_states from slot_pool[0] if swapped
+            // Restore the runner's full-context state if it was swapped into slot 0.
             if swapped_u0 {
                 std::mem::swap(&mut runner.kv_states, &mut slot_pool[0].kv_states);
                 std::mem::swap(&mut runner.engram_hash, &mut slot_pool[0].engram_hash);
@@ -2893,7 +2894,8 @@ mod tests {
     #[test]
     fn ds_batch_eligibility_respects_sampling_scoring_and_slot_limit() {
         let mut job = greedy_job(0);
-        job.max_tokens = BATCH_MAX_SEQ - 33;
+        job.prompt_ids.resize(15_952, 0);
+        job.max_tokens = 400;
         job.temperature = 1e-4;
         assert!(!job.needs_exclusive(), "greedy request at the slot limit");
 
