@@ -1221,11 +1221,12 @@ fn check_token_ids(ids: &[serde_json::Number], vocab_size: usize) -> Option<Vec<
 }
 
 fn normalize_muse_effort(reasoning_effort: Option<&str>) -> &str {
-    match reasoning_effort.unwrap_or("low") {
+    match reasoning_effort.unwrap_or("medium") {
         "none" | "0" => "0",
-        "low" => "256",
-        "medium" => "512",
-        "high" => "1024",
+        "low" => "8",
+        "medium" => "32",
+        "high" => "256",
+        "xhigh" => "512",
         other => other,
     }
 }
@@ -1969,8 +1970,8 @@ async fn handle_health(State(st): State<AppState>) -> Json<serde_json::Value> {
         "model": "muse-glimmer-1.5-30b-nvfp4",
         "tp_size": st.tp_size,
         "max_model_len": st.max_seq,
-        "default_reasoning_effort": "low",
-        "supported_reasoning_efforts": ["none", "low", "medium", "high"],
+        "default_reasoning_effort": "medium",
+        "supported_reasoning_efforts": ["none", "low", "medium", "high", "xhigh"],
         "saguaro": st.has_saguaro,
         "features": ["sse_stream", "prefix_kv_cache", "tool_calls", "nvfp4_global_kv", "swa_ring_64k", "specsched_batching", "reasoning_telemetry"]
     }))
@@ -1984,8 +1985,8 @@ async fn handle_models(State(st): State<AppState>) -> Json<serde_json::Value> {
             "object": "model",
             "owned_by": "fuego",
             "max_model_len": st.max_seq,
-            "default_reasoning_effort": "low",
-            "supported_reasoning_efforts": ["none", "low", "medium", "high"]
+            "default_reasoning_effort": "medium",
+            "supported_reasoning_efforts": ["none", "low", "medium", "high", "xhigh"]
         }]
     }))
 }
@@ -3380,12 +3381,24 @@ mod tests {
         assert!(off.ends_with("<|start|>assistant to=user<|message|>"));
 
         let def = format_muse_chat(&msgs, None, None);
-        assert!(def.contains("Reasoning strength: 256."));
+        assert!(def.contains("Reasoning strength: 32."));
         assert!(def.ends_with("<|start|>assistant"));
 
+        let low = format_muse_chat(&msgs, Some("low"), None);
+        assert!(low.contains("Reasoning strength: 8."));
+        assert!(low.ends_with("<|start|>assistant"));
+
+        let med = format_muse_chat(&msgs, Some("medium"), None);
+        assert!(med.contains("Reasoning strength: 32."));
+        assert!(med.ends_with("<|start|>assistant"));
+
         let high = format_muse_chat(&msgs, Some("high"), None);
-        assert!(high.contains("Reasoning strength: 1024."));
+        assert!(high.contains("Reasoning strength: 256."));
         assert!(high.ends_with("<|start|>assistant"));
+
+        let xhigh = format_muse_chat(&msgs, Some("xhigh"), None);
+        assert!(xhigh.contains("Reasoning strength: 512."));
+        assert!(xhigh.ends_with("<|start|>assistant"));
     }
 
     #[test]
@@ -3564,7 +3577,7 @@ that can span
 Tool Use Constraints:
 You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.
 
-Reasoning strength: 256.
+Reasoning strength: 32.
 
 Use the appropriate recipient for each message:
 
@@ -3599,7 +3612,7 @@ Use the appropriate recipient for each message:
             {"role": "assistant", "content": "Hello", "reasoning_content": "greet"}, {"role": "user", "content": "Bye"}]}"#;
         assert_eq!(
             prompt(body),
-            "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nBe brief.\n\nReasoning strength: 256.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"user\": final response to the user.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hi <b> | <x|<|eot|><|start|>assistant to=user<|message|>Hello<|eot|><|start|>user<|message|>Bye<|eot|><|start|>assistant"
+            "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nBe brief.\n\nReasoning strength: 32.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"user\": final response to the user.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hi <b> | <x|<|eot|><|start|>assistant to=user<|message|>Hello<|eot|><|start|>user<|message|>Bye<|eot|><|start|>assistant"
         );
     }
 
