@@ -12,6 +12,7 @@ and runtime task_ids_sha256 verification before scoring.
 """
 import argparse
 import base64
+import fcntl
 import hashlib
 import json
 import math
@@ -472,89 +473,134 @@ def slim_response(resp: dict) -> dict:
     }
 
 
+def row_digest(row: dict) -> str:
+    return hashlib.sha256(json.dumps(row, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 class CheckpointStore:
-    """Append-only JSONL per-question checkpoint with strict run-identity checks."""
+    """Append-only JSONL per-question checkpoint with exclusive flock and strict identity checks."""
 
     def __init__(self, path: Path, expected_header: dict, resume: bool):
         self.path = path
         self.expected_header = expected_header
         self.items: dict[tuple[str, int], dict] = {}
-        self._load_or_init(resume)
+        self._file = None
+        try:
+            self._open_and_load(resume)
+        except Exception:
+            self.close()
+            raise
 
-    def _load_or_init(self, resume: bool):
-        if self.path.exists():
-            if not resume:
-                raise RuntimeError(
-                    f"Checkpoint file already exists: {self.path} (pass --resume to continue or use a new path)"
-                )
-            raw = self.path.read_text(encoding="utf-8")
-            if not raw:
-                self._write_header()
-                return
-            lines = raw.splitlines(keepends=True)
-            if not lines[0].endswith("\n"):
-                raise RuntimeError(f"Corrupt checkpoint header (missing newline): {self.path}")
-            header = json.loads(lines[0])
-            if not isinstance(header, dict) or header.get("kind") != "header":
-                raise RuntimeError(f"Invalid checkpoint header in {self.path}")
-            if header != self.expected_header:
-                mismatches = [
-                    f"{k}: checkpoint={header.get(k)!r} != current={self.expected_header.get(k)!r}"
-                    for k in sorted(set(header) | set(self.expected_header))
-                    if header.get(k) != self.expected_header.get(k)
-                ]
-                raise RuntimeError("Checkpoint identity mismatch: " + "; ".join(mismatches))
-            valid_len = len(lines[0].encode("utf-8"))
-            counts = self.expected_header["counts"]
-            for idx, line in enumerate(lines[1:], start=1):
-                is_last = idx == len(lines) - 1
-                if not line.endswith("\n"):
-                    if is_last:
-                        with open(self.path, "rb+") as f:
-                            f.truncate(valid_len)
-                            f.flush()
-                            os.fsync(f.fileno())
-                        print(f"[checkpoint] trimmed incomplete trailing line in {self.path}", flush=True)
-                        break
-                    raise RuntimeError(f"Corrupt checkpoint line {idx + 1} in {self.path}")
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError as e:
-                    raise RuntimeError(f"Corrupt JSON at checkpoint line {idx + 1} in {self.path}: {e}") from e
-                if not isinstance(rec, dict) or rec.get("kind") != "item":
-                    raise RuntimeError(f"Invalid checkpoint record at line {idx + 1} in {self.path}")
-                suite = rec.get("suite")
-                qidx = rec.get("index")
-                elapsed = rec.get("elapsed_ms")
-                if (
-                    suite not in ("gpqa", "mmlu_pro", "ifeval", "livecodebench")
-                    or type(qidx) is not int
-                    or qidx < 0
-                    or qidx >= counts[suite]
-                    or type(rec.get("passed")) is not bool
-                    or type(elapsed) not in (int, float)
-                    or not math.isfinite(elapsed)
-                    or elapsed <= 0
-                    or not isinstance(rec.get("resp"), dict)
-                    or not isinstance(rec.get("task_ids_sha256"), str)
-                ):
-                    raise RuntimeError(f"Malformed checkpoint item at line {idx + 1} in {self.path}")
-                key = (suite, qidx)
-                if key in self.items:
-                    raise RuntimeError(f"Duplicate checkpoint entry for {key} in {self.path}")
-                self.items[key] = rec
-                valid_len += len(line.encode("utf-8"))
-        else:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def close(self):
+        if self._file is not None:
+            try:
+                fcntl.flock(self._file.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                self._file.close()
+            finally:
+                self._file = None
+
+    def _open_and_load(self, resume: bool):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_RDWR | os.O_CREAT | (0 if resume else os.O_EXCL)
+        try:
+            fd = os.open(self.path, flags, 0o644)
+        except FileExistsError as e:
+            raise RuntimeError(
+                f"Checkpoint file already exists: {self.path} (pass --resume to continue or use a new path)"
+            ) from e
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as e:
+            os.close(fd)
+            raise RuntimeError(f"Checkpoint file is already locked by another process: {self.path}") from e
+        self._file = os.fdopen(fd, "r+", encoding="utf-8")
+
+        if not resume:
             self._write_header()
+            return
+
+        self._file.seek(0)
+        raw = self._file.read()
+        if not raw:
+            self._write_header()
+            return
+        lines = raw.splitlines(keepends=True)
+        if not lines[0].endswith("\n"):
+            raise RuntimeError(f"Corrupt checkpoint header (missing newline): {self.path}")
+        try:
+            header = json.loads(lines[0])
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"Corrupt JSON in checkpoint header {self.path}: {e}") from e
+        if not isinstance(header, dict) or header.get("kind") != "header":
+            raise RuntimeError(f"Invalid checkpoint header in {self.path}")
+        if header != self.expected_header:
+            mismatches = [
+                f"{k}: checkpoint={header.get(k)!r} != current={self.expected_header.get(k)!r}"
+                for k in sorted(set(header) | set(self.expected_header))
+                if header.get(k) != self.expected_header.get(k)
+            ]
+            raise RuntimeError("Checkpoint identity mismatch: " + "; ".join(mismatches))
+        valid_len = len(lines[0].encode("utf-8"))
+        counts = self.expected_header["counts"]
+        for idx, line in enumerate(lines[1:], start=1):
+            is_last = idx == len(lines) - 1
+            if not line.endswith("\n"):
+                if is_last:
+                    self._file.seek(valid_len)
+                    self._file.truncate(valid_len)
+                    self._file.flush()
+                    os.fsync(self._file.fileno())
+                    print(f"[checkpoint] trimmed incomplete trailing line in {self.path}", flush=True)
+                    break
+                raise RuntimeError(f"Corrupt checkpoint line {idx + 1} in {self.path}")
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError as e:
+                raise RuntimeError(f"Corrupt JSON at checkpoint line {idx + 1} in {self.path}: {e}") from e
+            if not isinstance(rec, dict) or rec.get("kind") != "item":
+                raise RuntimeError(f"Invalid checkpoint record at line {idx + 1} in {self.path}")
+            suite = rec.get("suite")
+            qidx = rec.get("index")
+            elapsed = rec.get("elapsed_ms")
+            if (
+                suite not in ("gpqa", "mmlu_pro", "ifeval", "livecodebench")
+                or type(qidx) is not int
+                or qidx < 0
+                or qidx >= counts[suite]
+                or type(rec.get("passed")) is not bool
+                or type(elapsed) not in (int, float)
+                or not math.isfinite(elapsed)
+                or elapsed <= 0
+                or not isinstance(rec.get("resp"), dict)
+                or not isinstance(rec.get("task_ids_sha256"), str)
+                or not isinstance(rec.get("row_sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", rec["row_sha256"])
+            ):
+                raise RuntimeError(f"Malformed checkpoint item at line {idx + 1} in {self.path}")
+            key = (suite, qidx)
+            if key in self.items:
+                raise RuntimeError(f"Duplicate checkpoint entry for {key} in {self.path}")
+            self.items[key] = rec
+            valid_len += len(line.encode("utf-8"))
 
     def _write_header(self):
-        with open(self.path, "w", encoding="utf-8") as f:
-            f.write(json.dumps(self.expected_header, separators=(",", ":")) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        self._file.seek(0)
+        self._file.truncate(0)
+        self._file.write(json.dumps(self.expected_header, separators=(",", ":")) + "\n")
+        self._file.flush()
+        os.fsync(self._file.fileno())
 
-    def get(self, suite: str, index: int, task_ids_sha256: str) -> dict | None:
+    def get(self, suite: str, index: int, task_ids_sha256: str, row_sha256: str) -> dict | None:
         rec = self.items.get((suite, index))
         if rec is None:
             return None
@@ -563,22 +609,37 @@ class CheckpointStore:
                 f"Checkpoint task_ids_sha256 mismatch for {suite}[{index}]: "
                 f"{rec['task_ids_sha256']} != {task_ids_sha256}"
             )
+        if rec["row_sha256"] != row_sha256:
+            raise RuntimeError(
+                f"Checkpoint row_sha256 mismatch for {suite}[{index}]: "
+                f"{rec['row_sha256']} != {row_sha256}"
+            )
         return rec
 
-    def put(self, suite: str, index: int, task_ids_sha256: str, elapsed_ms: float, passed: bool, resp: dict):
+    def put(
+        self,
+        suite: str,
+        index: int,
+        task_ids_sha256: str,
+        row_sha256: str,
+        elapsed_ms: float,
+        passed: bool,
+        resp: dict,
+    ):
         rec = {
             "kind": "item",
             "suite": suite,
             "index": index,
             "task_ids_sha256": task_ids_sha256,
+            "row_sha256": row_sha256,
             "elapsed_ms": float(elapsed_ms),
             "passed": bool(passed),
             "resp": slim_response(resp),
         }
-        with open(self.path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+        self._file.seek(0, os.SEEK_END)
+        self._file.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        self._file.flush()
+        os.fsync(self._file.fileno())
         self.items[(suite, index)] = rec
 
 
@@ -705,137 +766,149 @@ def main():
             if pt > tok_stats["max_input_tokens"]:
                 tok_stats["max_input_tokens"] = pt
 
-    if args.gpqa > 0:
-        path = f"{args.evaldata}/gpqa_v1_60.jsonl"
-        rows = [json.loads(l) for _, l in zip(range(args.gpqa), open(path, encoding="utf-8"))]
-        digests["gpqa"] = verify_task_ids_digest("gpqa", rows, protocol)
-        truncated_count["gpqa"] = 0
-        ok = 0
-        for i, r in enumerate(rows):
-            cached = ckpt.get("gpqa", i, digests["gpqa"]) if ckpt else None
-            if cached is not None:
-                record_telemetry(cached["resp"], "gpqa", cached["elapsed_ms"])
-                if cached["passed"]:
-                    ok += 1
-            else:
-                msgs = [
-                    {"role": "system", "content": "Solve concisely and end with your final choice as \\boxed{A}, \\boxed{B}, \\boxed{C}, or \\boxed{D}."},
-                    {"role": "user", "content": r["problem"]},
-                ]
-                seed = (1000 + i) if args.temperature > 0.0 else None
-                resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["gpqa"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed, timeout=args.request_timeout)
-                record_telemetry(resp, "gpqa", elapsed_ms)
-                ans = resp["choices"][0]["message"].get("content") or ""
-                gold = extract_choice(r["solution"], "ABCD")
-                pred = extract_choice(ans, "ABCD")
-                passed = bool(pred == gold and gold)
-                if passed:
-                    ok += 1
-                if ckpt:
-                    ckpt.put("gpqa", i, digests["gpqa"], elapsed_ms, passed, resp)
-            if (i + 1) % 15 == 0 or i == 0:
-                print(f"[{args.label}] GPQA {i+1}/{len(rows)}: acc={ok}/{i+1} trunc={truncated_count['gpqa']}", flush=True)
-        scores["gpqa"] = [ok, len(rows)]
-
-    if args.mmlu_pro > 0:
-        path = f"{args.evaldata}/mmlu_pro_v1_60.jsonl"
-        rows = [json.loads(l) for _, l in zip(range(args.mmlu_pro), open(path, encoding="utf-8"))]
-        digests["mmlu_pro"] = verify_task_ids_digest("mmlu_pro", rows, protocol)
-        truncated_count["mmlu_pro"] = 0
-        letters = "ABCDEFGHIJ"
-        ok = 0
-        for i, r in enumerate(rows):
-            cached = ckpt.get("mmlu_pro", i, digests["mmlu_pro"]) if ckpt else None
-            if cached is not None:
-                record_telemetry(cached["resp"], "mmlu_pro", cached["elapsed_ms"])
-                if cached["passed"]:
-                    ok += 1
-            else:
-                opts = "\n".join(f"({letters[j]}) {opt}" for j, opt in enumerate(r["options"][:10]))
-                msgs = [
-                    {"role": "system", "content": "Choose the single correct option letter. End with \\boxed{LETTER}."},
-                    {"role": "user", "content": f"{r['question']}\n\n{opts}"},
-                ]
-                seed = (2000 + i) if args.temperature > 0.0 else None
-                resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["mmlu_pro"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed, timeout=args.request_timeout)
-                record_telemetry(resp, "mmlu_pro", elapsed_ms)
-                ans = resp["choices"][0]["message"].get("content") or ""
-                gold = str(r["answer"]).strip().upper()
-                pred = extract_choice(ans, letters[: len(r["options"])])
-                passed = bool(pred == gold and gold)
-                if passed:
-                    ok += 1
-                if ckpt:
-                    ckpt.put("mmlu_pro", i, digests["mmlu_pro"], elapsed_ms, passed, resp)
-            if (i + 1) % 15 == 0 or i == 0:
-                print(f"[{args.label}] MMLU-Pro {i+1}/{len(rows)}: acc={ok}/{i+1} trunc={truncated_count['mmlu_pro']}", flush=True)
-        scores["mmlu_pro"] = [ok, len(rows)]
-
-    if args.ifeval > 0:
-        path = f"{args.evaldata}/ifeval_v1_60.jsonl"
-        rows = [json.loads(l) for _, l in zip(range(args.ifeval), open(path, encoding="utf-8"))]
-        digests["ifeval"] = verify_task_ids_digest("ifeval", rows, protocol)
-        truncated_count["ifeval"] = 0
-        ok = 0
-        for i, r in enumerate(rows):
-            cached = ckpt.get("ifeval", i, digests["ifeval"]) if ckpt else None
-            if cached is not None:
-                record_telemetry(cached["resp"], "ifeval", cached["elapsed_ms"])
-                if cached["passed"]:
-                    ok += 1
-            else:
-                msgs = [{"role": "user", "content": r["prompt"]}]
-                seed = (3000 + i) if args.temperature > 0.0 else None
-                resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["ifeval"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed, timeout=args.request_timeout)
-                record_telemetry(resp, "ifeval", elapsed_ms)
-                ans = resp["choices"][0]["message"].get("content") or ""
-                all_ok = True
-                for iid, kw in zip(r["instruction_id_list"], r["kwargs"]):
-                    if not check_ifeval_instruction(iid, kw or {}, ans):
-                        all_ok = False
-                        break
-                if all_ok:
-                    ok += 1
-                if ckpt:
-                    ckpt.put("ifeval", i, digests["ifeval"], elapsed_ms, all_ok, resp)
-            if (i + 1) % 15 == 0 or i == 0:
-                print(f"[{args.label}] IFEval {i+1}/{len(rows)}: strict_prompt={ok}/{i+1} trunc={truncated_count['ifeval']}", flush=True)
-        scores["ifeval"] = [ok, len(rows)]
-
-    if args.livecodebench > 0:
-        path = f"{args.evaldata}/livecodebench_v1_60.jsonl"
-        rows = [json.loads(l) for _, l in zip(range(args.livecodebench), open(path, encoding="utf-8"))]
-        digests["livecodebench"] = verify_task_ids_digest("livecodebench", rows, protocol)
-        truncated_count["livecodebench"] = 0
-        ok = 0
-        for i, r in enumerate(rows):
-            cached = ckpt.get("livecodebench", i, digests["livecodebench"]) if ckpt else None
-            if cached is not None:
-                record_telemetry(cached["resp"], "livecodebench", cached["elapsed_ms"])
-                if cached["passed"]:
-                    ok += 1
-            else:
-                starter = (r.get("starter_code") or "").strip()
-                if starter:
-                    sys_msg = "Complete the Python 3 solution using the given starter code. Output ONLY the complete code inside a ```python``` block."
-                    user_msg = f"{r['question_content']}\n\nStarter code:\n```python\n{starter}\n```"
+    try:
+        if args.gpqa > 0:
+            path = f"{args.evaldata}/gpqa_v1_60.jsonl"
+            with open(path, encoding="utf-8") as f_in:
+                rows = [json.loads(l) for _, l in zip(range(args.gpqa), f_in)]
+            digests["gpqa"] = verify_task_ids_digest("gpqa", rows, protocol)
+            truncated_count["gpqa"] = 0
+            ok = 0
+            for i, r in enumerate(rows):
+                rsha = row_digest(r) if ckpt else ""
+                cached = ckpt.get("gpqa", i, digests["gpqa"], rsha) if ckpt else None
+                if cached is not None:
+                    record_telemetry(cached["resp"], "gpqa", cached["elapsed_ms"])
+                    if cached["passed"]:
+                        ok += 1
                 else:
-                    sys_msg = "Write a complete, standalone Python 3 solution reading from stdin and writing to stdout. Output ONLY the code inside a ```python``` block."
-                    user_msg = r["question_content"]
-                msgs = [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}]
-                seed = (4000 + i) if args.temperature > 0.0 else None
-                resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["livecodebench"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed, timeout=args.request_timeout)
-                record_telemetry(resp, "livecodebench", elapsed_ms)
-                ans = resp["choices"][0]["message"].get("content") or ""
-                code = extract_python_block(ans)
-                passed = bool(check_livecodebench(r, code))
-                if passed:
-                    ok += 1
-                if ckpt:
-                    ckpt.put("livecodebench", i, digests["livecodebench"], elapsed_ms, passed, resp)
-            if (i + 1) % 15 == 0 or i == 0:
-                print(f"[{args.label}] LiveCodeBench {i+1}/{len(rows)}: pass@1={ok}/{i+1} trunc={truncated_count['livecodebench']}", flush=True)
-        scores["livecodebench"] = [ok, len(rows)]
+                    msgs = [
+                        {"role": "system", "content": "Solve concisely and end with your final choice as \\boxed{A}, \\boxed{B}, \\boxed{C}, or \\boxed{D}."},
+                        {"role": "user", "content": r["problem"]},
+                    ]
+                    seed = (1000 + i) if args.temperature > 0.0 else None
+                    resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["gpqa"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed, timeout=args.request_timeout)
+                    record_telemetry(resp, "gpqa", elapsed_ms)
+                    ans = resp["choices"][0]["message"].get("content") or ""
+                    gold = extract_choice(r["solution"], "ABCD")
+                    pred = extract_choice(ans, "ABCD")
+                    passed = bool(pred == gold and gold)
+                    if passed:
+                        ok += 1
+                    if ckpt:
+                        ckpt.put("gpqa", i, digests["gpqa"], rsha, elapsed_ms, passed, resp)
+                if (i + 1) % 15 == 0 or i == 0:
+                    print(f"[{args.label}] GPQA {i+1}/{len(rows)}: acc={ok}/{i+1} trunc={truncated_count['gpqa']}", flush=True)
+            scores["gpqa"] = [ok, len(rows)]
+
+        if args.mmlu_pro > 0:
+            path = f"{args.evaldata}/mmlu_pro_v1_60.jsonl"
+            with open(path, encoding="utf-8") as f_in:
+                rows = [json.loads(l) for _, l in zip(range(args.mmlu_pro), f_in)]
+            digests["mmlu_pro"] = verify_task_ids_digest("mmlu_pro", rows, protocol)
+            truncated_count["mmlu_pro"] = 0
+            letters = "ABCDEFGHIJ"
+            ok = 0
+            for i, r in enumerate(rows):
+                rsha = row_digest(r) if ckpt else ""
+                cached = ckpt.get("mmlu_pro", i, digests["mmlu_pro"], rsha) if ckpt else None
+                if cached is not None:
+                    record_telemetry(cached["resp"], "mmlu_pro", cached["elapsed_ms"])
+                    if cached["passed"]:
+                        ok += 1
+                else:
+                    opts = "\n".join(f"({letters[j]}) {opt}" for j, opt in enumerate(r["options"][:10]))
+                    msgs = [
+                        {"role": "system", "content": "Choose the single correct option letter. End with \\boxed{LETTER}."},
+                        {"role": "user", "content": f"{r['question']}\n\n{opts}"},
+                    ]
+                    seed = (2000 + i) if args.temperature > 0.0 else None
+                    resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["mmlu_pro"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed, timeout=args.request_timeout)
+                    record_telemetry(resp, "mmlu_pro", elapsed_ms)
+                    ans = resp["choices"][0]["message"].get("content") or ""
+                    gold = str(r["answer"]).strip().upper()
+                    pred = extract_choice(ans, letters[: len(r["options"])])
+                    passed = bool(pred == gold and gold)
+                    if passed:
+                        ok += 1
+                    if ckpt:
+                        ckpt.put("mmlu_pro", i, digests["mmlu_pro"], rsha, elapsed_ms, passed, resp)
+                if (i + 1) % 15 == 0 or i == 0:
+                    print(f"[{args.label}] MMLU-Pro {i+1}/{len(rows)}: acc={ok}/{i+1} trunc={truncated_count['mmlu_pro']}", flush=True)
+            scores["mmlu_pro"] = [ok, len(rows)]
+
+        if args.ifeval > 0:
+            path = f"{args.evaldata}/ifeval_v1_60.jsonl"
+            with open(path, encoding="utf-8") as f_in:
+                rows = [json.loads(l) for _, l in zip(range(args.ifeval), f_in)]
+            digests["ifeval"] = verify_task_ids_digest("ifeval", rows, protocol)
+            truncated_count["ifeval"] = 0
+            ok = 0
+            for i, r in enumerate(rows):
+                rsha = row_digest(r) if ckpt else ""
+                cached = ckpt.get("ifeval", i, digests["ifeval"], rsha) if ckpt else None
+                if cached is not None:
+                    record_telemetry(cached["resp"], "ifeval", cached["elapsed_ms"])
+                    if cached["passed"]:
+                        ok += 1
+                else:
+                    msgs = [{"role": "user", "content": r["prompt"]}]
+                    seed = (3000 + i) if args.temperature > 0.0 else None
+                    resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["ifeval"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed, timeout=args.request_timeout)
+                    record_telemetry(resp, "ifeval", elapsed_ms)
+                    ans = resp["choices"][0]["message"].get("content") or ""
+                    all_ok = True
+                    for iid, kw in zip(r["instruction_id_list"], r["kwargs"]):
+                        if not check_ifeval_instruction(iid, kw or {}, ans):
+                            all_ok = False
+                            break
+                    if all_ok:
+                        ok += 1
+                    if ckpt:
+                        ckpt.put("ifeval", i, digests["ifeval"], rsha, elapsed_ms, all_ok, resp)
+                if (i + 1) % 15 == 0 or i == 0:
+                    print(f"[{args.label}] IFEval {i+1}/{len(rows)}: strict_prompt={ok}/{i+1} trunc={truncated_count['ifeval']}", flush=True)
+            scores["ifeval"] = [ok, len(rows)]
+
+        if args.livecodebench > 0:
+            path = f"{args.evaldata}/livecodebench_v1_60.jsonl"
+            with open(path, encoding="utf-8") as f_in:
+                rows = [json.loads(l) for _, l in zip(range(args.livecodebench), f_in)]
+            digests["livecodebench"] = verify_task_ids_digest("livecodebench", rows, protocol)
+            truncated_count["livecodebench"] = 0
+            ok = 0
+            for i, r in enumerate(rows):
+                rsha = row_digest(r) if ckpt else ""
+                cached = ckpt.get("livecodebench", i, digests["livecodebench"], rsha) if ckpt else None
+                if cached is not None:
+                    record_telemetry(cached["resp"], "livecodebench", cached["elapsed_ms"])
+                    if cached["passed"]:
+                        ok += 1
+                else:
+                    starter = (r.get("starter_code") or "").strip()
+                    if starter:
+                        sys_msg = "Complete the Python 3 solution using the given starter code. Output ONLY the complete code inside a ```python``` block."
+                        user_msg = f"{r['question_content']}\n\nStarter code:\n```python\n{starter}\n```"
+                    else:
+                        sys_msg = "Write a complete, standalone Python 3 solution reading from stdin and writing to stdout. Output ONLY the code inside a ```python``` block."
+                        user_msg = r["question_content"]
+                    msgs = [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}]
+                    seed = (4000 + i) if args.temperature > 0.0 else None
+                    resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["livecodebench"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed, timeout=args.request_timeout)
+                    record_telemetry(resp, "livecodebench", elapsed_ms)
+                    ans = resp["choices"][0]["message"].get("content") or ""
+                    code = extract_python_block(ans)
+                    passed = bool(check_livecodebench(r, code))
+                    if passed:
+                        ok += 1
+                    if ckpt:
+                        ckpt.put("livecodebench", i, digests["livecodebench"], rsha, elapsed_ms, passed, resp)
+                if (i + 1) % 15 == 0 or i == 0:
+                    print(f"[{args.label}] LiveCodeBench {i+1}/{len(rows)}: pass@1={ok}/{i+1} trunc={truncated_count['livecodebench']}", flush=True)
+            scores["livecodebench"] = [ok, len(rows)]
+    finally:
+        if ckpt:
+            ckpt.close()
 
     all_solve_ms = [ms for s in ("gpqa", "mmlu_pro", "ifeval", "livecodebench") for ms in solve_ms_by_suite.get(s, [])]
     solve_time = None

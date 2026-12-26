@@ -93,13 +93,18 @@ class TestTimeoutAndCheckpoint(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ckpt_path = Path(td) / "run.jsonl"
             hdr = self._base_header()
-            store = eval_broad.CheckpointStore(ckpt_path, hdr, resume=False)
+            rsha0 = eval_broad.row_digest({"problem": "Q0", "solution": r"\boxed{A}"})
+            rsha1 = eval_broad.row_digest({"problem": "Q1", "solution": r"\boxed{B}"})
             resp = {
                 "choices": [{"finish_reason": "stop", "message": {"content": r"\boxed{A}"}}],
                 "timings": {"mode": "tp1-dflash2"},
                 "usage": {"prompt_tokens": 10, "completion_tokens": 20, "completion_tokens_details": {"reasoning_tokens": 5}},
             }
-            store.put("gpqa", 0, "digest_gpqa", 1234.5, True, resp)
+            with eval_broad.CheckpointStore(ckpt_path, hdr, resume=False) as store:
+                store.put("gpqa", 0, "digest_gpqa", rsha0, 1234.5, True, resp)
+                # Overlapping resume while locked must fail closed.
+                with self.assertRaises(RuntimeError):
+                    eval_broad.CheckpointStore(ckpt_path, hdr, resume=True)
 
             # Overwriting without --resume must fail closed.
             with self.assertRaises(RuntimeError):
@@ -121,21 +126,24 @@ class TestTimeoutAndCheckpoint(unittest.TestCase):
             with open(ckpt_path, "a", encoding="utf-8") as f:
                 f.write('{"kind":"item","suite":"gpqa","index":1')
 
-            resumed = eval_broad.CheckpointStore(ckpt_path, hdr, resume=True)
-            self.assertEqual(len(resumed.items), 1)
-            rec = resumed.get("gpqa", 0, "digest_gpqa")
-            self.assertIsNotNone(rec)
-            self.assertEqual(rec["elapsed_ms"], 1234.5)
-            self.assertTrue(rec["passed"])
+            with eval_broad.CheckpointStore(ckpt_path, hdr, resume=True) as resumed:
+                self.assertEqual(len(resumed.items), 1)
+                rec = resumed.get("gpqa", 0, "digest_gpqa", rsha0)
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec["elapsed_ms"], 1234.5)
+                self.assertTrue(rec["passed"])
 
-            # Wrong task_ids_sha256 must fail closed.
-            with self.assertRaises(RuntimeError):
-                resumed.get("gpqa", 0, "wrong_digest")
+                # Wrong task_ids_sha256 or changed row content must fail closed.
+                with self.assertRaises(RuntimeError):
+                    resumed.get("gpqa", 0, "wrong_digest", rsha0)
+                with self.assertRaises(RuntimeError):
+                    resumed.get("gpqa", 0, "digest_gpqa", rsha1)
 
-            # Subsequent put after trim writes cleanly on a new line.
-            resumed.put("gpqa", 1, "digest_gpqa", 2345.0, False, resp)
-            resumed2 = eval_broad.CheckpointStore(ckpt_path, hdr, resume=True)
-            self.assertEqual(len(resumed2.items), 2)
+                # Subsequent put after trim writes cleanly on a new line.
+                resumed.put("gpqa", 1, "digest_gpqa", rsha1, 2345.0, False, resp)
+
+            with eval_broad.CheckpointStore(ckpt_path, hdr, resume=True) as resumed2:
+                self.assertEqual(len(resumed2.items), 2)
 
     def test_checkpoint_resume_matches_uninterrupted_summary(self):
         with tempfile.TemporaryDirectory() as td:
@@ -226,6 +234,15 @@ class TestTimeoutAndCheckpoint(unittest.TestCase):
             same_path = td_path / "same.jsonl"
             with self.assertRaises(RuntimeError):
                 run_once(base_args + ["--checkpoint", str(same_path), "--out", str(same_path)], canned)
+
+            # Mutating grading content (same question_id) between runs must fail closed on resume.
+            mutated_mmlu = [
+                {"question_id": 10, "question": "M0", "options": ["x", "y"], "answer": "A"},
+                {"question_id": 11, "question": "M1", "options": ["x", "y"], "answer": "A"},
+            ]
+            (td_path / "mmlu_pro_v1_60.jsonl").write_text("\n".join(json.dumps(r) for r in mutated_mmlu) + "\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                run_once(base_args + ["--checkpoint", str(ckpt), "--resume", "--out", str(out_resumed)], [])
 
     def test_quality_v1_5_manifests_match_harness_and_validator(self):
         harness_sha = hashlib.sha256((ROOT / "scripts/eval_broad.py").read_bytes()).hexdigest()
