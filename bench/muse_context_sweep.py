@@ -101,11 +101,17 @@ def sse_chat(
                 break
             try:
                 obj = json.loads(payload)
-            except Exception:
-                continue
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"Malformed JSON in SSE data line: {exc}") from exc
+            if not isinstance(obj, dict):
+                raise RuntimeError(f"Expected JSON object in SSE data line, got {type(obj).__name__}")
             if obj.get("usage"):
+                if not isinstance(obj["usage"], dict):
+                    raise RuntimeError(f"Expected JSON object for SSE usage, got {type(obj['usage']).__name__}")
                 usage = obj["usage"]
             if obj.get("timings"):
+                if not isinstance(obj["timings"], dict):
+                    raise RuntimeError(f"Expected JSON object for SSE timings, got {type(obj['timings']).__name__}")
                 timings = obj["timings"]
             ch = obj.get("choices") or []
             if ch:
@@ -128,32 +134,53 @@ def sse_chat(
     ttft_ms = ((t_first - t0) * 1e3) if t_first is not None else ((t_end - t0) * 1e3)
     total_ms = (t_end - t0) * 1e3
     gen_s = max((t_end - t_first) if t_first is not None else 0.0, 1e-6)
-    if "completion_tokens" not in usage and "completion_tokens" not in timings:
+    if "completion_tokens" in usage and usage["completion_tokens"] is not None:
+        raw_comp = usage["completion_tokens"]
+    elif "completion_tokens" in timings and timings["completion_tokens"] is not None:
+        raw_comp = timings["completion_tokens"]
+    else:
         raise RuntimeError("Missing completion_tokens in both usage and timings")
-    if "prompt_tokens" not in usage and "prompt_tokens" not in timings:
+    if type(raw_comp) is not int or (raw_comp < 0 if allow_empty_completion else raw_comp <= 0):
+        raise RuntimeError(f"Expected valid completion_tokens in SSE stream, got {raw_comp!r}")
+    comp_toks = raw_comp
+    if "prompt_tokens" in usage and usage["prompt_tokens"] is not None:
+        raw_prompt = usage["prompt_tokens"]
+    elif "prompt_tokens" in timings and timings["prompt_tokens"] is not None:
+        raw_prompt = timings["prompt_tokens"]
+    else:
         raise RuntimeError("Missing prompt_tokens in both usage and timings")
+    if type(raw_prompt) is not int or raw_prompt <= 0:
+        raise RuntimeError(f"Expected positive prompt_tokens in SSE stream, got {raw_prompt!r}")
+    prompt_toks = raw_prompt
     if "cached_prefix_tokens" not in timings:
         raise RuntimeError("Missing cached_prefix_tokens in timings")
-    comp_toks = int(usage["completion_tokens"] if "completion_tokens" in usage else timings["completion_tokens"])
-    if comp_toks <= 0 and not allow_empty_completion:
-        raise RuntimeError(f"Expected positive completion_tokens in SSE stream, got {comp_toks!r}")
-    prompt_toks = int(usage["prompt_tokens"] if "prompt_tokens" in usage else timings["prompt_tokens"])
-    cached_toks = int(timings["cached_prefix_tokens"])
-    ctd = usage.get("completion_tokens_details") or {}
-    if isinstance(ctd, dict) and "reasoning_tokens" in ctd and ctd["reasoning_tokens"] is not None:
-        reasoning_toks = int(ctd["reasoning_tokens"])
-    elif "reasoning_tokens" in usage and usage["reasoning_tokens"] is not None:
-        reasoning_toks = int(usage["reasoning_tokens"])
+    raw_cached = timings["cached_prefix_tokens"]
+    if type(raw_cached) is not int or raw_cached < 0:
+        raise RuntimeError(f"Invalid cached_prefix_tokens in timings (expected non-negative int, got {raw_cached!r})")
+    cached_toks = raw_cached
+    ctd = usage.get("completion_tokens_details")
+    if isinstance(ctd, dict) and "reasoning_tokens" in ctd:
+        raw_rt = ctd["reasoning_tokens"]
+    elif "reasoning_tokens" in usage:
+        raw_rt = usage["reasoning_tokens"]
     else:
-        reasoning_toks = None
+        raise RuntimeError("Missing reasoning_tokens in SSE usage")
+    if type(raw_rt) is not int or raw_rt < 0:
+        raise RuntimeError(f"Invalid reasoning_tokens in SSE usage (expected non-negative int, got {raw_rt!r})")
+    reasoning_toks = raw_rt
+    if reasoning_effort == "none" and reasoning_toks != 0:
+        raise RuntimeError(f"Emitted reasoning_tokens={reasoning_toks} while reasoning_effort='none'")
+    if max_reasoning_tokens is not None and comp_toks + reasoning_toks > max_tokens + max_reasoning_tokens:
+        raise RuntimeError(f"Token total ({comp_toks} + {reasoning_toks}) exceeds {max_tokens + max_reasoning_tokens}")
     decode_tps = ((comp_toks - 1) / gen_s) if comp_toks > 1 else (comp_toks / max(total_ms * 1e-3, 1e-6))
-    if finish_reason is None:
+    if not isinstance(finish_reason, str) or not finish_reason:
         raise RuntimeError("Missing finish_reason in SSE stream")
     decode_tps_rounded = round(decode_tps, 2) if decode_tps >= 0.01 else float(f"{decode_tps:.6g}")
     rec = {
         "prompt_tokens": prompt_toks,
         "cached_prefix_tokens": cached_toks,
         "completion_tokens": comp_toks,
+        "reasoning_tokens": reasoning_toks,
         "ttft_ms": round(ttft_ms, 2),
         "decode_tps": decode_tps_rounded,
         "total_ms": round(total_ms, 2),
@@ -161,8 +188,6 @@ def sse_chat(
         "mode": timings.get("mode", ""),
         "_text": "".join(text_parts),
     }
-    if reasoning_toks is not None:
-        rec["reasoning_tokens"] = reasoning_toks
     return rec
 
 
@@ -258,32 +283,21 @@ def main():
             if len(observed_modes) > 1:
                 raise RuntimeError(f"Inconsistent timings.mode across sweep trials: {sorted(observed_modes)}")
             assistant_txt = res.pop("_text", "")
-            rt_val = res.get("reasoning_tokens")
-            if type(rt_val) is not int or rt_val < 0:
-                raise RuntimeError(f"Trial {pid} missing measured reasoning_tokens (got {rt_val!r})")
             rec = {
                 "prompt_id": pid,
                 "prompt_tokens": res["prompt_tokens"],
                 "cached_prefix_tokens": res["cached_prefix_tokens"],
                 "completion_tokens": res["completion_tokens"],
-                "reasoning_tokens": rt_val,
+                "reasoning_tokens": res["reasoning_tokens"],
                 "ttft_ms": res["ttft_ms"],
                 "decode_tps": res["decode_tps"],
                 "total_ms": res["total_ms"],
                 "finish_reason": res["finish_reason"],
             }
-            if max_reasoning_tokens is None:
-                if rt_val != 0:
-                    raise RuntimeError(f"Trial {pid} emitted reasoning_tokens={rt_val} while reasoning_effort='none'")
-            else:
-                if rec.get("finish_reason") != "stop":
-                    raise RuntimeError(
-                        f"Trial {pid} ended with finish_reason={rec.get('finish_reason')!r} (must be 'stop' for thinking runs; budget reached)"
-                    )
-                if rec["completion_tokens"] + rt_val > args.max_tokens + max_reasoning_tokens:
-                    raise RuntimeError(
-                        f"Trial {pid} token total ({rec['completion_tokens']} + {rt_val}) exceeds {args.max_tokens + max_reasoning_tokens}"
-                    )
+            if max_reasoning_tokens is not None and rec["finish_reason"] != "stop":
+                raise RuntimeError(
+                    f"Trial {pid} ended with finish_reason={rec['finish_reason']!r} (must be 'stop' for thinking runs; budget reached)"
+                )
             fresh_trials.append(rec)
             print(
                 f"[{args.setup} ctx={sz} fresh r{rep}] ptok={rec['prompt_tokens']} cached={rec['cached_prefix_tokens']} "
@@ -312,32 +326,21 @@ def main():
             if len(observed_modes) > 1:
                 raise RuntimeError(f"Inconsistent timings.mode across sweep trials: {sorted(observed_modes)}")
             fres.pop("_text", None)
-            frt_val = fres.get("reasoning_tokens")
-            if type(frt_val) is not int or frt_val < 0:
-                raise RuntimeError(f"Trial {fpid} missing measured reasoning_tokens (got {frt_val!r})")
             frec = {
                 "prompt_id": fpid,
                 "prompt_tokens": fres["prompt_tokens"],
                 "cached_prefix_tokens": fres["cached_prefix_tokens"],
                 "completion_tokens": fres["completion_tokens"],
-                "reasoning_tokens": frt_val,
+                "reasoning_tokens": fres["reasoning_tokens"],
                 "ttft_ms": fres["ttft_ms"],
                 "decode_tps": fres["decode_tps"],
                 "total_ms": fres["total_ms"],
                 "finish_reason": fres["finish_reason"],
             }
-            if max_reasoning_tokens is None:
-                if frt_val != 0:
-                    raise RuntimeError(f"Trial {fpid} emitted reasoning_tokens={frt_val} while reasoning_effort='none'")
-            else:
-                if frec.get("finish_reason") != "stop":
-                    raise RuntimeError(
-                        f"Trial {fpid} ended with finish_reason={frec.get('finish_reason')!r} (must be 'stop' for thinking runs; budget reached)"
-                    )
-                if frec["completion_tokens"] + frt_val > args.max_tokens + max_reasoning_tokens:
-                    raise RuntimeError(
-                        f"Trial {fpid} token total ({frec['completion_tokens']} + {frt_val}) exceeds {args.max_tokens + max_reasoning_tokens}"
-                    )
+            if max_reasoning_tokens is not None and frec["finish_reason"] != "stop":
+                raise RuntimeError(
+                    f"Trial {fpid} ended with finish_reason={frec['finish_reason']!r} (must be 'stop' for thinking runs; budget reached)"
+                )
             followup_trials.append(frec)
             print(
                 f"[{args.setup} ctx={sz} fup   r{rep}] ptok={frec['prompt_tokens']} cached={frec['cached_prefix_tokens']} "

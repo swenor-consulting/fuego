@@ -120,11 +120,17 @@ def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
                 break
             try:
                 obj = json.loads(payload)
-            except Exception:
-                continue
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"Malformed JSON in SSE data line: {exc}") from exc
+            if not isinstance(obj, dict):
+                raise RuntimeError(f"Expected JSON object in SSE data line, got {type(obj).__name__}")
             if "usage" in obj and obj["usage"]:
+                if not isinstance(obj["usage"], dict):
+                    raise RuntimeError(f"Expected JSON object for SSE usage, got {type(obj['usage']).__name__}")
                 usage = obj["usage"]
             if "timings" in obj and obj["timings"]:
+                if not isinstance(obj["timings"], dict):
+                    raise RuntimeError(f"Expected JSON object for SSE timings, got {type(obj['timings']).__name__}")
                 timings = obj["timings"]
             ch = obj.get("choices") or []
             if ch:
@@ -148,44 +154,55 @@ def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
     total_ms = (t_end - t0) * 1e3
     gen_s = max(t_end - t_first, 1e-6)
     if "completion_tokens" in usage and usage["completion_tokens"] is not None:
-        comp_toks = int(usage["completion_tokens"])
+        raw_comp = usage["completion_tokens"]
     elif "completion_tokens" in timings and timings["completion_tokens"] is not None:
-        comp_toks = int(timings["completion_tokens"])
+        raw_comp = timings["completion_tokens"]
     else:
         raise RuntimeError("Missing completion_tokens in both usage and timings")
-    if comp_toks <= 0:
-        raise RuntimeError(f"Expected positive completion_tokens in SSE stream, got {comp_toks!r}")
-    if finish_reason is None:
+    if type(raw_comp) is not int or raw_comp <= 0:
+        raise RuntimeError(f"Expected positive completion_tokens in SSE stream, got {raw_comp!r}")
+    comp_toks = raw_comp
+    if not isinstance(finish_reason, str) or not finish_reason:
         raise RuntimeError("Missing finish_reason in SSE stream")
     if "prompt_tokens" in usage and usage["prompt_tokens"] is not None:
-        prompt_toks = int(usage["prompt_tokens"])
+        raw_prompt = usage["prompt_tokens"]
     elif "prompt_tokens" in timings and timings["prompt_tokens"] is not None:
-        prompt_toks = int(timings["prompt_tokens"])
+        raw_prompt = timings["prompt_tokens"]
     else:
         raise RuntimeError("Missing prompt_tokens in both usage and timings")
-    ctd = usage.get("completion_tokens_details") or {}
-    if isinstance(ctd, dict) and "reasoning_tokens" in ctd and ctd["reasoning_tokens"] is not None:
-        reasoning_toks = int(ctd["reasoning_tokens"])
-    elif "reasoning_tokens" in usage and usage["reasoning_tokens"] is not None:
-        reasoning_toks = int(usage["reasoning_tokens"])
+    if type(raw_prompt) is not int or raw_prompt <= 0:
+        raise RuntimeError(f"Expected positive prompt_tokens in SSE stream, got {raw_prompt!r}")
+    prompt_toks = raw_prompt
+    ctd = usage.get("completion_tokens_details")
+    if isinstance(ctd, dict) and "reasoning_tokens" in ctd:
+        raw_rt = ctd["reasoning_tokens"]
+    elif "reasoning_tokens" in usage:
+        raw_rt = usage["reasoning_tokens"]
     else:
-        reasoning_toks = None
+        raise RuntimeError("Missing reasoning_tokens in SSE usage")
+    if type(raw_rt) is not int or raw_rt < 0:
+        raise RuntimeError(f"Invalid reasoning_tokens in SSE usage (expected non-negative int, got {raw_rt!r})")
+    reasoning_toks = raw_rt
+    effort = (extra or {}).get("reasoning_effort")
+    if effort == "none" and reasoning_toks != 0:
+        raise RuntimeError(f"Emitted reasoning_tokens={reasoning_toks} while reasoning_effort='none'")
+    max_rsn_extra = (extra or {}).get("max_reasoning_tokens")
+    if max_rsn_extra is not None and comp_toks + reasoning_toks > max_tokens + max_rsn_extra:
+        raise RuntimeError(f"Token total ({comp_toks} + {reasoning_toks}) exceeds {max_tokens + max_rsn_extra}")
     # Use steady post-TTFT decode tok/s when comp_toks > 1
     decode_tps = ((comp_toks - 1) / gen_s) if comp_toks > 1 else (comp_toks / max(total_ms * 1e-3, 1e-6))
     decode_tps_val = round(decode_tps, 2) if decode_tps >= 0.01 else float(f"{decode_tps:.6g}")
     rec = {
         "prompt_tokens": prompt_toks,
         "completion_tokens": comp_toks,
+        "reasoning_tokens": reasoning_toks,
         "ttft_ms": round(ttft_ms, 2),
         "total_ms": round(total_ms, 2),
         "decode_tps": decode_tps_val,
+        "finish_reason": finish_reason,
         "timings": timings,
         "_text": "".join(text_parts),
     }
-    if reasoning_toks is not None:
-        rec["reasoning_tokens"] = reasoning_toks
-    if finish_reason is not None:
-        rec["finish_reason"] = finish_reason
     return rec
 
 
@@ -269,24 +286,13 @@ def main():
     for name, prompt, max_tok in WORKLOADS:
         res = sse_chat(args.url, model, [{"role": "user", "content": prompt}], max_tok, extra=workload_extra, api_key=api_key)
         res.pop("_text", None)
-        rt_val = res.get("reasoning_tokens")
-        if type(rt_val) is not int or rt_val < 0:
-            raise RuntimeError(f"Workload {name} missing measured reasoning_tokens (got {rt_val!r})")
         wl_cached = (res.get("timings") or {}).get("cached_prefix_tokens")
         if type(wl_cached) is not int or wl_cached < 0:
             raise RuntimeError(f"Workload {name} missing measured timings.cached_prefix_tokens (got {wl_cached!r})")
-        if max_rsn is None:
-            if rt_val != 0:
-                raise RuntimeError(f"Workload {name} emitted reasoning_tokens={rt_val} while reasoning_effort='none'")
-        else:
-            if res.get("finish_reason") != "stop":
-                raise RuntimeError(
-                    f"Workload {name} ended with finish_reason={res.get('finish_reason')!r} (must be 'stop' for thinking runs; budget reached)"
-                )
-            if res["completion_tokens"] + rt_val > max_tok + max_rsn:
-                raise RuntimeError(
-                    f"Workload {name} token total ({res['completion_tokens']} + {rt_val}) exceeds {max_tok + max_rsn}"
-                )
+        if max_rsn is not None and res["finish_reason"] != "stop":
+            raise RuntimeError(
+                f"Workload {name} ended with finish_reason={res['finish_reason']!r} (must be 'stop' for thinking runs; budget reached)"
+            )
         results["workloads"][name] = res
         tps_list.append(res["decode_tps"])
         tm = res.get("timings") or {}
@@ -347,21 +353,11 @@ def main():
         api_key=api_key,
     )
     t2.pop("_text", None)
-    for turn_name, turn_res in (("turn1", t1), ("turn2", t2)):
-        rt_val = turn_res.get("reasoning_tokens")
-        if type(rt_val) is not int or rt_val < 0:
-            raise RuntimeError(f"Prefix probe {turn_name} missing measured reasoning_tokens (got {rt_val!r})")
-        if max_rsn is None:
-            if rt_val != 0:
-                raise RuntimeError(f"Prefix probe {turn_name} emitted reasoning_tokens={rt_val} while reasoning_effort='none'")
-        else:
-            if turn_res.get("finish_reason") != "stop":
+    if max_rsn is not None:
+        for turn_name, turn_res in (("turn1", t1), ("turn2", t2)):
+            if turn_res["finish_reason"] != "stop":
                 raise RuntimeError(
-                    f"Prefix probe {turn_name} ended with finish_reason={turn_res.get('finish_reason')!r} (must be 'stop' for thinking runs; budget reached)"
-                )
-            if turn_res["completion_tokens"] + rt_val > 32 + max_rsn:
-                raise RuntimeError(
-                    f"Prefix probe {turn_name} token total ({turn_res['completion_tokens']} + {rt_val}) exceeds {32 + max_rsn}"
+                    f"Prefix probe {turn_name} ended with finish_reason={turn_res['finish_reason']!r} (must be 'stop' for thinking runs; budget reached)"
                 )
     t2_cached = (t2.get("timings") or {}).get("cached_prefix_tokens")
     if type(t2_cached) is not int or t2_cached < 0:

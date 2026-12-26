@@ -77,17 +77,8 @@ def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c
             res = sse_chat(url, model, [{"role": "user", "content": prompt}], max_tokens=max_tokens, reasoning_effort=reasoning_effort)
             res.pop("_text", None)
             ct = res["completion_tokens"]
-            fr = res.get("finish_reason")
-            if not fr:
-                fatal_errors.append(f"slot {slot}: missing finish_reason")
-                return
-            rt_val = res.get("reasoning_tokens")
-            if type(rt_val) is not int or rt_val < 0:
-                fatal_errors.append(f"slot {slot}: missing measured reasoning_tokens")
-                return
-            if reasoning_effort == "none" and rt_val != 0:
-                fatal_errors.append(f"slot {slot}: reasoning_tokens={rt_val} while reasoning_effort='none'")
-                return
+            fr = res["finish_reason"]
+            rt_val = res["reasoning_tokens"]
             if allow_natural_stop:
                 if ct < 64 or ct > max_tokens or (ct < max_tokens and fr != "stop"):
                     fatal_errors.append(f"slot {slot}: completion_tokens={ct} finish_reason={fr} invalid")

@@ -33,6 +33,9 @@ ISO_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
 HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
 ZERO_SHA = "0" * 40
+# Server keeps a context reserve before capping completions (Muse 32 tokens, DeepSeek 16);
+# use one conservative 32-token reserve across both families so declared budgets always fit.
+MAX_SEQ_SERVER_RESERVE = 32
 URL_RE = re.compile(r"^https://\S+\Z")
 LOOPBACK_URL_RE = re.compile(r"^http://(?:127\.0\.0\.1|localhost)(?::\d+)?\Z")
 
@@ -553,6 +556,8 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     req(ev_art.get("gsm8k_total") == 40 and ev_art.get("humaneval_total") == 20,
         f"{ctx}: eval artifact must record gsm8k_total=40 and humaneval_total=20")
     if not is_legacy_pair:
+        req("measured_at" in sp_entry["source"] and "measured_at" in q_entry["source"],
+            f"{ctx}: new ready run requires source.measured_at on speed and quality")
         req(set(ev_art) <= ALLOWED_EVAL_KEYS,
             f"{ctx}: eval artifact contains unexpected keys {sorted(set(ev_art) - ALLOWED_EVAL_KEYS)}")
         req(ev_art.get("engine_revision") == rev, f"{ctx}: eval artifact requires engine_revision matching source.revision")
@@ -825,8 +830,8 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
         max_prompt = max(all_prompts)
         whole_budget = 256 if effort == "none" else 256 + sp_mrt
         req(
-            sp_max_seq >= max_prompt + whole_budget,
-            f"{ctx}.speed: max_seq ({sp_max_seq}) must be >= largest prompt ({max_prompt}) + budget ({whole_budget})",
+            sp_max_seq >= max_prompt + whole_budget + MAX_SEQ_SERVER_RESERVE,
+            f"{ctx}.speed: max_seq ({sp_max_seq}) must be >= largest prompt ({max_prompt}) + budget ({whole_budget}) + reserve ({MAX_SEQ_SERVER_RESERVE})",
         )
 
 
