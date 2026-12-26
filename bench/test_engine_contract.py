@@ -14,12 +14,14 @@ Catches engine and telemetry bugs before trusting any benchmark run:
 10. SparkModelBench prefill and c4 request fields (Muse only): /tokenize, token-ID prompts, ignore_eos, thinking switches, cache_salt.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 
 def http_json(url: str, path: str, payload: dict | None = None, timeout: float = 180.0):
@@ -42,7 +44,7 @@ def http_json(url: str, path: str, payload: dict | None = None, timeout: float =
         return e.code, body
 
 
-def http_sse(url: str, path: str, payload: dict, timeout: float = 180.0):
+def open_sse(url: str, path: str, payload: dict, timeout: float):
     body = dict(payload, stream=True)
     req = urllib.request.Request(
         f"{url.rstrip('/')}{path}",
@@ -50,6 +52,10 @@ def http_sse(url: str, path: str, payload: dict, timeout: float = 180.0):
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def http_sse(url: str, path: str, payload: dict, timeout: float = 180.0, *, started: threading.Event | None = None):
     content_parts = []
     reasoning_parts = []
     tool_calls = []
@@ -57,7 +63,7 @@ def http_sse(url: str, path: str, payload: dict, timeout: float = 180.0):
     timings = None
     finish_reason = None
     saw_done = False
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with open_sse(url, path, payload, timeout) as r:
         status = r.status
         for raw in r:
             line = raw.decode("utf-8", errors="replace").strip()
@@ -79,6 +85,8 @@ def http_sse(url: str, path: str, payload: dict, timeout: float = 180.0):
                 d = ch[0].get("delta") or {}
                 if d.get("content"):
                     content_parts.append(d["content"])
+                    if started is not None and not started.is_set():
+                        started.set()
                 if d.get("reasoning_content"):
                     reasoning_parts.append(d["reasoning_content"])
                 tool_calls.extend(d.get("tool_calls") or [])
@@ -98,10 +106,10 @@ def run_suite(url: str, skip_batch: bool = False):
     failures = []
     ran = []
 
-    def check(name: str, cond: bool, detail: str = ""):
+    def check(name: str, cond: bool, detail: str = "", *, show_detail: bool = False):
         ran.append(name)
         if cond:
-            print(f"PASS: {name}", flush=True)
+            print(f"PASS: {name}" + (f" ({detail})" if show_detail else ""), flush=True)
         else:
             msg = f"FAIL: {name}" + (f" ({detail})" if detail else "")
             print(msg, flush=True)
@@ -113,6 +121,8 @@ def run_suite(url: str, skip_batch: bool = False):
     check("health_200", st_h == 200 and health.get("status") == "ok", f"status={st_h} body={health}")
     model_info = (models.get("data") or [{}])[0]
     model_id = model_info.get("id", "")
+    muse = model_id.startswith("muse")
+    deepseek = model_id.startswith("deepseek")
     max_seq = int(model_info.get("max_model_len") or health.get("max_model_len") or 0)
     efforts = model_info.get("supported_reasoning_efforts") or health.get("supported_reasoning_efforts") or []
     check("models_metadata", st_m == 200 and bool(model_id) and max_seq >= 4096 and "none" in efforts, f"model={model_id} max_seq={max_seq} efforts={efforts}")
@@ -304,6 +314,92 @@ def run_suite(url: str, skip_batch: bool = False):
         cached_t > 200 and cached_u == cached_t and bool(r2["content"].strip()),
         f"cached_prefix_tokens={cached_t} usage_cached_tokens={cached_u}",
     )
+
+    def cache_counts(resp: dict):
+        usage = resp.get("usage") or {}
+        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+        timings_cached = (resp.get("timings") or {}).get("cached_prefix_tokens")
+        return cached, timings_cached
+
+    def warm_cache(resp: dict, prompt_tokens: int):
+        cached, timings_cached = cache_counts(resp)
+        return isinstance(cached, int) and cached == timings_cached and 0.9 * prompt_tokens < cached
+
+    def in_ds_batch(resp: dict):
+        mode = (resp.get("timings") or {}).get("mode", "")
+        return mode.rsplit("-", 1)[-1].startswith(("batch", "bdspark"))
+
+    cache_req = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": uuid.uuid4().hex + "\n" + long_prefix + "Say OK."}],
+        "max_tokens": 16,
+        "temperature": 0.0,
+        "reasoning_effort": "none",
+    }
+    chat_path = "/v1/chat/completions"
+    cold_status, cold = http_json(url, chat_path, cache_req)
+    warm_status, warm = http_json(url, chat_path, cache_req)
+    warm_sse = http_sse(url, chat_path, cache_req)
+    cold_cached, cold_timing = cache_counts(cold)
+    prompt_tokens = (cold.get("usage") or {}).get("prompt_tokens", 0)
+    cold_limit = 68 if muse else 0
+    check(
+        "prefix_cache_cold_then_warm",
+        cold_status == warm_status == 200 and warm_sse["saw_done"]
+        and prompt_tokens > 68
+        and isinstance(cold_cached, int) and 0 <= cold_cached <= cold_limit and cold_cached == cold_timing
+        and warm_cache(warm, prompt_tokens) and cache_counts(warm) == cache_counts(warm_sse),
+        f"prompt_tokens={prompt_tokens} cold={cache_counts(cold)} warm={cache_counts(warm)} sse={cache_counts(warm_sse)}",
+    )
+
+    if deepseek and not skip_batch:
+        first_turn = {"role": "user", "content": uuid.uuid4().hex + "\n" + long_prefix + "Reply with OK."}
+        prime = dict(cache_req, messages=[first_turn], max_tokens=8)
+        # Leave thousands of new tokens to prefill. The peers must arrive after
+        # the initial coalescing window and before the solo prefill ends.
+        next_turn = {"role": "user", "content":
+                     "Rack telemetry is nominal after routine maintenance.\n" * 550
+                     + "Count from one to thirty in digits, separated by commas."}
+        peers = [dict(prime, messages=[{"role": "user", "content": f"Count from {n} to {n + 30} in digits."}],
+                      max_tokens=16) for n in (41, 71, 101)]
+        attempts = []
+        joined_ok = False
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for stagger in (0.03, 0.08, 0.16):
+                st_prime, primed = http_json(url, chat_path, prime)
+                prime_tokens = (primed.get("usage") or {}).get("prompt_tokens", 0)
+                reply = ((primed.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                extend = dict(prime, messages=[first_turn, {"role": "assistant", "content": reply}, next_turn],
+                              max_tokens=64)
+                lead = pool.submit(http_json, url, chat_path, extend)
+                time.sleep(stagger)
+                others = [pool.submit(http_json, url, chat_path, body) for body in peers]
+                st_join, joined = lead.result()
+                peer_results = [other.result() for other in others]
+                timings = joined.get("timings") or {}
+                completion_tokens = timings.get("completion_tokens", 0)
+                lead_prompt = (joined.get("usage") or {}).get("prompt_tokens", 0)
+                cached, timing_cached = cache_counts(joined)
+                attempts.append({
+                    "stagger_s": stagger, "prime_status": st_prime, "prime_tokens": prime_tokens,
+                    "lead_status": st_join, "prompt_tokens": lead_prompt, "completion_tokens": completion_tokens,
+                    "mode": timings.get("mode"), "prefill_ms": timings.get("prefill_ms"),
+                    "cached": (cached, timing_cached), "peers": [
+                        (status, cache_counts(resp), in_ds_batch(resp)) for status, resp in peer_results
+                    ],
+                })
+                # DeepSeek rounds reuse down to an even token boundary.
+                joined_ok = (
+                    st_prime == st_join == 200 and prime_tokens > 68 and bool(reply.strip())
+                    and prime_tokens < lead_prompt and lead_prompt + extend["max_tokens"] < 10_208
+                    and completion_tokens > 1 and in_ds_batch(joined)
+                    and isinstance(cached, int) and cached == timing_cached and cached >= (prime_tokens & ~1)
+                    and all(status == 200 and in_ds_batch(resp) and cache_counts(resp) == (0, 0)
+                            for status, resp in peer_results)
+                )
+                if joined_ok:
+                    break
+        check("warm_prefix_reuse_survives_batch_join", joined_ok, f"attempts={attempts}", show_detail=True)
 
     # 6b. Requests that finish during prefill (max_tokens=1) overwrite cached KV. A later request must not reuse it.
     def greedy_chat(prompt: str, max_tokens: int, timeout: float = 180.0):
@@ -663,25 +759,31 @@ def run_suite(url: str, skip_batch: bool = False):
         f"status={st_lp} pt={lp_pt} n_lp={len(lp_vals)} mean_nll={mean_nll:.3f}",
     )
 
-    # 10b. Sampling and prompt scoring keep working while other requests are being decoded (Muse only: the
-    # DeepSeek server still decodes both in its greedy batch).
-    if model_id.startswith("muse"):
+    # 10b. Sampled and scoring requests wait for the active batch, then run alone.
+    if muse or deepseek:
         def while_busy(send):
             """Returns send()'s result, or an error text if it failed or the background load did not run."""
             load = []
+            started = threading.Event()
+            ready = threading.Barrier(2)
 
             def background(i: int):
-                body = {"model": model_id, "prompt": f"Write a long story about harbour town number {i}.",
-                        "max_tokens": 400, "temperature": 0.0, "ignore_eos": True}
-                load.append(http_json(url, "/v1/completions", body)[0])
+                # Counting has a known long answer even on DeepSeek, which cannot ignore EOS.
+                body = {"model": model_id, "max_tokens": 512, "temperature": 0.0, "reasoning_effort": "none",
+                        "messages": [{"role": "user", "content":
+                            f"List every integer from {1 + i} through {2000 + i}, one per line. Do not skip any."}]}
+                if muse:
+                    body["ignore_eos"] = True
+                ready.wait(timeout=30)
+                response = http_sse(url, chat_path, body, started=started)
+                load.append(response["status"] if response["saw_done"] else "no DONE")
 
             busy = [threading.Thread(target=background, args=(i,)) for i in range(2)]
             for t in busy:
                 t.start()
-            time.sleep(1.0)
-            started_busy = not load
+            started_busy = started.wait(timeout=30) and not load
             try:
-                result = send()
+                result = send() if started_busy else None
             except OSError as exc:
                 result = repr(exc)
             for t in busy:
@@ -720,30 +822,51 @@ def run_suite(url: str, skip_batch: bool = False):
             )
         )
         busy_ok = isinstance(busy_lp, tuple) and busy_lp[0] == 200
-        busy_lps = busy_lp[1]["choices"][0]["logprobs"]["token_logprobs"] if busy_ok else []
+        busy_choice = (busy_lp[1].get("choices") or [{}])[0] if busy_ok else {}
+        busy_lps = (busy_choice.get("logprobs") or {}).get("token_logprobs") or []
         check(
             "prompt_logprobs_under_load",
-            len(busy_lps) == lp_pt > 0 and all(abs(a - b) < 0.05 for a, b in zip(busy_lps[1:], lp_vals[1:])),
+            lp_ok and len(busy_lps) == lp_pt and busy_lps[0] is None
+            and all(isinstance(a, (int, float)) and abs(a - b) < 0.05 for a, b in zip(busy_lps[1:], lp_vals[1:])),
             f"result={str(busy_lp)[:160]}",
         )
 
         def abandon():
-            """A sampled request whose client gives up while it waits for the batch to finish."""
-            body = {"model": model_id, "prompt": "Once", "max_tokens": 6000, "temperature": 1.0, "ignore_eos": True}
+            """Close an exclusive sampled request before its first token."""
+            body = {"model": model_id, "max_tokens": 2048, "temperature": 0.7, "seed": 7,
+                    "reasoning_effort": "none", "messages": [{"role": "user", "content":
+                        "List every integer from 1 through 20000, one per line. Do not skip any."}]}
+            if muse:
+                body["ignore_eos"] = True
             try:
-                return http_json(url, "/v1/completions", body, timeout=1.0)
-            except OSError:
+                with open_sse(url, chat_path, body, timeout=1.0) as response:
+                    return "started" if any(line.startswith(b"data:") for line in response) else "no data"
+            except TimeoutError:
                 return "abandoned"
 
-        gave_up = while_busy(abandon)
+        def probe():
+            return greedy_chat("Compute 17 * 23. Reply with only the integer.", 16, timeout=30)
+
         try:
-            after = greedy_chat("Compute 17 * 23. Reply with only the integer.", 16, timeout=30)[0]
+            if deepseek:
+                # The follow-up must actually join the running batch, rather than
+                # merely finish eventually after the deferred job got its turn.
+                def abandon_and_probe():
+                    abandoned = abandon()
+                    status, reply = probe()
+                    return abandoned, status, in_ds_batch(reply)
+
+                outcome = while_busy(abandon_and_probe)
+                expected = ("abandoned", 200, True)
+            else:
+                outcome = (while_busy(abandon), probe()[0])
+                expected = ("abandoned", 200)
         except OSError as exc:
-            after = repr(exc)
-        check("abandoned_request_does_not_block", gave_up == "abandoned" and after == 200, f"sent={gave_up} after={after}")
+            outcome = repr(exc)
+        check("abandoned_request_does_not_block", outcome == expected, f"outcome={outcome}")
 
     # 11. SparkModelBench prefill and c4 compatibility (Muse only)
-    if model_id.startswith("muse"):
+    if muse:
         cmpl = {"model": model_id, "temperature": 0.0, "max_tokens": 16}
         text = "Remote direct memory access moves data between nodes without copying it through the kernel. " * 8
         st_t, tok = http_json(url, "/tokenize", {"model": model_id, "prompt": text, "add_special_tokens": False})
