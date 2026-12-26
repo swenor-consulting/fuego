@@ -8,6 +8,14 @@ Apply Fleet's [shared review policy](../.omp/skills/fleet/references/review-poli
 - **Trusted infrastructure:** The operator's Sparks and the direct RDMA network between the ranks of one cluster, including the other ranks. The operator's command line and environment. Model weights from the pinned Hugging Face revisions. The CUDA toolkit, crates pinned in `Cargo.lock`, GitHub and GitHub-hosted Actions runners.
 - **Out-of-scope compromises:** A compromised Spark, rank, runner, GitHub account or dependency. An attacker inside the cluster network. Deliberately malicious weights. Exposing the server to the internet. Overload by more valid requests than the documented capacity, if the server recovers. Speed and quality judgements that the testing protocol does not define.
 
+### Planned media boundaries
+
+These requirements apply starting with the first media route in [Multi-model architecture](../DESIGN.md#multi-model-architecture). Nothing changes for text.
+
+- **Inputs and decoders:** Treat images, audio and video, including container headers and metadata, as untrusted even on the trusted network. Cap encoded bytes, decoded pixels, frames, samples, duration and the number of references. Reject unsupported formats and refuse over-limit inputs before decoding wherever headers allow. Accept media inline only, never caller-supplied paths or URLs.
+- **Jobs and output files:** Bound queue length, result size and retention both on disk and in memory. Keep artifacts in job-private storage. A job ID with at least 128 bits of secure randomness is the sole bearer key for status, download and deletion; there is no login or job listing. Unknown or invalid IDs get the same `404`, without disclosing any other job. Never log full IDs or raw media. Don't expose partial files or use caller-chosen output paths; clean up on failure, cancellation and expiry. The server still has no TLS and is not for direct internet exposure.
+- **Local process adapter:** Only the operator selects the pinned executable and model. Clients supply validated data, never command lines, environment or paths. No shell, inherited credentials or network access; give the child only the files it needs and enforce process-tree time, memory and output limits. Treat adapter replies and output files as untrusted, validate before use, and reap processes and remove partial files on every terminal path. The adapter stays disabled until its own slice establishes the enforcement and machine privileges required.
+
 ## Merge criteria
 
 The target is `main`. Apply the pinned shared review policy: block introduced secret leakage, cross-user exposure, data loss/corruption, broken core acceptance or broken build/CI. P2/P3 and pre-existing notes are advisory; Pad filing is not a publication gate. A severity label or backlog note cannot clear a real blocker or missing evidence.
