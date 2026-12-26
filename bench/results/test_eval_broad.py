@@ -336,6 +336,22 @@ class TestTimeoutAndCheckpoint(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     run_once(base_args + ["--protocol", str(proto_path), "--checkpoint", str(p_ckpt), "--resume", "--out", str(p_out)], [])
 
+            # If /health changes mid-run before saving an item, that item must NOT be written to the checkpoint.
+            p_ckpt_mid = td_path / "proto_ckpt_mid.jsonl"
+            health_seq = iter([muse_health, muse_health, dict(muse_health, tp_size=1)])
+            with mock.patch.object(eval_broad, "langdetect", object()), \
+                 mock.patch.object(eval_broad, "nltk", object()), \
+                 mock.patch.object(eval_broad, "detect_health", side_effect=lambda *_: next(health_seq)):
+                with self.assertRaises(RuntimeError):
+                    run_once(base_args + ["--protocol", str(proto_path), "--checkpoint", str(p_ckpt_mid), "--out", str(p_out)], canned)
+            # Only item 0 was saved before /health drifted on item 1.
+            saved_items = [
+                json.loads(line)
+                for line in p_ckpt_mid.read_text(encoding="utf-8").splitlines()
+                if json.loads(line).get("kind") == "item"
+            ]
+            self.assertEqual([(it["suite"], it["index"]) for it in saved_items], [("gpqa", 0)])
+
             # Mutating grading content (same question_id) between runs must fail closed on resume.
             mutated_mmlu = [
                 {"question_id": 10, "question": "M0", "options": ["x", "y"], "answer": "A"},

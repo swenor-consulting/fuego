@@ -834,6 +834,15 @@ def main():
             if pt > tok_stats["max_input_tokens"]:
                 tok_stats["max_input_tokens"] = pt
 
+    def save_checkpoint_item(suite: str, idx: int, task_digest: str, rsha: str, elapsed_ms: float, passed: bool, resp: dict):
+        if ckpt is None:
+            return
+        if protocol is not None:
+            cur_fp = health_fingerprint(detect_health(args.url), args.engine_revision)
+            if cur_fp != live_health_fp:
+                raise RuntimeError(f"Server /health fingerprint changed during run: {live_health_fp!r} -> {cur_fp!r}")
+        ckpt.put(suite, idx, task_digest, rsha, elapsed_ms, passed, resp)
+
     try:
         if args.gpqa > 0:
             path = f"{args.evaldata}/gpqa_v1_60.jsonl"
@@ -863,8 +872,7 @@ def main():
                     passed = bool(pred == gold and gold)
                     if passed:
                         ok += 1
-                    if ckpt:
-                        ckpt.put("gpqa", i, digests["gpqa"], rsha, elapsed_ms, passed, resp)
+                    save_checkpoint_item("gpqa", i, digests["gpqa"], rsha, elapsed_ms, passed, resp)
                 if (i + 1) % 15 == 0 or i == 0:
                     print(f"[{args.label}] GPQA {i+1}/{len(rows)}: acc={ok}/{i+1} trunc={truncated_count['gpqa']}", flush=True)
             scores["gpqa"] = [ok, len(rows)]
@@ -899,8 +907,7 @@ def main():
                     passed = bool(pred == gold and gold)
                     if passed:
                         ok += 1
-                    if ckpt:
-                        ckpt.put("mmlu_pro", i, digests["mmlu_pro"], rsha, elapsed_ms, passed, resp)
+                    save_checkpoint_item("mmlu_pro", i, digests["mmlu_pro"], rsha, elapsed_ms, passed, resp)
                 if (i + 1) % 15 == 0 or i == 0:
                     print(f"[{args.label}] MMLU-Pro {i+1}/{len(rows)}: acc={ok}/{i+1} trunc={truncated_count['mmlu_pro']}", flush=True)
             scores["mmlu_pro"] = [ok, len(rows)]
@@ -932,8 +939,7 @@ def main():
                             break
                     if all_ok:
                         ok += 1
-                    if ckpt:
-                        ckpt.put("ifeval", i, digests["ifeval"], rsha, elapsed_ms, all_ok, resp)
+                    save_checkpoint_item("ifeval", i, digests["ifeval"], rsha, elapsed_ms, all_ok, resp)
                 if (i + 1) % 15 == 0 or i == 0:
                     print(f"[{args.label}] IFEval {i+1}/{len(rows)}: strict_prompt={ok}/{i+1} trunc={truncated_count['ifeval']}", flush=True)
             scores["ifeval"] = [ok, len(rows)]
@@ -969,8 +975,7 @@ def main():
                     passed = bool(check_livecodebench(r, code))
                     if passed:
                         ok += 1
-                    if ckpt:
-                        ckpt.put("livecodebench", i, digests["livecodebench"], rsha, elapsed_ms, passed, resp)
+                    save_checkpoint_item("livecodebench", i, digests["livecodebench"], rsha, elapsed_ms, passed, resp)
                 if (i + 1) % 15 == 0 or i == 0:
                     print(f"[{args.label}] LiveCodeBench {i+1}/{len(rows)}: pass@1={ok}/{i+1} trunc={truncated_count['livecodebench']}", flush=True)
             scores["livecodebench"] = [ok, len(rows)]
