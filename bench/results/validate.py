@@ -40,7 +40,13 @@ def pinned_protocol_sha_for_effort(effort: str) -> str:
 
 def allowed_protocol_shas_for_effort(effort: str) -> set[str]:
     shas = {pinned_protocol_sha_for_effort(effort)}
-    for prefix in ("quality_v1_1_protocol", "quality_v1_2_protocol", "quality_v1_3_protocol", "quality_v1_4_protocol"):
+    for prefix in (
+        "quality_v1_1_protocol",
+        "quality_v1_2_protocol",
+        "quality_v1_3_protocol",
+        "quality_v1_4_protocol",
+        "quality_v1_5_protocol",
+    ):
         fname = f"{prefix}.json" if effort == "none" else f"{prefix}_{effort}.json"
         p = ROOT / "bench/results" / fname
         if p.is_file():
@@ -346,6 +352,9 @@ def validate():
                     req(type(tc[sk]) is int and 0 <= tc[sk] <= 60, f"ready profile {key}: invalid truncated_count.{sk}")
             if "solve_time" in ev_art:
                 check_solve_time(ev_art["solve_time"], {"http_submit_to_body"}, f"ready profile {key}")
+            if "checkpoint_sessions" in ev_art:
+                cs = ev_art["checkpoint_sessions"]
+                req(type(cs) is int and cs >= 1, f"ready profile {key}: invalid checkpoint_sessions {cs!r}")
             sp_art_rel = sp_entry["source"].get("artifact")
             req(bool(sp_art_rel), f"ready profile {key}: requires speed artifact")
             sp_art = json.loads((ROOT / sp_art_rel).read_text(encoding="utf-8"))
@@ -393,6 +402,9 @@ def validate():
                             req(type(tc[sk]) is int and 0 <= tc[sk] <= 60, f"variants.{slug}: invalid truncated_count.{sk}")
                     if "solve_time" in ev_obj:
                         check_solve_time(ev_obj["solve_time"], {"http_submit_to_body"}, f"variants.{slug}")
+                    if "checkpoint_sessions" in ev_obj:
+                        cs = ev_obj["checkpoint_sessions"]
+                        req(type(cs) is int and cs >= 1, f"variants.{slug}: invalid checkpoint_sessions {cs!r}")
 
     print(f"OK: {REPORT.relative_to(ROOT)} validated ({len(speed)} speed, {len(quality)} quality, ready={[k for k,v in status.items() if v=='ready']})")
 
