@@ -111,9 +111,24 @@ def cache_counts(resp: dict):
     return cached, timings_cached
 
 
-def deepseek_window_checks(url: str, model_id: str):
-    """Requires an idle DeepSeek+DSpark server with the default prefill chunk and SP4 cutoff."""
+def deepseek_window_checks(url: str, model_id: str, health: dict, *, baseline_chunk: int | None = None):
+    """Requires an idle DeepSeek+DSpark server with the default SP4 cutoff."""
     started = time.monotonic()
+    suffix = 300
+    chunk = health.get("prefill_chunk_tokens")
+    source = "/health"
+    if baseline_chunk is not None:
+        if "prefill_chunk_tokens" in health:
+            return [("deepseek_window_fixture", False, "baseline override requires a server without prefill_chunk_tokens")]
+        chunk = baseline_chunk
+        source = "baseline override"
+    config = f"chunk={chunk!r} ({source})"
+    if type(chunk) is not int or chunk < suffix:
+        return [("deepseek_window_fixture", False, f"{config}: need integer prefill_chunk_tokens >= {suffix}")]
+    max_len = health.get("max_model_len")
+    size = chunk + suffix
+    if type(max_len) is not int or size + 1 > max_len - 16:
+        return [("deepseek_window_fixture", False, f"{config}: {size} prompt tokens do not fit max_model_len={max_len!r} with the completion and context reserve")]
 
     def request(path, body):
         remaining = 59 - (time.monotonic() - started)
@@ -130,12 +145,13 @@ def deepseek_window_checks(url: str, model_id: str):
         "model": model_id, "prompt": passage, "add_special_tokens": False,
     })
     cycle = tokenized.get("tokens") or []
-    if status != 200 or not cycle:
-        return [("deepseek_window_fixture", False, f"tokenize_status={status}")]
+    if status != 200 or not cycle or len(cycle) > chunk:
+        return [("deepseek_window_fixture", False, f"{config}: tokenize_status={status} period={len(cycle)}")]
 
-    chunk, suffix, prefix = 5632, 300, 200
-    size = chunk + suffix
-    ids = [0] + (cycle * ((size - 1 + len(cycle) - 1) // len(cycle)))[:size - 1]
+    # Keep the cold control in one chunk if possible, otherwise its tail is
+    # at most 64 tokens and does not hit the continuation overwrite.
+    prefix = min(200, max(64, chunk - suffix)) & ~1
+    ids = [0] + (cycle * ((size + len(cycle) - 2) // len(cycle)))[:size - 1]
     completion = "/v1/completions"
     warm_salt = str(uuid.uuid4())
     greedy = {"model": model_id, "temperature": 0.0, "max_tokens": 8, "ignore_eos": True}
@@ -159,7 +175,7 @@ def deepseek_window_checks(url: str, model_id: str):
     )
     warm_detail = (
         f"status={cold_status}/{prime_status}/{warm_status} cached={cold_cache}/{prime_cache}/{warm_cache} "
-        f"new={suffix} completions={cold_usage.get('completion_tokens')}/{warm_usage.get('completion_tokens')} "
+        f"{config} new={suffix} completions={cold_usage.get('completion_tokens')}/{warm_usage.get('completion_tokens')} "
         f"text_equal={text(cold) == text(warm)}"
     )
 
@@ -170,14 +186,17 @@ def deepseek_window_checks(url: str, model_id: str):
     choice = (scored.get("choices") or [{}])[0]
     scores = (choice.get("logprobs") or {}).get("token_logprobs") or []
     # The first tail token was scored by the preceding chunk. Compare the
-    # remainder with the same token phases (whole periods earlier).
-    shift = ((suffix + len(cycle) - 1) // len(cycle)) * len(cycle)
-    after = scores[chunk + 1:size]
-    before = scores[chunk + 1 - shift:size - shift]
+    # next scores with the same token phases (whole periods earlier).
+    period = len(cycle)
+    band = min(suffix - 1, (chunk // period) * period)
+    shift = ((band + period - 1) // period) * period
+    begin, end = chunk + 1, chunk + 1 + band
+    after = scores[begin:end]
+    before = scores[begin - shift:end - shift]
     valid = (
         score_status == 200 and cache_counts(scored) == (0, 0)
         and (scored.get("usage") or {}).get("prompt_tokens") == size
-        and len(scores) == size and len(before) == len(after) == suffix - 1
+        and len(scores) == size and len(before) == len(after) == band
         and all(type(v) in (float, int) and math.isfinite(v) for band in (before, after) for v in band)
     )
     delta = (sum(before) - sum(after)) / len(after) if valid else math.inf
@@ -185,7 +204,7 @@ def deepseek_window_checks(url: str, model_id: str):
     return [
         ("deepseek_warm_window_matches_cold", warm_ok, warm_detail),
         ("deepseek_chunk_boundary_logprobs", valid and delta <= 0.25 and elapsed < 60,
-         f"status={score_status} n={len(scores)} chunk={chunk} tail={suffix} "
+         f"status={score_status} n={len(scores)} {config} tail={suffix} compared={band} "
          f"mean_nll_delta={delta:.3f} elapsed={elapsed:.1f}s"),
     ]
 
@@ -894,7 +913,7 @@ def run_suite(url: str, skip_batch: bool = False):
             f"(length, run, exact, first_mismatch)={cases}",
         )
 
-        for name, ok, detail in deepseek_window_checks(url, model_id):
+        for name, ok, detail in deepseek_window_checks(url, model_id, health):
             check(name, ok, detail, show_detail=True)
 
     # 10b. Sampled and scoring requests wait for the active batch, then run alone.
@@ -1133,13 +1152,16 @@ def main():
     ap.add_argument("--url", required=True, help="Base URL of running Fuego server, e.g. http://127.0.0.1:8080")
     ap.add_argument("--skip-batch", action="store_true", help="Skip c=4 batch parity test")
     ap.add_argument("--deepseek-window-only", action="store_true", help="Run the DeepSeek sliding-window regressions only")
+    ap.add_argument("--deepseek-baseline-chunk", type=int, help="Override the prefill chunk only on an older DeepSeek baseline server")
     args = ap.parse_args()
+    if args.deepseek_baseline_chunk is not None and not args.deepseek_window_only:
+        ap.error("--deepseek-baseline-chunk requires --deepseek-window-only")
     if args.deepseek_window_only:
-        status, models = http_json(args.url, "/v1/models", timeout=5)
-        model_id = (models.get("data") or [{}])[0].get("id", "")
+        status, health = http_json(args.url, "/health", timeout=5)
+        model_id = health.get("model", "")
         if status != 200 or not model_id.startswith("deepseek"):
             ap.error("--deepseek-window-only requires a DeepSeek server")
-        results = deepseek_window_checks(args.url, model_id)
+        results = deepseek_window_checks(args.url, model_id, health, baseline_chunk=args.deepseek_baseline_chunk)
         for name, ok, detail in results:
             print(f"{'PASS' if ok else 'FAIL'}: {name} ({detail})", flush=True)
         sys.exit(int(not all(ok for _, ok, _ in results)))
