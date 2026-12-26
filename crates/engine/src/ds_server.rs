@@ -52,6 +52,12 @@ impl DsJob {
             || self.prompt_logprobs_tx.is_some()
             || self.prompt_ids.len().saturating_add(self.max_tokens) > BATCH_MAX_SEQ - 32
     }
+
+    fn is_abandoned(&self) -> bool {
+        self.stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+            || self.reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
+            || self.prompt_logprobs_tx.as_ref().is_some_and(|tx| tx.is_closed())
+    }
 }
 
 struct DsJobQueue {
@@ -67,25 +73,38 @@ impl DsJobQueue {
     }
 
     fn recv(&mut self) -> Result<DsJob, mpsc::RecvError> {
-        match self.deferred.take() {
-            Some(job) => Ok(job),
-            None => self.rx.recv(),
+        if let Some(job) = self.deferred.take().filter(|job| !job.is_abandoned()) {
+            return Ok(job);
+        }
+        loop {
+            let job = self.rx.recv()?;
+            if !job.is_abandoned() {
+                return Ok(job);
+            }
         }
     }
 
     fn recv_batch(&mut self, timeout: Option<Duration>) -> Option<DsJob> {
+        if self.deferred.as_ref().is_some_and(DsJob::is_abandoned) {
+            self.deferred = None;
+        }
         if self.deferred.is_some() {
             return None;
         }
-        let job = match timeout {
-            Some(timeout) => self.rx.recv_timeout(timeout).ok(),
-            None => self.rx.try_recv().ok(),
-        }?;
-        if job.needs_exclusive() {
-            self.deferred = Some(job);
-            None
-        } else {
-            Some(job)
+        let wait = timeout.map(|budget| (Instant::now(), budget));
+        loop {
+            let job = match wait {
+                Some((start, budget)) => self.rx.recv_timeout(budget.saturating_sub(start.elapsed())).ok(),
+                None => self.rx.try_recv().ok(),
+            }?;
+            if job.is_abandoned() {
+                continue;
+            }
+            if job.needs_exclusive() {
+                self.deferred = Some(job);
+                return None;
+            }
+            return Some(job);
         }
     }
 }
@@ -204,6 +223,63 @@ struct DsGenOut {
     token_ids: Vec<u32>,
     finish_reason: String,
     timings: Timings,
+}
+
+struct BatchReq {
+    slot_id: usize,
+    prompt_tokens: usize,
+    cached_prefix_tokens: usize,
+    max_tokens: usize,
+    kv_len: usize,
+    cur_tok: u32,
+    out_ids: Vec<u32>,
+    prefill_ms: f64,
+    t_dec: Instant,
+    rounds: usize,
+    draft_ms: f64,
+    verify_ms: f64,
+    stream_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
+    reply_tx: Option<tokio::sync::oneshot::Sender<DsGenOut>>,
+}
+
+impl BatchReq {
+    fn finish(self, hit_eos: bool, mode: String, speculative: bool) {
+        let decode_ms = self.t_dec.elapsed().as_secs_f64() * 1e3;
+        let completion_tokens = self.out_ids.len();
+        let finish_reason = if hit_eos { "stop" } else { "length" }.to_string();
+        let timings = Timings {
+            prompt_tokens: self.prompt_tokens,
+            cached_prefix_tokens: self.cached_prefix_tokens,
+            completion_tokens,
+            prefill_ms: self.prefill_ms,
+            decode_ms,
+            tok_per_sec: if decode_ms > 0.0 { completion_tokens as f64 / (decode_ms * 1e-3) } else { 0.0 },
+            rounds: self.rounds,
+            avg_tok_per_round: if speculative && self.rounds > 0 {
+                completion_tokens as f64 / self.rounds as f64
+            } else {
+                1.0
+            },
+            draft_ms_avg: if speculative && self.rounds > 0 { self.draft_ms / self.rounds as f64 } else { 0.0 },
+            verify_ms_avg: if self.rounds > 0 {
+                (if speculative { self.verify_ms } else { decode_ms }) / self.rounds as f64
+            } else {
+                0.0
+            },
+            saguaro_hits: 0,
+            saguaro_misses: 0,
+            mode,
+        };
+        if let Some(tx) = self.stream_tx {
+            let _ = tx.send(StreamItem::Done(crate::server::GenerateOut {
+                token_ids: self.out_ids,
+                finish_reason,
+                timings,
+            }));
+        } else if let Some(tx) = self.reply_tx {
+            let _ = tx.send(DsGenOut { token_ids: self.out_ids, finish_reason, timings });
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -949,21 +1025,6 @@ fn run_ds1214_worker_loop(
         }
 
         if enter_batch != 0 {
-            struct BatchReq {
-                slot_id: usize,
-                prompt_tokens: usize,
-                max_tokens: usize,
-                kv_len: usize,
-                cur_tok: u32,
-                out_ids: Vec<u32>,
-                prefill_ms: f64,
-                t_dec: Instant,
-                rounds: usize,
-                draft_ms: f64,
-                verify_ms: f64,
-                stream_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
-                reply_tx: Option<tokio::sync::oneshot::Sender<DsGenOut>>,
-            }
             let swapped_u0 = enter_batch == 1;
             let mut slot_seqs: Vec<Vec<u32>> = vec![Vec::new(); MAX_BATCH];
             if swapped_u0 {
@@ -1010,6 +1071,7 @@ fn run_ds1214_worker_loop(
                 active.push(BatchReq {
                     slot_id: 0,
                     prompt_tokens: prompt_ids.len(),
+                    cached_prefix_tokens: reuse_len,
                     max_tokens,
                     kv_len: prompt_ids.len(),
                     cur_tok: first_tok,
@@ -1027,6 +1089,7 @@ fn run_ds1214_worker_loop(
             loop {
                 // 1. Admit any pending or newly arrived concurrent requests into free slots!
                 if rank == 0 {
+                    pending_batch.retain(|job| !job.is_abandoned());
                     let jobs = jobs.as_mut().unwrap();
                     while pending_batch.len() < free_slots.len() {
                         let Some(job) = jobs.recv_batch(None) else { break };
@@ -1281,6 +1344,7 @@ fn run_ds1214_worker_loop(
                                 active.push(BatchReq {
                                     slot_id,
                                     prompt_tokens: pids.len(),
+                                    cached_prefix_tokens: 0,
                                     max_tokens: mtok,
                                     kv_len: pids.len(),
                                     cur_tok: ft,
@@ -1540,34 +1604,8 @@ fn run_ds1214_worker_loop(
                                 }
                                 let done_len = req.out_ids.len() >= req.max_tokens || req.kv_len + bs + 2 >= BATCH_MAX_SEQ;
                                 if hit_eos || done_len {
-                                    let dms = req.t_dec.elapsed().as_secs_f64() * 1e3;
-                                    let tps = if dms > 0.0 { req.out_ids.len() as f64 / (dms * 1e-3) } else { 0.0 };
-                                    let fr = if hit_eos { "stop" } else { "length" }.to_string();
-                                    let timings = Timings {
-                                        prompt_tokens: req.prompt_tokens,
-                                        cached_prefix_tokens: 0,
-                                        completion_tokens: req.out_ids.len(),
-                                        prefill_ms: req.prefill_ms,
-                                        decode_ms: dms,
-                                        tok_per_sec: tps,
-                                        rounds: req.rounds,
-                                        avg_tok_per_round: if req.rounds > 0 { req.out_ids.len() as f64 / req.rounds as f64 } else { 1.0 },
-                                        draft_ms_avg: if req.rounds > 0 { req.draft_ms / req.rounds as f64 } else { 0.0 },
-                                        verify_ms_avg: if req.rounds > 0 { req.verify_ms / req.rounds as f64 } else { 0.0 },
-                                        saguaro_hits: 0,
-                                        saguaro_misses: 0,
-                                        mode: format!("ds1214-tp4-{}-bdspark{}", topo_label, b),
-                                    };
-                                    if let Some(tx) = req.stream_tx {
-                                        let _ = tx.send(StreamItem::Done(crate::server::GenerateOut {
-                                            token_ids: req.out_ids,
-                                            finish_reason: fr,
-                                            timings,
-                                        }));
-                                    } else if let Some(tx) = req.reply_tx {
-                                        let _ = tx.send(DsGenOut { token_ids: req.out_ids, finish_reason: fr, timings });
-                                    }
                                     free_slots.push(req.slot_id);
+                                    req.finish(hit_eos, format!("ds1214-tp4-{}-bdspark{}", topo_label, b), true);
                                 } else {
                                     keep.push(req);
                                 }
@@ -1594,34 +1632,8 @@ fn run_ds1214_worker_loop(
                                 }
                                 let done_len = req.out_ids.len() >= req.max_tokens || req.kv_len + 2 >= BATCH_MAX_SEQ;
                                 if done_eos || done_len {
-                                    let dms = req.t_dec.elapsed().as_secs_f64() * 1e3;
-                                    let tps = if dms > 0.0 { req.out_ids.len() as f64 / (dms * 1e-3) } else { 0.0 };
-                                    let fr = if done_eos { "stop" } else { "length" }.to_string();
-                                    let timings = Timings {
-                                        prompt_tokens: req.prompt_tokens,
-                                        cached_prefix_tokens: 0,
-                                        completion_tokens: req.out_ids.len(),
-                                        prefill_ms: req.prefill_ms,
-                                        decode_ms: dms,
-                                        tok_per_sec: tps,
-                                        rounds: req.rounds,
-                                        avg_tok_per_round: 1.0,
-                                        draft_ms_avg: 0.0,
-                                        verify_ms_avg: if req.rounds > 0 { dms / req.rounds as f64 } else { 0.0 },
-                                        saguaro_hits: 0,
-                                        saguaro_misses: 0,
-                                        mode: format!("ds1214-tp4-{}-batch{}", topo_label, b),
-                                    };
-                                    if let Some(tx) = req.stream_tx {
-                                        let _ = tx.send(StreamItem::Done(crate::server::GenerateOut {
-                                            token_ids: req.out_ids,
-                                            finish_reason: fr,
-                                            timings,
-                                        }));
-                                    } else if let Some(tx) = req.reply_tx {
-                                        let _ = tx.send(DsGenOut { token_ids: req.out_ids, finish_reason: fr, timings });
-                                    }
                                     free_slots.push(req.slot_id);
+                                    req.finish(done_eos, format!("ds1214-tp4-{}-batch{}", topo_label, b), false);
                                 } else {
                                     keep.push(req);
                                 }
@@ -2641,7 +2653,8 @@ mod tests {
         let mut sampled = greedy_job(2);
         sampled.temperature = 0.7;
         let mut scoring = greedy_job(4);
-        scoring.prompt_logprobs_tx = Some(tokio::sync::oneshot::channel().0);
+        let (scoring_tx, _scoring_rx) = tokio::sync::oneshot::channel();
+        scoring.prompt_logprobs_tx = Some(scoring_tx);
         let mut long = greedy_job(6);
         long.max_tokens = BATCH_MAX_SEQ;
         for job in [greedy_job(0), greedy_job(1), sampled, greedy_job(3), scoring, greedy_job(5), long, greedy_job(7)] {
@@ -2658,6 +2671,91 @@ mod tests {
             assert_eq!(queue.recv_batch(None).unwrap().seed, later);
         }
         assert!(queue.recv().is_err());
+    }
+
+    #[test]
+    fn ds_batch_finish_reports_reuse_from_prefill() {
+        let prompt = [42; 65];
+        let mut cached = prompt[..64].to_vec();
+        let (cached_prefix_tokens, _) =
+            take_even_prefix_reuse(&mut cached, &[], &prompt, 256, true);
+        let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+        let (stream_tx, mut stream_rx) = tokio::sync::mpsc::unbounded_channel();
+        for (stream_tx, reply_tx, speculative) in [
+            (Some(stream_tx), None, true),
+            (None, Some(reply_tx), false),
+        ] {
+            BatchReq {
+                slot_id: 0,
+                prompt_tokens: prompt.len(),
+                cached_prefix_tokens,
+                max_tokens: 2,
+                kv_len: prompt.len() + 1,
+                cur_tok: 43,
+                out_ids: vec![42, 43],
+                prefill_ms: 0.0,
+                t_dec: Instant::now(),
+                rounds: 1,
+                draft_ms: 0.0,
+                verify_ms: 0.0,
+                stream_tx,
+                reply_tx,
+            }
+            .finish(false, "batch".to_string(), speculative);
+        }
+
+        let StreamItem::Done(out) = stream_rx.try_recv().unwrap() else {
+            panic!("expected stream completion");
+        };
+        assert_eq!(out.timings.cached_prefix_tokens, 64);
+        assert_eq!(reply_rx.try_recv().unwrap().timings.cached_prefix_tokens, 64);
+    }
+
+    #[test]
+    fn ds_recv_skips_disconnected_clients_in_arrival_order() {
+        let (tx, rx) = mpsc::channel();
+        let mut queue = DsJobQueue::new(rx);
+        let mut deferred = greedy_job(0);
+        let (scoring_tx, scoring_rx) = tokio::sync::oneshot::channel();
+        deferred.prompt_logprobs_tx = Some(scoring_tx);
+        assert!(tx.send(deferred).is_ok());
+        assert!(queue.recv_batch(None).is_none());
+        drop(scoring_rx);
+
+        let mut disconnected = greedy_job(1);
+        disconnected.reply_tx = Some(tokio::sync::oneshot::channel().0);
+        for job in [disconnected, greedy_job(2), greedy_job(3)] {
+            assert!(tx.send(job).is_ok());
+        }
+        drop(tx);
+
+        assert_eq!(queue.recv().unwrap().seed, 2);
+        assert_eq!(queue.recv().unwrap().seed, 3);
+        assert!(queue.recv().is_err());
+    }
+
+    #[test]
+    fn ds_recv_batch_skips_disconnected_clients_in_arrival_order() {
+        let (tx, rx) = mpsc::channel();
+        let mut queue = DsJobQueue::new(rx);
+        let mut deferred = greedy_job(0);
+        deferred.temperature = 0.7;
+        let (stream_tx, stream_rx) = tokio::sync::mpsc::unbounded_channel();
+        deferred.stream_tx = Some(stream_tx);
+        assert!(tx.send(deferred).is_ok());
+        assert!(queue.recv_batch(None).is_none());
+        drop(stream_rx);
+
+        let mut disconnected = greedy_job(1);
+        disconnected.reply_tx = Some(tokio::sync::oneshot::channel().0);
+        for job in [disconnected, greedy_job(2), greedy_job(3)] {
+            assert!(tx.send(job).is_ok());
+        }
+        drop(tx);
+
+        assert_eq!(queue.recv_batch(Some(Duration::from_secs(1))).unwrap().seed, 2);
+        assert_eq!(queue.recv_batch(None).unwrap().seed, 3);
+        assert!(queue.recv_batch(None).is_none());
     }
 
     #[tokio::test]
