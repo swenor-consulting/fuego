@@ -763,7 +763,10 @@ def run_suite(url: str, skip_batch: bool = False):
     if deepseek:
         # Scoring requests explicitly disable prefix reuse. Token IDs hit each
         # requested length exactly, independent of the model's tokenizer.
-        target_lengths = (130, 700, 6000)
+        # Twelve runs just above the 1024-token W2-pipe threshold; two at
+        # the other lengths keep the cold check inexpensive.
+        target_runs = ((130, 2), (700, 2), (1100, 12), (6000, 2))
+        cold_start = time.monotonic()
         st_ids, tokenized = http_json(
             url, "/tokenize", {"model": model_id, "prompt": lp_prompt, "add_special_tokens": False},
         )
@@ -784,21 +787,30 @@ def run_suite(url: str, skip_batch: bool = False):
 
         cases = []
         if st_ids == 200 and source_ids:
-            for n in target_lengths:
+            for n, runs in target_runs:
                 ids = (source_ids * ((n + len(source_ids) - 1) // len(source_ids)))[:n]
                 request = {"model": model_id, "prompt": ids, "max_tokens": 1,
                            "temperature": 0.0, "echo": True, "logprobs": 1}
-                a, b = (cold_scores(*http_json(url, "/v1/completions", request), n) for _ in range(2))
-                exact = a is not None and b is not None and a == b
-                mismatch = (
-                    next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), None)
-                    if not exact and a is not None and b is not None else None
-                )
-                cases.append((n, exact, mismatch))
+                baseline = cold_scores(*http_json(url, "/v1/completions", request), n)
+                if baseline is None:
+                    cases.append((n, 1, False, None))
+                    continue
+                for run in range(2, runs + 1):
+                    scores = cold_scores(*http_json(url, "/v1/completions", request), n)
+                    if scores != baseline:
+                        mismatch = (
+                            next(i for i, (x, y) in enumerate(zip(baseline, scores)) if x != y)
+                            if scores is not None else None
+                        )
+                        cases.append((n, run, False, mismatch))
+                        break
+                else:
+                    cases.append((n, runs, True, None))
         check(
             "deepseek_cold_prompt_logprobs_exact",
-            len(cases) == len(target_lengths) and all(ok for _, ok, _ in cases),
-            f"tokenize_status={st_ids} (length, exact, first_mismatch)={cases}",
+            len(cases) == len(target_runs) and all(ok for _, _, ok, _ in cases),
+            f"tokenize_status={st_ids} elapsed={time.monotonic() - cold_start:.1f}s "
+            f"(length, run, exact, first_mismatch)={cases}",
         )
 
     # 10b. Sampled and scoring requests wait for the active batch, then run alone.

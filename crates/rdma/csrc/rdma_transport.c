@@ -295,7 +295,7 @@ static inline int post_chunk_and_flag_lkey(
     wr[1].wr.rdma.remote_addr = remote_flag_addr;
     wr[1].wr.rdma.rkey = R->remote.rkey;
 
-    int rc = ibv_post_send(R->qp, &wr[0], &bad);
+    int rc = ibv_post_send(R->qp, payload_len ? &wr[0] : &wr[1], &bad);
     if (rc != 0) {
         fprintf(stderr, "[spark-rdma] ibv_post_send failed rc=%d errno=%d\n", rc, errno);
         return rc;
@@ -305,7 +305,7 @@ static inline int post_chunk_and_flag_lkey(
         R->unsignaled_wrs = 0;
         R->inflight_signaled++;
     } else {
-        R->unsignaled_wrs += 2;
+        R->unsignaled_wrs += payload_len ? 2 : 1;
     }
     return 0;
 }
@@ -456,6 +456,26 @@ int fuego_rdma_peer_write(fuego_rdma_peer_t *P, int slot, size_t payload_bytes, 
             tx, P->rails[0].remote.rx_addr + slot_off, payload_bytes,
             flag0, P->rails[0].remote.rx_addr + slot_off + P->max_payload, seq
         );
+    }
+}
+
+// Separate from slot 5's payload (used by the Engram relay) and rail flags.
+static inline size_t reuse_flag_offset(const fuego_rdma_peer_t *P) {
+    return 5 * P->slot_stride + P->max_payload + 16;
+}
+
+int fuego_rdma_peer_signal_reuse(fuego_rdma_peer_t *P, uint64_t seq) {
+    size_t off = reuse_flag_offset(P);
+    return post_chunk_and_flag(&P->rails[0], NULL, 0, 0,
+        (uint64_t *)(P->tx_buf + off), P->rails[0].remote.rx_addr + off, seq);
+}
+
+void fuego_rdma_peer_wait_reuse(fuego_rdma_peer_t *P, uint64_t seq) {
+    volatile uint64_t *flag = (volatile uint64_t *)(P->rx_buf + reuse_flag_offset(P));
+    while (__atomic_load_n(flag, __ATOMIC_ACQUIRE) < seq) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield");
+#endif
     }
 }
 

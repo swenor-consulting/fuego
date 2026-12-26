@@ -1322,7 +1322,7 @@ fn run_ds1214_worker_loop(
                             }
                         }
                         let preds = runner
-                            .forward_varlen_slots_gpu(&mut admit_refs, &all_pids, &slot_of_tok, &pos_of_tok, &eval_indices)
+                            .forward_varlen_slots_gpu(&mut admit_refs, &all_pids, &slot_of_tok, &pos_of_tok, &eval_indices, true)
                             .expect("packed batch prefill failed");
                         if let Some(ref mut ds) = dspark {
                             ds.seed_batch_prefill_kv(
@@ -1579,7 +1579,7 @@ fn run_ds1214_worker_loop(
                         let eval_indices: Vec<usize> = (0..t_tot).collect();
                         let tv_b = Instant::now();
                         let preds = runner
-                            .forward_varlen_slots_gpu(&mut slot_refs, &ver_toks, &slot_of_tok, &pos_of_tok, &eval_indices)
+                            .forward_varlen_slots_gpu(&mut slot_refs, &ver_toks, &slot_of_tok, &pos_of_tok, &eval_indices, false)
                             .expect("batch dspark verify failed");
                         let this_ver_ms = tv_b.elapsed().as_secs_f64() * 1e3;
                         if runner.profile_enabled && rank == 0 && matches!(active.first().map(|r| r.rounds).unwrap_or(99), 2 | 12) {

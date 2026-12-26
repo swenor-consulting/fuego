@@ -1836,6 +1836,14 @@ impl DeepSeekV41Runner {
         println!("[PROFILE {} ({} calls, sum={:.2}ms/call)] {}", label, self.prof_calls, tot * 1e-3, parts.join(" | "));
     }
 
+    fn fence_prefill_uma(&mut self, prefill: bool) {
+        if prefill && self.layout.tp_size == 4 {
+            if let Some(grp) = self.rdma.as_mut() {
+                crate::tp::uma_wait_for_slot_reuse(grp, self.stream);
+            }
+        }
+    }
+
     fn allreduce_bf16_inplace(&mut self, buf_ptr: *mut c_void, n_elems: usize) {
         self.allreduce_bf16_inplace_slot(buf_ptr, n_elems, 0);
     }
@@ -2773,6 +2781,7 @@ impl DeepSeekV41Runner {
                             }
                         }
 
+                        self.fence_prefill_uma(t > 16);
                         if use_gpu_topk {
                             let n_el = t * cmp_len;
                             let cmp_topk_len = self.cfg.index_topk.min(cmp_len);
@@ -3309,6 +3318,7 @@ impl DeepSeekV41Runner {
             && t_slot.map(|ts| self.ffn_warmed[ts]).unwrap_or(false);
 
         let mut attn_post_deferred = false;
+        self.fence_prefill_uma(t > 16);
         if self.layout.tp_size == 4 && self.rdma.is_some() {
             // Throttled Blackwell L2 prefetch (~4.9 MB) of THIS layer's immediate FFN weights during Attn RDMA!
             let pf_ffn = {
@@ -3715,6 +3725,7 @@ impl DeepSeekV41Runner {
         prof_lap!(9);
 
         // Zero-copy UMA GPU RDMA AllReduce + Overlapped L2 Prefetch + Fused mHC post combine for MoE FFN -> h_stream!
+        self.fence_prefill_uma(t > 16);
         if self.layout.tp_size == 4 && self.rdma.is_some() {
             let pf_next: Vec<(*const c_void, usize)> = if idx + 1 < self.layers.len() {
                 let nl = &self.layers[idx + 1];
@@ -4097,6 +4108,7 @@ impl DeepSeekV41Runner {
                     };
                     if self.layout.tp_size > 1 {
                         // Dedicated slots 4,5 (Switch 1-Hop Direct on Switch, 2-Hop relay on Ring!), chunked <= 4 MB!
+                        self.fence_prefill_uma(t > 16);
                         let grp = self.rdma.as_mut().unwrap();
                         let use_1hop = crate::tp::use_switch_1hop_uma(grp);
                         const MAX_BCAST_BYTES: usize = 4 * 1024 * 1024;
@@ -4202,6 +4214,8 @@ impl DeepSeekV41Runner {
         if t >= 1 && t <= 16 {
             self.ffn_warmed[t - 1] = true;
         }
+
+        self.fence_prefill_uma(t > 16);
 
         // Collapse 4 HC lanes using final `pre_mix` (stays 100% on GPU for zero-stall lm_head!)
         if self.profile_enabled && self.layout.tp_rank == 0 {
@@ -4677,6 +4691,8 @@ impl DeepSeekV41Runner {
             // A. Distributed Engram gate applied ONLY on local h_stream[0..t_loc]!
             if let (Some(_), Some(host_rank)) = (&engram_hashes, self.engram_host_rank) {
                 if self.layers[idx].engram.is_some() {
+                    // The chunk acknowledgements also use slot 6 (ring AG).
+                    self.fence_prefill_uma(true);
                     let h_len = self.layers[idx].engram.as_ref().unwrap().hash_col_len;
                     let hd = self.cfg.engram_head_dim;
                     let sc = hd / 32;
@@ -5186,6 +5202,7 @@ impl DeepSeekV41Runner {
                                 );
                             }
                         } else {
+                            self.fence_prefill_uma(true);
                             if n_el >= 64 * 5120 {
                                 crate::tp::uma_allreduce_4_ring_bw_inplace(self.rdma.as_mut().unwrap(), self.scratch.idx_scores_bf16.ptr, n_el, stream);
                             } else {
@@ -5593,6 +5610,8 @@ impl DeepSeekV41Runner {
             }
             crate::tp::uma_allgather_4_fp8(self.rdma.as_mut().unwrap(), self.scratch.x_norm.ptr, h_off, h_len_el, stream);
         }
+        // Scoring and the next request can immediately reuse these same slots.
+        crate::tp::uma_wait_for_slot_reuse(self.rdma.as_mut().unwrap(), stream);
         if self.profile_enabled && rank == 0 {
             let p = &self.prof_us;
             let tot: f64 = p.iter().sum::<f64>() * 1e-3;
@@ -6895,6 +6914,7 @@ impl DeepSeekV41Runner {
         slot_of_tok: &[usize],
         pos_of_tok: &[usize],
         eval_indices: &[usize],
+        prefill: bool,
     ) -> Result<Vec<(u32, f32)>, String> {
         let b = slots.len();
         let t = token_ids.len();
@@ -7085,6 +7105,7 @@ impl DeepSeekV41Runner {
                         vec![0u8; n_rows * row_bytes]
                     };
                     if self.layout.tp_size > 1 {
+                        self.fence_prefill_uma(prefill);
                         let grp = self.rdma.as_mut().unwrap();
                         let use_1hop = crate::tp::use_switch_1hop_uma(grp);
                         const MAX_BC: usize = 4 * 1024 * 1024;
@@ -7395,6 +7416,7 @@ impl DeepSeekV41Runner {
                         }
                     }
                     let n_el = t * max_cmp_len;
+                    self.fence_prefill_uma(prefill);
                     if self.layout.tp_size == 4 && self.rdma.is_some() {
                         if n_el >= 64 * 5120 {
                             crate::tp::uma_allreduce_4_ring_bw_inplace(
@@ -7461,6 +7483,7 @@ impl DeepSeekV41Runner {
 
             // 5. Attn RDMA + Post Combine (reusing pre-captured ffn_graphs[t-1] ONLY for t <= 8 stragglers;
             //    t >= 9 uses grouped MoE + Switch 1-Hop FP8-wire which is -12 to -15 ms faster at c=4!)
+            self.fence_prefill_uma(prefill);
             let use_varlen_ffn_graph = !self.profile_enabled
                 && self.layout.tp_size == 4
                 && self.rdma.is_some()
@@ -7672,6 +7695,7 @@ impl DeepSeekV41Runner {
             prof_lap!(8);
 
             // 7. FFN RDMA + Post Combine
+            self.fence_prefill_uma(prefill);
             if self.layout.tp_size == 4 && self.rdma.is_some() {
                 let use_1hop_fp8 = t >= 9 && t <= 96 && crate::tp::use_switch_1hop_uma(self.rdma.as_ref().unwrap());
                 if use_1hop_fp8 {
@@ -7754,7 +7778,16 @@ impl DeepSeekV41Runner {
                 }
             }
         }
-        self.batched_lm_head_argmax(eval_indices.len())
+        self.fence_prefill_uma(prefill);
+        let tokens = self.batched_lm_head_argmax(eval_indices.len())?;
+        if prefill && self.layout.tp_size == 4 {
+            if let Some(grp) = self.rdma.as_mut() {
+                // Argmax has read the host RX slots. Release them before
+                // returning the admitted slots to the decode scheduler.
+                grp.exchange_reuse_credits();
+            }
+        }
+        Ok(tokens)
     }
 
     /// Commit accepted Batched DSpark verification results for one slot (exact ratio-2 rollback + Engram truncate + pending main_hiddens).
