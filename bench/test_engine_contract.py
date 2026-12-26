@@ -144,7 +144,7 @@ def run_suite(url: str, skip_batch: bool = False):
     )
 
     # 3. Thinking-On channel isolation + SSE vs non-streaming parity + mid-thought truncation isolation
-    think_effort = "enabled" if "enabled" in efforts else ("low" if "low" in efforts else None)
+    think_effort = "enabled" if "enabled" in efforts else ("high" if "high" in efforts else ("low" if "low" in efforts else None))
     if think_effort:
         req_on_short = {
             "model": model_id,
@@ -518,7 +518,7 @@ def run_suite(url: str, skip_batch: bool = False):
                 for c in msg.get("tool_calls") or []
             ]
 
-        for effort in ("none", "low"):
+        for effort in ("none", "high"):
             ask = [{"role": "user", "content": "What is the weather in Dorado, and what time is it there?"}]
             st_a, msg_a, fin_a = tool_chat(ask, effort)
             calls = call_list(msg_a)
@@ -559,7 +559,7 @@ def run_suite(url: str, skip_batch: bool = False):
                 "tools": tools,
                 "max_tokens": 1024,
                 "temperature": 0.0,
-                "reasoning_effort": "low",
+                "reasoning_effort": "high",
             },
         )
         names = [c["function"]["name"] for c in sse_tc["tool_calls"]]

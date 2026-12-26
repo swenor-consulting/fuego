@@ -102,6 +102,10 @@ export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
   --http-bind 0.0.0.0:18080
 ```
 
+### API Notes (Muse `reasoning_effort`)
+
+Muse accepts `reasoning_effort` values `none` (`0`), `low` (`8`), `medium` (`32`, default when omitted), `high` (`256`), and `xhigh` (`512`), or a non-negative integer; unknown names return HTTP 400. These follow the official Muse chat template and use less thinking than earlier builds (`low` 256 -> 8, `medium` 512 -> 32, `high` 1024 -> 256, and omitted `reasoning_effort` now defaults to 32 instead of 256).
+
 ## Proof and Automated Tests
 
 Every number published on [enfuego.dev](https://enfuego.dev) is tied to a 40-character git revision and SHA-256 checksummed benchmark artifacts under `bench/results/`.

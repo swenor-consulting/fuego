@@ -347,6 +347,24 @@ fn zero_max_tokens_response() -> Response {
     (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
+fn invalid_reasoning_effort_body(value: &str) -> serde_json::Value {
+    let valid = MUSE_SUPPORTED_REASONING_EFFORTS.join(", ");
+    serde_json::json!({
+        "error": {
+            "message": format!(
+                "Unsupported reasoning_effort '{value}'. Supported values: {valid}, or a non-negative integer."
+            ),
+            "type": "invalid_request_error",
+            "param": "reasoning_effort",
+            "code": "invalid_value"
+        }
+    })
+}
+
+fn invalid_reasoning_effort_response(value: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(invalid_reasoning_effort_body(value))).into_response()
+}
+
 pub fn invalid_prompt_response(message: &str) -> Response {
     let body = serde_json::json!({
         "error": {
@@ -1220,14 +1238,36 @@ fn check_token_ids(ids: &[serde_json::Number], vocab_size: usize) -> Option<Vec<
         .collect()
 }
 
-fn normalize_muse_effort(reasoning_effort: Option<&str>) -> &str {
-    match reasoning_effort.unwrap_or("low") {
-        "none" | "0" => "0",
-        "low" => "256",
-        "medium" => "512",
-        "high" => "1024",
-        other => other,
+const MUSE_DEFAULT_REASONING_EFFORT: &str = "medium";
+const MUSE_REASONING_EFFORTS: [(&str, &str); 5] = [
+    ("none", "0"),
+    ("low", "8"),
+    ("medium", "32"),
+    ("high", "256"),
+    ("xhigh", "512"),
+];
+const MUSE_SUPPORTED_REASONING_EFFORTS: [&str; 5] = [
+    MUSE_REASONING_EFFORTS[0].0,
+    MUSE_REASONING_EFFORTS[1].0,
+    MUSE_REASONING_EFFORTS[2].0,
+    MUSE_REASONING_EFFORTS[3].0,
+    MUSE_REASONING_EFFORTS[4].0,
+];
+
+fn resolve_muse_effort(reasoning_effort: Option<&str>) -> Option<&str> {
+    let raw = reasoning_effort.unwrap_or(MUSE_DEFAULT_REASONING_EFFORT);
+    if let Some((_, strength)) = MUSE_REASONING_EFFORTS.iter().find(|&&(name, _)| name == raw) {
+        return Some(strength);
     }
+    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        let trimmed = raw.trim_start_matches('0');
+        return Some(if trimmed.is_empty() { "0" } else { trimmed });
+    }
+    None
+}
+
+fn normalize_muse_effort(reasoning_effort: Option<&str>) -> &str {
+    resolve_muse_effort(reasoning_effort).unwrap_or_else(|| reasoning_effort.unwrap_or("32"))
 }
 
 /// Every Muse special token has the form `<|...|>` and the tokenizer matches them anywhere in the
@@ -1969,8 +2009,8 @@ async fn handle_health(State(st): State<AppState>) -> Json<serde_json::Value> {
         "model": "muse-glimmer-1.5-30b-nvfp4",
         "tp_size": st.tp_size,
         "max_model_len": st.max_seq,
-        "default_reasoning_effort": "low",
-        "supported_reasoning_efforts": ["none", "low", "medium", "high"],
+        "default_reasoning_effort": MUSE_DEFAULT_REASONING_EFFORT,
+        "supported_reasoning_efforts": MUSE_SUPPORTED_REASONING_EFFORTS,
         "saguaro": st.has_saguaro,
         "features": ["sse_stream", "prefix_kv_cache", "tool_calls", "nvfp4_global_kv", "swa_ring_64k", "specsched_batching", "reasoning_telemetry"]
     }))
@@ -1984,8 +2024,8 @@ async fn handle_models(State(st): State<AppState>) -> Json<serde_json::Value> {
             "object": "model",
             "owned_by": "fuego",
             "max_model_len": st.max_seq,
-            "default_reasoning_effort": "low",
-            "supported_reasoning_efforts": ["none", "low", "medium", "high"]
+            "default_reasoning_effort": MUSE_DEFAULT_REASONING_EFFORT,
+            "supported_reasoning_efforts": MUSE_SUPPORTED_REASONING_EFFORTS
         }]
     }))
 }
@@ -2050,9 +2090,11 @@ async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionR
     let model_name = req.model.unwrap_or_else(|| "muse-glimmer-1.5-30b-nvfp4".into());
     let has_tools = !tools.is_empty();
     let requested = requested_effort(req.reasoning_effort.as_deref(), req.chat_template_kwargs.as_ref());
-    let effort = normalize_muse_effort(requested);
+    let Some(effort) = resolve_muse_effort(requested) else {
+        return invalid_reasoning_effort_response(requested.unwrap_or(""));
+    };
     let started_in_user = effort == "0" && !has_tools;
-    let prompt_text = format_muse_chat(&req.messages, requested, Some(&tools));
+    let prompt_text = format_muse_chat(&req.messages, Some(effort), Some(&tools));
     let mut parser = MuseChannelParser::new(started_in_user, tools);
     let enc = st.tokenizer.encode(prompt_text, false).expect("tokenize chat");
     let prompt_ids: Vec<u32> = enc.get_ids().to_vec();
@@ -3380,12 +3422,53 @@ mod tests {
         assert!(off.ends_with("<|start|>assistant to=user<|message|>"));
 
         let def = format_muse_chat(&msgs, None, None);
-        assert!(def.contains("Reasoning strength: 256."));
+        assert!(def.contains("Reasoning strength: 32."));
         assert!(def.ends_with("<|start|>assistant"));
 
+        let low = format_muse_chat(&msgs, Some("low"), None);
+        assert!(low.contains("Reasoning strength: 8."));
+        assert!(low.ends_with("<|start|>assistant"));
+
+        let med = format_muse_chat(&msgs, Some("medium"), None);
+        assert!(med.contains("Reasoning strength: 32."));
+        assert!(med.ends_with("<|start|>assistant"));
+
         let high = format_muse_chat(&msgs, Some("high"), None);
-        assert!(high.contains("Reasoning strength: 1024."));
+        assert!(high.contains("Reasoning strength: 256."));
         assert!(high.ends_with("<|start|>assistant"));
+
+        let xhigh = format_muse_chat(&msgs, Some("xhigh"), None);
+        assert!(xhigh.contains("Reasoning strength: 512."));
+        assert!(xhigh.ends_with("<|start|>assistant"));
+
+        let numeric = format_muse_chat(&msgs, Some("64"), None);
+        assert!(numeric.contains("Reasoning strength: 64."));
+        assert!(numeric.ends_with("<|start|>assistant"));
+    }
+
+    #[test]
+    fn muse_reasoning_effort_validation_and_http_400() {
+        assert!(MUSE_SUPPORTED_REASONING_EFFORTS.contains(&MUSE_DEFAULT_REASONING_EFFORT));
+        assert_eq!(resolve_muse_effort(None), Some("32"));
+        for (name, strength) in MUSE_REASONING_EFFORTS {
+            assert_eq!(resolve_muse_effort(Some(name)), Some(strength));
+        }
+        assert_eq!(resolve_muse_effort(Some("0")), Some("0"));
+        assert_eq!(resolve_muse_effort(Some("00")), Some("0"));
+        assert_eq!(resolve_muse_effort(Some("64")), Some("64"));
+        assert_eq!(resolve_muse_effort(Some("1024")), Some("1024"));
+
+        for bad in ["", "max", "auto", "-1", "high "] {
+            assert_eq!(resolve_muse_effort(Some(bad)), None, "expected rejection for {bad:?}");
+            let resp = invalid_reasoning_effort_response(bad);
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body = invalid_reasoning_effort_body(bad);
+            let msg = body["error"]["message"].as_str().expect("error message");
+            assert_eq!(body["error"]["param"], "reasoning_effort");
+            for level in MUSE_SUPPORTED_REASONING_EFFORTS {
+                assert!(msg.contains(level), "missing {level} in {msg}");
+            }
+        }
     }
 
     #[test]
@@ -3564,7 +3647,7 @@ that can span
 Tool Use Constraints:
 You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.
 
-Reasoning strength: 256.
+Reasoning strength: 32.
 
 Use the appropriate recipient for each message:
 
@@ -3599,7 +3682,7 @@ Use the appropriate recipient for each message:
             {"role": "assistant", "content": "Hello", "reasoning_content": "greet"}, {"role": "user", "content": "Bye"}]}"#;
         assert_eq!(
             prompt(body),
-            "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nBe brief.\n\nReasoning strength: 256.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"user\": final response to the user.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hi <b> | <x|<|eot|><|start|>assistant to=user<|message|>Hello<|eot|><|start|>user<|message|>Bye<|eot|><|start|>assistant"
+            "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nBe brief.\n\nReasoning strength: 32.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"user\": final response to the user.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hi <b> | <x|<|eot|><|start|>assistant to=user<|message|>Hello<|eot|><|start|>user<|message|>Bye<|eot|><|start|>assistant"
         );
     }
 
