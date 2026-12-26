@@ -124,7 +124,7 @@ impl SaguaroClient {
             feat_bytes: feat_bytes as u32,
         };
         unsafe {
-            let tx = self.peer.tx_slot(3) as *mut u8;
+            let tx = self.peer.tx_slot(3, total_bytes) as *mut u8;
             std::ptr::copy_nonoverlapping(&hdr as *const SaguaroFeatHdr as *const u8, tx, hdr_sz);
             spark_cuda_memcpy_d2h_async(tx.add(hdr_sz) as *mut c_void, d_feats_ptr, feat_bytes, stream);
             assert_eq!(spark_cuda_stream_sync(stream), 0);
@@ -137,7 +137,7 @@ impl SaguaroClient {
     fn send_ctrl(&mut self, msg: &SaguaroCtrlMsg) {
         let sz = std::mem::size_of::<SaguaroCtrlMsg>();
         unsafe {
-            std::ptr::copy_nonoverlapping(msg as *const SaguaroCtrlMsg as *const u8, self.peer.tx_slot(0) as *mut u8, sz);
+            std::ptr::copy_nonoverlapping(msg as *const SaguaroCtrlMsg as *const u8, self.peer.tx_slot(0, sz) as *mut u8, sz);
         }
         let seq = self.ctrl_tx_seq;
         self.ctrl_tx_seq += 1;
@@ -390,7 +390,7 @@ pub fn run_saguaro_worker(
         unsafe {
             std::ptr::copy_nonoverlapping(
                 &t1_resp as *const SaguaroTier1Resp as *const u8,
-                peer.tx_slot(2) as *mut u8,
+                peer.tx_slot(2, t1_sz) as *mut u8,
                 t1_sz,
             );
         }
@@ -445,7 +445,7 @@ pub fn run_saguaro_worker(
         unsafe {
             std::ptr::copy_nonoverlapping(
                 &t2_resp as *const SaguaroTier2Resp as *const u8,
-                peer.tx_slot(1) as *mut u8,
+                peer.tx_slot(1, t2_sz) as *mut u8,
                 t2_sz,
             );
         }

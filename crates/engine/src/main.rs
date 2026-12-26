@@ -61,7 +61,7 @@ pub fn send_ctrl(peer: &mut RdmaPeer, ctrl: &TpCtrl) {
     let s = peer.seq;
     peer.seq += 1;
     unsafe {
-        std::ptr::copy_nonoverlapping(ctrl as *const TpCtrl as *const u8, peer.tx_slot(3) as *mut u8, bytes);
+        std::ptr::copy_nonoverlapping(ctrl as *const TpCtrl as *const u8, peer.tx_slot(3, bytes) as *mut u8, bytes);
     }
     peer.write_slot(3, bytes, s);
 }
@@ -85,7 +85,7 @@ pub fn send_ctrl_group(grp: &mut RdmaGroup, ctrl: &TpCtrl) {
     for r in 1..grp.world_size {
         let p = grp.peers[r].as_ref().unwrap();
         unsafe {
-            std::ptr::copy_nonoverlapping(ctrl as *const TpCtrl as *const u8, p.tx_slot(3) as *mut u8, bytes);
+            std::ptr::copy_nonoverlapping(ctrl as *const TpCtrl as *const u8, p.tx_slot(3, bytes) as *mut u8, bytes);
         }
         p.write_slot(3, bytes, s);
     }

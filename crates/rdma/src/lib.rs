@@ -148,7 +148,18 @@ impl RdmaPeer {
     }
 
     #[inline]
-    pub fn tx_slot(&self, slot: usize) -> *mut c_void {
+    fn check_slot_payload(&self, slot: usize, offset: usize, bytes: usize) {
+        assert!(
+            offset <= self.max_payload && bytes <= self.max_payload - offset,
+            "RDMA slot {slot}: {bytes} bytes at offset {offset} exceed {}-byte payload capacity",
+            self.max_payload,
+        );
+    }
+
+    /// Check capacity before handing a CPU or GPU producer its destination.
+    #[inline]
+    pub fn tx_slot(&self, slot: usize, bytes: usize) -> *mut c_void {
+        self.check_slot_payload(slot, 0, bytes);
         unsafe { fuego_rdma_peer_tx_slot(self.raw, slot as i32) }
     }
 
@@ -161,19 +172,20 @@ impl RdmaPeer {
     pub fn exchange_slot(&mut self, slot: usize, payload_bytes: usize) {
         let s = self.seq;
         self.seq += 1;
-        let rc = unsafe { fuego_rdma_peer_write(self.raw, slot as i32, payload_bytes, s) };
-        assert_eq!(rc, 0, "RDMA write failed rc={}", rc);
-        unsafe { fuego_rdma_peer_wait(self.raw, slot as i32, payload_bytes, s) };
+        self.write_slot(slot, payload_bytes, s);
+        self.wait_slot(slot, payload_bytes, s);
     }
 
     #[inline]
     pub fn write_slot(&self, slot: usize, payload_bytes: usize, seq: u64) {
+        self.check_slot_payload(slot, 0, payload_bytes);
         let rc = unsafe { fuego_rdma_peer_write(self.raw, slot as i32, payload_bytes, seq) };
         assert_eq!(rc, 0, "RDMA write failed rc={}", rc);
     }
 
     #[inline]
     pub fn write_slot_sub(&self, slot: usize, offset: usize, len: usize, seq: u64) {
+        self.check_slot_payload(slot, offset, len);
         let rc = unsafe { fuego_rdma_peer_write_sub(self.raw, slot as i32, offset, len, seq) };
         assert_eq!(rc, 0, "RDMA write_sub failed rc={}", rc);
     }
@@ -189,6 +201,8 @@ impl RdmaPeer {
 
     #[inline]
     pub fn write_slot_from_rx(&self, dst_slot: usize, src: &RdmaPeer, src_slot: usize, payload_bytes: usize, seq: u64) {
+        self.check_slot_payload(dst_slot, 0, payload_bytes);
+        src.check_slot_payload(src_slot, 0, payload_bytes);
         let rc = unsafe {
             fuego_rdma_peer_write_fwd(self.raw, dst_slot as i32, src.raw, src_slot as i32, payload_bytes, seq)
         };
@@ -197,12 +211,31 @@ impl RdmaPeer {
 
     #[inline]
     pub fn wait_slot(&self, slot: usize, payload_bytes: usize, seq: u64) {
+        self.check_slot_payload(slot, 0, payload_bytes);
         unsafe { fuego_rdma_peer_wait(self.raw, slot as i32, payload_bytes, seq) };
     }
 
     #[inline]
     pub fn poll_slot(&self, slot: usize, expect_striped: bool, seq: u64) -> bool {
         unsafe { fuego_rdma_peer_poll(self.raw, slot as i32, if expect_striped { 1 } else { 0 }, seq) != 0 }
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::RdmaPeer;
+    use std::{panic::catch_unwind, ptr::null_mut};
+
+    #[test]
+    fn rejects_payloads_outside_the_slot_before_touching_transport() {
+        let peer = RdmaPeer { raw: null_mut(), seq: 1, max_payload: 64 };
+        peer.check_slot_payload(0, 0, 64);
+        peer.check_slot_payload(0, 63, 1);
+        assert!(catch_unwind(|| peer.tx_slot(0, 65)).is_err());
+        assert!(catch_unwind(|| peer.write_slot(0, 65, 1)).is_err());
+        assert!(catch_unwind(|| peer.wait_slot(0, 65, 1)).is_err());
+        assert!(catch_unwind(|| peer.write_slot_sub(0, 63, 2, 1)).is_err());
+        assert!(catch_unwind(|| peer.write_slot_sub(0, usize::MAX, 2, 1)).is_err());
     }
 }
 
@@ -257,6 +290,11 @@ impl RdmaGroup {
         }
     }
 
+    /// Groups are connected with the same payload capacity on every link and rank.
+    pub fn slot_capacity(&self) -> usize {
+        self.peers.iter().flatten().map(|p| p.max_payload).min().expect("RDMA group has no peers")
+    }
+
     /// Execute in-place BF16 AllReduce across all ranks using topology-aware algorithm selection:
     /// - Switch 1-Hop Direct: simultaneous fan-out to all `world_size - 1` peers + local sum.
     /// - Switch Recursive Doubling (world_size == 4, >45 KB): 2-stage exchange (`rank^1`, then `rank^2`).
@@ -280,8 +318,8 @@ impl RdmaGroup {
                 let s1 = self.seq;
                 self.seq += 1;
                 unsafe {
-                    std::ptr::copy_nonoverlapping(buf.as_ptr() as *const u8, p_left.tx_slot(slot) as *mut u8, bytes);
-                    std::ptr::copy_nonoverlapping(buf.as_ptr() as *const u8, p_right.tx_slot(slot) as *mut u8, bytes);
+                    std::ptr::copy_nonoverlapping(buf.as_ptr() as *const u8, p_left.tx_slot(slot, bytes) as *mut u8, bytes);
+                    std::ptr::copy_nonoverlapping(buf.as_ptr() as *const u8, p_right.tx_slot(slot, bytes) as *mut u8, bytes);
                 }
                 p_left.write_slot(slot, bytes, s1);
                 p_right.write_slot(slot, bytes, s1);
@@ -292,7 +330,7 @@ impl RdmaGroup {
                 let s2 = self.seq;
                 self.seq += 1;
                 unsafe {
-                    std::ptr::copy_nonoverlapping(p_left.rx_slot(slot) as *const u8, p_right.tx_slot(slot2) as *mut u8, bytes);
+                    std::ptr::copy_nonoverlapping(p_left.rx_slot(slot) as *const u8, p_right.tx_slot(slot2, bytes) as *mut u8, bytes);
                 }
                 p_right.write_slot(slot2, bytes, s2);
 
@@ -327,7 +365,7 @@ impl RdmaGroup {
                 for r in 1..self.world_size {
                     let p = self.peers[r].as_ref().unwrap();
                     unsafe {
-                        std::ptr::copy_nonoverlapping(buf.as_ptr() as *const u8, p.tx_slot(slot) as *mut u8, bytes);
+                        std::ptr::copy_nonoverlapping(buf.as_ptr() as *const u8, p.tx_slot(slot, bytes) as *mut u8, bytes);
                     }
                     p.write_slot(slot, bytes, s);
                 }
@@ -335,7 +373,7 @@ impl RdmaGroup {
                 // Spoke sends partial to hub (rank 0), then waits for reduced sum back
                 let p = self.peers[0].as_ref().unwrap();
                 unsafe {
-                    std::ptr::copy_nonoverlapping(buf.as_ptr() as *const u8, p.tx_slot(slot) as *mut u8, bytes);
+                    std::ptr::copy_nonoverlapping(buf.as_ptr() as *const u8, p.tx_slot(slot, bytes) as *mut u8, bytes);
                 }
                 p.write_slot(slot, bytes, s);
                 p.wait_slot(slot, bytes, s);
@@ -355,7 +393,7 @@ impl RdmaGroup {
                 self.seq += 1;
                 let p = self.peers[partner].as_ref().unwrap();
                 unsafe {
-                    std::ptr::copy_nonoverlapping(buf.as_ptr() as *const u8, p.tx_slot(slot) as *mut u8, bytes);
+                    std::ptr::copy_nonoverlapping(buf.as_ptr() as *const u8, p.tx_slot(slot, bytes) as *mut u8, bytes);
                 }
                 p.write_slot(slot, bytes, s);
                 p.wait_slot(slot, bytes, s);
@@ -372,7 +410,7 @@ impl RdmaGroup {
                 }
                 let p = self.peers[r].as_ref().unwrap();
                 unsafe {
-                    std::ptr::copy_nonoverlapping(buf.as_ptr() as *const u8, p.tx_slot(slot) as *mut u8, bytes);
+                    std::ptr::copy_nonoverlapping(buf.as_ptr() as *const u8, p.tx_slot(slot, bytes) as *mut u8, bytes);
                 }
                 p.write_slot(slot, bytes, s);
             }
@@ -421,8 +459,8 @@ impl RdmaGroup {
                 self.seq += 1;
                 let raw = pack(best);
                 unsafe {
-                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pl.tx_slot(slot) as *mut u8, 8);
-                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pr.tx_slot(slot) as *mut u8, 8);
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pl.tx_slot(slot, 8) as *mut u8, 8);
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pr.tx_slot(slot, 8) as *mut u8, 8);
                 }
                 pl.write_slot(slot, 8, s1);
                 pr.write_slot(slot, 8, s1);
@@ -433,7 +471,7 @@ impl RdmaGroup {
                 let s2 = self.seq;
                 self.seq += 1;
                 let fwd = pack(l_val);
-                unsafe { std::ptr::copy_nonoverlapping(fwd.as_ptr(), pr.tx_slot(slot2) as *mut u8, 8) };
+                unsafe { std::ptr::copy_nonoverlapping(fwd.as_ptr(), pr.tx_slot(slot2, 8) as *mut u8, 8) };
                 pr.write_slot(slot2, 8, s2);
                 best = merge(best, l_val);
                 best = merge(best, r_val);
@@ -450,7 +488,7 @@ impl RdmaGroup {
         for r in 0..self.world_size {
             if r == self.rank { continue; }
             let p = self.peers[r].as_ref().unwrap();
-            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), p.tx_slot(slot) as *mut u8, 8) };
+            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), p.tx_slot(slot, 8) as *mut u8, 8) };
             p.write_slot(slot, 8, s);
         }
         for r in 0..self.world_size {
@@ -513,8 +551,8 @@ impl RdmaGroup {
                 self.seq += 1;
                 let raw = pack(best);
                 unsafe {
-                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pl.tx_slot(slot) as *mut u8, 16);
-                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pr.tx_slot(slot) as *mut u8, 16);
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pl.tx_slot(slot, 16) as *mut u8, 16);
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pr.tx_slot(slot, 16) as *mut u8, 16);
                 }
                 pl.write_slot(slot, 16, s1);
                 pr.write_slot(slot, 16, s1);
@@ -525,7 +563,7 @@ impl RdmaGroup {
                 let s2 = self.seq;
                 self.seq += 1;
                 let fwd = pack(lv);
-                unsafe { std::ptr::copy_nonoverlapping(fwd.as_ptr(), pr.tx_slot(slot2) as *mut u8, 16) };
+                unsafe { std::ptr::copy_nonoverlapping(fwd.as_ptr(), pr.tx_slot(slot2, 16) as *mut u8, 16) };
                 pr.write_slot(slot2, 16, s2);
                 push(&mut best, lv.0); push(&mut best, lv.1);
                 push(&mut best, rv.0); push(&mut best, rv.1);
@@ -542,7 +580,7 @@ impl RdmaGroup {
         for r in 0..self.world_size {
             if r == self.rank { continue; }
             let p = self.peers[r].as_ref().unwrap();
-            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), p.tx_slot(slot) as *mut u8, 16) };
+            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), p.tx_slot(slot, 16) as *mut u8, 16) };
             p.write_slot(slot, 16, s);
         }
         for r in 0..self.world_size {
@@ -590,8 +628,8 @@ impl RdmaGroup {
                 let s1 = self.seq;
                 self.seq += 1;
                 unsafe {
-                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pl.tx_slot(slot) as *mut u8, bytes);
-                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pr.tx_slot(slot) as *mut u8, bytes);
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pl.tx_slot(slot, bytes) as *mut u8, bytes);
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pr.tx_slot(slot, bytes) as *mut u8, bytes);
                 }
                 pl.write_slot(slot, bytes, s1);
                 pr.write_slot(slot, bytes, s1);
@@ -600,7 +638,7 @@ impl RdmaGroup {
                 let s2 = self.seq;
                 self.seq += 1;
                 unsafe {
-                    std::ptr::copy_nonoverlapping(pl.rx_slot(slot) as *const u8, pr.tx_slot(slot2) as *mut u8, bytes);
+                    std::ptr::copy_nonoverlapping(pl.rx_slot(slot) as *const u8, pr.tx_slot(slot2, bytes) as *mut u8, bytes);
                 }
                 pr.write_slot(slot2, bytes, s2);
                 unpack_into(pl.rx_slot(slot), &mut best);
@@ -617,7 +655,7 @@ impl RdmaGroup {
         for r in 0..self.world_size {
             if r == self.rank { continue; }
             let p = self.peers[r].as_ref().unwrap();
-            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), p.tx_slot(slot) as *mut u8, bytes) };
+            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), p.tx_slot(slot, bytes) as *mut u8, bytes) };
             p.write_slot(slot, bytes, s);
         }
         for r in 0..self.world_size {
@@ -667,8 +705,8 @@ impl RdmaGroup {
                 let s1 = self.seq;
                 self.seq += 1;
                 unsafe {
-                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pl.tx_slot(slot) as *mut u8, bytes);
-                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pr.tx_slot(slot) as *mut u8, bytes);
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pl.tx_slot(slot, bytes) as *mut u8, bytes);
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pr.tx_slot(slot, bytes) as *mut u8, bytes);
                 }
                 pl.write_slot(slot, bytes, s1);
                 pr.write_slot(slot, bytes, s1);
@@ -677,7 +715,7 @@ impl RdmaGroup {
                 let s2 = self.seq;
                 self.seq += 1;
                 unsafe {
-                    std::ptr::copy_nonoverlapping(pl.rx_slot(slot) as *const u8, pr.tx_slot(slot2) as *mut u8, bytes);
+                    std::ptr::copy_nonoverlapping(pl.rx_slot(slot) as *const u8, pr.tx_slot(slot2, bytes) as *mut u8, bytes);
                 }
                 pr.write_slot(slot2, bytes, s2);
                 unpack_rank(pl.rx_slot(slot), left, &mut out);
@@ -693,7 +731,7 @@ impl RdmaGroup {
         for r in 0..self.world_size {
             if r == self.rank { continue; }
             let p = self.peers[r].as_ref().unwrap();
-            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), p.tx_slot(slot) as *mut u8, bytes) };
+            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), p.tx_slot(slot, bytes) as *mut u8, bytes) };
             p.write_slot(slot, bytes, s);
         }
         for r in 0..self.world_size {
@@ -707,12 +745,12 @@ impl RdmaGroup {
 
     /// Return the 2 UMA TX slot pointers `(tx_left, tx_right)` for zero-copy 4-rank GPU broadcast.
     #[inline]
-    pub fn uma_2hop_tx_slots(&self, slot: usize) -> (*mut c_void, *mut c_void) {
+    pub fn uma_2hop_tx_slots(&self, slot: usize, bytes: usize) -> (*mut c_void, *mut c_void) {
         let left = (self.rank + 3) % 4;
         let right = (self.rank + 1) % 4;
         (
-            self.peers[left].as_ref().unwrap().tx_slot(slot),
-            self.peers[right].as_ref().unwrap().tx_slot(slot),
+            self.peers[left].as_ref().unwrap().tx_slot(slot, bytes),
+            self.peers[right].as_ref().unwrap().tx_slot(slot, bytes),
         )
     }
 
@@ -728,14 +766,14 @@ impl RdmaGroup {
     }
 
     /// True Switch 1-Hop Direct UMA TX slots (all 3 peers simultaneously, zero Hop-2 relay!).
-    pub fn uma_1hop_tx_slots(&self, slot: usize) -> (*mut c_void, *mut c_void, *mut c_void) {
+    pub fn uma_1hop_tx_slots(&self, slot: usize, bytes: usize) -> (*mut c_void, *mut c_void, *mut c_void) {
         let p1 = (self.rank + 1) % 4;
         let p2 = (self.rank + 2) % 4;
         let p3 = (self.rank + 3) % 4;
         (
-            self.peers[p1].as_ref().unwrap().tx_slot(slot),
-            self.peers[p2].as_ref().unwrap().tx_slot(slot),
-            self.peers[p3].as_ref().unwrap().tx_slot(slot),
+            self.peers[p1].as_ref().unwrap().tx_slot(slot, bytes),
+            self.peers[p2].as_ref().unwrap().tx_slot(slot, bytes),
+            self.peers[p3].as_ref().unwrap().tx_slot(slot, bytes),
         )
     }
 
@@ -799,7 +837,7 @@ impl RdmaGroup {
                 if r != root_rank {
                     let p = self.peers[r].as_ref().unwrap();
                     unsafe {
-                        std::ptr::copy_nonoverlapping(buf.as_ptr(), p.tx_slot(slot) as *mut u8, bytes);
+                        std::ptr::copy_nonoverlapping(buf.as_ptr(), p.tx_slot(slot, bytes) as *mut u8, bytes);
                     }
                     p.write_slot(slot, bytes, s);
                 }
@@ -835,7 +873,7 @@ impl RdmaGroup {
         let rx_left = pl.rx_slot(slot);
         // Hop 2: immediately forward rx_left (= A_{r-1}) to right neighbor while waiting for rx_right!
         unsafe {
-            std::ptr::copy_nonoverlapping(rx_left as *const u8, pr.tx_slot(slot2) as *mut u8, bytes);
+            std::ptr::copy_nonoverlapping(rx_left as *const u8, pr.tx_slot(slot2, bytes) as *mut u8, bytes);
         }
         pr.write_slot(slot2, bytes, s2);
         pr.wait_slot(slot, bytes, s1);
@@ -865,8 +903,8 @@ impl RdmaGroup {
                 let pl = self.peers[left].as_ref().unwrap();
                 let pr = self.peers[right].as_ref().unwrap();
                 unsafe {
-                    std::ptr::copy_nonoverlapping(buf.as_ptr(), pl.tx_slot(slot) as *mut u8, bytes);
-                    std::ptr::copy_nonoverlapping(buf.as_ptr(), pr.tx_slot(slot) as *mut u8, bytes);
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), pl.tx_slot(slot, bytes) as *mut u8, bytes);
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), pr.tx_slot(slot, bytes) as *mut u8, bytes);
                 }
                 pl.write_slot(slot, bytes, s1);
                 pr.write_slot(slot, bytes, s1);
@@ -884,7 +922,7 @@ impl RdmaGroup {
                 }
                 let p_opp = self.peers[opp].as_ref().unwrap();
                 unsafe {
-                    std::ptr::copy_nonoverlapping(buf.as_ptr(), p_opp.tx_slot(slot2) as *mut u8, bytes);
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), p_opp.tx_slot(slot2, bytes) as *mut u8, bytes);
                 }
                 p_opp.write_slot(slot2, bytes, s2);
             } else if self.rank == opp {
@@ -902,7 +940,7 @@ impl RdmaGroup {
             for r in 0..self.world_size {
                 if r == root_rank { continue; }
                 let p = self.peers[r].as_ref().unwrap();
-                unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), p.tx_slot(slot) as *mut u8, bytes); }
+                unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), p.tx_slot(slot, bytes) as *mut u8, bytes); }
                 p.write_slot(slot, bytes, s);
             }
         } else {
@@ -937,7 +975,7 @@ impl RdmaGroup {
                     if r != root_rank {
                         let p = self.peers[r].as_ref().unwrap();
                         unsafe {
-                            std::ptr::copy_nonoverlapping(slices[r].as_ptr(), p.tx_slot(slot) as *mut u8, bytes);
+                            std::ptr::copy_nonoverlapping(slices[r].as_ptr(), p.tx_slot(slot, bytes) as *mut u8, bytes);
                         }
                         p.write_slot(slot, bytes, s);
                     }
@@ -968,9 +1006,9 @@ impl RdmaGroup {
             let pl = self.peers[left].as_ref().unwrap();
             let pr = self.peers[right].as_ref().unwrap();
             unsafe {
-                std::ptr::copy_nonoverlapping(slices[left].as_ptr(), pl.tx_slot(slot) as *mut u8, bytes);
-                std::ptr::copy_nonoverlapping(slices[right].as_ptr(), pr.tx_slot(slot) as *mut u8, bytes);
-                std::ptr::copy_nonoverlapping(slices[opp].as_ptr(), pr.tx_slot(slot2) as *mut u8, bytes);
+                std::ptr::copy_nonoverlapping(slices[left].as_ptr(), pl.tx_slot(slot, bytes) as *mut u8, bytes);
+                std::ptr::copy_nonoverlapping(slices[right].as_ptr(), pr.tx_slot(slot, bytes) as *mut u8, bytes);
+                std::ptr::copy_nonoverlapping(slices[opp].as_ptr(), pr.tx_slot(slot2, bytes) as *mut u8, bytes);
             }
             pl.write_slot(slot, bytes, s1);
             pr.write_slot(slot, bytes, s1);
@@ -990,7 +1028,7 @@ impl RdmaGroup {
             }
             p_root.wait_slot(slot2, bytes, s2);
             unsafe {
-                std::ptr::copy_nonoverlapping(p_root.rx_slot(slot2) as *const u8, p_opp.tx_slot(slot2) as *mut u8, bytes);
+                std::ptr::copy_nonoverlapping(p_root.rx_slot(slot2) as *const u8, p_opp.tx_slot(slot2, bytes) as *mut u8, bytes);
             }
             p_opp.write_slot(slot2, bytes, s3);
         } else if self.rank == opp {
