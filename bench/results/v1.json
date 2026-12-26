@@ -101,48 +101,60 @@
       "topology": "switch",
       "source": {
         "kind": "sse",
-        "sha256": "c84ed172bf81a97a15dc2649b6c5c0978f54867f34319f10309a76dc80c0a732",
-        "revision": "949a7f0131be04e5971aac006130ddaf66b24d58",
+        "sha256": "be981238a91c77a59c438640ea730e506985afef50085398b552242d757f6a9c",
+        "revision": "759188b9b1426bfe65225f4703b2a4f27db499d1",
         "artifact": "bench/results/runs/muse2/speed.json",
-        "measured_at": "2026-12-25T04:21:03Z"
+        "measured_at": "2026-12-26T04:36:44Z"
       },
       "decode": {
-        "code_python": 83.14,
-        "code_rust": 43.27,
-        "chat_tech": 33.88,
-        "json_struct": 106.7,
-        "agentic_edit": 39.31
+        "code_python": 83.76,
+        "code_rust": 43.39,
+        "chat_tech": 33.95,
+        "json_struct": 107.07,
+        "agentic_edit": 39.41
       },
       "prefill": {
         "512": {
-          "tokens": 606,
-          "tps": 3652.6
+          "tokens": 607,
+          "tps": 3703.6
         },
         "1024": {
-          "tokens": 1111,
-          "tps": 2693.2
+          "tokens": 1112,
+          "tps": 2708.6
         },
         "2048": {
-          "tokens": 2119,
-          "tps": 2790.5
+          "tokens": 2120,
+          "tps": 2808.1
         },
         "4096": {
-          "tokens": 4135,
-          "tps": 2763.7
+          "tokens": 4136,
+          "tps": 2797.2
         }
       },
       "concurrency": {
         "1": {
-          "aggregate": 140.43,
-          "ttft_ms": 90.4
+          "aggregate": 153.83,
+          "ttft_ms": 89.6
         },
         "4": {
-          "aggregate": 122.28,
-          "ttft_ms": 154.5
+          "aggregate": 108.57,
+          "ttft_ms": 156.8
+        },
+        "8": {
+          "aggregate": 198.36,
+          "ttft_ms": 334.2
+        },
+        "12": {
+          "aggregate": 254.88,
+          "ttft_ms": 471.1
+        },
+        "16": {
+          "aggregate": 285.23,
+          "ttft_ms": 623.4
         }
       },
-      "prefix_ms": 94.27,
-      "prefix_gain": 4.48
+      "prefix_ms": 93.49,
+      "prefix_gain": 4.49
     },
     "muse4": {
       "model": "muse",
@@ -150,48 +162,60 @@
       "topology": "switch",
       "source": {
         "kind": "sse",
-        "sha256": "79f5d6289af4175e571b9694937c2505689e6ecef47169aa8851942c6c9be58e",
-        "revision": "949a7f0131be04e5971aac006130ddaf66b24d58",
+        "sha256": "f25611ee3034279012665feea3be6739d5456113ec91a7d3048aba455e54ef43",
+        "revision": "b4e6acd4c4e437f16b6f13ee6459384b73409033",
         "artifact": "bench/results/runs/muse4/speed.json",
-        "measured_at": "2026-12-25T03:05:48Z"
+        "measured_at": "2026-12-26T03:30:14Z"
       },
       "decode": {
-        "code_python": 124.92,
-        "code_rust": 61.62,
-        "chat_tech": 42.44,
-        "json_struct": 156.12,
-        "agentic_edit": 58.06
+        "code_python": 124.06,
+        "code_rust": 61.27,
+        "chat_tech": 42.15,
+        "json_struct": 154.8,
+        "agentic_edit": 57.77
       },
       "prefill": {
         "512": {
-          "tokens": 606,
-          "tps": 4917.7
+          "tokens": 607,
+          "tps": 4829.1
         },
         "1024": {
-          "tokens": 1111,
-          "tps": 4759.0
+          "tokens": 1112,
+          "tps": 4716.3
         },
         "2048": {
-          "tokens": 2119,
-          "tps": 5149.3
+          "tokens": 2120,
+          "tps": 5140.5
         },
         "4096": {
-          "tokens": 4135,
-          "tps": 5183.3
+          "tokens": 4136,
+          "tps": 5173.1
         }
       },
       "concurrency": {
         "1": {
-          "aggregate": 188.24,
-          "ttft_ms": 59.2
+          "aggregate": 224.41,
+          "ttft_ms": 58.0
         },
         "4": {
-          "aggregate": 167.56,
-          "ttft_ms": 119.8
+          "aggregate": 161.02,
+          "ttft_ms": 120.4
+        },
+        "8": {
+          "aggregate": 263.43,
+          "ttft_ms": 229.2
+        },
+        "12": {
+          "aggregate": 336.42,
+          "ttft_ms": 335.1
+        },
+        "16": {
+          "aggregate": 340.11,
+          "ttft_ms": 432.0
         }
       },
-      "prefix_ms": 59.35,
-      "prefix_gain": 4.01
+      "prefix_ms": 56.68,
+      "prefix_gain": 4.4
     },
     "deep4-switch": {
       "model": "deep",
@@ -322,10 +346,10 @@
       "topology": "switch",
       "source": {
         "kind": "eval",
-        "sha256": "71b8508421b093e35afc52542513d80b4cefe6d97ac68a30523da80a78c6a503",
-        "revision": "949a7f0131be04e5971aac006130ddaf66b24d58",
+        "sha256": "4eea2fca9b341b2ac4d4d6e29950e13df19c6989a50557bf10669da3289bd616",
+        "revision": "b4e6acd4c4e437f16b6f13ee6459384b73409033",
         "artifact": "bench/results/runs/muse4/eval.json",
-        "measured_at": "2026-12-25T03:05:48Z"
+        "measured_at": "2026-12-26T03:30:14Z"
       },
       "exact_match_ar": true,
       "scores": {
@@ -338,11 +362,11 @@
           60
         ],
         "ifeval": [
-          41,
+          50,
           60
         ],
         "livecodebench": [
-          33,
+          37,
           60
         ],
         "gsm8k": [
@@ -355,7 +379,7 @@
         ]
       },
       "index_v1": {
-        "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
+        "protocol_sha256": "1a31e5954d7c881b5e199c60938b4b38da2927032b797757e8341ab61d5dc3d8",
         "weights_revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
         "quantization": "NVFP4"
       }
@@ -410,10 +434,10 @@
       "topology": "switch",
       "source": {
         "kind": "eval",
-        "sha256": "ae20b9e7bf93e827f32fa2ddb1a579594a3451a50f21c269f97b76c4c4ba9b31",
-        "revision": "949a7f0131be04e5971aac006130ddaf66b24d58",
+        "sha256": "232ec4394a71254de91b72c8fbaf87519e1d37c5abce061dbde084e09489dea3",
+        "revision": "759188b9b1426bfe65225f4703b2a4f27db499d1",
         "artifact": "bench/results/runs/muse2/eval.json",
-        "measured_at": "2026-12-25T04:21:03Z"
+        "measured_at": "2026-12-26T04:36:44Z"
       },
       "exact_match_ar": true,
       "scores": {
@@ -426,11 +450,11 @@
           60
         ],
         "ifeval": [
-          45,
+          49,
           60
         ],
         "livecodebench": [
-          31,
+          34,
           60
         ],
         "gsm8k": [
@@ -443,7 +467,7 @@
         ]
       },
       "index_v1": {
-        "protocol_sha256": "4348240469357cc5c931d14f881af06a4b3e6640c7cce7c7f09063c836c34ff0",
+        "protocol_sha256": "1a31e5954d7c881b5e199c60938b4b38da2927032b797757e8341ab61d5dc3d8",
         "weights_revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
         "quantization": "NVFP4"
       }
@@ -496,15 +520,15 @@
   "concurrency_sweep": {
     "muse2": {
       "artifact": "bench/results/runs/muse2/concurrency_sweep.json",
-      "sha256": "cbe21dfcc1ed3ade19b8bff83d08fcf0ed380ca1588294e496887d7b0bf71899",
-      "revision": "949a7f0131be04e5971aac006130ddaf66b24d58",
-      "measured_at": "2026-12-25T04:21:03Z"
+      "sha256": "81e09f34ee7f46470979abe2099fb9551695788c8d980cbbaf31d55254101d71",
+      "revision": "759188b9b1426bfe65225f4703b2a4f27db499d1",
+      "measured_at": "2026-12-26T04:36:44Z"
     },
     "muse4": {
       "artifact": "bench/results/runs/muse4/concurrency_sweep.json",
-      "sha256": "49bc36a83b0df2b7b80f88eb76488d79af131739628aaa15ae3485abad4053c6",
-      "revision": "949a7f0131be04e5971aac006130ddaf66b24d58",
-      "measured_at": "2026-12-25T03:05:48Z"
+      "sha256": "fa306a1a552613c65d7ac671a746d23127877522dfc844d61bb52001a9fd83b4",
+      "revision": "b4e6acd4c4e437f16b6f13ee6459384b73409033",
+      "measured_at": "2026-12-26T03:30:14Z"
     },
     "muse1": {
       "artifact": "bench/results/runs/muse1/concurrency_sweep.json",
