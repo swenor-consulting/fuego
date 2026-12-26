@@ -281,30 +281,51 @@ fn corrupt_used_and_unused_bytes_refuse_and_release_uploaded_weights() {
         assert_eq!(upload.live.get(), 0);
         f.bytes[index] ^= 1;
     }
-}
 
-#[test]
-fn malformed_config_with_matching_digest_never_hands_over_weights() {
-    let mut f = Fixture::new();
-    fs::remove_file(f.root.join("config.json")).unwrap();
-    // Sort the malformed configuration after the weights to exercise partial-load cleanup.
-    let path = "z-config.json";
-    let config = br#"{"example":}"#;
-    let hash = digest_hex(&Sha256::digest(config)[..]);
-    fs::write(f.root.join(path), config).unwrap();
-    f.manifest["files"][1] = json!({
-        "path":path,"size":config.len(),"sha256":std::str::from_utf8(&hash).unwrap(),"config":true
-    });
+    // Make the last component fail after every weight has finished transferring.
+    fs::write(f.root.join("shards/weights.bin"), &f.bytes).unwrap();
+    let path = "z-LICENSE";
+    fs::rename(f.root.join("LICENSE"), f.root.join(path)).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(f.root.join(path))
+        .unwrap()
+        .write_all_at(b"X", 0)
+        .unwrap();
+    f.manifest["files"][2]["path"] = json!(path);
+    f.manifest["identity"]["license"]["file"] = json!(path);
     f.write_manifest();
 
     let mut upload = HostUpload::default();
     let err = f.open().unwrap().load(&mut upload, BUDGET).err().unwrap();
-    assert!(
-        err.starts_with("bundle configuration \"z-config.json\":"),
-        "{err}"
-    );
+    assert_eq!(err, "\"z-LICENSE\": SHA-256 mismatch");
     assert!(upload.writes > 0);
     assert_eq!(upload.live.get(), 0);
+}
+
+#[test]
+fn config_reports_parse_errors_from_verified_bytes() {
+    let mut f = Fixture::new();
+    let path = "config.json";
+    let malformed: [&[u8]; 3] = [br#"{"example":}"#, br#"{"label":"\uDEAD"}"#, b"\"\xff\""];
+    for config in malformed {
+        let hash = digest_hex(&Sha256::digest(config)[..]);
+        fs::write(f.root.join(path), config).unwrap();
+        f.manifest["files"][1]["size"] = json!(config.len());
+        f.manifest["files"][1]["sha256"] = json!(std::str::from_utf8(&hash).unwrap());
+        f.write_manifest();
+
+        let loaded = f
+            .open()
+            .unwrap()
+            .load(&mut HostUpload::default(), BUDGET)
+            .unwrap();
+        let err = loaded.config::<Value>(path).unwrap_err();
+        assert!(
+            err.starts_with("bundle configuration \"config.json\":"),
+            "{err}"
+        );
+    }
 }
 
 #[test]

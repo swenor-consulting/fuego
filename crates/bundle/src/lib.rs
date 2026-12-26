@@ -34,7 +34,7 @@ pub struct VerifiedBundle<W> {
 }
 
 impl<W> VerifiedBundle<W> {
-    /// Parse the same configuration bytes that passed validation, without a second file read.
+    /// Parse the digest-verified bytes before using weights; this is where syntax and type errors are reported.
     pub fn config<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
         let bytes = self
             .configs
@@ -235,14 +235,8 @@ impl PreparedBundle {
                 return Err(format!("{path:?}: size or link count changed during load"));
             }
             if f.config {
-                // Preflight caps configuration sizes to one chunk. Validate syntax without
-                // building a JSON tree; the backend owns the schema.
-                let bytes = &buf[..f.size as usize];
-                let json = std::str::from_utf8(bytes)
-                    .map_err(|e| format!("bundle configuration {path:?}: {e}"))?;
-                serde_json::from_str::<serde::de::IgnoredAny>(json)
-                    .map_err(|e| format!("bundle configuration {path:?}: {e}"))?;
-                configs.insert(path, bytes.to_vec());
+                // Preflight caps the configuration sizes to one chunk.
+                configs.insert(path, buf[..f.size as usize].to_vec());
             }
         }
         Ok(VerifiedBundle {
