@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Apples-to-apples OpenAI HTTP/SSE head-to-head benchmark for DeepSeek-V4.1-Flash (DS1214).
 
-Runs identical workloads against any OpenAI-compatible server (Fuego serve-ds1214 Switch/Ring,
-or dsv4-pico):
+Needs a Fuego server (Fuego serve-ds1214 Switch/Ring), because it reads Fuego's own fields:
   1. 5 real single-stream (c=1) decode workloads (256 tokens each, SSE streaming):
      - Python Code (quicksort + tests)
      - Rust Systems Code (lock-free ring buffer)
