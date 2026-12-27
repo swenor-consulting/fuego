@@ -338,7 +338,15 @@ fn run_attention(
         kind == AttentionKind::Fp32Values,
         sample,
     );
-    let out = backend.allocate(rows * QKV * 2).unwrap();
+    let output_bytes = rows * QKV * 2;
+    let out = backend.allocate(output_bytes).unwrap();
+    // Require every output row and head to be written, even if a stale device
+    // allocation happens to contain a previous correct result.
+    check(
+        unsafe { fuego_kernels::spark_cuda_memset(out.as_device_ptr(), 0, output_bytes) },
+        "H3 attention witness clear",
+    )
+    .unwrap();
     let work = backend
         .allocate(unsafe { h3_attention_workspace_bytes(plan.0) })
         .unwrap();
