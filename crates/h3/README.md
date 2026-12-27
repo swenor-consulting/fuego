@@ -197,6 +197,25 @@ the pre-augmentation references. Both captures carry `proof.t_emb`,
 `output.*_vel` tensors. The check reports scalar distances only and fails
 if block or velocity parity exceeds the predeclared bounds.
 
+### Exact film exchange
+
+`h3-film STEP_ROOT STEP_SHA256 INPUT SHA256 OUTPUT BUDGET_MIB TEXT_KINDS
+KEYFRAME_PIXELS` runs the pinned four- or eight-pass sampler and writes a
+new private safetensors file. It does not decode media. The input tensors
+are FP32: `video_noise [1,24,T,H,W]`, `audio_noise [1,32,2,Ta]`,
+`text_embedding [1,L,5120]`, and `sigmas [passes+1]` on the exact video
+schedule. Optional prepared references use `optional_cond_video_i
+[1,24,Tr,Hr,Wr]` and `optional_cond_audio_i [1,32,2,Tra]`, indexed
+consecutively from zero. Singularity groups video and audio with the same
+index. FL2VA accepts only single-frame video references at target spatial
+size and requires one comma-separated pixel frame index per reference.
+Use `-` for no keyframe indices and `text` for all-text embeddings, or
+supply one `T` (text) or `V` (visual) per token in order.
+
+The output contains FP32 `video_latent` and `audio_latent` with the shapes
+and axis order of the input noise. A failed sample does not publish an
+output. An existing output is never replaced.
+
 ## Sampler
 
 `fuego_h3::sampler` is CPU-only. It accepts the exact four- or eight-pass

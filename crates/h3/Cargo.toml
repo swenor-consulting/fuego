@@ -32,3 +32,8 @@ path = "src/bin/sampler_check.rs"
 name = "h3-latent-check"
 path = "src/bin/latent_check.rs"
 required-features = ["cuda"]
+
+[[bin]]
+name = "h3-film"
+path = "src/bin/film.rs"
+required-features = ["cuda"]
