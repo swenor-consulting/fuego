@@ -956,6 +956,8 @@ class BuildLog:
 
 def build_pack(args, cfg, source, engram):
     args.out_root.mkdir(parents=True, exist_ok=True)
+    if any(args.out_root.iterdir()):
+        raise ValueError(f"{args.out_root}: a full build requires a new or empty output directory")
     with tempfile.NamedTemporaryFile(mode="w", dir=args.out_root, prefix="pack-build-",
                                      suffix=".log", delete=False) as log:
         with redirect_stdout(BuildLog(log)):

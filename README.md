@@ -105,6 +105,9 @@ python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek \
   --out-root /models/deepseek-tp4 --engram-rank 0
 ```
 
+Use a new or empty `--out-root` for a full build; the packer will not overwrite
+an existing pack.
+
 Deploy `r0`–`r3` to their corresponding ranks. Every rank needs the small Engram
 weights and its token map. Only `--engram-rank` needs the two large table shards.
 The Engram tables (about 190 GB) are copied and stamped by default; use

@@ -405,6 +405,7 @@ class TestDs1214Pack(unittest.TestCase):
 
     def test_matching_source_stamps_every_output_and_logs_verification(self):
         index = (self.src / INDEX).read_bytes()
+        self.out.mkdir()
         self.invoke()
         identity = {"index_sha256": hashlib.sha256(index).hexdigest(), "commit": self.commit}
         for rank in range(4):
@@ -422,15 +423,23 @@ class TestDs1214Pack(unittest.TestCase):
         self.assertIn("verified 9 weight files", contents)
         self.assertIn(identity["index_sha256"], contents)
 
+    def test_full_build_leaves_occupied_output_untouched(self):
+        self.invoke()
+        before = {path: path.read_bytes() for path in self.out.rglob("*") if path.is_file()}
+        self.assert_rejected("a full build requires a new or empty output directory")
+        self.assertEqual({path: path.read_bytes() for path in self.out.rglob("*") if path.is_file()}, before)
+
     def test_rejects_changed_or_missing_selected_source_without_publishing(self):
         selected = self.src / "embedding.safetensors"
         raw = selected.read_bytes()
         selected.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
         self.assert_rejected("embedding.safetensors: source SHA-256 does not match")
         self.assertFalse(list(self.out.glob("r*")))
+        self.out = self.root / "missing-weight-pack"
         selected.unlink()
         self.assert_rejected("embedding.safetensors")
         self.assertFalse(list(self.out.glob("r*")))
+        self.out = self.root / "changed-json-pack"
         selected.write_bytes(raw)
         config = self.src / "tokenizer_config.json"
         config.write_bytes(config.read_bytes() + b"\n")
