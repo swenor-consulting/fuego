@@ -2,7 +2,7 @@ use fuego_h3::{
     fixture::{Fixture, FIXTURE_HEADER_BUDGET, MAX_ROWS},
     sampler::{sample, NoiseLevels, Passes, Schedule, Step, Streams},
 };
-use std::{env, io::Cursor, path::Path, process::ExitCode};
+use std::{env, ffi::OsString, io::Cursor, path::Path, process::ExitCode};
 
 type Snapshot = Fixture<Cursor<Vec<u8>>>;
 
@@ -86,22 +86,22 @@ impl Step for Trace {
     }
 }
 
-fn elements(text: &str, limit: usize) -> Result<usize, String> {
-    text.parse::<usize>()
-        .ok()
+fn elements(text: &OsString, limit: usize) -> Result<usize, String> {
+    text.to_str()
+        .and_then(|s| s.parse::<usize>().ok())
         .filter(|n| (1..=limit).contains(n))
         .ok_or_else(|| "invalid stream element count".into())
 }
 
-fn run(args: &[String]) -> Result<(), String> {
+fn run(args: &[OsString]) -> Result<(), String> {
     let [path, digest, passes, video_len, audio_len] = args else {
         return Err(
             "usage: h3-sampler-check TRACE SHA256 4|8 VIDEO_ELEMENTS AUDIO_ELEMENTS".into(),
         );
     };
-    let schedule = Schedule::new(match passes.as_str() {
-        "4" => Passes::Four,
-        "8" => Passes::Eight,
+    let schedule = Schedule::new(match passes.to_str() {
+        Some("4") => Passes::Four,
+        Some("8") => Passes::Eight,
         _ => return Err("trace passes must be 4 or 8".into()),
     });
     let (video_len, audio_len) = (
@@ -112,7 +112,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let payload = 4 * (levels.len() * 2 + (levels.len() - 1) * 3 * (video_len + audio_len));
     let fixture = Snapshot::open_snapshot(
         Path::new(path),
-        digest,
+        digest.to_str().ok_or("invalid trace SHA-256")?,
         FIXTURE_HEADER_BUDGET + payload as u64,
     )
     .map_err(|e| format!("private H3 sampler trace: {e}"))?;
@@ -149,7 +149,7 @@ fn run(args: &[String]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match run(&env::args().skip(1).collect::<Vec<_>>()) {
+    match run(&env::args_os().skip(1).collect::<Vec<_>>()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("{err}");

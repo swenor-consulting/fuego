@@ -171,7 +171,14 @@ impl<R: Read + Seek> Fixture<R> {
             return Err("safetensors file size changed during hashing".into());
         }
         check_digest(hash, sha256, "safetensors file")?;
-        let Header(entries) = serde_json::from_slice(&header).map_err(|e| e.to_string())?;
+        // Serde type errors can include the supplied value, which may be private.
+        let Header(entries) = serde_json::from_slice(&header).map_err(|e| {
+            format!(
+                "invalid safetensors header at line {} column {}",
+                e.line(),
+                e.column()
+            )
+        })?;
         Ok(Self {
             reader,
             data: length + 8,
@@ -366,7 +373,7 @@ mod tests {
         let err = Fixture::open_snapshot(&file.path(), &hash, 1024)
             .err()
             .unwrap();
-        assert!(err.contains("duplicate safetensors header name"));
+        assert!(err.contains("invalid safetensors header"));
 
         let (file, hash) = LocalFile::safetensors(
             br#"{"after":{"dtype":"BF16","shape":[1],"data_offsets":[1,3],"data_offsets":[0,2]}}"#,
@@ -374,7 +381,7 @@ mod tests {
         let err = Fixture::open_snapshot(&file.path(), &hash, 1024)
             .err()
             .unwrap();
-        assert!(err.contains("duplicate field `data_offsets`"));
+        assert!(err.contains("invalid safetensors header"));
     }
 
     #[test]
