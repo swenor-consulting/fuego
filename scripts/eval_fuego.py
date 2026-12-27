@@ -138,19 +138,25 @@ def _extract_diag_reply(resp, *, reasoning_effort: str, expected_mode: str | Non
         raise RuntimeError(f"{ctx}: timings.mode must be non-empty string, got {mode!r}")
     if expected_mode is not None and mode != expected_mode:
         raise RuntimeError(f"{ctx}: inconsistent timings.mode {mode!r} != {expected_mode!r}")
-    for k in ("completion_tokens", "rounds"):
-        v = t.get(k)
-        if type(v) is not int or v <= 0:
-            raise RuntimeError(f"{ctx}: timings.{k} must be positive int, got {v!r}")
+    ct = t.get("completion_tokens")
+    if type(ct) is not int or ct < 0:
+        raise RuntimeError(f"{ctx}: timings.completion_tokens must be non-negative int, got {ct!r}")
+    rounds = t.get("rounds")
+    if type(rounds) is not int or rounds < 0:
+        raise RuntimeError(f"{ctx}: timings.rounds must be non-negative int, got {rounds!r}")
+    if ct >= 2 and rounds <= 0:
+        raise RuntimeError(f"{ctx}: timings.rounds must be positive int when completion_tokens >= 2, got {rounds!r}")
     for k in ("saguaro_hits", "saguaro_misses"):
         v = t.get(k)
         if type(v) is not int or v < 0:
             raise RuntimeError(f"{ctx}: timings.{k} must be non-negative int, got {v!r}")
-    for k in ("decode_ms", "tok_per_sec", "avg_tok_per_round"):
+    for k in ("decode_ms", "tok_per_sec"):
         v = t.get(k)
-        if type(v) not in (int, float) or not math.isfinite(v) or v <= 0:
-            raise RuntimeError(f"{ctx}: timings.{k} must be finite > 0, got {v!r}")
-    for k in ("draft_ms_avg", "verify_ms_avg"):
+        if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
+            raise RuntimeError(f"{ctx}: timings.{k} must be finite >= 0, got {v!r}")
+        if ct >= 2 and v <= 0:
+            raise RuntimeError(f"{ctx}: timings.{k} must be finite > 0 when completion_tokens >= 2, got {v!r}")
+    for k in ("avg_tok_per_round", "draft_ms_avg", "verify_ms_avg"):
         v = t.get(k)
         if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
             raise RuntimeError(f"{ctx}: timings.{k} must be finite >= 0, got {v!r}")

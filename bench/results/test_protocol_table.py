@@ -2726,10 +2726,19 @@ def _p_eval_fuego_diag_validation(tc: unittest.TestCase, tmp: Path):
     ed.mkdir(exist_ok=True)
     (ed / "gsm8k_test.jsonl").write_text(json.dumps({"question": "1+1?", "answer": "#### 2"}) + "\n" + json.dumps({"question": "2+2?", "answer": "#### 4"}) + "\n", encoding="utf-8")
     good_t = {"mode": "tp1-dflash2", "completion_tokens": 10, "decode_ms": 100.0, "rounds": 5, "saguaro_hits": 0, "saguaro_misses": 0, "draft_ms_avg": 1.0, "verify_ms_avg": 1.0, "tok_per_sec": 100.0, "avg_tok_per_round": 2.0}
+    zero_t = {"mode": "tp1-dflash2", "completion_tokens": 0, "decode_ms": 0.0, "rounds": 0, "saguaro_hits": 0, "saguaro_misses": 0, "draft_ms_avg": 0.0, "verify_ms_avg": 0.0, "tok_per_sec": 0.0, "avg_tok_per_round": 0.0}
     cases = [
         ("mixed diagnostic modes", [{"choices": [{"message": {"content": "#### 2"}}], "timings": {**good_t, "mode": "tp2-dflash2"}}, {"choices": [{"message": {"content": "#### 4"}}], "timings": good_t}], r"inconsistent timings\.mode"),
         ("reasoning-only with none", [{"choices": [{"message": {"content": "", "reasoning_content": "#### 2"}}], "timings": good_t}], r"unexpected reasoning_content emitted while reasoning_effort='none'"),
-        ("negative decode_ms", [{"choices": [{"message": {"content": "#### 2"}}], "timings": {**good_t, "decode_ms": -100.0}}], r"timings\.decode_ms must be finite > 0"),
+        ("negative decode_ms", [{"choices": [{"message": {"content": "#### 2"}}], "timings": {**good_t, "decode_ms": -100.0}}], r"timings\.decode_ms must be finite >= 0"),
+        ("negative decode_ms on empty reply", [{"choices": [{"message": {"content": ""}}], "timings": {**zero_t, "decode_ms": -0.1}}], r"timings\.decode_ms must be finite >= 0"),
+        ("negative completion_tokens", [{"choices": [{"message": {"content": ""}}], "timings": {**zero_t, "completion_tokens": -1}}], r"timings\.completion_tokens must be non-negative int"),
+        ("bool completion_tokens", [{"choices": [{"message": {"content": ""}}], "timings": {**zero_t, "completion_tokens": True}}], r"timings\.completion_tokens must be non-negative int"),
+        ("negative rounds", [{"choices": [{"message": {"content": ""}}], "timings": {**zero_t, "rounds": -1}}], r"timings\.rounds must be non-negative int"),
+        ("zero rounds with ct>=2", [{"choices": [{"message": {"content": "#### 2"}}], "timings": {**good_t, "completion_tokens": 2, "rounds": 0}}], r"timings\.rounds must be positive int when completion_tokens >= 2"),
+        ("zero decode_ms with ct>=2", [{"choices": [{"message": {"content": "#### 2"}}], "timings": {**good_t, "completion_tokens": 2, "decode_ms": 0.0}}], r"timings\.decode_ms must be finite > 0 when completion_tokens >= 2"),
+        ("zero tok_per_sec with ct>=2", [{"choices": [{"message": {"content": "#### 2"}}], "timings": {**good_t, "completion_tokens": 2, "tok_per_sec": 0.0}}], r"timings\.tok_per_sec must be finite > 0 when completion_tokens >= 2"),
+        ("negative avg_tok_per_round", [{"choices": [{"message": {"content": "#### 2"}}], "timings": {**good_t, "avg_tok_per_round": -1.0}}], r"timings\.avg_tok_per_round must be finite >= 0"),
     ]
     for label, replies, pat in cases:
         it = iter(replies)
@@ -3422,7 +3431,7 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     ("`muse_context_sweep.py` stops if `timings.mode` is missing or changes across trials", _p_cs_timings_mode),
     # Row 2
     ("`eval_fuego.py` rejects negative or non-finite `--temperature`", _p_eval_fuego_bad_temp),
-    ('`eval_fuego.py` validates every diagnostic reply before scoring (consistent non-empty `timings.mode`, no `reasoning_content` when `reasoning_effort == "none"`, and finite positive timings)', _p_eval_fuego_diag_validation),
+    ('`eval_fuego.py` validates every diagnostic reply before scoring (consistent non-empty `timings.mode`, no `reasoning_content` when `reasoning_effort == "none"`, whole-number non-negative `completion_tokens`/`rounds` and finite non-negative timings with positive `rounds`/`decode_ms`/`tok_per_sec` when `completion_tokens >= 2`)', _p_eval_fuego_diag_validation),
     ("`eval_fuego.py` writes `temperature` and `parity_tokens`, runs parity at `temperature = 0.0` (`use_spec=False` vs `True`), verifies each arm reports the requested mode (AR vs consistent non-AR), and sets `exact_match_ar = false` on empty or mismatched outputs", _p_eval_fuego_parity_empty_or_mismatch),
     ("`eval_fuego.py` stops if `gsm8k_test.jsonl` or `humaneval.jsonl` has fewer rows than requested", _p_eval_fuego_short_dataset),
     # Row 3
@@ -3553,6 +3562,121 @@ class TestProtocolTableClaims(unittest.TestCase):
                         )
                 finally:
                     env.close()
+
+    def test_eval_fuego_empty_answer_counts_wrong_and_continues(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ed = tmp / "ef_40"
+            ed.mkdir()
+            rows = [json.dumps({"question": f"What is {i}+{i}?", "answer": f"#### {2 * i}"}) for i in range(40)]
+            (ed / "gsm8k_test.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
+            out_p = tmp / "stage1_40.json"
+            replies = []
+            for i in range(40):
+                if i == 17:
+                    # Immediate EOS: empty answer, 0 completion tokens, 0 rounds, 0 decode_ms/tok_per_sec.
+                    replies.append({
+                        "choices": [{"message": {"content": ""}}],
+                        "timings": {
+                            "mode": "tp1-dflash2",
+                            "completion_tokens": 0,
+                            "rounds": 0,
+                            "decode_ms": 0.0,
+                            "tok_per_sec": 0.0,
+                            "avg_tok_per_round": 1.0,
+                            "draft_ms_avg": 0.0,
+                            "verify_ms_avg": 0.0,
+                            "saguaro_hits": 0,
+                            "saguaro_misses": 0,
+                        },
+                    })
+                elif i < 20:
+                    replies.append({
+                        "choices": [{"message": {"content": f"#### {2 * i}"}}],
+                        "timings": {
+                            "mode": "tp1-dflash2",
+                            "completion_tokens": 10,
+                            "rounds": 5,
+                            "decode_ms": 100.0,
+                            "tok_per_sec": 100.0,
+                            "avg_tok_per_round": 2.0,
+                            "draft_ms_avg": 1.0,
+                            "verify_ms_avg": 2.0,
+                            "saguaro_hits": 1,
+                            "saguaro_misses": 1,
+                        },
+                    })
+                else:
+                    replies.append({
+                        "choices": [{"message": {"content": f"#### {2 * i}"}}],
+                        "timings": {
+                            "mode": "tp1-dflash2",
+                            "completion_tokens": 30,
+                            "rounds": 10,
+                            "decode_ms": 150.0,
+                            "tok_per_sec": 200.0,
+                            "avg_tok_per_round": 3.0,
+                            "draft_ms_avg": 1.0,
+                            "verify_ms_avg": 2.0,
+                            "saguaro_hits": 2,
+                            "saguaro_misses": 0,
+                        },
+                    })
+            it = iter(replies)
+            with mock.patch.object(sys, "argv", ["eval_fuego.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--evaldata", str(ed), "--gsm8k", "40", "--humaneval", "0", "--parity-prompts", "0", "--out", str(out_p)]), \
+                 mock.patch.object(eval_fuego, "post_chat", side_effect=lambda *a, **k: next(it)):
+                eval_fuego.main()
+            summary = json.loads(out_p.read_text(encoding="utf-8"))
+            self.assertEqual(summary["gsm8k_correct"], 39)
+            self.assertEqual(summary["gsm8k_total"], 40)
+            # 19 * 10 + 20 * 30 + 0 = 790 tokens; 19 * 0.1 + 20 * 0.15 + 0 = 4.9 s; 790 / 4.9 = 161.22 tok/s.
+            self.assertEqual(summary["total_completion_tokens"], 790)
+            self.assertEqual(summary["total_decode_s"], 4.9)
+            self.assertEqual(summary["sustained_tok_per_sec"], round(790 / 4.9, 2))
+            self.assertEqual(summary["avg_tok_per_round"], round(790 / (19 * 5 + 20 * 10), 2))
+
+            # Also accept 1-token immediate stop (rounds=0, decode_ms=0, tok_per_sec=0) and avg_tok_per_round=0.0.
+            one_tok_resp = {
+                "choices": [{"message": {"content": "0"}}],
+                "timings": {
+                    "mode": "ds1214-tp4-switch-dspark",
+                    "completion_tokens": 1,
+                    "rounds": 0,
+                    "decode_ms": 0.0,
+                    "tok_per_sec": 0.0,
+                    "avg_tok_per_round": 0.0,
+                    "draft_ms_avg": 0.0,
+                    "verify_ms_avg": 0.0,
+                    "saguaro_hits": 0,
+                    "saguaro_misses": 0,
+                },
+            }
+            ans, t, mode = eval_fuego._extract_diag_reply(
+                one_tok_resp, reasoning_effort="none", expected_mode=None, ctx="GSM8K #1",
+            )
+            self.assertEqual(ans, "0")
+            self.assertEqual(t["completion_tokens"], 1)
+            self.assertEqual(mode, "ds1214-tp4-switch-dspark")
+
+            two_tok_zero_avg = {
+                "choices": [{"message": {"content": "#### 2"}}],
+                "timings": {
+                    "mode": "ds1214-tp4-switch-ar",
+                    "completion_tokens": 2,
+                    "rounds": 1,
+                    "decode_ms": 12.5,
+                    "tok_per_sec": 160.0,
+                    "avg_tok_per_round": 0.0,
+                    "draft_ms_avg": 0.0,
+                    "verify_ms_avg": 12.5,
+                    "saguaro_hits": 0,
+                    "saguaro_misses": 0,
+                },
+            }
+            ans2, _, _ = eval_fuego._extract_diag_reply(
+                two_tok_zero_avg, reasoning_effort="none", expected_mode="ds1214-tp4-switch-ar", ctx="GSM8K #2",
+            )
+            self.assertEqual(ans2, "#### 2")
 
     def test_committed_validate_cli_exits_zero(self):
         res = subprocess.run([sys.executable, str(REPO_ROOT / "bench/results/validate.py")], capture_output=True, text=True)
