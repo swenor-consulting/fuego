@@ -1,7 +1,7 @@
 # H3 block check
 
-Maintainer to be named before merge. This experimental crate is not part of
-the server build. It runs one BF16 transformer block on an exclusive
+Maintainer: [@cswenor](https://github.com/cswenor). This experimental crate is
+not part of the server build. It runs one BF16 transformer block on an exclusive
 DGX Spark, for FL2VA or Singularity. It does not generate video or audio. The
 operator must have a licence for the weights and comply with its territorial
 restrictions (including the USA, EU, UK and South Korea). Fuego includes no weights,
