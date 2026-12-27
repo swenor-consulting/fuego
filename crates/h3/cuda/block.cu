@@ -23,8 +23,8 @@ struct BlockWeights {
 
 struct Layout {
     int chunk;
-    bf16 *q, *k, *attention_out, *x, *projected, *activated, *mod, *temb;
-    float *v, *mod_acc;
+    bf16 *q, *k, *v, *attention_out, *x, *projected, *activated, *mod, *temb;
+    float* mod_acc;
     void* attention_work;
     size_t bytes;
     Layout(void* base, const AttentionShape& a) : chunk(min(a.rows, slab)) {
@@ -32,7 +32,7 @@ struct Layout {
         const size_t channels = size_t(a.padded) * qkv;
         q = s.take<bf16>(channels);
         k = s.take<bf16>(channels);
-        v = s.take<float>(channels);
+        v = s.take<bf16>(channels);
         attention_out = s.take<bf16>(size_t(a.rows) * qkv);
         x = s.take<bf16>(size_t(chunk) * width);
         projected = s.take<bf16>(size_t(chunk) * (2 * ff)); // packed QKV or MLP
@@ -86,14 +86,14 @@ __global__ void norm_affine(bf16* out, const bf16* x, const bf16* weight,
     }
 }
 
-__global__ void pack_qkv(bf16* q, bf16* k, float* v, const bf16* projected,
+__global__ void pack_qkv(bf16* q, bf16* k, bf16* v, const bf16* projected,
                          const bf16* nq, const bf16* nk, const bf16* coeff,
                          int start, int padded) {
     int local = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
     int r = start + local;
     size_t offset = (size_t(head) * padded + r) * head_dim + d;
     size_t src = size_t(local) * 3 * qkv + head * head_dim + d;
-    v[offset] = __bfloat162float(projected[src + 2 * qkv]);
+    v[offset] = projected[src + 2 * qkv];
     __shared__ float normed[head_dim];
     for (int component = 0; component < 2; ++component) {
         float x = __bfloat162float(projected[src + component * qkv]);
@@ -164,16 +164,17 @@ bool gemm(int rows, int inner, int cols, const bf16* input, const bf16* weight, 
 } // namespace h3
 
 extern "C" size_t h3_workspace_bytes(int rows) {
-    return h3::Layout(nullptr, h3::AttentionShape(rows, false)).bytes;
+    return h3::Layout(nullptr, h3::AttentionShape(rows, h3::AttentionKind::bf16_values)).bytes;
 }
 
 extern "C" size_t h3_attention_workspace_bytes(const h3::AttentionPlan* plan) {
     return h3::AttentionScratch(nullptr, plan->shape).bytes;
 }
 
-extern "C" int h3_attention_create(h3::AttentionPlan** out, int rows, int witness) {
-    if (rows < 1 || rows > (witness ? h3::witness_rows : h3::max_rows)) return CUBLAS_STATUS_INVALID_VALUE;
-    auto plan = new (std::nothrow) h3::AttentionPlan(rows, witness != 0);
+extern "C" int h3_attention_create(h3::AttentionPlan** out, int rows, h3::AttentionKind kind) {
+    const int limit = kind == h3::AttentionKind::dense_witness ? h3::witness_rows : h3::max_rows;
+    if (rows < 1 || rows > limit) return CUBLAS_STATUS_INVALID_VALUE;
+    auto plan = new (std::nothrow) h3::AttentionPlan(rows, kind);
     if (!plan) return CUBLAS_STATUS_ALLOC_FAILED;
     auto status = plan->init();
     if (status != CUBLAS_STATUS_SUCCESS) {
@@ -190,11 +191,18 @@ extern "C" int h3_attention(const h3::AttentionPlan* plan, const void* q, const 
                             const void* v, h3::bf16* out, void* work) {
     using namespace h3;
     AttentionScratch s(work, plan->shape);
-    if (plan->shape.witness)
+    switch (plan->shape.kind) {
+    case AttentionKind::bf16_values:
+        return tiled_attention(*plan, static_cast<const bf16*>(q), static_cast<const bf16*>(k),
+                               static_cast<const bf16*>(v), out, s);
+    case AttentionKind::fp32_values:
+        return tiled_attention(*plan, static_cast<const bf16*>(q), static_cast<const bf16*>(k),
+                               static_cast<const float*>(v), out, s);
+    case AttentionKind::dense_witness:
         return dense_witness(*plan, static_cast<const float*>(q), static_cast<const float*>(k),
                              static_cast<const bf16*>(v), out, s);
-    return tiled_attention(*plan, static_cast<const bf16*>(q), static_cast<const bf16*>(k),
-                           static_cast<const float*>(v), out, s);
+    }
+    return CUBLAS_STATUS_INVALID_VALUE;
 }
 
 extern "C" int h3_forward(const h3::AttentionPlan* plan, const h3::BlockWeights* w, int fl2va,
@@ -221,7 +229,8 @@ extern "C" int h3_forward(const h3::AttentionPlan* plan, const h3::BlockWeights*
         pack_qkv<<<dim3(count, heads), head_dim>>>(s.q, s.k, s.v, s.projected,
                                                   w->norm_q, w->norm_k, coeff, start, a.padded);
     }
-    if (int status = h3_attention(plan, s.q, s.k, s.v, s.attention_out, s.attention_work)) return status;
+    if (int status = tiled_attention(*plan, s.q, s.k, s.v, s.attention_out,
+                                     AttentionScratch(s.attention_work, a))) return status;
     for (int start = 0; start < rows; start += s.chunk) {
         int count = min(rows - start, s.chunk);
         auto x = input + size_t(start) * width;

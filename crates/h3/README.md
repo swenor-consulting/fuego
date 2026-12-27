@@ -54,8 +54,10 @@ cargo run --locked --release -p fuego-h3 --features cuda --bin h3-block-check --
   afterwards. Embedding generation and that rounding choice are not part of this check.
   Attention processes every pair of rows in one unmasked, noncausal document, up
   to 55,730 rows. It normalizes and rotates Q and K in FP32, rounds them once to
-  BF16, and computes FP32 scores, softmax and weighted sums in tiles. The
-  materialized FP32-score witness is test-only and limited to 4,096 rows.
+  BF16, and computes FP32 scores. The value product uses BF16 exponentials and
+  BF16 values with FP32 sums; online softmax tracks an FP32 normalizer over
+  the same rounded exponentials. The FP32 value-product comparison and the
+  materialized FP32-score witness are test-only; the latter stops at 4,096 rows.
 - `FP32` and `BF16` are separate local safetensors files, each containing `bBLOCK.out`
   with the matching shape, from the same input and effective weights. Use an
   independent no-TF32 FP32 reference and the original's BF16 SDPA path, not an INT8 output.
@@ -64,8 +66,9 @@ cargo run --locked --release -p fuego-h3 --features cuda --bin h3-block-check --
 - Case field `row_runs` is a comma-separated list of `count:tag`. The tag is `level*3+kind`
   (video 0, text 1, audio 2); all rows must be covered exactly once in packed order.
 - `BUDGET-MiB` is the available operator budget after OS and CUDA driver headroom.
-  `RUNS` is 5–1,000. The command only records times at 384 rows after the parity gate
-  passes. The numbers are isolated block measurements, not step or video speed.
+  `RUNS` is 5–1,000. The command only records times at 384, 42,837, or 55,730
+  rows after the parity gate passes. The numbers are isolated block measurements, not step
+  or video speed.
 
 Stdout starts with the verified case SHA-256. The next four lines are relative L2, largest absolute error
 and cosine for Fuego output, original BF16 output, Fuego update and original BF16
@@ -99,11 +102,12 @@ The test allocates one model-sized synthetic block at a time, compares both
 recipes to the scalar FP64 implementation at 529 rows, and prints elapsed time
 for each recipe including synthetic weight creation and upload.
 
-The attention-only CUDA tests compare identical BF16-exact operands between
-the tiled and dense paths at tile and row limits, then check selected queries
-against every key at 4,097 and 55,730 rows:
+The attention-only CUDA tests compare both tiled value products with the dense
+witness on identical BF16-exact operands. They also check selected queries
+against every key at 4,097 and 55,730 rows, and verify that the BF16 path
+normalizes the same weights that enter the value product:
 
 ```sh
 cargo test --locked --release -p fuego-h3 --features cuda \
-  tiled_attention_matches -- --ignored --nocapture --test-threads=1
+  cuda::spark_test::attention_ -- --ignored --nocapture --test-threads=1
 ```

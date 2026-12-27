@@ -1,6 +1,7 @@
 use crate::{
     bundle::{self, Recipe, WIDTH},
     case::Case,
+    fixture::MAX_ROWS,
     metrics::{difference, original_differences, Difference},
 };
 use fuego_bundle::{Dtype, MemoryBudget, Upload, STAGING_BYTES};
@@ -11,12 +12,11 @@ use fuego_kernels::{
 use std::{ffi::c_void, path::Path, ptr};
 
 const ROPE_PAIRS: usize = 48;
-use crate::fixture::MAX_ROWS;
 
 extern "C" {
     fn h3_workspace_bytes(rows: i32) -> usize;
     fn fuego_cublaslt_workspace_bytes() -> usize;
-    fn h3_attention_create(plan: *mut *mut c_void, rows: i32, witness: i32) -> i32;
+    fn h3_attention_create(plan: *mut *mut c_void, rows: i32, kind: AttentionKind) -> i32;
     fn h3_attention_destroy(plan: *mut c_void);
     #[cfg(test)]
     fn h3_attention_workspace_bytes(plan: *const c_void) -> usize;
@@ -160,13 +160,24 @@ fn upload(backend: &mut CudaUpload, data: &[u8]) -> Result<CudaWeight, String> {
     Ok(dst)
 }
 
+// Same discriminants as AttentionKind in cuda/attention.cuh.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i32)]
+enum AttentionKind {
+    Bf16Values = 0,
+    #[cfg(test)]
+    Fp32Values = 1,
+    #[cfg(test)]
+    DenseWitness = 2,
+}
+
 struct AttentionPlan(*mut c_void);
 
 impl AttentionPlan {
-    fn new(rows: usize, witness: bool) -> Result<Self, String> {
+    fn new(rows: usize, kind: AttentionKind) -> Result<Self, String> {
         let mut plan = ptr::null_mut();
         check(
-            unsafe { h3_attention_create(&mut plan, rows as i32, i32::from(witness)) },
+            unsafe { h3_attention_create(&mut plan, rows as i32, kind) },
             "H3 attention GEMM plan",
         )?;
         Ok(Self(plan))
@@ -201,7 +212,7 @@ impl<'a> DeviceBlock<'a> {
         work_bytes: usize,
     ) -> Result<Self, String> {
         Ok(Self {
-            attention: AttentionPlan::new(rows, false)?,
+            attention: AttentionPlan::new(rows, AttentionKind::Bf16Values)?,
             weights,
             recipe,
             rows,
@@ -327,7 +338,7 @@ impl Job<'_> {
             update: difference(&actual, self.fp32, Some(&input))?,
             baseline_update,
         };
-        if rows != 384 || !parity.passes() {
+        if !matches!(rows, 384 | 42_837 | MAX_ROWS) || !parity.passes() {
             return Ok(Report {
                 parity,
                 timing: None,

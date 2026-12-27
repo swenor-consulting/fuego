@@ -4,6 +4,8 @@
 #include <cuda_bf16.h>
 #include <cublasLt.h>
 #include <math_constants.h>
+#include <algorithm>
+#include <type_traits>
 
 namespace h3 {
 using bf16 = __nv_bfloat16;
@@ -16,13 +18,20 @@ static_assert(heads % tile_heads == 0);
 
 inline int padded_rows(int rows) { return (rows + 63) / 64 * 64; }
 
+enum class AttentionKind : int { bf16_values = 0, fp32_values = 1, dense_witness = 2 };
+
 struct AttentionShape {
     int rows, padded, queries, keys, score_stride;
-    bool witness;
+    AttentionKind kind;
 
-    AttentionShape(int rows, bool witness) :
-        rows(rows), padded(padded_rows(rows)), queries(witness ? rows : min(rows, query_tile)),
-        keys(witness ? rows : min(rows, key_tile)), score_stride(padded_rows(keys)), witness(witness) {}
+    AttentionShape(int rows, AttentionKind kind) :
+        rows(rows), padded(padded_rows(rows)),
+        queries(kind == AttentionKind::dense_witness ? rows : std::min(rows, query_tile)),
+        keys(kind == AttentionKind::dense_witness ? rows : std::min(rows, key_tile)),
+        score_stride(padded_rows(keys)), kind(kind) {}
+
+    bool witness() const { return kind == AttentionKind::dense_witness; }
+    bool bf16_product() const { return kind == AttentionKind::bf16_values; }
 };
 // CUDA 13.0's recommended cuBLAS workspace for sm12x. The score plan uses
 // only caller-supplied device workspace; no legacy cuBLAS workspace pool.
@@ -41,16 +50,19 @@ struct Scratch {
 
 struct AttentionScratch {
     float *scores, *weighted;
+    bf16* probabilities;
     float2* stats;
     void* gemm;
     size_t bytes;
 
     AttentionScratch(void* base, const AttentionShape& s) {
         Scratch p{0, static_cast<char*>(base)};
-        const int batch = s.witness ? 1 : tile_heads;
-        scores = p.take<float>(size_t(batch) * s.queries * s.score_stride);
-        weighted = s.witness ? nullptr : p.take<float>(size_t(batch) * s.queries * head_dim);
-        stats = s.witness ? nullptr : p.take<float2>(size_t(batch) * s.queries);
+        const int batch = s.witness() ? 1 : tile_heads;
+        const size_t tile = size_t(batch) * s.queries * s.score_stride;
+        scores = p.take<float>(tile);
+        probabilities = s.bf16_product() ? p.take<bf16>(tile) : nullptr;
+        weighted = s.witness() ? nullptr : p.take<float>(size_t(batch) * s.queries * head_dim);
+        stats = s.witness() ? nullptr : p.take<float2>(size_t(batch) * s.queries);
         gemm = p.take<char>(score_workspace_bytes);
         bytes = p.bytes;
     }
@@ -121,7 +133,7 @@ struct AttentionPlan {
     // Index 0 is full (or the only tile); index 1 is the short final tile.
     AttentionGemm scores[2][2], values[2][2];
 
-    AttentionPlan(int rows, bool witness) : shape(rows, witness) {}
+    AttentionPlan(int rows, AttentionKind kind) : shape(rows, kind) {}
 
     ~AttentionPlan() {
         if (handle) cublasLtDestroy(handle);
@@ -131,7 +143,7 @@ struct AttentionPlan {
         const auto& s = shape;
         const int qs[] = {s.queries, s.rows % s.queries};
         const int ks[] = {s.keys, s.rows % s.keys};
-        const int batch = s.witness ? 1 : tile_heads;
+        const int batch = s.witness() ? 1 : tile_heads;
         const int64_t operands = int64_t(s.padded) * head_dim;
         const int64_t score_tile = int64_t(s.queries) * s.score_stride;
         const int64_t value_tile = int64_t(s.queries) * head_dim;
@@ -139,12 +151,13 @@ struct AttentionPlan {
         for (int q = 0; q < 2 && qs[q]; ++q) {
             for (int k = 0; k < 2 && ks[k]; ++k) {
                 const MatrixShape p{ks[k], qs[q], s.score_stride, score_tile};
-                auto status = scores[q][k].init(handle, pref, s.witness ? CUDA_R_32F : CUDA_R_16BF,
+                auto status = scores[q][k].init(handle, pref, s.witness() ? CUDA_R_32F : CUDA_R_16BF,
                     true, batch, {head_dim, ks[k], head_dim, operands},
                     {head_dim, qs[q], head_dim, operands}, p);
                 if (status != CUBLAS_STATUS_SUCCESS) return status;
-                if (!s.witness) {
-                    status = values[q][k].init(handle, pref, CUDA_R_32F, false, batch,
+                if (!s.witness()) {
+                    auto dtype = s.bf16_product() ? CUDA_R_16BF : CUDA_R_32F;
+                    status = values[q][k].init(handle, pref, dtype, false, batch,
                         {head_dim, ks[k], head_dim, operands}, p, {head_dim, qs[q], head_dim, value_tile});
                     if (status != CUBLAS_STATUS_SUCCESS) return status;
                 }
@@ -246,10 +259,12 @@ __device__ float row_reduce(float x, float* shared) {
     return shared[0];
 }
 
-__global__ void update_softmax(float* scores, float* weighted, float2* stats,
+template<bool bf16_product>
+__global__ void update_softmax(float* scores, bf16* probabilities, float* weighted, float2* stats,
                                int keys, int stride, int queries, bool first) {
     const int row = blockIdx.y * queries + blockIdx.x;
     scores += size_t(row) * stride;
+    if constexpr (bf16_product) probabilities += size_t(row) * stride;
     const int d = threadIdx.x;
     const float previous = first ? -CUDART_INF_F : stats[row].x;
     float largest = previous;
@@ -262,8 +277,16 @@ __global__ void update_softmax(float* scores, float* weighted, float2* stats,
     float sum = 0.0f;
     for (int k = d; k < keys; k += blockDim.x) {
         const float p = expf(scores[k] - next);
-        scores[k] = p;
-        sum += p;
+        if constexpr (bf16_product) {
+            const bf16 rounded = __float2bfloat16(p);
+            probabilities[k] = rounded;
+            // Keep the denominator in FP32, but normalize the same
+            // numerators that enter the value product.
+            sum += __bfloat162float(rounded);
+        } else {
+            scores[k] = p;
+            sum += p;
+        }
     }
     const float tile_sum = row_reduce<false>(sum, totals);
     if (d == 0) stats[row] = make_float2(next, first ? tile_sum : carry * stats[row].y + tile_sum);
@@ -277,8 +300,11 @@ __global__ void normalize_tile(bf16* out, const float* weighted, const float2* s
     out[dst + d] = __float2bfloat16(weighted[row * head_dim + d] / stats[row].y);
 }
 
-inline int tiled_attention(const AttentionPlan& plan, const bf16* q, const bf16* k, const float* v,
+template<typename Value>
+inline int tiled_attention(const AttentionPlan& plan, const bf16* q, const bf16* k, const Value* v,
                            bf16* out, const AttentionScratch& work) {
+    constexpr bool bf16_product = std::is_same_v<Value, bf16>;
+    const void* probabilities = bf16_product ? static_cast<void*>(work.probabilities) : work.scores;
     const auto& s = plan.shape;
     for (int h = 0; h < heads; h += tile_heads) {
         const size_t head_base = size_t(h) * s.padded;
@@ -295,9 +321,10 @@ inline int tiled_attention(const AttentionPlan& plan, const bf16* q, const bf16*
                 // The scores, probabilities, and running sums share the default
                 // stream; no score or workspace can be overwritten out of order.
                 const bool first = kr == 0;
-                update_softmax<<<dim3(queries, tile_heads), 256>>>(work.scores, work.weighted,
+                update_softmax<bf16_product><<<dim3(queries, tile_heads), 256>>>(
+                    work.scores, work.probabilities, work.weighted,
                     work.stats, keys, s.score_stride, s.queries, first);
-                if (plan.values[qi][ki].multiply(plan.handle, v + key_base, work.scores,
+                if (plan.values[qi][ki].multiply(plan.handle, v + key_base, probabilities,
                         work.weighted, work.gemm, 1.0f, first ? 0.0f : 1.0f)
                         != CUBLAS_STATUS_SUCCESS) return -7;
             }
