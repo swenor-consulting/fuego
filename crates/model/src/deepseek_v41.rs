@@ -19,6 +19,12 @@ use fuego_kernels::*;
 use fuego_rdma::RdmaGroup;
 use std::ffi::c_void;
 
+/// Maximum sequence length of the varlen batch indexer: its CUDA keep bitmap
+/// holds 512 × 32 positions, and ratio-1 layers index every token.
+pub const VARLEN_BATCH_MAX_SEQ: usize = 16_384;
+
+const UMA_BW_REDUCE_MIN_ELEMS: usize = 64 * 5120;
+
 /// Slice a row-major 2D byte matrix `[rows, row_bytes]` along rows `[r0 .. r0 + nr]`.
 fn slice_rows(data: &[u8], row_bytes: usize, r0: usize, nr: usize) -> Vec<u8> {
     let start = r0 * row_bytes;
@@ -1540,7 +1546,7 @@ impl DeepSeekV41Runner {
         let stream = self.stream;
         if self.layout.tp_size == 4 {
             let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
-            if n_elems >= 64 * 5120 {
+            if n_elems >= UMA_BW_REDUCE_MIN_ELEMS {
                 // Zero-copy GPU-UMA Bandwidth-Optimal Ring Reduce-Scatter + AllGather (kills 420 MB CPU copy at 4k!)
                 crate::tp::uma_allreduce_4_ring_bw_inplace(rdma, buf_ptr, n_elems, stream);
             } else {
@@ -3738,6 +3744,7 @@ impl DeepSeekV41Runner {
                     let sc = hd / 32; // 8
                     let row_bytes = hd + sc; // 264
                     let n_total_cols = (self.cfg.engram_max_ngram_size - 1) * self.cfg.engram_n_heads; // 24
+                    let eng_elems = t * (self.cfg.hc_mult + 1) * h_dim;
 
                     let mut packed = if self.layout.tp_rank == host_rank {
                         let tbl = self.layers[idx].engram.as_mut().unwrap().table.as_mut().unwrap();
@@ -3746,8 +3753,9 @@ impl DeepSeekV41Runner {
                         vec![0u8; n_rows * row_bytes]
                     };
                     if self.layout.tp_size > 1 {
-                        // Dedicated slots 4,5 (Switch 1-Hop Direct on Switch, 2-Hop relay on Ring!), chunked <= 4 MB!
-                        self.fence_uma_if(t > 16);
+                        // The Engram reduction can use the bandwidth ring even for a short
+                        // final chunk. Its reduce-scatter reuses the preceding FFN's slots.
+                        self.fence_uma_if(t > 16 || (h_len < n_total_cols && eng_elems >= UMA_BW_REDUCE_MIN_ELEMS));
                         let grp = self.rdma.as_mut().unwrap();
                         let use_1hop = crate::tp::use_switch_1hop_uma(grp);
                         const MAX_BCAST_BYTES: usize = 4 * 1024 * 1024;
@@ -3804,9 +3812,9 @@ impl DeepSeekV41Runner {
                             );
                         }
                     }
-                    // Sum partial [t, 25600] across TP ranks on dedicated slots 6,7 (zero race with Attn/FFN/Engram bcast!)
+                    // The small reduction uses dedicated slots 6/7; the bandwidth ring shares slots with FFN.
                     if self.layout.tp_size > 1 && h_len < n_total_cols {
-                        self.allreduce_bf16_inplace_slot(self.scratch.engram_kv.ptr, t * (self.cfg.hc_mult + 1) * h_dim, 6);
+                        self.allreduce_bf16_inplace_slot(self.scratch.engram_kv.ptr, eng_elems, 6);
                     }
                     {
                         let eng = self.layers[idx].engram.as_ref().unwrap();
@@ -5656,7 +5664,8 @@ impl DeepSeekV41Runner {
         }
     }
 
-    /// Allocate a lightweight per-user KV slot (`~17 MB` for `max_seq_slot=4096`) for Continuous Multi-User Batching!
+    /// Allocate per-user KV and DSpark buffers for a batch slot. The compressed
+    /// KV and index buffers grow with `max_seq_slot`.
     pub fn alloc_kv_slot(&self, max_seq_slot: usize) -> DsKvSlot {
         let mut kv_states = Vec::with_capacity(self.layers.len());
         for layer in &self.layers {
@@ -6211,6 +6220,12 @@ impl DeepSeekV41Runner {
         assert!(b >= 1 && b <= 16 && t >= 1 && t <= self.scratch.max_t);
         assert_eq!(slot_of_tok.len(), t);
         assert_eq!(pos_of_tok.len(), t);
+        let max_pos = pos_of_tok.iter().copied().max().unwrap_or(0);
+        if max_pos >= VARLEN_BATCH_MAX_SEQ {
+            return Err(format!(
+                "varlen batch position {max_pos} exceeds the {VARLEN_BATCH_MAX_SEQ}-token sequence limit"
+            ));
+        }
 
         let h_dim = self.cfg.hidden_size;
         let head_dim = self.cfg.head_dim;
@@ -6280,7 +6295,6 @@ impl DeepSeekV41Runner {
 
         // Pre-upload ALL 40 layers' per-slot window_kv, compress_kv, index_k, and ratio-2 comp state pointers ONCE
         let n_layers = self.layers.len();
-        let max_pos = pos_of_tok.iter().copied().max().unwrap_or(0);
         let mut all_win_ptrs = vec![std::ptr::null_mut::<c_void>(); n_layers * 16];
         let mut all_cmp_ptrs = vec![std::ptr::null_mut::<c_void>(); n_layers * 16];
         let mut all_idx_k_ptrs = vec![std::ptr::null_mut::<c_void>(); n_layers * 16];
