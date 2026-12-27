@@ -23,9 +23,10 @@ import sys
 import time
 import urllib.request
 
+from sse_reader import VALID_EFFORTS, allowed_efforts_for_model, sse_chat
+
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
 ZERO_SHA = "0" * 40
-VALID_EFFORTS = {"none", "low", "medium", "high", "xhigh", "enabled"}
 
 
 WORKLOADS = [
@@ -83,134 +84,6 @@ def detect_model_info(base_url, requested_model=None, api_key=None):
     return entry["id"], max_seq
 
 
-def _reject_json_constant(constant):
-    raise json.JSONDecodeError(f"Non-standard JSON constant {constant!r}", constant, 0)
-
-
-def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
-    body = {
-        "model": model,
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "temperature": 0.0,
-        "stream": True,
-    }
-    if extra:
-        body.update(extra)
-    hdrs = {"Content-Type": "application/json"}
-    if api_key:
-        hdrs["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(
-        f"{base_url.rstrip('/')}/v1/chat/completions",
-        data=json.dumps(body).encode("utf-8"),
-        headers=hdrs,
-        method="POST",
-    )
-    t0 = time.perf_counter()
-    t_first = None
-    chunks = 0
-    text_parts = []
-    usage = {}
-    timings = {}
-    finish_reason = None
-    saw_done = False
-    with urllib.request.urlopen(req, timeout=300) as resp:
-        for raw in resp:
-            line = raw.decode("utf-8", errors="replace").strip()
-            if not line.startswith("data:"):
-                continue
-            payload = line[5:].strip()
-            if payload == "[DONE]":
-                saw_done = True
-                break
-            try:
-                obj = json.loads(payload, parse_constant=_reject_json_constant)
-            except json.JSONDecodeError as exc:
-                raise RuntimeError(f"Malformed JSON in SSE data line: {exc}") from exc
-            if not isinstance(obj, dict):
-                raise RuntimeError(f"Expected JSON object in SSE data line, got {type(obj).__name__}")
-            if obj.get("usage") is not None:
-                if not isinstance(obj["usage"], dict):
-                    raise RuntimeError(f"Expected JSON object for SSE usage, got {type(obj['usage']).__name__}")
-                if obj["usage"]:
-                    usage = obj["usage"]
-            if obj.get("timings") is not None:
-                if not isinstance(obj["timings"], dict):
-                    raise RuntimeError(f"Expected JSON object for SSE timings, got {type(obj['timings']).__name__}")
-                if obj["timings"]:
-                    timings = obj["timings"]
-            ch = obj.get("choices") or []
-            if ch:
-                if ch[0].get("finish_reason") is not None:
-                    finish_reason = ch[0]["finish_reason"]
-                delta = ch[0].get("delta") or {}
-                if (extra or {}).get("reasoning_effort") == "none" and delta.get("reasoning_content"):
-                    raise RuntimeError("Unexpected reasoning_content emitted while reasoning_effort='none'")
-                content = delta.get("content") or ""
-                if content:
-                    if t_first is None:
-                        t_first = time.perf_counter()
-                    chunks += 1
-                    text_parts.append(content)
-    t_end = time.perf_counter()
-    if not saw_done:
-        raise RuntimeError("SSE stream ended prematurely without [DONE]")
-    if t_first is None:
-        raise RuntimeError("No visible content tokens received in SSE stream")
-    ttft_ms = (t_first - t0) * 1e3
-    total_ms = (t_end - t0) * 1e3
-    gen_s = max(t_end - t_first, 1e-6)
-    if "completion_tokens" not in usage or usage["completion_tokens"] is None:
-        raise RuntimeError("Missing completion_tokens in SSE usage")
-    raw_comp = usage["completion_tokens"]
-    if type(raw_comp) is not int or raw_comp <= 0:
-        raise RuntimeError(f"Expected positive completion_tokens in SSE usage, got {raw_comp!r}")
-    comp_toks = raw_comp
-    if not isinstance(finish_reason, str) or not finish_reason:
-        raise RuntimeError("Missing finish_reason in SSE stream")
-    if finish_reason not in ("stop", "length"):
-        raise RuntimeError(f"Invalid finish_reason in SSE stream: {finish_reason!r}")
-    if "prompt_tokens" not in usage or usage["prompt_tokens"] is None:
-        raise RuntimeError("Missing prompt_tokens in SSE usage")
-    raw_prompt = usage["prompt_tokens"]
-    if type(raw_prompt) is not int or raw_prompt <= 0:
-        raise RuntimeError(f"Expected positive prompt_tokens in SSE usage, got {raw_prompt!r}")
-    prompt_toks = raw_prompt
-    ctd = usage.get("completion_tokens_details")
-    if ctd is not None and not isinstance(ctd, dict):
-        raise RuntimeError(f"Expected JSON object for completion_tokens_details, got {type(ctd).__name__}")
-    if isinstance(ctd, dict) and "reasoning_tokens" in ctd:
-        raw_rt = ctd["reasoning_tokens"]
-    elif "reasoning_tokens" in usage:
-        raw_rt = usage["reasoning_tokens"]
-    else:
-        raise RuntimeError("Missing reasoning_tokens in SSE usage")
-    if type(raw_rt) is not int or raw_rt < 0:
-        raise RuntimeError(f"Invalid reasoning_tokens in SSE usage (expected non-negative int, got {raw_rt!r})")
-    reasoning_toks = raw_rt
-    effort = (extra or {}).get("reasoning_effort")
-    if effort == "none" and reasoning_toks != 0:
-        raise RuntimeError(f"Emitted reasoning_tokens={reasoning_toks} while reasoning_effort='none'")
-    max_rsn_extra = (extra or {}).get("max_reasoning_tokens")
-    if max_rsn_extra is not None and comp_toks + reasoning_toks > max_tokens + max_rsn_extra:
-        raise RuntimeError(f"Token total ({comp_toks} + {reasoning_toks}) exceeds {max_tokens + max_rsn_extra}")
-    # Use steady post-TTFT decode tok/s when comp_toks > 1
-    decode_tps = ((comp_toks - 1) / gen_s) if comp_toks > 1 else (comp_toks / max(total_ms * 1e-3, 1e-6))
-    decode_tps_val = round(decode_tps, 2) if decode_tps >= 0.01 else float(f"{decode_tps:.6g}")
-    rec = {
-        "prompt_tokens": prompt_toks,
-        "completion_tokens": comp_toks,
-        "reasoning_tokens": reasoning_toks,
-        "ttft_ms": round(ttft_ms, 2),
-        "total_ms": round(total_ms, 2),
-        "decode_tps": decode_tps_val,
-        "finish_reason": finish_reason,
-        "timings": timings,
-        "_text": "".join(text_parts),
-    }
-    return rec
-
-
 def make_filler_prompt(approx_tokens):
     # Deterministic non-trivial technical prose (~120 tokens per paragraph)
     para = (
@@ -264,10 +137,18 @@ def main():
 
     # Query /v1/models for model id (when not passed) and server max_model_len
     model, max_seq = detect_model_info(args.url, requested_model=args.model, api_key=api_key)
+    allowed_eff = allowed_efforts_for_model(model)
+    if args.reasoning_effort not in allowed_eff:
+        raise ValueError(
+            f"--reasoning-effort must be one of {sorted(allowed_eff)} for model {model!r}, got {args.reasoning_effort!r}"
+        )
     print(f"=== Benchmarking [{args.label}] url={args.url} model={model} max_seq={max_seq} ===", flush=True)
 
-    # Warmup (short 16-tok request so CUDA graphs & caches are warm; always effort=none so it finishes fast with visible text)
-    _ = sse_chat(args.url, model, [{"role": "user", "content": "Say hello in five words."}], 16, extra={"reasoning_effort": "none"}, api_key=api_key)
+    # Warmup (short 16-tok request so CUDA graphs & caches are warm; unmeasured, may end without visible text)
+    _ = sse_chat(
+        args.url, model, [{"role": "user", "content": "Say hello in five words."}], 16,
+        extra={"reasoning_effort": "none"}, api_key=api_key, allow_empty_completion=True,
+    )
 
     results = {
         "label": args.label,

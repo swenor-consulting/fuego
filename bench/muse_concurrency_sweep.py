@@ -56,7 +56,7 @@ def is_server_capacity_http_error(exc: Exception) -> bool:
 
 
 def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c: int, pass_idx: int, rep: int, max_tokens: int, reasoning_effort: str = "none", allow_natural_stop: bool = False):
-    _ = sse_chat(url, model, [{"role": "user", "content": f"Reset conc {sz} c{c} p{pass_idx} r{rep}."}], max_tokens=2, reasoning_effort="none")
+    _ = sse_chat(url, model, [{"role": "user", "content": f"Reset conc {sz} c{c} p{pass_idx} r{rep}."}], max_tokens=2, reasoning_effort="none", allow_empty_completion=True)
 
     wall_start = [0.0]
 
@@ -239,7 +239,7 @@ def main():
     args = ap.parse_args()
 
     model = detect_model(args.url)
-    _ = sse_chat(args.url, model, [{"role": "user", "content": "Say ready in one word."}], max_tokens=8, reasoning_effort="none")
+    _ = sse_chat(args.url, model, [{"role": "user", "content": "Say ready in one word."}], max_tokens=8, reasoning_effort="none", allow_empty_completion=True)
 
     harness_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     helper_sha = hashlib.sha256((Path(__file__).resolve().parent / "muse_context_sweep.py").read_bytes()).hexdigest()

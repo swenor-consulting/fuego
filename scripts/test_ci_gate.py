@@ -254,7 +254,7 @@ class TestScript(unittest.TestCase):
         nvcc = "/usr/local/cuda/bin/nvcc"
         self.assertEqual(script.count(nvcc), 1)
         self.write("scripts/ci_spark.sh", script.replace(nvcc, str(self.bin / "nvcc")))
-        for name in ("scripts/ci_gate.py", "scripts/spark_speed.py", "bench/ds1214_head_to_head.py", "bench/results/v1.json"):
+        for name in ("scripts/ci_gate.py", "scripts/spark_speed.py", "bench/ds1214_head_to_head.py", "bench/sse_reader.py", "bench/results/v1.json"):
             self.write(name, (ROOT / name).read_text(encoding="utf-8"))
         self.write("bench/results/validate.py", "")
         for test in ("bench/results/test_validate.py", "scripts/test_ci_gate.py"):

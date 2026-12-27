@@ -35,6 +35,7 @@ import eval_broad  # noqa: E402
 import eval_fuego  # noqa: E402
 import muse_concurrency_sweep  # noqa: E402
 import muse_context_sweep  # noqa: E402
+import sse_reader  # noqa: E402
 import validate  # noqa: E402
 
 PROTOCOL_DOC = REPO_ROOT / "bench/TESTING_PROTOCOL.md"
@@ -1270,6 +1271,18 @@ def _mut_wl_avg_decode_tps_mismatch(f: FixtureEnv):
     f.speed_none_art["avg_decode_tps"] = 999.0
     f.sync_all()
 
+def _mut_pf_pt_below_band(f: FixtureEnv):
+    pf = f.speed_none_art["prefill"]["512"]
+    pf["prompt_tokens"] = 512 - 65
+    pf["prefill_tps"] = round(1000.0 * (pf["prompt_tokens"] - pf["cached_prefix_tokens"]) / pf["prefill_ms"], 1)
+    f.sync_all()
+
+def _mut_pf_pt_above_band(f: FixtureEnv):
+    pf = f.speed_none_art["prefill"]["512"]
+    pf["prompt_tokens"] = 512 + 257
+    pf["prefill_tps"] = round(1000.0 * (pf["prompt_tokens"] - pf["cached_prefix_tokens"]) / pf["prefill_ms"], 1)
+    f.sync_all()
+
 def _mut_pf_cached_missing(f: FixtureEnv):
     f.speed_none_art["prefill"]["512"].pop("cached_prefix_tokens")
     f.sync_all()
@@ -1798,6 +1811,25 @@ def _mut_cloud_speed_short_zero_pt(f: FixtureEnv):
     f.cloud_speed_art["sizes"]["short"]["fresh"][0]["prompt_tokens"] = 0
     f.write_registries()
 
+def _mut_cloud_tuning_obs_sha_mismatch(f: FixtureEnv):
+    f.cloud_entry["status"] = "tuning"
+    f.cloud_entry.pop("speed_sha256", None)
+    obs_p = f.root / f"bench/results/runs/cloud/{f.cloud_slug}/observations.json"
+    obs_p.write_text('{"note": "obs"}\n', encoding="utf-8")
+    f.cloud_entry["observations_sha256"] = "0" * 64
+    f.write_registries(refresh_cloud_shas=False)
+
+def _mut_cloud_tuning_obs_symlink(f: FixtureEnv):
+    f.cloud_entry["status"] = "tuning"
+    f.cloud_entry.pop("speed_sha256", None)
+    target = f.root / "bench/results/cloud_v1.json"
+    obs_p = f.root / f"bench/results/runs/cloud/{f.cloud_slug}/observations.json"
+    if obs_p.exists() or obs_p.is_symlink():
+        obs_p.unlink()
+    os.symlink(target, obs_p)
+    f.cloud_entry["observations_sha256"] = _sha256_bytes(target.read_bytes())
+    f.write_registries(refresh_cloud_shas=False)
+
 def _mut_url_rfc1918(f: FixtureEnv):
     f.speed_none_art["url"] = "http://192.168.1.50:18080"
     f.sync_all()
@@ -2128,8 +2160,10 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        "prefill `cached_prefix_tokens` (`0`, or `0`/`68` Muse), `completion_tokens`/`finish_reason` bounds, `ttft_ms >= prefill_ms`, and `prefill_tps = 1000 * (prompt_tokens - cached_prefix_tokens) / prefill_ms`",
+        "prefill `prompt_tokens` calibration band (`target - 64 .. target + 256`), `cached_prefix_tokens` (`0`, or `0`/`68` Muse), `completion_tokens`/`finish_reason` bounds, `ttft_ms >= prefill_ms`, and `prefill_tps = 1000 * (prompt_tokens - cached_prefix_tokens) / prefill_ms`",
         [
+            ("prefill prompt_tokens below target - 64", _mut_pf_pt_below_band, r"prefill\.512\.tokens out of calibrated range"),
+            ("prefill prompt_tokens above target + 256", _mut_pf_pt_above_band, r"prefill\.512\.tokens out of calibrated range"),
             ("prefill cached_prefix_tokens missing", _mut_pf_cached_missing, r"cached_prefix_tokens must be 0 or 68"),
             ("prefill cached_prefix_tokens invalid on Muse", _mut_pf_cached_bad_muse, r"cached_prefix_tokens must be 0 or 68"),
             ("prefill cached_prefix_tokens=68 on DeepSeek", _mut_pf_cached_68_on_deep, r"cached_prefix_tokens must be 0"),
@@ -2275,7 +2309,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
     ),
     # Row 6
     (
-        "top-level keys, `version == 1`, and `none` `protocol_sha256`",
+        "top-level keys, `version == 1`, and original `none` `protocol_sha256`",
         [
             ("unexpected top-level key", _mut_cloud_extra_top_key, r"cloud_v1\.json: unexpected top-level keys"),
             ("version != 1", _mut_cloud_bad_version, r"cloud_v1\.json: version must be 1"),
@@ -2301,7 +2335,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        "valid calendar UTC `measured_at`, valid `reasoning_effort`, and matching per-effort `protocol_sha256`",
+        "valid calendar UTC `measured_at`, valid `reasoning_effort`, and matching original per-effort `protocol_sha256`",
         [
             ("non-UTC measured_at", _mut_cloud_bad_measured_at, r"invalid measured_at"),
             ("impossible calendar date measured_at (2026-02-31)", _mut_invalid_calendar_cloud_measured_at, r"invalid measured_at"),
@@ -2354,6 +2388,13 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
             ("prompt_tokens outside +/- 32", _mut_cloud_speed_pt_oob, r"prompt_tokens outside \+/-32"),
             ("short missing prompt_tokens", _mut_cloud_speed_short_missing_pt, r"short\.prompt_tokens: must be positive int"),
             ("short zero prompt_tokens", _mut_cloud_speed_short_zero_pt, r"short\.prompt_tokens: must be positive int"),
+        ],
+    ),
+    (
+        "optional tuning `observations.json` non-symlink SHA-256",
+        [
+            ("tuning observations_sha256 mismatch", _mut_cloud_tuning_obs_sha_mismatch, r"observations_sha256 mismatch"),
+            ("tuning observations.json symlink", _mut_cloud_tuning_obs_symlink, r"must not traverse symlink"),
         ],
     ),
     # Row 7
@@ -2502,26 +2543,59 @@ def _p_eval_broad_task_ids(tc: unittest.TestCase, tmp: Path):
     with tc.assertRaisesRegex(RuntimeError, r"count 1 != protocol total 60"):
         eval_broad.verify_task_ids_digest("mmlu_pro", bad_rows[:1], proto)
 
-def _p_eval_broad_no_mrt(tc: unittest.TestCase, tmp: Path):
+def _p_eval_broad_post_chat_fields(tc: unittest.TestCase, tmp: Path):
+    # Verify --protocol sends each suite's manifest max_tokens, use_spec=True, and never max_reasoning_tokens.
+    proto = json.loads((REPO_ROOT / "bench/results/quality_v1_5_protocol.json").read_text(encoding="utf-8"))
+    ed = tmp / "eb_evaldata"
+    ed.mkdir(exist_ok=True)
+    suite_rows = {
+        "gpqa": ([{"problem": "Q?", "solution": "\\boxed{A}"}], "gpqa_v1_60.jsonl"),
+        "mmlu_pro": ([{"question_id": "1", "question": "Q?", "options": ["x", "y"], "answer": "A"}], "mmlu_pro_v1_60.jsonl"),
+        "ifeval": ([{"key": "1", "prompt": "Say ok", "instruction_id_list": ["punctuation:no_comma"], "kwargs": [{}]}], "ifeval_v1_60.jsonl"),
+        "livecodebench": ([{"question_id": "1", "question_content": "print 1", "public_test_cases": "[]", "private_test_cases": "[]"}], "livecodebench_v1_60.jsonl"),
+    }
+    mini_proto = copy.deepcopy(proto)
+    mini_proto["decoding"]["max_tokens"] = {"gpqa": 1111, "mmlu_pro": 2222, "ifeval": 3333, "livecodebench": 4444}
+    for sk, (rows, fname) in suite_rows.items():
+        (ed / fname).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        mini_proto["suites"][sk]["total"] = 1
+        mini_proto["suites"][sk]["task_ids_sha256"] = eval_broad.verify_task_ids_digest(sk, rows, None)
+    proto_p = tmp / "mini_proto.json"
+    proto_p.write_text(json.dumps(mini_proto), encoding="utf-8")
+
     sent = []
     def fake_urlopen(req, timeout=None):
         sent.append(json.loads(req.data.decode("utf-8")))
-        return _FakeJsonResp({"choices": [{"message": {"content": "ok"}}]})
-    with mock.patch.object(eval_broad.urllib.request, "urlopen", side_effect=fake_urlopen):
-        eval_broad.post_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], reasoning_effort="none")
-        eval_broad.post_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], reasoning_effort="high")
-    tc.assertEqual(len(sent), 2)
+        return _FakeJsonResp({"choices": [{"message": {"content": "\\boxed{A}"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 2, "completion_tokens_details": {"reasoning_tokens": 0}}})
+
+    with mock.patch.object(sys, "argv", [
+        "eval_broad.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--evaldata", str(ed),
+        "--protocol", str(proto_p), "--gpqa", "1", "--mmlu-pro", "1", "--ifeval", "1", "--livecodebench", "1",
+        "--max-tokens", "99", "--out", str(tmp / "eb_out.json"),
+    ]), \
+         mock.patch.object(eval_broad, "langdetect", object()), \
+         mock.patch.object(eval_broad, "nltk", object()), \
+         mock.patch.object(eval_broad.urllib.request, "urlopen", side_effect=fake_urlopen):
+        eval_broad.main()
+    tc.assertEqual([p["max_tokens"] for p in sent], [1111, 2222, 3333, 4444])
     for payload in sent:
+        tc.assertIs(payload["use_spec"], True)
         tc.assertNotIn("max_reasoning_tokens", payload)
+
+    sent.clear()
+    with mock.patch.object(eval_broad.urllib.request, "urlopen", side_effect=fake_urlopen):
+        eval_broad.post_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], reasoning_effort="high")
+    tc.assertEqual(len(sent), 1)
+    tc.assertIs(sent[0]["use_spec"], True)
+    tc.assertNotIn("max_reasoning_tokens", sent[0])
 
 def _p_stage3_temp_and_effort_args(tc: unittest.TestCase, tmp: Path):
     sent = []
     def cap(req, timeout=None):
         sent.append(json.loads(req.data.decode("utf-8")))
         return _FakeSSEResp(_sse_lines())
-    with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=cap):
+    with mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=cap):
         ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra={"reasoning_effort": "none"})
-    with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=cap):
         muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="none")
     tc.assertEqual([p["temperature"] for p in sent], [0.0, 0.0])
 
@@ -2539,91 +2613,168 @@ def _p_stage3_temp_and_effort_args(tc: unittest.TestCase, tmp: Path):
                 with tc.assertRaisesRegex(ValueError, pat):
                     mod.main()
 
-def _p_sse_malformed_json(tc: unittest.TestCase, tmp: Path):
-    for bad, pat in (
-        ([b"data: {bad\n", b"data: [DONE]\n"], r"Malformed JSON in SSE data line"),
-        ([b"data: [1,2]\n", b"data: [DONE]\n"], r"Expected JSON object in SSE data line"),
-        ([b'data: {"timings":{"prefill_ms":NaN}}\n', b"data: [DONE]\n"], r"Malformed JSON in SSE data line: Non-standard JSON constant 'NaN'"),
-        ([b'data: {"timings":{"prefill_ms":Infinity}}\n', b"data: [DONE]\n"], r"Malformed JSON in SSE data line: Non-standard JSON constant 'Infinity'"),
-        ([b'data: {"timings":{"prefill_ms":-Infinity}}\n', b"data: [DONE]\n"], r"Malformed JSON in SSE data line: Non-standard JSON constant '-Infinity'"),
+    # After the model is detected from /v1/models, effort is checked against that model's supported list.
+    for detected_model, bad_eff in (
+        ("deepseek-v4.1-flash", "xhigh"),
+        ("deepseek-v4.1-flash", "medium"),
+        ("muse-glimmer-1.5-30b-nvfp4", "enabled"),
     ):
-        with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-            with tc.assertRaisesRegex(RuntimeError, pat):
-                ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra={"reasoning_effort": "none"})
-        with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-            with tc.assertRaisesRegex(RuntimeError, pat):
-                muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="none")
+        with mock.patch.object(sys, "argv", h2h_base + ["--reasoning-effort", bad_eff, "--max-reasoning-tokens", "256"]), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=(detected_model, 36864)):
+            with tc.assertRaisesRegex(ValueError, rf"--reasoning-effort must be one of .* for model '{detected_model}'"):
+                ds1214_head_to_head.main()
+    with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "custom", "--topology", "switch", "--out", str(tmp / "y2.json"), "--engine-revision", NEW_REV, "--reasoning-effort", "xhigh", "--max-reasoning-tokens", "256"]), \
+         mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("deepseek-v4.1-flash", 36864)):
+        with tc.assertRaisesRegex(ValueError, r"--reasoning-effort must be one of \['enabled', 'none'\] for model 'deepseek-v4\.1-flash'"):
+            muse_context_sweep.main()
 
-def _p_sse_premature_eof(tc: unittest.TestCase, tmp: Path):
-    bad = _sse_lines(include_done=False)
-    with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-        with tc.assertRaisesRegex(RuntimeError, r"prematurely without \[DONE\]"):
-            ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra={"reasoning_effort": "none"})
-    with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-        with tc.assertRaisesRegex(RuntimeError, r"prematurely without \[DONE\]"):
-            muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="none")
+def _p_sse_reader_contract(tc: unittest.TestCase, tmp: Path):
+    def _ev(obj: dict) -> bytes:
+        return f"data: {json.dumps(obj)}\n".encode("utf-8")
 
-def _p_sse_zero_visible(tc: unittest.TestCase, tmp: Path):
-    bad = _sse_lines(content=None)
-    with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-        with tc.assertRaisesRegex(RuntimeError, r"No visible content tokens received in SSE stream"):
-            ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra={"reasoning_effort": "none"})
-    with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-        with tc.assertRaisesRegex(RuntimeError, r"No visible content tokens received in SSE stream"):
-            muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="none")
+    valid_usage = {"prompt_tokens": 100, "completion_tokens": 32, "completion_tokens_details": {"reasoning_tokens": 0}}
+    valid_timings = {"mode": "tp1-dflash2", "prefill_ms": 20.0, "cached_prefix_tokens": 0}
+    tok_ev = _ev({"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}]})
+    done_ev = _ev({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": valid_timings})
 
-def _p_sse_missing_usage_or_fr(tc: unittest.TestCase, tmp: Path):
-    # Thinking Off cases + Thinking On cases where timings carries counts while usage omits or nulls them
-    for kw, effort, mrt, pat in (
-        ({"prompt_tokens": "__MISSING__"}, "none", None, r"Missing prompt_tokens in SSE usage"),
-        ({"prompt_tokens": None, "timings_prompt_tokens": 100, "rt": 40}, "medium", 512, r"Missing prompt_tokens in SSE usage"),
-        ({"prompt_tokens": "__MISSING__", "timings_prompt_tokens": 100, "rt": 40}, "medium", 512, r"Missing prompt_tokens in SSE usage"),
-        ({"prompt_tokens": 0, "timings_prompt_tokens": 100}, "none", None, r"Expected positive prompt_tokens in SSE usage"),
-        ({"prompt_tokens": True, "timings_prompt_tokens": 100}, "none", None, r"Expected positive prompt_tokens in SSE usage"),
-        ({"completion_tokens": "__MISSING__"}, "none", None, r"Missing completion_tokens in SSE usage"),
-        ({"completion_tokens": None, "timings_completion_tokens": 300, "rt": 40}, "medium", 512, r"Missing completion_tokens in SSE usage"),
-        ({"completion_tokens": "__MISSING__", "timings_completion_tokens": 300, "rt": 40}, "medium", 512, r"Missing completion_tokens in SSE usage"),
-        ({"completion_tokens": 0, "timings_completion_tokens": 300}, "none", None, r"Expected (?:positive|valid) completion_tokens in SSE usage"),
-        ({"completion_tokens": True, "timings_completion_tokens": 300}, "none", None, r"Expected (?:positive|valid) completion_tokens in SSE usage"),
-        ({"rt": "__MISSING__"}, "none", None, r"Missing reasoning_tokens"),
-        ({"rt": -1}, "none", None, r"Invalid reasoning_tokens"),
-        ({"finish_reason": "__MISSING__"}, "none", None, r"Missing finish_reason"),
-        ({"finish_reason": ""}, "none", None, r"Missing finish_reason"),
-        ({"finish_reason": 123}, "none", None, r"Missing finish_reason"),
-        ({"finish_reason": "error"}, "none", None, r"Invalid finish_reason in SSE stream: 'error'"),
-        ({"finish_reason": "content_filter"}, "none", None, r"Invalid finish_reason in SSE stream: 'content_filter'"),
-    ):
-        bad = _sse_lines(**kw)
-        extra = {"reasoning_effort": effort}
-        if mrt is not None:
-            extra["max_reasoning_tokens"] = mrt
-        with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-            with tc.assertRaisesRegex(RuntimeError, pat):
-                ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra=extra)
-        with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-            with tc.assertRaisesRegex(RuntimeError, pat):
-                muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort=effort, max_reasoning_tokens=mrt)
+    # 1. Exact good streams from both Fuego servers (server.rs StreamItem::Done; ds_server.rs:2231)
+    #    plus separate-usage-after-finish and allow_empty_completion=True for unmeasured warmups.
+    muse_server_stream = [
+        b": keep-alive-text\n",
+        b"\n",
+        _ev({"id": "spark-stream", "object": "chat.completion.chunk", "model": "muse-glimmer-1.5-30b-nvfp4", "choices": [{"index": 0, "delta": {"content": "Hello"}, "finish_reason": None}]}),
+        b"\n",
+        _ev({
+            "id": "spark-stream", "object": "chat.completion.chunk", "model": "muse-glimmer-1.5-30b-nvfp4",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 32, "total_tokens": 132, "prompt_tokens_details": {"cached_tokens": 68}, "completion_tokens_details": {"reasoning_tokens": 0}},
+            "timings": {"prompt_tokens": 100, "cached_prefix_tokens": 68, "completion_tokens": 32, "prefill_ms": 20.5, "decode_ms": 250.0, "tok_per_sec": 128.0, "rounds": 10, "avg_tok_per_round": 3.2, "draft_ms_avg": 2.0, "verify_ms_avg": 12.0, "saguaro_hits": 5, "saguaro_misses": 1, "mode": "tp1-dflash2"},
+        }),
+        b"\n",
+        b"data: [DONE]\n",
+        b"\n",
+    ]
+    ds_server_stream = [
+        _ev({"id": "chatcmpl-fuego-ds-1700000000000", "object": "chat.completion.chunk", "model": "deepseek-v4.1-flash", "choices": [{"index": 0, "delta": {"reasoning_content": "step"}, "finish_reason": None}]}),
+        b"\n",
+        _ev({"id": "chatcmpl-fuego-ds-1700000000000", "object": "chat.completion.chunk", "model": "deepseek-v4.1-flash", "choices": [{"index": 0, "delta": {"content": "answer"}, "finish_reason": None}]}),
+        b"\n",
+        _ev({
+            "id": "chatcmpl-fuego-ds-1700000000000", "object": "chat.completion.chunk", "model": "deepseek-v4.1-flash",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 40, "total_tokens": 160, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 12}},
+            "timings": {"prompt_tokens": 120, "cached_prefix_tokens": 0, "completion_tokens": 52, "prefill_ms": 30.0, "decode_ms": 300.0, "tok_per_sec": 173.3, "rounds": 15, "avg_tok_per_round": 3.47, "draft_ms_avg": 2.5, "verify_ms_avg": 11.0, "saguaro_hits": 0, "saguaro_misses": 0, "mode": "ds1214-tp4-switch-dspark"},
+        }),
+        b"\n",
+        b"data: [DONE]\n",
+        b"\n",
+    ]
+    split_usage_stream = [
+        tok_ev,
+        _ev({"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]}),
+        _ev({"choices": [], "usage": valid_usage, "timings": valid_timings}),
+        b"data: [DONE]\n",
+    ]
+    m_res = sse_reader.read_sse_stream(muse_server_stream, max_tokens=256, reasoning_effort="none")
+    tc.assertEqual((m_res["prompt_tokens"], m_res["completion_tokens"], m_res["reasoning_tokens"], m_res["finish_reason"], m_res["_text"]), (100, 32, 0, "stop", "Hello"))
+    d_res = sse_reader.read_sse_stream(ds_server_stream, max_tokens=256, reasoning_effort="enabled", max_reasoning_tokens=512)
+    tc.assertEqual((d_res["prompt_tokens"], d_res["completion_tokens"], d_res["reasoning_tokens"], d_res["finish_reason"], d_res["_text"]), (120, 40, 12, "stop", "answer"))
+    s_res = sse_reader.read_sse_stream(split_usage_stream, max_tokens=256, reasoning_effort="none")
+    tc.assertEqual((s_res["finish_reason"], s_res["completion_tokens"]), ("length", 32))
+    empty_ok = sse_reader.read_sse_stream(
+        [_ev({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 0, "completion_tokens_details": {"reasoning_tokens": 0}}, "timings": valid_timings}), b"data: [DONE]\n"],
+        max_tokens=16, reasoning_effort="none", allow_empty_completion=True,
+    )
+    tc.assertEqual(empty_ok["completion_tokens"], 0)
 
-def _p_sse_none_reasoning_forbidden(tc: unittest.TestCase, tmp: Path):
-    for bad, pat in (
-        (_sse_lines(reasoning_content="thought"), r"Unexpected reasoning_content emitted"),
-        (_sse_lines(rt=4), r"Emitted reasoning_tokens=4 while reasoning_effort='none'"),
-    ):
-        with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
+    # 2. ONE table of bad streams against the single reader, each with its exact refusal message.
+    bad_streams: list[tuple[str, list[bytes], dict, str]] = [
+        ("unexpected event: line", [b"event: error\n", tok_ev, done_ev, b"data: [DONE]\n"], {}, r"Unexpected SSE line: 'event: error'"),
+        ("whitespace-only non-empty line", [b"   \n", tok_ev, done_ev, b"data: [DONE]\n"], {}, r"Unexpected SSE line: '   '"),
+        ("bad UTF-8 bytes", [b"data: \xff\xfe\n", b"data: [DONE]\n"], {}, r"Invalid UTF-8 in SSE stream"),
+        ("bad UTF-8 after [DONE]", [tok_ev, done_ev, b"data: [DONE]\n", b"\xff\n"], {}, r"Invalid UTF-8 in SSE stream"),
+        ("malformed JSON", [b"data: {bad\n", b"data: [DONE]\n"], {}, r"Malformed JSON in SSE data line"),
+        ("non-object JSON", [b"data: [1,2]\n", b"data: [DONE]\n"], {}, r"Expected JSON object in SSE data line"),
+        ("1e309 float overflow", [tok_ev, b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":32,"completion_tokens_details":{"reasoning_tokens":0}},"timings":{"prefill_ms":1e309}}\n', b"data: [DONE]\n"], {}, r"Non-finite float '1e309'"),
+        ("-1e309 negative float overflow", [tok_ev, b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":32,"completion_tokens_details":{"reasoning_tokens":0}},"timings":{"prefill_ms":-1e309}}\n', b"data: [DONE]\n"], {}, r"Non-finite float '-1e309'"),
+        ("NaN constant", [b'data: {"timings":{"prefill_ms":NaN}}\n', b"data: [DONE]\n"], {}, r"Non-standard JSON constant 'NaN'"),
+        ("Infinity constant", [b'data: {"timings":{"prefill_ms":Infinity}}\n', b"data: [DONE]\n"], {}, r"Non-standard JSON constant 'Infinity'"),
+        ("-Infinity constant", [b'data: {"timings":{"prefill_ms":-Infinity}}\n', b"data: [DONE]\n"], {}, r"Non-standard JSON constant '-Infinity'"),
+        ("error then stop finish_reason", [tok_ev, _ev({"choices": [{"delta": {}, "finish_reason": "error"}]}), done_ev, b"data: [DONE]\n"], {}, r"Invalid finish_reason in SSE stream: 'error'"),
+        ("length then stop finish_reason", [tok_ev, _ev({"choices": [{"delta": {}, "finish_reason": "length"}]}), done_ev, b"data: [DONE]\n"], {}, r"Duplicate finish_reason in SSE stream: 'stop' after 'length'"),
+        ("duplicate equal finish_reason", [tok_ev, _ev({"choices": [{"delta": {}, "finish_reason": "stop"}]}), done_ev, b"data: [DONE]\n"], {}, r"Duplicate finish_reason in SSE stream: 'stop' after 'stop'"),
+        ("missing finish_reason", [tok_ev, b"data: [DONE]\n"], {}, r"Missing finish_reason in SSE stream"),
+        ("empty string finish_reason", [tok_ev, _ev({"choices": [{"delta": {}, "finish_reason": ""}], "usage": valid_usage}), b"data: [DONE]\n"], {}, r"Invalid finish_reason in SSE stream: ''"),
+        ("non-string finish_reason", [tok_ev, _ev({"choices": [{"delta": {}, "finish_reason": 123}], "usage": valid_usage}), b"data: [DONE]\n"], {}, r"Invalid finish_reason in SSE stream: 123"),
+        ("usage before finish_reason", [_ev({"choices": [{"delta": {"content": "ok"}, "finish_reason": None}], "usage": valid_usage}), _ev({"choices": [{"delta": {}, "finish_reason": "stop"}]}), b"data: [DONE]\n"], {}, r"Unexpected usage before finish_reason"),
+        ("two equal usage objects", [tok_ev, done_ev, _ev({"choices": [], "usage": valid_usage}), b"data: [DONE]\n"], {}, r"Duplicate usage in SSE stream"),
+        ("missing usage", [tok_ev, _ev({"choices": [{"delta": {}, "finish_reason": "stop"}]}), b"data: [DONE]\n"], {}, r"Missing usage in SSE stream"),
+        ("timings before finish_reason", [_ev({"choices": [{"delta": {"content": "ok"}, "finish_reason": None}], "timings": valid_timings}), _ev({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": valid_usage}), b"data: [DONE]\n"], {}, r"Unexpected timings before finish_reason"),
+        ("two equal timings objects", [tok_ev, done_ev, _ev({"choices": [], "timings": valid_timings}), b"data: [DONE]\n"], {}, r"Duplicate timings in SSE stream"),
+        ("text after finish_reason", [tok_ev, done_ev, _ev({"choices": [{"delta": {"content": "late"}, "finish_reason": None}]}), b"data: [DONE]\n"], {}, r"Unexpected content after finish_reason"),
+        ("reasoning after finish_reason", [tok_ev, done_ev, _ev({"choices": [{"delta": {"reasoning_content": "late"}, "finish_reason": None}]}), b"data: [DONE]\n"], {"reasoning_effort": "medium", "max_reasoning_tokens": 512}, r"Unexpected reasoning_content after finish_reason"),
+        ("no [DONE]", [tok_ev, done_ev], {}, r"prematurely without \[DONE\]"),
+        ("duplicate [DONE]", [tok_ev, done_ev, b"data: [DONE]\n", b"data: [DONE]\n"], {}, r"Unexpected SSE line after \[DONE\]"),
+        ("data behind [DONE]", [tok_ev, done_ev, b"data: [DONE]\n", b"\n", _ev({"choices": []})], {}, r"Unexpected SSE line after \[DONE\]"),
+        ("comment behind [DONE]", [tok_ev, done_ev, b"data: [DONE]\n", b": trailing\n"], {}, r"Unexpected SSE line after \[DONE\]"),
+        ("garbage behind [DONE]", [tok_ev, done_ev, b"data: [DONE]\n", b"trailing\n"], {}, r"Unexpected SSE line after \[DONE\]"),
+        ("zero visible tokens on measured request", [_ev({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": valid_timings}), b"data: [DONE]\n"], {}, r"No visible content tokens received"),
+        ("missing prompt_tokens with timings fallback present", _sse_lines(prompt_tokens="__MISSING__", timings_prompt_tokens=100), {}, r"Missing prompt_tokens in SSE usage"),
+        ("null prompt_tokens with timings fallback present", _sse_lines(prompt_tokens=None, timings_prompt_tokens=100, rt=40), {"reasoning_effort": "medium", "max_reasoning_tokens": 512}, r"Missing prompt_tokens in SSE usage"),
+        ("zero prompt_tokens", _sse_lines(prompt_tokens=0, timings_prompt_tokens=100), {}, r"Expected positive prompt_tokens in SSE usage"),
+        ("bool prompt_tokens", _sse_lines(prompt_tokens=True, timings_prompt_tokens=100), {}, r"Expected positive prompt_tokens in SSE usage"),
+        ("missing completion_tokens with timings fallback present", _sse_lines(completion_tokens="__MISSING__", timings_completion_tokens=300), {}, r"Missing completion_tokens in SSE usage"),
+        ("null completion_tokens with timings fallback present", _sse_lines(completion_tokens=None, timings_completion_tokens=300, rt=40), {"reasoning_effort": "medium", "max_reasoning_tokens": 512}, r"Missing completion_tokens in SSE usage"),
+        ("zero completion_tokens", _sse_lines(completion_tokens=0, timings_completion_tokens=300), {}, r"Expected valid completion_tokens in SSE usage"),
+        ("bool completion_tokens", _sse_lines(completion_tokens=True, timings_completion_tokens=300), {}, r"Expected valid completion_tokens in SSE usage"),
+        ("missing reasoning_tokens", _sse_lines(rt="__MISSING__"), {}, r"Missing reasoning_tokens"),
+        ("negative reasoning_tokens", _sse_lines(rt=-1), {}, r"Invalid reasoning_tokens"),
+        ("bool reasoning_tokens", _sse_lines(rt=False), {}, r"Invalid reasoning_tokens"),
+        ("reasoning_content when effort=none", _sse_lines(reasoning_content="thought"), {"reasoning_effort": "none"}, r"Unexpected reasoning_content emitted"),
+        ("non-zero reasoning_tokens when effort=none", _sse_lines(rt=4), {"reasoning_effort": "none"}, r"Emitted reasoning_tokens=4 while reasoning_effort='none'"),
+        ("Thinking On over budget", _sse_lines(completion_tokens=40, rt=100), {"max_tokens": 32, "reasoning_effort": "medium", "max_reasoning_tokens": 64}, r"Token total \(40 \+ 100\) exceeds 96"),
+    ]
+    for name, lines, kw, pat in bad_streams:
+        opts = {"max_tokens": 32, "reasoning_effort": "none"}
+        opts.update(kw)
+        with tc.subTest(bad_stream=name):
             with tc.assertRaisesRegex(RuntimeError, pat):
-                ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra={"reasoning_effort": "none"})
-        with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-            with tc.assertRaisesRegex(RuntimeError, pat):
-                muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="none")
+                sse_reader.read_sse_stream(lines, **opts)
 
-def _p_sse_thinking_over_budget(tc: unittest.TestCase, tmp: Path):
-    bad = _sse_lines(completion_tokens=40, rt=100)
-    with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-        with tc.assertRaisesRegex(RuntimeError, r"Token total \(40 \+ 100\) exceeds 96"):
-            ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra={"reasoning_effort": "medium", "max_reasoning_tokens": 64})
-    with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-        with tc.assertRaisesRegex(RuntimeError, r"Token total \(40 \+ 100\) exceeds 96"):
-            muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="medium", max_reasoning_tokens=64)
+    # 3. One test each proving both Stage 3 programs use bench/sse_reader.py
+    #    (and that unmeasured warm-up requests pass without visible text).
+    tc.assertIs(ds1214_head_to_head.sse_chat, sse_reader.sse_chat)
+    with mock.patch.object(sse_reader, "read_sse_stream", wraps=sse_reader.read_sse_stream) as spy:
+        with mock.patch.object(sse_reader.urllib.request, "urlopen", return_value=_FakeSSEResp(muse_server_stream)):
+            ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "muse-glimmer-1.5-30b-nvfp4", [{"role": "user", "content": "hi"}], 256, extra={"reasoning_effort": "none"})
+        with mock.patch.object(sse_reader.urllib.request, "urlopen", return_value=_FakeSSEResp(muse_server_stream)):
+            muse_context_sweep.sse_chat("http://127.0.0.1:18080", "muse-glimmer-1.5-30b-nvfp4", [{"role": "user", "content": "hi"}], 256, reasoning_effort="none")
+        tc.assertEqual(spy.call_count, 2)
+
+    # Warm-up with empty visible text (content=None, completion_tokens=0) succeeds in both Stage 3 programs.
+    empty_warmup = _sse_lines(content=None, completion_tokens=0, prompt_tokens=12)
+    h2h_calls = [0]
+    def h2h_warmup_http(req, timeout=None):
+        h2h_calls[0] += 1
+        if h2h_calls[0] == 1:
+            return _FakeSSEResp(empty_warmup)
+        return _FakeSSEResp(_sse_lines(completion_tokens=256))
+    with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--engine-revision", NEW_REV, "--concurrency", "1", "--out", str(tmp / "wu_h2h.json")]), \
+         mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864)), \
+         mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=h2h_warmup_http):
+        ds1214_head_to_head.main()
+
+    cs_calls = [0]
+    def cs_warmup_http(req, timeout=None):
+        cs_calls[0] += 1
+        if cs_calls[0] in (1, 2):
+            return _FakeSSEResp(empty_warmup)
+        return _FakeSSEResp(_sse_lines(prompt_tokens=1024, completion_tokens=256))
+    with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", NEW_REV, "--sizes", "1024", "--reps", "1", "--out", str(tmp / "wu_cs.json")]), \
+         mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("m", 36864)), \
+         mock.patch.object(muse_context_sweep, "build_prompt_for_target", return_value="CAL\nbody"), \
+         mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=cs_warmup_http):
+        muse_context_sweep.main()
 
 def _p_cached_prefix_required(tc: unittest.TestCase, tmp: Path):
     # 1. Context sweep sse_chat requires timings.cached_prefix_tokens
@@ -2760,29 +2911,21 @@ def _p_h2h_conc_tokens_recorded(tc: unittest.TestCase, tmp: Path):
         tc.assertEqual(data["conc_tokens"], expected_ct)
 
 def _p_stage4_routes_through_sse_chat(tc: unittest.TestCase, tmp: Path):
-    for bad_lines, pat in (
-        ([b"data: {broken\n", b"data: [DONE]\n"], r"Malformed JSON in SSE data line"),
-        ([b'data: {"timings":{"prefill_ms":NaN}}\n', b"data: [DONE]\n"], r"Malformed JSON in SSE data line: Non-standard JSON constant 'NaN'"),
-        (_sse_lines(prompt_tokens=1024, completion_tokens=256, include_done=False), r"prematurely without \[DONE\]"),
-        (_sse_lines(prompt_tokens=1024, completion_tokens="__MISSING__", timings_completion_tokens=256), r"Missing completion_tokens in SSE usage"),
-        (_sse_lines(prompt_tokens=1024, completion_tokens=256, finish_reason="__MISSING__"), r"Missing finish_reason"),
-        (_sse_lines(prompt_tokens=1024, completion_tokens=256, finish_reason="error"), r"Invalid finish_reason in SSE stream: 'error'"),
-        (_sse_lines(prompt_tokens=1024, completion_tokens=256, rt="__MISSING__"), r"Missing reasoning_tokens"),
-        (_sse_lines(prompt_tokens=1024, completion_tokens=256, reasoning_content="secret"), r"Unexpected reasoning_content emitted"),
-        (_sse_lines(prompt_tokens=1024, completion_tokens=256, rt=2), r"Emitted reasoning_tokens=2 while reasoning_effort='none'"),
-    ):
-        sent_temps = []
-        calls = [0]
-        def bad_http(req, timeout=None, _b=bad_lines, _st=sent_temps):
-            calls[0] += 1
-            _st.append(json.loads(req.data.decode("utf-8"))["temperature"])
-            if calls[0] == 2:
-                return _FakeSSEResp(_b)
-            return _FakeSSEResp(_sse_lines(prompt_tokens=1024, completion_tokens=256))
-        with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=bad_http):
-            with tc.assertRaisesRegex(RuntimeError, pat):
-                muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256)
-        tc.assertTrue(all(t == 0.0 for t in sent_temps))
+    tc.assertIs(muse_concurrency_sweep.sse_chat, muse_context_sweep.sse_chat)
+    sent_temps = []
+    calls = [0]
+    def fake_http(req, timeout=None):
+        calls[0] += 1
+        sent_temps.append(json.loads(req.data.decode("utf-8"))["temperature"])
+        if calls[0] == 1:
+            return _FakeSSEResp(_sse_lines(content=None, prompt_tokens=10, completion_tokens=0))
+        return _FakeSSEResp([b"data: {broken\n", b"data: [DONE]\n"])
+    with mock.patch.object(sse_reader, "read_sse_stream", wraps=sse_reader.read_sse_stream) as spy, \
+         mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=fake_http):
+        with tc.assertRaisesRegex(RuntimeError, r"Malformed JSON in SSE data line"):
+            muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256)
+    tc.assertEqual(spy.call_count, 2)
+    tc.assertTrue(all(t == 0.0 for t in sent_temps))
 
 def _p_stage4_anchor_meta_and_count(tc: unittest.TestCase, tmp: Path):
     base = {
@@ -2937,22 +3080,17 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     ("`eval_broad.py --protocol` stops if `langdetect` or `nltk` is missing", _p_eval_broad_deps),
     ("`eval_broad.py --protocol` stops on `reasoning_effort`, `temperature`, or `60`-item count mismatch against the manifest", _p_eval_broad_decoding_and_counts),
     ("`eval_broad.py --protocol` stops on runtime `task_ids_sha256` or row-count mismatch before scoring", _p_eval_broad_task_ids),
-    ("`eval_broad.py` never sends `max_reasoning_tokens` in `post_chat`", _p_eval_broad_no_mrt),
+    ("`eval_broad.py --protocol` uses each suite's manifest `max_tokens`, sends `use_spec = true`, and never sends `max_reasoning_tokens` in `post_chat`", _p_eval_broad_post_chat_fields),
     # Row 4
-    ("both Stage 3 programs hardcode `temperature = 0.0` and reject invalid `--reasoning-effort` or `--max-reasoning-tokens` (`1..16384`, forbidden for `none`)", _p_stage3_temp_and_effort_args),
-    ("`sse_chat` in both Stage 3 programs stops on malformed, non-object, or non-finite (`NaN`/`Infinity`) SSE JSON", _p_sse_malformed_json),
-    ("`sse_chat` in both Stage 3 programs stops on premature EOF without `[DONE]`", _p_sse_premature_eof),
-    ("`sse_chat` in both Stage 3 programs stops on zero visible tokens on measured requests (never substituting stream-end for TTFT)", _p_sse_zero_visible),
-    ('`sse_chat` in both Stage 3 programs reads `prompt_tokens` and `completion_tokens` only from `usage` (never falling back to `timings`) and stops on missing or invalid `usage.prompt_tokens`, `usage.completion_tokens`, `reasoning_tokens`, or `finish_reason` (only `"stop"` and `"length"` are valid)', _p_sse_missing_usage_or_fr),
-    ('`sse_chat` in both Stage 3 programs stops on `reasoning_content` or non-zero `reasoning_tokens` when `reasoning_effort == "none"`', _p_sse_none_reasoning_forbidden),
-    ("`sse_chat` in both Stage 3 programs stops on Thinking On over-budget totals (`completion_tokens + reasoning_tokens > max_tokens + max_reasoning_tokens`, where `--max-tokens` is the command-line budget and publication requires `256` in `validate.py`)", _p_sse_thinking_over_budget),
+    ("both Stage 3 programs hardcode `temperature = 0.0` and reject invalid `--reasoning-effort` (checked against the detected model's supported list) or `--max-reasoning-tokens` (`1..16384`, forbidden for `none`)", _p_stage3_temp_and_effort_args),
+    ('`bench/sse_reader.py` (used by both Stage 3 programs and through `muse_context_sweep.py` by Stage 4) accepts only a stream of this form: (1) strict UTF-8 with only `data:`, empty, and `:` comment lines, (2) every `data:` line is one JSON object with finite numbers only (`parse_constant` and `parse_float`), (3) non-null `finish_reason` (`"stop"` or `"length"`) once, `usage` once in or after that event, and `timings` at most once in or after that event with no duplicates, (4) no content or reasoning after the `finish_reason` event, then `[DONE]` once with nothing behind it, (5) whole-number counts only from `usage` with no fallback (plus visible text on measured requests, unmeasured warm-up/reset/calibration may end empty, no reasoning on `none`, and Thinking On `completion_tokens + reasoning_tokens <= max_tokens + max_reasoning_tokens`)', _p_sse_reader_contract),
     ("`timings.cached_prefix_tokens` is required in workloads, prefix probe Turn 2, and every context-sweep request", _p_cached_prefix_required),
     ("`timings.prefill_ms` and cold `timings.cached_prefix_tokens` (`0`, or `0`/`68` for Muse) are required in every prefill request, recording `cached_prefix_tokens` and `prefill_tps = 1000 * (prompt_tokens - cached_prefix_tokens) / prefill_ms`", _p_prefill_ms_required),
     ('Thinking On `finish_reason != "stop"` stops in workloads, prefix probe, and context-sweep trials', _p_thinking_finish_reason_stop),
     ("prefix probe Turn 2 sends the full Turn 1 answer", _p_prefix_full_turn2),
     ("`ds1214_head_to_head.py` records the `--conc-tokens` budget it used as `conc_tokens` (diagnostic budgets are allowed, publication requires `128` in `validate.py`)", _p_h2h_conc_tokens_recorded),
     # Row 5
-    ("`muse_concurrency_sweep.py` routes every request through `muse_context_sweep.sse_chat` (`temperature = 0.0`, stopping on malformed/non-finite SSE JSON, premature EOF, missing/invalid usage or `finish_reason`, `reasoning_content`, or non-zero `reasoning_tokens`)", _p_stage4_routes_through_sse_chat),
+    ("`muse_concurrency_sweep.py` routes every request through `muse_context_sweep.sse_chat` (`bench/sse_reader.py`, `temperature = 0.0`)", _p_stage4_routes_through_sse_chat),
     ("`muse_concurrency_sweep.py` confirms server capacity rejections twice and stops on non-reproducible capacity rejections or non-capacity errors", _p_stage4_capacity_reproducible_and_noncap),
     ('`muse_concurrency_sweep.py` stops on invalid `completion_tokens` (must match `--max-tokens`, or `64..--max-tokens` + `finish_reason == "stop"` with `--allow-natural-stop`, where publication requires `output_budget == 256` in `validate.py`), `prompt_tokens` (`+/- 32`), or `cached_prefix_tokens` (not `0` or `68`)', _p_stage4_invalid_slot_fields),
     # Row 7

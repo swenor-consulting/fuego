@@ -30,6 +30,7 @@ GATE_FILES = {
     "scripts/spark_speed.py",
     "scripts/test_ci_gate.py",
     "bench/ds1214_head_to_head.py",
+    "bench/sse_reader.py",
     "bench/test_engine_contract.py",
     "bench/results/validate.py",
     "bench/results/test_validate.py",
