@@ -219,16 +219,18 @@ class FixtureEnv:
                 },
             }
         prefill = {}
+        pf_cached = 68 if model_k == "muse" else 0
         for sz in ("512", "1024", "2048", "4096"):
             pt = int(sz) + 12
             pf_ms = round(pt / 2.0, 2)
             prefill[sz] = {
                 "prompt_tokens": pt,
+                "cached_prefix_tokens": pf_cached,
                 "completion_tokens": 4,
                 "finish_reason": "length",
                 "ttft_ms": round(pf_ms + 5.0, 2),
                 "prefill_ms": pf_ms,
-                "prefill_tps": round(1000.0 * pt / pf_ms, 1),
+                "prefill_tps": round(1000.0 * (pt - pf_cached) / pf_ms, 1),
             }
         pc = {
             "turn1_ttft_ms": 200.0,
@@ -1268,6 +1270,20 @@ def _mut_wl_avg_decode_tps_mismatch(f: FixtureEnv):
     f.speed_none_art["avg_decode_tps"] = 999.0
     f.sync_all()
 
+def _mut_pf_cached_missing(f: FixtureEnv):
+    f.speed_none_art["prefill"]["512"].pop("cached_prefix_tokens")
+    f.sync_all()
+
+def _mut_pf_cached_bad_muse(f: FixtureEnv):
+    f.speed_none_art["prefill"]["512"]["cached_prefix_tokens"] = 69
+    f.sync_all()
+
+def _mut_pf_cached_68_on_deep(f: FixtureEnv):
+    pf = f.deep_speed_art["prefill"]["512"]
+    pf["cached_prefix_tokens"] = 68
+    pf["prefill_tps"] = round(1000.0 * (pf["prompt_tokens"] - 68) / pf["prefill_ms"], 1)
+    f.sync_all()
+
 def _mut_pf_ct_exceeds_budget(f: FixtureEnv):
     f.speed_none_art["prefill"]["512"]["completion_tokens"] = 8
     f.sync_all()
@@ -1282,6 +1298,12 @@ def _mut_pf_ttft_lt_prefill(f: FixtureEnv):
 
 def _mut_pf_tps_mismatch(f: FixtureEnv):
     f.speed_none_art["prefill"]["512"]["prefill_tps"] = 99999.0
+    f.sync_all()
+
+def _mut_pf_old_formula_refused(f: FixtureEnv):
+    pf = f.speed_none_art["prefill"]["512"]
+    assert pf["cached_prefix_tokens"] == 68
+    pf["prefill_tps"] = round(1000.0 * pf["prompt_tokens"] / pf["prefill_ms"], 1)
     f.sync_all()
 
 def _mut_pc_none_ct_gt_32(f: FixtureEnv):
@@ -2106,12 +2128,16 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        "prefill `completion_tokens`/`finish_reason` bounds, `ttft_ms >= prefill_ms`, and `prefill_tps` formula",
+        "prefill `cached_prefix_tokens` (`0`, or `0`/`68` Muse), `completion_tokens`/`finish_reason` bounds, `ttft_ms >= prefill_ms`, and `prefill_tps = 1000 * (prompt_tokens - cached_prefix_tokens) / prefill_ms`",
         [
+            ("prefill cached_prefix_tokens missing", _mut_pf_cached_missing, r"cached_prefix_tokens must be 0 or 68"),
+            ("prefill cached_prefix_tokens invalid on Muse", _mut_pf_cached_bad_muse, r"cached_prefix_tokens must be 0 or 68"),
+            ("prefill cached_prefix_tokens=68 on DeepSeek", _mut_pf_cached_68_on_deep, r"cached_prefix_tokens must be 0"),
             ("prefill completion_tokens > budget", _mut_pf_ct_exceeds_budget, r"completion_tokens .* exceeds budget"),
             ("prefill invalid finish_reason", _mut_pf_bad_fr, r"invalid finish_reason"),
             ("ttft_ms < prefill_ms", _mut_pf_ttft_lt_prefill, r"ttft_ms .* cannot be less than prefill_ms"),
             ("prefill_tps disagrees", _mut_pf_tps_mismatch, r"prefill_tps disagrees"),
+            ("old prompt_tokens/prefill_ms formula refused on new entry", _mut_pf_old_formula_refused, r"prefill_tps disagrees with \(prompt_tokens - cached_prefix_tokens\)/prefill_ms"),
         ],
     ),
     (
@@ -2663,6 +2689,11 @@ def _p_prefill_ms_required(tc: unittest.TestCase, tmp: Path):
          mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=h2h_http_muse68):
         ds1214_head_to_head.main()
     tc.assertEqual(len({p[0] for p in seen_prefill_prompts}), 4)
+    out_muse68 = json.loads((tmp / "pmuse68.json").read_text(encoding="utf-8"))
+    for sz in ("512", "1024", "2048", "4096"):
+        pf = out_muse68["prefill"][sz]
+        tc.assertEqual(pf["cached_prefix_tokens"], 68)
+        tc.assertEqual(pf["prefill_tps"], round((100 - 68) / 0.05, 1))
 
 def _p_thinking_finish_reason_stop(tc: unittest.TestCase, tmp: Path):
     # 1. Workload (call 2) and prefix probe Turn 1/2 (calls 11, 12) in ds1214_head_to_head
@@ -2916,7 +2947,7 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     ('`sse_chat` in both Stage 3 programs stops on `reasoning_content` or non-zero `reasoning_tokens` when `reasoning_effort == "none"`', _p_sse_none_reasoning_forbidden),
     ("`sse_chat` in both Stage 3 programs stops on Thinking On over-budget totals (`completion_tokens + reasoning_tokens > max_tokens + max_reasoning_tokens`, where `--max-tokens` is the command-line budget and publication requires `256` in `validate.py`)", _p_sse_thinking_over_budget),
     ("`timings.cached_prefix_tokens` is required in workloads, prefix probe Turn 2, and every context-sweep request", _p_cached_prefix_required),
-    ("`timings.prefill_ms` and cold `timings.cached_prefix_tokens` (`0`, or `0`/`68` for Muse) are required in every prefill request", _p_prefill_ms_required),
+    ("`timings.prefill_ms` and cold `timings.cached_prefix_tokens` (`0`, or `0`/`68` for Muse) are required in every prefill request, recording `cached_prefix_tokens` and `prefill_tps = 1000 * (prompt_tokens - cached_prefix_tokens) / prefill_ms`", _p_prefill_ms_required),
     ('Thinking On `finish_reason != "stop"` stops in workloads, prefix probe, and context-sweep trials', _p_thinking_finish_reason_stop),
     ("prefix probe Turn 2 sends the full Turn 1 answer", _p_prefix_full_turn2),
     ("`ds1214_head_to_head.py` records the `--conc-tokens` budget it used as `conc_tokens` (diagnostic budgets are allowed, publication requires `128` in `validate.py`)", _p_h2h_conc_tokens_recorded),

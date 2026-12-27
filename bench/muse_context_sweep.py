@@ -57,6 +57,10 @@ def detect_model(url: str) -> str:
     return detect_model_info(url)[0]
 
 
+def _reject_json_constant(constant: str):
+    raise json.JSONDecodeError(f"Non-standard JSON constant {constant!r}", constant, 0)
+
+
 def sse_chat(
     url: str,
     model: str,
@@ -100,7 +104,7 @@ def sse_chat(
                 saw_done = True
                 break
             try:
-                obj = json.loads(payload, parse_constant=lambda c: (_ for _ in ()).throw(json.JSONDecodeError(f"Non-standard JSON constant {c!r}", payload, 0)))
+                obj = json.loads(payload, parse_constant=_reject_json_constant)
             except json.JSONDecodeError as exc:
                 raise RuntimeError(f"Malformed JSON in SSE data line: {exc}") from exc
             if not isinstance(obj, dict):

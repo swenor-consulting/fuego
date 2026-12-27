@@ -373,6 +373,7 @@ class TestArtifactClaims(unittest.TestCase):
             sum(w["decode_tps"] for w in sp_art["workloads"].values()) / len(sp_art["workloads"]), 2
         )
         for pf in sp_art["prefill"].values():
+            pf["cached_prefix_tokens"] = 0
             pf["completion_tokens"] = 4
             pf["finish_reason"] = "length"
         pc = sp_art["prefix_cache"]

@@ -83,6 +83,10 @@ def detect_model_info(base_url, requested_model=None, api_key=None):
     return entry["id"], max_seq
 
 
+def _reject_json_constant(constant):
+    raise json.JSONDecodeError(f"Non-standard JSON constant {constant!r}", constant, 0)
+
+
 def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
     body = {
         "model": model,
@@ -120,7 +124,7 @@ def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
                 saw_done = True
                 break
             try:
-                obj = json.loads(payload, parse_constant=lambda c: (_ for _ in ()).throw(json.JSONDecodeError(f"Non-standard JSON constant {c!r}", payload, 0)))
+                obj = json.loads(payload, parse_constant=_reject_json_constant)
             except json.JSONDecodeError as exc:
                 raise RuntimeError(f"Malformed JSON in SSE data line: {exc}") from exc
             if not isinstance(obj, dict):
@@ -326,12 +330,17 @@ def main():
             raise RuntimeError(
                 f"Prefill ~{target_len} timings.cached_prefix_tokens must be {allowed_desc} (got {pf_cached!r})"
             )
+        if pf_cached >= ptok:
+            raise RuntimeError(
+                f"Prefill ~{target_len} cached_prefix_tokens ({pf_cached}) must be less than prompt_tokens ({ptok})"
+            )
         pf_ms = (res.get("timings") or {}).get("prefill_ms")
         if type(pf_ms) not in (int, float) or not math.isfinite(pf_ms) or pf_ms <= 0:
             raise RuntimeError(f"Prefill ~{target_len} missing measured timings.prefill_ms")
-        pf_tps = round(ptok / max(pf_ms * 1e-3, 1e-6), 1)
+        pf_tps = round((ptok - pf_cached) / max(pf_ms * 1e-3, 1e-6), 1)
         results["prefill"][str(target_len)] = {
             "prompt_tokens": ptok,
+            "cached_prefix_tokens": pf_cached,
             "completion_tokens": res["completion_tokens"],
             "finish_reason": res["finish_reason"],
             "ttft_ms": res["ttft_ms"],

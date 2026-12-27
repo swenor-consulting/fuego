@@ -169,6 +169,7 @@ ARTIFACT_SCHEMAS = {
     },
     "prefill": {
         "prompt_tokens": "int",
+        "cached_prefix_tokens": "int",
         "completion_tokens": "int",
         "finish_reason": "short_text",
         "ttft_ms": "number",
@@ -983,23 +984,36 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
         mean_dec = sum(w["decode_tps"] for w in sp_art["workloads"].values()) / len(sp_art["workloads"])
         req(abs(mean_dec - float(sp_art["avg_decode_tps"])) <= 0.02,
             f"{ctx}.speed: avg_decode_tps ({sp_art['avg_decode_tps']}) disagrees with workload mean ({mean_dec:.2f})")
+    allowed_pf_cached = (0, 68) if model_k == "muse" else (0,)
     for pl, pf in sp_art["prefill"].items():
         if not is_legacy_pair:
             req(set(pf) <= ALLOWED_PREFILL_KEYS, f"{ctx}.speed.prefill.{pl}: unexpected keys")
+            pf_cached = pf.get("cached_prefix_tokens")
+            req(
+                type(pf_cached) is int and pf_cached in allowed_pf_cached,
+                f"{ctx}.speed.prefill.{pl}: cached_prefix_tokens must be {'0 or 68' if model_k == 'muse' else '0'}, got {pf_cached!r}",
+            )
+            req(
+                pf_cached < pf["prompt_tokens"],
+                f"{ctx}.speed.prefill.{pl}: cached_prefix_tokens ({pf_cached}) must be less than prompt_tokens ({pf['prompt_tokens']})",
+            )
             pos_int(pf.get("completion_tokens"), f"{ctx}.speed.prefill.{pl}.completion_tokens")
             pf_cap = 4 if effort == "none" else 4 + sp_mrt
             req(pf["completion_tokens"] <= pf_cap,
                 f"{ctx}.speed.prefill.{pl}: completion_tokens ({pf['completion_tokens']}) exceeds budget ({pf_cap})")
             req(pf.get("finish_reason") in {"length", "stop"},
                 f"{ctx}.speed.prefill.{pl}: invalid finish_reason {pf.get('finish_reason')!r}")
+        else:
+            pf_cached = 0
         pos(pf.get("prefill_ms"), f"{ctx}.speed.prefill.{pl}.prefill_ms")
         pos(pf.get("ttft_ms"), f"{ctx}.speed.prefill.{pl}.ttft_ms")
         req(float(pf["ttft_ms"]) >= float(pf["prefill_ms"]) - 0.02,
             f"{ctx}.speed.prefill.{pl}: ttft_ms ({pf['ttft_ms']}) cannot be less than prefill_ms ({pf['prefill_ms']})")
+        pf_computed = pf["prompt_tokens"] - pf_cached
         req(
-            abs(float(pf["prefill_ms"]) * float(pf["prefill_tps"]) - 1000.0 * pf["prompt_tokens"])
+            abs(float(pf["prefill_ms"]) * float(pf["prefill_tps"]) - 1000.0 * pf_computed)
             <= 0.006 * float(pf["prefill_tps"]) + 0.06 * float(pf["prefill_ms"]),
-            f"{ctx}.speed.prefill.{pl}: prefill_tps disagrees with prompt_tokens/prefill_ms",
+            f"{ctx}.speed.prefill.{pl}: prefill_tps disagrees with {'prompt_tokens/prefill_ms' if is_legacy_pair else '(prompt_tokens - cached_prefix_tokens)/prefill_ms'}",
         )
     pc = sp_art["prefix_cache"]
     if not is_legacy_pair:
