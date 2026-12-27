@@ -529,7 +529,7 @@ class TestScript(unittest.TestCase):
         self.assertEqual(receipt["engine_contract_suite"], "passed (15/15)")
         parity = receipt["exact_ar_parity"]
         self.assertIn("passed (C=1 contexts", parity)
-        self.assertIn("decode boundaries 2048; prefill chunks AR 2048, spec 1024", parity)
+        self.assertIn("decode boundaries 2048; shared prefill chunk 1024; draft-history prefill cutoff 2048", parity)
         self.assertIn("C=2 4/4 equal (measured, not required); C=4 4/4 equal", parity)
         self.assertIn("passed (head against base, 5 workloads", receipt["decode_speed_check"])
         self.assertNotIn("max_drop_pct", receipt)

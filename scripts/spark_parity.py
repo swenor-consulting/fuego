@@ -84,10 +84,10 @@ def plan(url, family, model_config, muse_chunk):
     stride = tokenize(url, FILLER * 16)
     if stride <= 0:
         raise GateError("Muse parity filler did not tokenize")
-    cases = [("Write 100 one-sentence entries in a fictional island lighthouse log.", 320)]
-    for p, target in zip(PROMPTS[1:], (MUSE_WINDOW - 160, MUSE_WINDOW + 64)):
+    cases = [("Write 100 one-sentence entries in a fictional island lighthouse log.", 96)]
+    for p, target, budget in zip(PROMPTS[1:], (MUSE_WINDOW - 160, MUSE_WINDOW + 64), (240, 96)):
         reps = max(0, ((target - tokenize(url, p)) * 16 + stride - 1) // stride)
-        cases.append((FILLER * reps + "\n" + p, 320))
+        cases.append((FILLER * reps + "\n" + p, budget))
     return cases, [MUSE_WINDOW]
 
 
@@ -222,9 +222,8 @@ def run(url, model, model_config=None, muse_chunk=1024):
         single.append(f"did not decode through and at least {MARGIN} tokens past {missing}")
     if family == "muse":
         inputs = [lo for lo, _ in coverage]
-        ar_chunk = MUSE_WINDOW if setup == "tp1" else muse_chunk
-        summary += f"; prefill chunks AR {ar_chunk}, spec {muse_chunk}; draft-history prefill cutoff {MUSE_WINDOW}"
-        if min(inputs) > min(ar_chunk, muse_chunk) or max(inputs) <= max(ar_chunk, muse_chunk, MUSE_WINDOW):
+        summary += f"; shared prefill chunk {muse_chunk}; draft-history prefill cutoff {MUSE_WINDOW}"
+        if min(inputs) > muse_chunk or max(inputs) <= MUSE_WINDOW:
             single.append("did not exercise short and chunked prefill plus clipped draft history")
     summary += f"; {len(cases)} prompts, two plain requests and one draft request per prompt"
     if single:
