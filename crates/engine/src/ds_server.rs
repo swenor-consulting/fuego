@@ -2914,9 +2914,9 @@ mod tests {
 
     fn prompt_tokenizers() -> (Tokenizer, Tokenizer) {
         // Reduced BPE from DeepSeek-V4.1-Flash-1214 tokenizer.json at
-        // 1589ebaad349c28fa53ee02584ff0b48c1728522. Retains the merge paths and
-        // IDs for these cases; expected IDs were encoded with the full tokenizer
-        // on the rendered V4.1 template's plain spans, not with Fuego.
+        // 1589ebaad349c28fa53ee02584ff0b48c1728522 (MIT; see ds1214_prompt_tokenizer.LICENSE).
+        // Retains the merge paths and IDs for these cases. Expected IDs came
+        // from the full tokenizer on the V4.1 template's plain spans, not Fuego.
         let mut tok = Tokenizer::from_bytes(include_bytes!("ds1214_prompt_tokenizer.json"))
             .expect("load DeepSeek V4.1 test vocabulary");
         tok.add_tokens([tokenizers::AddedToken::from("<｜Assistant｜>", false)])
