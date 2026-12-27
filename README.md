@@ -109,7 +109,29 @@ Deploy `r0`–`r3` to their corresponding ranks. Every rank needs the small Engr
 weights and its token map. Only `--engram-rank` needs the two large table shards.
 They are symlinked to the official files by default; keep the snapshot accessible
 at that path on the owner, or pass `--copy-engram-tables` to copy them onto that
-rank.
+rank. Keep the `pack-build-*.log` file saved next to the rank directories.
+
+New packs record the SHA-256 of the original checkpoint index and the Hugging
+Face commit when download metadata identifies it. Startup refuses conflicting
+checkpoint identities across ranks, including Engram and DSpark. Both
+`/health` and the model entry in `/v1/models` report `weights_checkpoint` with
+`index_sha256`, the commit if available, and the release name for recognized
+indexes. A legacy pack with incomplete identity still starts with a warning
+and reports `weights_checkpoint: null`.
+
+To record the identity of an existing pack, stop all ranks. Run the following
+on each rank with access to the **original** snapshot, using its rank number:
+
+```bash
+python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek \
+  --out-root /models/deepseek-tp4 --record-checkpoint --repair-rank 0
+```
+
+Omit `--repair-rank` if all rank directories are local. The command checks
+tensor bytes, including a routed-expert slice from each backbone and DSpark
+layer and samples of the original Engram tables. It updates only metadata
+and does not copy or rewrite weights. This checks for accidental release
+mixes; it is not a full checksum of every weight.
 
 To repair an existing pack when only rank 2 has its exact source snapshot, stop
 all ranks. Repair rank 2 first so the new owner is ready before the other ranks

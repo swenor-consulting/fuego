@@ -8,6 +8,13 @@ use std::path::{Path, PathBuf};
 #[derive(Deserialize, Debug)]
 struct IndexFile {
     weight_map: HashMap<String, String>,
+    metadata: Option<serde_json::Value>,
+}
+
+struct Shard {
+    file: File,
+    checkpoint: Option<serde_json::Value>,
+    engram_only: bool,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -19,7 +26,8 @@ pub struct TensorMeta {
 
 pub struct SafetensorsStore {
     dir: PathBuf,
-    files: HashMap<String, File>,
+    files: HashMap<String, Shard>,
+    index_metadata: Option<serde_json::Value>,
     entries: HashMap<String, (String, u64, TensorMeta)>,
 }
 
@@ -27,15 +35,15 @@ impl SafetensorsStore {
     pub fn open<P: AsRef<Path>>(dir: P) -> Result<Self, String> {
         let dir = dir.as_ref().to_path_buf();
         let idx_path = dir.join("model.safetensors.index.json");
-        let fnames: Vec<String> = if idx_path.exists() {
+        let (fnames, index_metadata) = if idx_path.exists() {
             let txt = std::fs::read_to_string(&idx_path).map_err(|e| e.to_string())?;
             let idx: IndexFile = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
             let mut uniq: Vec<String> = idx.weight_map.into_values().collect();
             uniq.sort();
             uniq.dedup();
-            uniq
+            (uniq, idx.metadata)
         } else {
-            vec!["model.safetensors".to_string()]
+            (vec!["model.safetensors".to_string()], None)
         };
 
         let mut files = HashMap::new();
@@ -57,19 +65,28 @@ impl SafetensorsStore {
             }
             let mut hbuf = vec![0u8; hlen as usize];
             f.read_exact(&mut hbuf).map_err(|e| format!("{fname}: {e}"))?;
-            let raw: HashMap<String, serde_json::Value> =
+            let mut raw: HashMap<String, serde_json::Value> =
                 serde_json::from_slice(&hbuf).map_err(|e| format!("{fname}: {e}"))?;
+            let checkpoint = raw.remove("__metadata__")
+                .and_then(|mut meta| meta.as_object_mut()?.remove("fuego_checkpoint"));
+            let engram_only = !raw.is_empty() && raw.keys().all(|k| k.contains(".engram."));
             let base = 8 + hlen;
             for (k, v) in raw {
-                if k == "__metadata__" {
-                    continue;
-                }
                 let meta: TensorMeta = serde_json::from_value(v).map_err(|e| format!("{fname}: {k}: {e}"))?;
                 entries.insert(k, (fname.clone(), base, meta));
             }
-            files.insert(fname, f);
+            files.insert(fname, Shard { file: f, checkpoint, engram_only });
         }
-        Ok(Self { dir, files, entries })
+        Ok(Self { dir, files, entries, index_metadata })
+    }
+
+    pub(crate) fn index_metadata(&self) -> Option<&serde_json::Value> {
+        self.index_metadata.as_ref()
+    }
+
+    pub(crate) fn checkpoint_files(&self, engram: bool) -> impl Iterator<Item = (&str, &File, Option<&serde_json::Value>)> {
+        self.files.iter().filter(move |(_, shard)| engram || !shard.engram_only)
+            .map(|(name, shard)| (name.as_str(), &shard.file, shard.checkpoint.as_ref()))
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -89,7 +106,7 @@ impl SafetensorsStore {
             .get(name)
             .ok_or_else(|| format!("missing tensor: {}", name))?;
         let nbytes = meta.data_offsets[1] - meta.data_offsets[0];
-        let f = self.files.get(fname).ok_or_else(|| format!("file handle missing: {}", fname))?;
+        let f = &self.files.get(fname).ok_or_else(|| format!("file handle missing: {}", fname))?.file;
         let mut buf = vec![0u8; nbytes];
         f.read_exact_at(&mut buf, base + meta.data_offsets[0] as u64)
             .map_err(|e| e.to_string())?;
@@ -102,7 +119,7 @@ impl SafetensorsStore {
             .entries
             .get(name)
             .ok_or_else(|| format!("missing tensor: {}", name))?;
-        let f = self.files.get(fname).ok_or_else(|| format!("file handle missing: {}", fname))?;
+        let f = &self.files.get(fname).ok_or_else(|| format!("file handle missing: {}", fname))?.file;
         let off = base + meta.data_offsets[0] as u64 + (r0 * row_bytes) as u64;
         f.read_exact_at(&mut dst[..nr * row_bytes], off)
             .map_err(|e| format!("pread {}: {}", name, e))

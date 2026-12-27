@@ -17,7 +17,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use fuego_model::deepseek_v41::{DSparkDrafter, DeepSeekV41Runner, DsKvSlot};
+use fuego_model::deepseek_v41::{DSparkDrafter, DeepSeekCheckpoint, DeepSeekV41Runner, DsKvSlot};
 use fuego_rdma::{RdmaGroup, Topology};
 use serde::Serialize;
 use std::convert::Infallible;
@@ -302,6 +302,7 @@ struct DsAppState {
     prefill_chunk_tokens: usize,
     vocab_size: usize,
     engram_loaded: bool,
+    weights_checkpoint: Option<Arc<DeepSeekCheckpoint>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2114,6 +2115,7 @@ async fn handle_health(State(st): State<DsAppState>) -> impl IntoResponse {
         "max_model_len": st.max_seq,
         "prefill_chunk_tokens": st.prefill_chunk_tokens,
         "engram": st.engram_loaded,
+        "weights_checkpoint": st.weights_checkpoint.as_deref(),
         "default_reasoning_effort": "none",
         "supported_reasoning_efforts": ["none", "enabled"],
     }))
@@ -2128,6 +2130,7 @@ async fn handle_models(State(st): State<DsAppState>) -> impl IntoResponse {
             "owned_by": "fuego",
             "max_model_len": st.max_seq,
             "engram": st.engram_loaded,
+            "weights_checkpoint": st.weights_checkpoint.as_deref(),
             "default_reasoning_effort": "none",
             "supported_reasoning_efforts": ["none", "enabled"],
         }]
@@ -2650,7 +2653,7 @@ pub fn run_serve_ds1214(
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(5632);
-    let runner = DeepSeekV41Runner::load_layers(
+    let mut runner = DeepSeekV41Runner::load_layers(
         model_dir,
         &all_layers,
         rank,
@@ -2692,6 +2695,7 @@ pub fn run_serve_ds1214(
     let tl_worker = topo_label.clone();
     let vocab_size = runner.cfg.vocab_size;
     let prefill_chunk_tokens = runner.scratch.max_t;
+    let weights_checkpoint = runner.weights_checkpoint.take().map(Arc::new);
     let worker_send = DsWorkerSend(runner, dspark);
     std::thread::spawn(move || {
         worker_send.run(tl_worker, rx);
@@ -2705,6 +2709,7 @@ pub fn run_serve_ds1214(
         prefill_chunk_tokens,
         vocab_size,
         engram_loaded,
+        weights_checkpoint,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -2820,6 +2825,7 @@ mod tests {
             prefill_chunk_tokens: 5632,
             vocab_size: 129_280,
             engram_loaded: false,
+            weights_checkpoint: None,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -3043,6 +3049,7 @@ mod tests {
             prefill_chunk_tokens: 512,
             vocab_size: 128,
             engram_loaded: false,
+            weights_checkpoint: None,
         };
         let worker = std::thread::spawn(move || {
             for job in job_rx {

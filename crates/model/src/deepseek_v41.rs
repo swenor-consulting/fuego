@@ -13,6 +13,8 @@
 //!   (576 on TP4, 288 on TP8) for zero All-to-All and tiny 10 KiB Switch 1-Hop Direct AllReduces.
 
 use crate::arch::{DeepSeekV41TextConfig, Ds1214TpLayout};
+use crate::deepseek_checkpoint;
+pub use crate::deepseek_checkpoint::DeepSeekCheckpoint;
 use crate::engram::{EngramCheckpoint, EngramHashState, EngramNvmeTable, ENGRAM_REPAIR};
 use crate::safetensors::SafetensorsStore;
 use fuego_kernels::*;
@@ -1184,6 +1186,7 @@ impl DsScratch {
 /// Complete DeepSeek-V4.1-Flash (DS1214) runner (supports partial-layer parity mode OR full 40L+DSpark TP1..TP8!).
 pub struct DeepSeekV41Runner {
     pub cfg: DeepSeekV41TextConfig,
+    pub weights_checkpoint: Option<DeepSeekCheckpoint>,
     pub layout: Ds1214TpLayout,
     pub max_seq: usize,
     pub stream: CudaStream,
@@ -1318,15 +1321,17 @@ impl DeepSeekV41Runner {
                     return Err(format!("layers.{}.engram is enabled but its layer was not selected; load all Engram layers or use --no-engram", l.layer_id));
                 }
             }
-            Ok((cfg, store, checkpoint))
+            let provenance = deepseek_checkpoint::inspect(&store, checkpoint.as_ref())?;
+            Ok((cfg, store, checkpoint, provenance))
         })();
-        let ((cfg, store, checkpoint), ranks) = engram_startup_stage(
-            rdma.as_mut(), tp_rank, local, |(_, _, checkpoint)| match checkpoint {
+        let ((cfg, store, checkpoint, provenance), ranks) = engram_startup_stage(
+            rdma.as_mut(), tp_rank, local, |(_, _, checkpoint, _)| match checkpoint {
                 None => ENGRAM_DISABLED,
                 Some(c) if c.has_table => ENGRAM_TABLE,
                 Some(_) => ENGRAM_NO_TABLE,
             },
         )?;
+        let weights_checkpoint = deepseek_checkpoint::agree(&provenance, rdma.as_mut(), tp_rank)?;
         let engram_host_rank = engram_host(&ranks).map_err(|e| format!("DeepSeek checkpoint: {e}; {ENGRAM_REPAIR}"))?;
         let layout = Ds1214TpLayout::new(&cfg, tp_rank, tp_size);
         let (engram_hash, mut engram_layers) = if let Some(checkpoint) = checkpoint {
@@ -1467,6 +1472,7 @@ impl DeepSeekV41Runner {
 
         Ok(Self {
             cfg,
+            weights_checkpoint,
             layout,
             max_seq,
             stream,

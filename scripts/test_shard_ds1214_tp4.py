@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Synthetic DS1214 pack and no-reshard repair tests; no model download or GPU."""
 from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 import io
 import json
 import math
@@ -181,6 +182,7 @@ class TestDs1214Pack(unittest.TestCase):
                 else:
                     self.assertEqual(table_paths, [])
                 token_map = json.loads((self.out / f"r{r}" / "engram_token_map.json").read_text())
+                token_map.pop(pack.CHECKPOINT)
                 self.assertEqual(token_map, {
                     "compressed_vocab_size": 7, "pad_id": 1, "token_map": [0, 0, 1, 2, 3, 4, 5, 6],
                 })
@@ -212,7 +214,8 @@ class TestDs1214Pack(unittest.TestCase):
             with self.subTest(rank=r):
                 self.assertEqual((path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes()), (inode, mtime, raw))
                 idx = self.index(r)
-                self.assertEqual(idx["metadata"], original_index["metadata"])
+                for field, value in original_index["metadata"].items():
+                    self.assertEqual(idx["metadata"][field], value)
                 self.assertEqual({k: v for k, v in idx["weight_map"].items() if ".engram." not in k},
                                  original_index["weight_map"])
                 self.assert_engram_visibility(r, owner=2)
@@ -364,6 +367,80 @@ class TestDs1214Pack(unittest.TestCase):
         self.assertFalse(list(rank_dir.glob("engram-table-*")))
         self.assertFalse((owner_root / "r0").exists())
 
+    def test_new_build_records_source_and_log(self):
+        index = (self.src / INDEX).read_bytes()
+        commit = "1" * 40
+        git_blob = hashlib.sha1(f"blob {len(index)}\0".encode() + index).hexdigest()
+        download_info = self.src / ".cache/huggingface/download" / f"{INDEX}.metadata"
+        download_info.parent.mkdir(parents=True)
+        download_info.write_text(f"{commit}\n{git_blob}\n0\n")
+        self.invoke()
+        identity = {"index_sha256": hashlib.sha256(index).hexdigest(), "commit": commit}
+        for rank in range(4):
+            self.assertEqual(self.index(rank)["metadata"][pack.CHECKPOINT], identity)
+            directory = self.out / f"r{rank}"
+            files = ("base.safetensors", "mtp_00.safetensors")
+            if rank != 0:
+                files += (pack.SMALL_FILE,)
+            for filename in files:
+                _, _, metadata = pack.read_safetensors_header(directory / filename, include_metadata=True)
+                self.assertEqual(json.loads(metadata[pack.CHECKPOINT]), identity, filename)
+            self.assertEqual(json.loads((directory / pack.TOKEN_MAP).read_bytes())[pack.CHECKPOINT], identity)
+        log, = self.out.glob("pack-build-*.log")
+        self.assertIn("source index audit:", log.read_text())
+        self.assertIn(identity["index_sha256"], log.read_text())
+
+    def test_retrofit_checks_legacy_weights_on_every_rank_before_writing(self):
+        self.invoke()
+        shard_state, original_indices = {}, {}
+        for rank in range(4):
+            directory = self.out / f"r{rank}"
+            index = self.index(rank)
+            index["metadata"] = {"format": "fuego-ds1214-tp"}
+            index_file = directory / INDEX
+            index_file.write_text(json.dumps(index))
+            original_indices[index_file] = index_file.read_bytes()
+            token_file = directory / pack.TOKEN_MAP
+            token_map = json.loads(token_file.read_bytes())
+            token_map.pop(pack.CHECKPOINT)
+            token_file.write_text(json.dumps(token_map))
+            original_indices[token_file] = token_file.read_bytes()
+            for filename in set(index["weight_map"].values()):
+                path = directory / filename
+                if not path.is_symlink():
+                    base, header = pack.read_safetensors_header(path)
+                    pack.write_safetensors(path, {
+                        n: (m["dtype"], m["shape"], self.raw((path, base, m)))
+                        for n, m in header.items()
+                    })
+                stat = path.lstat()
+                shard_state[path] = (stat.st_ino, stat.st_mtime_ns, path.read_bytes())
+
+        index_file = self.src / INDEX
+        original_index = index_file.read_bytes()
+        index_file.write_bytes(original_index + b"\n")
+        source_file = self.src / self.wm["mtp.0.ffn.experts.0.w1.weight"]
+        original_weights = source_file.read_bytes()
+        base, header = pack.read_safetensors_header(source_file)
+        start, _ = header["mtp.0.ffn.experts.0.w1.weight"]["data_offsets"]
+        with source_file.open("r+b") as f:
+            f.seek(base + start + 3 * 32 * 16)
+            f.write(b"\xff")
+        self.assert_rejected("r3: mtp.0.ffn.experts_packed.w1.weight expert 0 differs", "--record-checkpoint")
+        self.assertEqual({p: p.read_bytes() for p in original_indices}, original_indices)
+
+        source_file.write_bytes(original_weights)
+        index_file.write_bytes(original_index)
+        self.invoke("--record-checkpoint")
+        for rank in range(4):
+            index = self.index(rank)
+            self.assertEqual(index["metadata"][pack.CHECKPOINT],
+                             {"index_sha256": hashlib.sha256(original_index).hexdigest()})
+            self.assertEqual(set(index["metadata"][pack.UNTAGGED]), set(index["weight_map"].values()))
+        for path, state in shard_state.items():
+            stat = path.lstat()
+            self.assertEqual((stat.st_ino, stat.st_mtime_ns, path.read_bytes()), state)
+
     def test_refuses_near_miss_vision_name_instead_of_silently_excluding_it(self):
         name = "vision.blocks.32.norm1.weight"
         self.wm[name] = self.wm["vision.blocks.0.norm1.weight"]
@@ -373,10 +450,10 @@ class TestDs1214Pack(unittest.TestCase):
     def test_audit_rejects_unindexed_tensor_visible_in_rank_header(self):
         write = pack.write_safetensors
 
-        def write_with_extra(path, tensors):
+        def write_with_extra(path, tensors, checkpoint):
             if path == self.out / "r3" / "base.safetensors":
                 tensors = {**tensors, "unindexed.weight": tensor("BF16", [1])}
-            write(path, tensors)
+            write(path, tensors, checkpoint)
 
         with mock.patch.object(pack, "write_safetensors", write_with_extra):
             self.assert_rejected("r3/base.safetensors header audit: missing=[], extra=['unindexed.weight']")
