@@ -206,16 +206,13 @@ fn validate_engram_tensor(
     shape: &[usize],
     item_bytes: usize,
 ) -> Result<(), String> {
-    let (file, start, meta) = store.locate(name)?;
+    let meta = store.meta(name)?;
     if meta.dtype != dtype || meta.shape != shape {
         return Err(format!("{name}: expected {dtype} {shape:?}, got {} {:?}", meta.dtype, meta.shape));
     }
     let bytes = shape.iter().try_fold(item_bytes, |n, &d| n.checked_mul(d))
         .ok_or_else(|| format!("{name}: tensor shape is too large"))?;
-    let file_bytes = file.metadata().map_err(|e| format!("{name}: {e}"))?.len();
-    if meta.data_offsets[1].checked_sub(meta.data_offsets[0]) != Some(bytes)
-        || start.checked_add(bytes as u64).is_none_or(|end| end > file_bytes)
-    {
+    if meta.data_offsets[1].checked_sub(meta.data_offsets[0]) != Some(bytes) {
         return Err(format!("{name}: invalid or truncated tensor payload (expected {bytes} bytes)"));
     }
     Ok(())

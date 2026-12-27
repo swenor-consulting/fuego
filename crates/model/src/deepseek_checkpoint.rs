@@ -307,10 +307,27 @@ mod tests {
         write_shard(replacement, draft_key, &b);
         let mut bytes = fs::read(root.0.join(replacement)).unwrap();
         *bytes.last_mut().unwrap() = 1;
-        fs::write(root.0.join(replacement), bytes).unwrap();
+        fs::write(root.0.join(replacement), &bytes).unwrap();
         fs::rename(root.0.join(replacement), root.0.join(draft)).unwrap();
         assert_eq!(inspected.read_bytes(draft_key).unwrap(), [0, 0]);
         assert!(inspect_files(true).unwrap_err().contains("mtp_00.safetensors: DeepSeek checkpoint mismatch"));
+        fs::write(root.0.join(draft), &bytes[..bytes.len() - 1]).unwrap();
+        let err = SafetensorsStore::open(&root.0).err().unwrap();
+        assert!(err.contains("mtp_00.safetensors: mtp.0.attn_norm.weight: invalid or truncated tensor payload"));
+
+        let wanted = "layers.0.attn_norm.weight";
+        let unused = "layers.3.attn_norm.weight";
+        write_shard("layer_00.safetensors", wanted, &a);
+        write_shard("layer_03.safetensors", unused, &b);
+        fs::write(root.0.join("model.safetensors.index.json"), json!({
+            "metadata": {"fuego_checkpoint": a},
+            "weight_map": {wanted: "layer_00.safetensors", unused: "layer_03.safetensors"},
+        }).to_string()).unwrap();
+        let selected = SafetensorsStore::open_deepseek_layers(&root.0, Some(&[0])).unwrap();
+        let report = inspect(&selected, None, false, 0, 4).unwrap();
+        assert!(consensus(&encode(&report)).unwrap().0.is_some());
+        let selected = SafetensorsStore::open_deepseek_layers(&root.0, Some(&[0, 3])).unwrap();
+        assert!(inspect(&selected, None, false, 0, 4).unwrap_err().contains("layer_03.safetensors: DeepSeek checkpoint mismatch"));
     }
 
     #[test]

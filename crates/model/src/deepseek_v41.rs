@@ -1258,7 +1258,7 @@ fn engram_requires_a_single_complete_table_owner() {
 
 // Every rank reports even when local validation failed. Broadcast the first
 // error so rank 0 reports the cause and no rank enters the next collective alone.
-fn engram_startup_stage<T>(
+fn deepseek_startup_stage<T>(
     rdma: Option<&mut RdmaGroup>,
     rank: usize,
     local: Result<T, String>,
@@ -1310,9 +1310,10 @@ impl DeepSeekV41Runner {
     ) -> Result<(Self, Option<DSparkDrafter>), String> {
         let local = (|| {
             let cfg = DeepSeekV41TextConfig::load(model_dir)?;
-            let store = SafetensorsStore::open(model_dir)?;
+            let model_dir = std::path::Path::new(model_dir);
+            let store = SafetensorsStore::open_deepseek_layers(model_dir, Some(layer_ids))?;
             let checkpoint = EngramCheckpoint::inspect(
-                &cfg, &store, std::path::Path::new(model_dir), load_engram_nvme,
+                &cfg, &store, model_dir, load_engram_nvme,
             )?;
             if let Some(checkpoint) = &checkpoint {
                 if tp_size > 1 && rdma.is_none() {
@@ -1325,7 +1326,7 @@ impl DeepSeekV41Runner {
             let provenance = deepseek_checkpoint::inspect(&store, checkpoint.as_ref(), load_dspark, tp_rank, tp_size)?;
             Ok((cfg, store, checkpoint, provenance))
         })();
-        let ((cfg, store, checkpoint, provenance), ranks) = engram_startup_stage(
+        let ((cfg, store, checkpoint, provenance), ranks) = deepseek_startup_stage(
             rdma.as_mut(), tp_rank, local, |(_, _, checkpoint, _)| match checkpoint {
                 None => ENGRAM_DISABLED,
                 Some(c) if c.has_table => ENGRAM_TABLE,
@@ -1342,7 +1343,7 @@ impl DeepSeekV41Runner {
                         .map(|weights| (l.layer_id, weights))
                 })
                 .collect::<Result<std::collections::HashMap<_, _>, _>>();
-            let (weights, _) = engram_startup_stage(rdma.as_mut(), tp_rank, local, |_| ENGRAM_NO_TABLE)?;
+            let (weights, _) = deepseek_startup_stage(rdma.as_mut(), tp_rank, local, |_| ENGRAM_NO_TABLE)?;
             let hash = EngramHashState::new(checkpoint.layers, checkpoint.map.token_map, checkpoint.map.pad_id);
             (Some(hash), weights)
         } else {
@@ -1359,40 +1360,48 @@ impl DeepSeekV41Runner {
             crate::tp::register_rdma_group_uma(grp);
         }
 
-        let embed_w = if load_embed_and_head && store.has("embed.weight") {
-            Some(upload_bytes(&store.read_bytes("embed.weight")?))
-        } else {
-            None
-        };
-        let final_norm = if load_embed_and_head && store.has("norm.weight") {
-            Some(upload_bytes(&store.read_bytes("norm.weight")?))
-        } else {
-            None
-        };
-        let head_w = if load_embed_and_head && store.has("head.weight") {
-            let hb = store.read_bytes("head.weight")?;
-            let meta = store.meta("head.weight")?;
-            if meta.shape[0] == layout.vocab_local {
-                Some(upload_bytes(&hb))
+        let local = (|| {
+            let embed_w = if load_embed_and_head && store.has("embed.weight") {
+                Some(upload_bytes(&store.read_bytes("embed.weight")?))
             } else {
-                let hs = slice_rows(&hb, cfg.hidden_size * 2, layout.vocab_start, layout.vocab_local);
-                Some(upload_bytes(&hs))
-            }
-        } else {
-            None
-        };
+                None
+            };
+            let final_norm = if load_embed_and_head && store.has("norm.weight") {
+                Some(upload_bytes(&store.read_bytes("norm.weight")?))
+            } else {
+                None
+            };
+            let head_w = if load_embed_and_head && store.has("head.weight") {
+                let hb = store.read_bytes("head.weight")?;
+                let meta = store.meta("head.weight")?;
+                if meta.shape[0] == layout.vocab_local {
+                    Some(upload_bytes(&hb))
+                } else {
+                    let hs = slice_rows(&hb, cfg.hidden_size * 2, layout.vocab_start, layout.vocab_local);
+                    Some(upload_bytes(&hs))
+                }
+            } else {
+                None
+            };
+            let layers = layer_ids.iter().map(|&lid| {
+                DsLayerWeights::load(
+                    &store, &cfg, &layout, &format!("layers.{lid}"), lid, engram_layers.remove(&lid),
+                )
+            }).collect::<Result<Vec<_>, _>>()?;
+            let dspark = if load_dspark {
+                let mut draft = DSparkDrafter::load(&store, cfg.clone(), tp_rank, tp_size, max_t)?;
+                draft.init_mxfp4_head(head_w.as_ref().ok_or("DSpark requires the output head")?, stream);
+                Some(draft)
+            } else {
+                None
+            };
+            Ok((embed_w, final_norm, head_w, layers, dspark))
+        })();
+        let ((embed_w, final_norm, head_w, mut layers, dspark), _) =
+            deepseek_startup_stage(rdma.as_mut(), tp_rank, local, |_| ENGRAM_NO_TABLE)?;
 
-        let mut layers = Vec::with_capacity(layer_ids.len());
-        let mut kv_states = Vec::with_capacity(layer_ids.len());
-        for &lid in layer_ids {
-            let lw = DsLayerWeights::load(
-                &store,
-                &cfg,
-                &layout,
-                &format!("layers.{}", lid),
-                lid,
-                engram_layers.remove(&lid),
-            )?;
+        let mut kv_states = Vec::with_capacity(layers.len());
+        for lw in &layers {
             let ratio = lw.compress_ratio;
             let kv_state = DsLayerKvState {
                 window_kv: DeviceBuf::alloc_zeroed((cfg.sliding_window * 2 + 16) * cfg.head_dim * 2),
@@ -1427,7 +1436,6 @@ impl DeepSeekV41Runner {
                     None
                 },
             };
-            layers.push(lw);
             kv_states.push(kv_state);
         }
 
@@ -1471,13 +1479,6 @@ impl DeepSeekV41Runner {
             }
         }
 
-        let dspark = if load_dspark {
-            let mut draft = DSparkDrafter::load(&store, cfg.clone(), tp_rank, tp_size, max_t)?;
-            draft.init_mxfp4_head(head_w.as_ref().expect("DSpark requires the output head"), stream);
-            Some(draft)
-        } else {
-            None
-        };
         // Engram tables can now use aligned direct reads on their inspected
         // descriptors: all potentially shared weight reads above are done.
         for table in layers.iter_mut().filter_map(|layer| layer.engram.as_mut()?.table.as_mut()) {

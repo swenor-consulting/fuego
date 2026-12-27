@@ -23,7 +23,15 @@ const DSPARK: u8 = 2;
 const ENGRAM: u8 = 4;
 const ENGRAM_TABLE: u8 = 8;
 
-fn component(tensor: &str) -> u8 {
+fn component(tensor: &str, layer_ids: Option<&[usize]>) -> u8 {
+    if let Some(layers) = layer_ids {
+        let layer = tensor.strip_prefix("layers.")
+            .and_then(|s| s.split_once('.'))
+            .and_then(|(id, _)| id.parse().ok());
+        if layer.is_some_and(|id| !layers.contains(&id)) {
+            return 0;
+        }
+    }
     if tensor.starts_with("mtp.") {
         DSPARK
     } else if tensor.contains(".engram.embed.") {
@@ -56,18 +64,21 @@ pub struct SafetensorsStore {
 
 impl SafetensorsStore {
     pub fn open<P: AsRef<Path>>(dir: P) -> Result<Self, String> {
-        let dir = dir.as_ref().to_path_buf();
+        Self::open_deepseek_layers(dir.as_ref(), None)
+    }
+
+    pub(crate) fn open_deepseek_layers(dir: &Path, layer_ids: Option<&[usize]>) -> Result<Self, String> {
         let idx_path = dir.join("model.safetensors.index.json");
         let (fnames, index_metadata) = if idx_path.exists() {
             let txt = std::fs::read_to_string(&idx_path).map_err(|e| e.to_string())?;
             let idx: IndexFile = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
             let mut uniq = BTreeMap::new();
             for (tensor, filename) in idx.weight_map {
-                *uniq.entry(filename).or_insert(0) |= component(&tensor);
+                *uniq.entry(filename).or_insert(0) |= component(&tensor, layer_ids);
             }
             (uniq, idx.metadata)
         } else {
-            ([(String::from("model.safetensors"), BACKBONE)].into(), None)
+            ([(String::from("model.safetensors"), 0)].into(), None)
         };
 
         let mut files = HashMap::new();
@@ -99,13 +110,17 @@ impl SafetensorsStore {
             let base = 8 + hlen;
             let mut components = indexed_components;
             for (k, v) in raw {
-                components |= component(&k);
+                components |= component(&k, layer_ids);
                 let meta: TensorMeta = serde_json::from_value(v).map_err(|e| format!("{fname}: {k}: {e}"))?;
+                let [start, end] = meta.data_offsets;
+                if start > end || end as u64 > file_len - base {
+                    return Err(format!("{fname}: {k}: invalid or truncated tensor payload"));
+                }
                 entries.insert(k, (fname.clone(), base, meta));
             }
             files.insert(fname, Shard { file: Arc::new(f), checkpoint, components });
         }
-        Ok(Self { dir, files, entries, index_metadata, missing_components })
+        Ok(Self { dir: dir.to_path_buf(), files, entries, index_metadata, missing_components })
     }
 
     pub(crate) fn missing_checkpoint_files(&self, dspark: bool, engram: bool, table: bool) -> bool {
