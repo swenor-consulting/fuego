@@ -81,7 +81,7 @@
   "parity_total": 5,
   "index_v1": {
     "protocol_sha256": "9cef634b07790ac12a8881b62a735bc65f0c1585a7d1aeb4e10bf4d4503621b2",
-    "weights_revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
+    "weights_revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
     "quantization": "FP8+MXFP4"
   }
 }
