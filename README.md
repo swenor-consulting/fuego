@@ -202,7 +202,7 @@ The live contract suite checks `/health` and `/v1/models` capabilities, thinking
 - **Zero-NCCL dual-rail 200GbE RoCEv2 (`fuego-rdma`):**
   - Direct `libibverbs` UMA RDMA with dual-rail striping, Switch 1-Hop Direct collectives (`TP = 1, 2, 4`), and zero GPU idle spin on worker ranks
 - **Speculative decoding, scheduling, and OpenAI API (`fuego-spec` + `fuego`):**
-  - Lossless DFlash-2 (Muse) and DSpark (DeepSeek) block-diffusion speculative decoding (`EXACT_MATCH_AR=true`). DSpark uses linear drafts by default. `FUEGO_TREE_DSPARK=1` opts into experimental branched drafts, which can change greedy output.
+  - Lossless DFlash-2 (Muse) and DSpark (DeepSeek) block-diffusion speculative decoding (`EXACT_MATCH_AR=true`). For single-request greedy decoding, DSpark chooses the length of its linear draft by expected throughput and can extend it by copying a matching suffix.
   - Continuous multi-user batching, multi-turn prefix KV cache reuse, channel-isolated SSE streaming (`reasoning_content` + `completion_tokens_details.reasoning_tokens`), and native tool-call parsing
 
 ## Workspace Layout

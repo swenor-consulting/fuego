@@ -260,6 +260,24 @@ pub struct RdmaGroup {
     pub seq: u64,
 }
 
+// The runner-up belongs either to the winning shard or is the best of another shard.
+fn merge_argmax_scores(a: (u32, f32, f32), b: (u32, f32, f32)) -> (u32, f32, f32) {
+    if b.1 > a.1 || (b.1 == a.1 && b.0 < a.0) {
+        (b.0, b.1, b.2.max(a.1))
+    } else {
+        (a.0, a.1, a.2.max(b.1))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn argmax_margin_uses_competitors_on_or_off_the_winning_shard() {
+    let winner = (20, 7.0, 5.0);
+    assert_eq!(merge_argmax_scores((10, 4.0, 3.0), winner), winner);
+    assert_eq!(merge_argmax_scores(winner, (10, 6.0, 4.0)), (20, 7.0, 6.0));
+    assert_eq!(merge_argmax_scores(winner, (10, 7.0, 6.0)), (10, 7.0, 7.0));
+}
+
 #[inline]
 fn bf16_to_f32(u: u16) -> f32 {
     f32::from_bits((u as u32) << 16)
@@ -500,43 +518,26 @@ impl RdmaGroup {
         best
     }
 
-    /// Exact global Top-2 `(best1, best2)` across all ranks in ONE 16-byte RDMA round-trip!
-    /// Powers zero-extra-forward-pass Markov-Branching Tree-DSpark on both Switch and Ring!
-    pub fn allreduce_top2_f32(
-        &mut self,
-        local_1: (u32, f32),
-        local_2: (u32, f32),
-        slot: usize,
-    ) -> ((u32, f32), (u32, f32)) {
-        if self.world_size <= 1 {
-            return (local_1, local_2);
-        }
-        let mut best = (local_1, local_2);
-        let push = |st: &mut ((u32, f32), (u32, f32)), c: (u32, f32)| {
-            let gt = |a: (u32, f32), b: (u32, f32)| a.1 > b.1 || (a.1 == b.1 && a.0 < b.0);
-            if c.0 == st.0.0 {
-                if gt(c, st.0) { st.0 = c; }
-            } else if gt(c, st.0) {
-                st.1 = st.0;
-                st.0 = c;
-            } else if c.0 != st.1.0 && gt(c, st.1) {
-                st.1 = c;
-            }
+    /// Global argmax and runner-up margin across disjoint vocabulary shards.
+    pub fn allreduce_argmax_margin_f32(
+        &mut self, local_id: u32, local_best: f32, local_second: f32, slot: usize,
+    ) -> (u32, f32) {
+        const BYTES: usize = 12;
+        let mut best = (local_id, local_best, local_second);
+        let pack = |(id, first, second): (u32, f32, f32)| -> [u8; BYTES] {
+            let mut raw = [0; BYTES];
+            raw[..4].copy_from_slice(&id.to_le_bytes());
+            raw[4..8].copy_from_slice(&first.to_le_bytes());
+            raw[8..].copy_from_slice(&second.to_le_bytes());
+            raw
         };
-        let pack = |st: ((u32, f32), (u32, f32))| -> [u8; 16] {
-            let mut b = [0u8; 16];
-            b[0..4].copy_from_slice(&st.0.0.to_le_bytes());
-            b[4..8].copy_from_slice(&st.0.1.to_le_bytes());
-            b[8..12].copy_from_slice(&st.1.0.to_le_bytes());
-            b[12..16].copy_from_slice(&st.1.1.to_le_bytes());
-            b
-        };
-        let unpack = |ptr: *const c_void| -> ((u32, f32), (u32, f32)) {
-            let mut b = [0u8; 16];
-            unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, b.as_mut_ptr(), 16) };
+        let unpack = |ptr: *const c_void| -> (u32, f32, f32) {
+            let mut raw = [0; BYTES];
+            unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, raw.as_mut_ptr(), BYTES) };
             (
-                (u32::from_le_bytes([b[0], b[1], b[2], b[3]]), f32::from_le_bytes([b[4], b[5], b[6], b[7]])),
-                (u32::from_le_bytes([b[8], b[9], b[10], b[11]]), f32::from_le_bytes([b[12], b[13], b[14], b[15]])),
+                u32::from_le_bytes(raw[..4].try_into().unwrap()),
+                f32::from_le_bytes(raw[4..8].try_into().unwrap()),
+                f32::from_le_bytes(raw[8..].try_into().unwrap()),
             )
         };
 
@@ -551,26 +552,25 @@ impl RdmaGroup {
                 self.seq += 1;
                 let raw = pack(best);
                 unsafe {
-                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pl.tx_slot(slot, 16) as *mut u8, 16);
-                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pr.tx_slot(slot, 16) as *mut u8, 16);
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pl.tx_slot(slot, BYTES) as *mut u8, BYTES);
+                    std::ptr::copy_nonoverlapping(raw.as_ptr(), pr.tx_slot(slot, BYTES) as *mut u8, BYTES);
                 }
-                pl.write_slot(slot, 16, s1);
-                pr.write_slot(slot, 16, s1);
-                pl.wait_slot(slot, 16, s1);
-                pr.wait_slot(slot, 16, s1);
+                pl.write_slot(slot, BYTES, s1);
+                pr.write_slot(slot, BYTES, s1);
+                pl.wait_slot(slot, BYTES, s1);
+                pr.wait_slot(slot, BYTES, s1);
                 let lv = unpack(pl.rx_slot(slot));
                 let rv = unpack(pr.rx_slot(slot));
                 let s2 = self.seq;
                 self.seq += 1;
                 let fwd = pack(lv);
-                unsafe { std::ptr::copy_nonoverlapping(fwd.as_ptr(), pr.tx_slot(slot2, 16) as *mut u8, 16) };
-                pr.write_slot(slot2, 16, s2);
-                push(&mut best, lv.0); push(&mut best, lv.1);
-                push(&mut best, rv.0); push(&mut best, rv.1);
-                pl.wait_slot(slot2, 16, s2);
+                unsafe { std::ptr::copy_nonoverlapping(fwd.as_ptr(), pr.tx_slot(slot2, BYTES) as *mut u8, BYTES) };
+                pr.write_slot(slot2, BYTES, s2);
+                best = merge_argmax_scores(merge_argmax_scores(best, lv), rv);
+                pl.wait_slot(slot2, BYTES, s2);
                 let ov = unpack(pl.rx_slot(slot2));
-                push(&mut best, ov.0); push(&mut best, ov.1);
-                return best;
+                best = merge_argmax_scores(best, ov);
+                return (best.0, best.1 - best.2);
             }
         }
 
@@ -580,19 +580,18 @@ impl RdmaGroup {
         for r in 0..self.world_size {
             if r == self.rank { continue; }
             let p = self.peers[r].as_ref().unwrap();
-            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), p.tx_slot(slot, 16) as *mut u8, 16) };
-            p.write_slot(slot, 16, s);
+            unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), p.tx_slot(slot, BYTES) as *mut u8, BYTES) };
+            p.write_slot(slot, BYTES, s);
         }
         for r in 0..self.world_size {
             if r == self.rank { continue; }
             let p = self.peers[r].as_ref().unwrap();
-            p.wait_slot(slot, 16, s);
+            p.wait_slot(slot, BYTES, s);
             let pv = unpack(p.rx_slot(slot));
-            push(&mut best, pv.0); push(&mut best, pv.1);
+            best = merge_argmax_scores(best, pv);
         }
-        best
+        (best.0, best.1 - best.2)
     }
-
     /// Batched exact argmax reduction across all ranks in ONE single RDMA round-trip (T*8 bytes)!
     pub fn allreduce_argmax_batch_f32(&mut self, local: &[(u32, f32)], slot: usize) -> Vec<(u32, f32)> {
         let t = local.len();

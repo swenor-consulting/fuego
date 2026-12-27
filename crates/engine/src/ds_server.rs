@@ -867,16 +867,6 @@ fn run_ds1214_worker_loop(
     };
     let conf_bias = std::env::var("FUEGO_DSPARK_CONF_BIAS").ok().and_then(|s| s.parse().ok()).unwrap_or(2.2);
     let log_ero = std::env::var("FUEGO_LOG_ERO").as_deref() == Ok("1");
-    // Greedy output must match plain decode. Keep branches opt-in until TASK-42 resolves their divergence.
-    let enable_tree = std::env::var("FUEGO_TREE_DSPARK").as_deref() == Ok("1");
-    let tree_margin: f32 = std::env::var("FUEGO_TREE_MARGIN")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(2.0);
-    let tree_max_nodes: usize = std::env::var("FUEGO_TREE_MAX_NODES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(7);
     const MAX_BATCH: usize = 16;
     let mut slot_pool: Vec<DsKvSlot> = (0..MAX_BATCH)
         .map(|_| runner.alloc_kv_slot(BATCH_MAX_SEQ))
@@ -1839,90 +1829,6 @@ fn run_ds1214_worker_loop(
                                 as *const std::ffi::c_void
                         }
                     };
-                    if enable_tree && !is_sampled {
-                        let draft = ds.draft_block_tree(
-                            cur_tok,
-                            mh_ptr,
-                            pending_prev_n,
-                            kv_len - 1,
-                            runner.embed_w.as_ref().unwrap(),
-                            runner.head_w.as_ref().unwrap(),
-                            runner.cos_win.ptr as *const f32,
-                            runner.sin_win.ptr as *const f32,
-                            &mut runner.scratch,
-                            runner.rdma.as_mut(),
-                            runner.stream,
-                            conf_thresh,
-                            tree_margin,
-                            tree_max_nodes,
-                            enable_copy_ext,
-                            &full_seq,
-                            ema_acc,
-                        );
-                        draft_ms += td0.elapsed().as_secs_f64() * 1e3;
-
-                        let tv0 = Instant::now();
-                        let preds = runner
-                            .verify_block_tree_greedy(&draft.tokens, &draft.parents, kv_len)
-                            .expect("tree verify failed");
-                        verify_ms += tv0.elapsed().as_secs_f64() * 1e3;
-
-                        let mut accepted_nodes: Vec<usize> = Vec::with_capacity(draft.tokens.len());
-                        let mut accepted_tokens: Vec<u32> = Vec::with_capacity(draft.tokens.len());
-                        accepted_nodes.push(0);
-                        accepted_tokens.push(draft.tokens[0]);
-                        let mut cur_node = 0usize;
-                        let mut hit_eos = false;
-                        loop {
-                            let pred_tok = preds[cur_node].0;
-                            if is_stop(pred_tok, ignore_eos) {
-                                finish_reason = "stop".to_string();
-                                hit_eos = true;
-                                break;
-                            }
-                            if let Some(child_idx) = (cur_node + 1..draft.tokens.len())
-                                .find(|&j| draft.parents[j] == cur_node as i32 && draft.tokens[j] == pred_tok)
-                            {
-                                full_seq.push(pred_tok);
-                                if out_ids.len() < max_tokens {
-                                    out_ids.push(pred_tok);
-                                    if rank == 0 {
-                                        emit_tok(&stream_tx, pred_tok);
-                                    }
-                                }
-                                accepted_nodes.push(child_idx);
-                                accepted_tokens.push(pred_tok);
-                                cur_node = child_idx;
-                                if out_ids.len() >= max_tokens {
-                                    break;
-                                }
-                            } else {
-                                full_seq.push(pred_tok);
-                                if out_ids.len() < max_tokens {
-                                    out_ids.push(pred_tok);
-                                    if rank == 0 {
-                                        emit_tok(&stream_tx, pred_tok);
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                        let next_tok = preds[cur_node].0;
-                        let n_commit = accepted_nodes.len();
-                        runner.commit_verify_tree_state(kv_len, &draft.parents, &accepted_nodes, &accepted_tokens);
-                        // Defer DSpark KV append so next round's single main_proj projects ALL n_commit rows at once!
-                        pending_prev_n = n_commit - 1;
-                        last_mh_idx = n_commit - 1;
-                        cur_tok = next_tok;
-                        kv_len += n_commit;
-                        rounds += 1;
-                        total_acc += n_commit;
-                        ema_acc = 0.65 * ema_acc + 0.35 * (n_commit as f32);
-                        if hit_eos {
-                            break;
-                        }
-                        continue;
-                    }
                     // Greedy uses FP8 Markov margins; sampled proposals keep their original arithmetic.
                     let (draft_toks, confs, margins) = ds.draft_block_deferred(
                         cur_tok,
