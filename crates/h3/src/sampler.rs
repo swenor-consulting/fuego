@@ -78,7 +78,8 @@ pub struct Streams<T> {
 
 /// The exact denoiser fills both velocity buffers in the input order, using
 /// the model's `clean − noise` sign. Prepared conditioning is reused unchanged.
-/// The backend owns all latent shape checks and the model's BF16 entry cast.
+/// The backend owns shape checks and the BF16 entry and exit casts; the
+/// sampler receives the rounded model velocity as FP32.
 pub trait Step {
     type Conditioning: ?Sized;
 

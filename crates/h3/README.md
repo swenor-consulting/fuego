@@ -168,18 +168,20 @@ Run `h3-sampler-check TRACE SHA256 4|8 VIDEO_ELEMENTS AUDIO_ELEMENTS` to
 replay an operator capture on CPU. Keep the safetensors file private. The
 F32 `schedule` tensor is `[passes+1, 2]` (video then audio sigma, with
 terminal zeros). For each zero-based pass `i` and stream `video` or `audio`,
-the F32 `step.{i}.{stream}.{before,velocity,after}` vectors are flattened
-in original latent order:
+the F32 `step.{i}.{stream}.{before,velocity_raw,velocity,after}` vectors are
+flattened in original latent order:
 
 - `before`: model input before its BF16 cast.
-- `velocity`: FP32 `clean − noise`, unpacked, without a BF16 round-trip.
+- `velocity_raw`: raw FP32 `clean − noise` from the heads, unpacked.
+- `velocity`: `clean − noise` actually consumed by the sampler: round
+  `velocity_raw` to BF16 at model exit and widen to FP32 without a sign flip.
 - `after`: post-update state in next-call coordinates, or returned latents
   at terminal zero.
 
 The checker verifies and replays one bounded in-memory snapshot of the file.
-Each tensor must occupy its own data range. The checker feeds the saved
-velocities into the production sampler and checks both states at every
-pass, including the final output. It requires exact
+Each tensor must occupy its own data range. The checker verifies the exit
+rounding, feeds `velocity` into the production sampler, and checks both
+states at every pass, including the final output. It requires exact
 video sigmas, allows up to `5e-7` absolute error for nonterminal audio sigmas
 (reference rounding), and checks latents with `1e-5 + 2e-5 * |expected|`.
 It reports the worst fraction of that tolerance, not latent contents.

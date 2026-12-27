@@ -76,14 +76,36 @@ impl Step for Trace {
                 self.compare(self.pass - 1, stream, "after", actual)?;
             }
             let name = format!("step.{}.{stream}.velocity", self.pass);
-            let bytes = self.fixture.tensor(&name, "F32", &[output.len()])?;
-            for (dest, bytes) in output.iter_mut().zip(bytes.chunks_exact(4)) {
-                *dest = f32::from_le_bytes(bytes.try_into().unwrap());
-            }
+            let rounded = self.fixture.tensor(&name, "F32", &[output.len()])?;
+            let raw = self
+                .fixture
+                .tensor(&(name + "_raw"), "F32", &[output.len()])?;
+            read_velocity(output, rounded, raw)
+                .map_err(|e| format!("sampler trace pass {}, {stream}: {e}", self.pass))?;
         }
         self.pass += 1;
         Ok(())
     }
+}
+
+fn read_velocity(output: &mut [f32], rounded: &[u8], raw: &[u8]) -> Result<(), &'static str> {
+    for ((dest, rounded), raw) in output
+        .iter_mut()
+        .zip(rounded.chunks_exact(4))
+        .zip(raw.chunks_exact(4))
+    {
+        let rounded = u32::from_le_bytes(rounded.try_into().unwrap());
+        let raw = f32::from_le_bytes(raw.try_into().unwrap());
+        let bits = raw.to_bits();
+        // Round the discarded low bits to nearest; a midpoint increments
+        // only when the retained least significant bit is odd.
+        let expected = (bits.wrapping_add(0x7fff + ((bits >> 16) & 1))) & 0xffff_0000;
+        if !raw.is_finite() || !f32::from_bits(rounded).is_finite() || rounded != expected {
+            return Err("sampler velocity is not the BF16 model-exit value");
+        }
+        *dest = f32::from_bits(rounded);
+    }
+    Ok(())
 }
 
 fn elements(text: &OsString, limit: usize) -> Result<usize, String> {
@@ -109,7 +131,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
         elements(audio_len, MAX_ROWS * 32)?,
     );
     let levels = schedule.levels();
-    let payload = 4 * (levels.len() * 2 + (levels.len() - 1) * 3 * (video_len + audio_len));
+    let payload = 4 * (levels.len() * 2 + (levels.len() - 1) * 4 * (video_len + audio_len));
     let fixture = Snapshot::open_snapshot(
         Path::new(path),
         digest.to_str().ok_or("invalid trace SHA-256")?,
@@ -155,5 +177,26 @@ fn main() -> ExitCode {
             eprintln!("{err}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_replays_rounded_velocity_and_rejects_raw_substitution() {
+        let raw = [1.0f32 + 1.0 / 256.0, -1.0 - 3.0 / 256.0, -0.0];
+        let rounded = [1.0f32, -1.0 - 1.0 / 64.0, -0.0];
+        let bytes = |values: [f32; 3]| {
+            values
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let mut output = [0.0; 3];
+        read_velocity(&mut output, &bytes(rounded), &bytes(raw)).unwrap();
+        assert_eq!(output.map(f32::to_bits), rounded.map(f32::to_bits));
+        assert!(read_velocity(&mut output, &bytes(raw), &bytes(raw)).is_err());
     }
 }
