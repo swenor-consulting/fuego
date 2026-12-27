@@ -27,7 +27,7 @@ import urllib.error
 from pathlib import Path
 
 from muse_context_sweep import build_prompt_for_target, detect_model, sse_chat
-from sse_reader import loads_strict_json
+from sse_reader import HttpStatusError, loads_strict_json
 
 
 def unrounded_median_total_tps(repeats) -> float:
@@ -43,7 +43,7 @@ def rank_key(tps: float, c: int) -> tuple[float, int]:
 
 
 def is_server_capacity_http_error(exc: Exception) -> bool:
-    return isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 507)
+    return isinstance(exc, (urllib.error.HTTPError, HttpStatusError)) and exc.code in (429, 507)
 
 
 def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c: int, pass_idx: int, rep: int, max_tokens: int, reasoning_effort: str = "none", allow_natural_stop: bool = False):
@@ -104,7 +104,7 @@ def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c
             if is_server_capacity_http_error(exc):
                 capacity_hits.append(f"slot {slot}: HTTP {getattr(exc, 'code', '?')}")
             elif isinstance(exc, urllib.error.HTTPError):
-                fatal_errors.append(f"slot {slot}: HTTP Error {exc.code}")
+                fatal_errors.append(f"slot {slot}: HTTP {exc.code}")
             elif isinstance(exc, RuntimeError):
                 fatal_errors.append(f"slot {slot}: {exc}")
             else:

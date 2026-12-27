@@ -7,6 +7,7 @@ import math
 import os
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -119,8 +120,10 @@ def get_json(url, path):
     try:
         with urllib.request.urlopen(f"{url.rstrip('/')}{path}", timeout=10) as r:
             return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise GateError(f"cannot read {url}{path}: HTTP {e.code}") from None
     except (OSError, ValueError) as e:
-        raise GateError(f"cannot read {url}{path}: {e}") from None
+        raise GateError(f"cannot read {url}{path}: {type(e).__name__}") from None
 
 
 def preflight(url, profile, skip_regression, max_drop_pct):

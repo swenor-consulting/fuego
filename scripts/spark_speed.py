@@ -18,6 +18,7 @@ import statistics
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -49,6 +50,8 @@ def get_health(url):
     try:
         with urllib.request.urlopen(f"{url.rstrip('/')}/health", timeout=10) as r:
             raw = r.read()
+    except urllib.error.HTTPError as e:
+        raise GateError(f"cannot read {url}/health: HTTP {e.code}") from None
     except OSError as e:
         raise GateError(f"cannot read {url}/health: {type(e).__name__}") from None
     try:
@@ -120,8 +123,10 @@ def save(path, sessions):
 def load(path):
     try:
         return loads_strict_json(Path(path).read_text(encoding="utf-8"))["sessions"]
+    except json.JSONDecodeError as e:
+        raise GateError(f"cannot read measurement file {path}: {strict_json_error_kind(e)}") from None
     except (OSError, ValueError, KeyError, TypeError) as e:
-        raise GateError(f"cannot read measurement file {path}: {e!r}") from None
+        raise GateError(f"cannot read measurement file {path}: {type(e).__name__}") from None
 
 
 def problem(sessions, max_drop_pct, expected=None, same_binary_ok=True):

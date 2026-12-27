@@ -110,9 +110,7 @@ def main():
     # Query /v1/models for model id, max_model_len, and supported_reasoning_efforts
     model, max_seq, supported_efforts = detect_model_info(args.url, requested_model=args.model, api_key=api_key)
     if args.reasoning_effort not in supported_efforts:
-        raise ValueError(
-            f"--reasoning-effort must be one of {supported_efforts} for model {model!r}, got {args.reasoning_effort!r}"
-        )
+        raise ValueError(f"--reasoning-effort {args.reasoning_effort!r} is not supported by the server")
     print(f"=== Benchmarking [{args.label}] url={args.url} model={model} max_seq={max_seq} ===", flush=True)
 
     # Warmup (short 16-tok request so CUDA graphs & caches are warm; unmeasured, may end without visible text)

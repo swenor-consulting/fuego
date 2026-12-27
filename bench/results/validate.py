@@ -89,6 +89,9 @@ ARTIFACT_SCHEMAS = {
         "output_tokens": "int",
         "max_input_tokens": "int",
     },
+    "fire_suites_text": {sk: "short_text" for sk in FIRE_SUITES},
+    "fire_suites_int": {sk: "int" for sk in FIRE_SUITES},
+    "fire_suites_number": {sk: "number" for sk in FIRE_SUITES},
     "solve_time": {
         "clock": "short_text",
         "requests": "int",
@@ -97,7 +100,7 @@ ARTIFACT_SCHEMAS = {
         "mean_ms": "number",
         "median_ms": "number",
         "p90_ms": "number",
-        "by_suite_mean_ms": ("dict_of_prim", "number"),
+        "by_suite_mean_ms": ("schema", "fire_suites_number"),
     },
     "index_v1": {
         "protocol_sha256": "short_text",
@@ -139,10 +142,10 @@ ARTIFACT_SCHEMAS = {
         "engine_revision": "short_text",
         "stage1": ("schema", "artifact_ref"),
         "scores": ("scores",),
-        "truncated_count": ("dict_of_prim", "int"),
+        "truncated_count": ("schema", "fire_suites_int"),
         "reasoning_usage": ("schema", "reasoning_usage"),
         "token_usage": ("schema", "token_usage"),
-        "task_ids_sha256": ("dict_of_prim", "short_text"),
+        "task_ids_sha256": ("schema", "fire_suites_text"),
         "solve_time": ("schema", "solve_time"),
         "protocol_sha256": "short_text",
         "index_v1": ("schema", "index_v1"),
@@ -303,6 +306,78 @@ ARTIFACT_SCHEMAS = {
         "stop_rule": "short_text",
         "sizes": ("dict_of", "stage4_size"),
     },
+    "cloud_eval": {
+        "model_id": "short_text",
+        "model_version": "short_text",
+        "reasoning_effort": "short_text",
+        "access_path": "short_text",
+        "tools_enabled": "bool",
+        "web_search_enabled": "bool",
+        "measured_at": "short_text",
+        "protocol_sha256": "short_text",
+        "scores": ("scores",),
+        "task_ids_sha256": ("schema", "fire_suites_text"),
+        "reasoning_usage": ("schema", "reasoning_usage"),
+        "token_usage": ("schema", "token_usage"),
+        "solve_time": ("schema", "solve_time"),
+    },
+    "cloud_speed_trial": {
+        "prompt_id": "short_text",
+        "prompt_tokens": "int",
+        "completion_tokens": "int",
+        "reasoning_tokens": "int",
+        "delivery": "short_text",
+        "token_source": "short_text",
+        "ttft_ms": "number",
+        "decode_tps": "number",
+        "total_ms": "number",
+        "finish_reason": "short_text",
+    },
+    "cloud_speed_size": {
+        "fresh": ("list_of", "cloud_speed_trial"),
+    },
+    "cloud_speed": {
+        "model_id": "short_text",
+        "model_version": "short_text",
+        "reasoning_effort": "short_text",
+        "access_path": "short_text",
+        "tools_enabled": "bool",
+        "web_search_enabled": "bool",
+        "measured_at": "short_text",
+        "output_budget": "int",
+        "sizes": ("dict_of", "cloud_speed_size"),
+    },
+}
+
+# Optional schema keys allowed to be absent in check_artifact_schema, with the reason for each.
+# Conditional presence (max_reasoning_tokens with thinking, status-specific Stage 4 level fields,
+# streamed vs buffered cloud timing fields) is enforced immediately after by the stage checks.
+OPTIONAL_ARTIFACT_KEYS: dict[str, dict[str, str]] = {
+    "speed": {
+        "max_reasoning_tokens": "needed iff reasoning_effort != 'none'",
+    },
+    "context_sweep": {
+        "max_reasoning_tokens": "needed iff reasoning_effort != 'none'",
+    },
+    "stage4": {
+        "stop_rule": "present only on useful_v1.1 sweeps",
+    },
+    "stage4_level": {
+        "source": "level 1 context_sweep_anchor only",
+        "repeats": "tested status='ok' levels (c > 1) only",
+        "recheck_initial_repeats": "rechecked status='ok' levels only",
+        "rechecked": "rechecked status='ok' levels only",
+        "reason": "status='capacity_exceeded' levels only",
+        "confirmed": "status='capacity_exceeded' levels only",
+    },
+    "cloud_eval": {
+        "solve_time": "optional in cloud eval protocol",
+    },
+    "cloud_speed_trial": {
+        "ttft_ms": "streamed delivery only (omitted on buffered)",
+        "decode_tps": "streamed delivery only (omitted on buffered)",
+        "finish_reason": "omitted on legacy claude-haiku-5-5-none cloud speed trials",
+    },
 }
 
 ALLOWED_EVAL_KEYS = set(ARTIFACT_SCHEMAS["eval"])
@@ -337,11 +412,14 @@ def _check_prim(val, prim: str, ctx: str):
 
 
 def check_artifact_schema(obj, schema_name: str, ctx: str):
-    """Validate that an artifact object contains only allowed keys and every value matches its declared type."""
+    """Validate that an artifact object has all required keys, no unknown keys, and every value matches its declared type."""
     schema = ARTIFACT_SCHEMAS[schema_name]
+    optional = OPTIONAL_ARTIFACT_KEYS.get(schema_name, {})
     req(isinstance(obj, dict), f"{ctx}: expected object ({schema_name}), got {type(obj).__name__}")
     extra = sorted(set(obj) - set(schema))
     req(not extra, f"{ctx}: unexpected keys {extra}")
+    missing = sorted(set(schema) - set(obj) - set(optional))
+    req(not missing, f"{ctx}: missing required keys {missing}")
     for k, val in obj.items():
         spec = schema[k]
         fctx = f"{ctx}.{k}"
@@ -546,6 +624,22 @@ def check_source(src, kinds, ctx):
     req(digest == src["sha256"], f"{ctx}: artifact sha256 mismatch ({digest} != {src['sha256']})")
 
 
+def _is_legacy_pair(profile_key, sp_entry, q_entry, effort="none", is_variant=False) -> bool:
+    if is_variant or effort != "none":
+        return False
+    if not (isinstance(sp_entry, dict) and isinstance(q_entry, dict)):
+        return False
+    sp_src = sp_entry.get("source")
+    q_src = q_entry.get("source")
+    if not (isinstance(sp_src, dict) and isinstance(q_src, dict)):
+        return False
+    rev = sp_src.get("revision")
+    if not rev or rev != q_src.get("revision"):
+        return False
+    legacy = LEGACY_PUBLISHED_READY_PAIRS.get((profile_key, rev))
+    return legacy is not None and legacy[0] == q_src.get("sha256") and legacy[1] == sp_src.get("sha256")
+
+
 def check_artifact(run, key, section, ctx):
     src = run["source"]
     art = load_strict_json_file(ROOT / src["artifact"], f"{ctx}.artifact")
@@ -557,6 +651,8 @@ def check_artifact(run, key, section, ctx):
         req(actual == expected, f"{ctx}: artifact mismatch {field}")
 
     for obj in (art, art.get("context_sweep", {})):
+        if not isinstance(obj, dict):
+            continue
         for field, expected in (("model", expected_model), ("topology", topology),
                                 ("setup", key), ("engine_revision", src.get("revision"))):
             if field in obj:
@@ -567,6 +663,13 @@ def check_artifact(run, key, section, ctx):
         for sample in art["workloads"].values():
             req(isinstance(sample, dict) and isinstance(sample.get("timings"), dict), f"{ctx}: workload entry missing timings object")
             match("mode", sample["timings"].get("mode"), mode)
+        for wk, v in art["workloads"].items():
+            req("decode_tps" in v, f"{ctx}: workload {wk} missing decode_tps")
+        for pk, v in art["prefill"].items():
+            req(isinstance(v, dict) and "prompt_tokens" in v and "prefill_tps" in v, f"{ctx}: prefill {pk} missing tokens/tps")
+        for ck, v in art["concurrency"].items():
+            req(isinstance(v, dict) and "agg_tps" in v and "avg_ttft_ms" in v, f"{ctx}: concurrency {ck} missing agg_tps/avg_ttft_ms")
+        req("turn2_ttft_ms" in art["prefix_cache"] and "speedup_x" in art["prefix_cache"], f"{ctx}: prefix_cache missing turn2_ttft_ms/speedup_x")
         values = {
             "decode": {k: v["decode_tps"] for k, v in art["workloads"].items()},
             "prefill": {k: {"tokens": v["prompt_tokens"], "tps": v["prefill_tps"]} for k, v in art["prefill"].items()},
@@ -575,6 +678,7 @@ def check_artifact(run, key, section, ctx):
             "prefix_gain": art["prefix_cache"]["speedup_x"],
         }
     else:
+        req("mode" in art, f"{ctx}: artifact missing mode")
         match("mode", art["mode"], mode)
         scores = dict(art.get("scores", {}))
         for suite, field in (("gsm8k", "gsm8k_correct"), ("humaneval", "humaneval_pass")):
@@ -672,7 +776,7 @@ def check_context_sweep_fresh_trials(trials, sz: int, ctx: str, is_ready: bool, 
                 req(ct_out + rt <= 256 + cs_mrt, f"{tctx}: completion_tokens ({ct_out}) + reasoning_tokens ({rt}) exceeds 256 + max_reasoning_tokens ({256 + cs_mrt})")
 
 
-def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=None, expected_revision=None, expected_max_reasoning_tokens=None, require_mode=False, expected_max_seq=None):
+def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=None, expected_revision=None, expected_max_reasoning_tokens=None, require_mode=False, expected_max_seq=None, is_legacy=False):
     req(isinstance(cs, dict), f"{ctx}: context_sweep must be object")
     if expected_effort is not None:
         req(
@@ -682,7 +786,8 @@ def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=Non
     eff = expected_effort if expected_effort is not None else cs.get("reasoning_effort")
     cs_mrt = cs.get("max_reasoning_tokens")
     if is_ready:
-        check_artifact_schema(cs, "context_sweep", f"{ctx}.context_sweep")
+        if not is_legacy:
+            check_artifact_schema(cs, "context_sweep", f"{ctx}.context_sweep")
         req_int(cs.get("output_budget"), f"{ctx}.context_sweep.output_budget", eq=256)
         if eff == "none":
             req("max_reasoning_tokens" not in cs, f"{ctx}: context_sweep must not set max_reasoning_tokens when effort='none'")
@@ -783,6 +888,19 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     req("revision" in sp_entry["source"] and "revision" in q_entry["source"], f"{ctx}: requires source.revision on speed and quality")
     rev = sp_entry["source"]["revision"]
     req(rev == q_entry["source"]["revision"], f"{ctx}: speed and quality revisions must match")
+    ev_sha = q_entry["source"]["sha256"]
+    sp_sha = sp_entry["source"]["sha256"]
+    legacy_pair = LEGACY_PUBLISHED_READY_PAIRS.get((profile_key, rev))
+    is_legacy_pair = _is_legacy_pair(profile_key, sp_entry, q_entry, effort=effort, is_variant=is_variant)
+    ev_art_rel = q_entry["source"].get("artifact")
+    req(bool(ev_art_rel), f"{ctx}: requires quality artifact")
+    ev_art = load_strict_json_file(ROOT / ev_art_rel, f"{ctx}.eval")
+    sp_art_rel = sp_entry["source"].get("artifact")
+    req(bool(sp_art_rel), f"{ctx}: requires speed artifact")
+    sp_art = load_strict_json_file(ROOT / sp_art_rel, f"{ctx}.speed")
+    if not is_legacy_pair:
+        check_artifact_schema(ev_art, "eval", f"{ctx}.eval")
+        check_artifact_schema(sp_art, "speed", f"{ctx}.speed")
 
     # Quality entry fields, artifact consistency, 5/5 parity, 4x60 suites, task digests, reasoning_usage, truncated_count, and solve_time
     q_fields = set(q_entry) - {"model", "sparks", "topology", "source"}
@@ -796,16 +914,6 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     req(isinstance(iv["protocol_sha256"], str) and bool(HEX64.match(iv["protocol_sha256"])), f"{ctx}.quality.index_v1.protocol_sha256 invalid")
     req(isinstance(iv["weights_revision"], str) and bool(HEX40.match(iv["weights_revision"])) and iv["weights_revision"] != ZERO_SHA, f"{ctx}.quality.index_v1.weights_revision invalid")
     req(isinstance(iv["quantization"], str) and len(iv["quantization"]) > 0, f"{ctx}.quality.index_v1.quantization invalid")
-    ev_sha = q_entry["source"]["sha256"]
-    sp_sha = sp_entry["source"]["sha256"]
-    legacy_pair = LEGACY_PUBLISHED_READY_PAIRS.get((profile_key, rev))
-    is_legacy_pair = (
-        not is_variant
-        and effort == "none"
-        and legacy_pair is not None
-        and legacy_pair[0] == ev_sha
-        and legacy_pair[1] == sp_sha
-    )
 
     proto_sha = iv["protocol_sha256"]
     if is_legacy_pair:
@@ -836,9 +944,6 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
                 f"{ctx}: Stage 1 scores {st1_scores} conflict with existing ready run for {st1_key} ({stage1_registry[st1_key]})")
         else:
             stage1_registry[st1_key] = st1_scores
-    ev_art_rel = q_entry["source"].get("artifact")
-    req(bool(ev_art_rel), f"{ctx}: requires quality artifact")
-    ev_art = load_strict_json_file(ROOT / ev_art_rel, f"{ctx}.eval")
     req(ev_art.get("model") == expected_model, f"{ctx}: eval artifact missing or mismatched model")
     req(ev_art.get("topology") == topo_k, f"{ctx}: eval artifact missing or mismatched topology")
     req(is_exact_int(ev_art.get("gsm8k_total")) and ev_art.get("gsm8k_total") == 40
@@ -847,7 +952,6 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     if not is_legacy_pair:
         req("measured_at" in sp_entry["source"] and "measured_at" in q_entry["source"],
             f"{ctx}: new ready run requires source.measured_at on speed and quality")
-        check_artifact_schema(ev_art, "eval", f"{ctx}.eval")
         req(ev_art.get("engine_revision") == rev, f"{ctx}: eval artifact requires engine_revision matching source.revision")
         st1 = ev_art.get("stage1")
         req(isinstance(st1, dict) and set(st1) == {"artifact", "sha256"},
@@ -937,14 +1041,10 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
         f"{ctx}.speed: incomplete sse fields")
     check_speed_fields(sp_entry, f"{ctx}.speed")
     check_artifact(sp_entry, profile_key, "speed", f"{ctx}.speed")
-    sp_art_rel = sp_entry["source"].get("artifact")
-    req(bool(sp_art_rel), f"{ctx}: requires speed artifact")
-    sp_art = load_strict_json_file(ROOT / sp_art_rel, f"{ctx}.speed")
     req(sp_art.get("model") == expected_model, f"{ctx}.speed: artifact missing or mismatched model")
     req(sp_art.get("topology") == topo_k, f"{ctx}.speed: artifact missing or mismatched topology")
     sp_max_seq = None
     if not is_legacy_pair:
-        check_artifact_schema(sp_art, "speed", f"{ctx}.speed")
         req(sp_art.get("engine_revision") == rev, f"{ctx}.speed: artifact requires engine_revision matching source.revision")
         sp_max_seq = sp_art.get("max_seq")
         pos_int(sp_max_seq, f"{ctx}.speed.max_seq")
@@ -1098,6 +1198,7 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
         expected_max_reasoning_tokens=sp_mrt,
         require_mode=not is_legacy_pair,
         expected_max_seq=sp_max_seq,
+        is_legacy=is_legacy_pair,
     )
     if not is_legacy_pair:
         cs_sizes = sp_art["context_sweep"].get("sizes") if isinstance(sp_art["context_sweep"].get("sizes"), dict) else sp_art["context_sweep"]
@@ -1295,6 +1396,7 @@ def validate():
 
     # Speed
     speed = data["speed"]
+    quality = data["quality"]
     req(set(speed) == set(PROFILES), "speed must cover every profile")
     for key, run in speed.items():
         model, sparks, topo = PROFILES[key]
@@ -1302,32 +1404,36 @@ def validate():
             f"speed.{key}: hardware/model mismatch")
         fields = set(run) - {"model", "sparks", "topology", "source"}
         check_source(run["source"], {"sse"}, f"speed.{key}")
+        art_rel = run.get("source", {}).get("artifact")
+        art_data = load_strict_json_file(ROOT / art_rel, f"speed.{key}") if art_rel else None
+        is_ready = status.get(key) == "ready"
+        is_legacy = is_ready and _is_legacy_pair(key, run, quality.get(key))
+        if is_ready and art_data is not None and not is_legacy:
+            check_artifact_schema(art_data, "speed", f"speed.{key}")
         req(fields == {"decode", "prefill", "concurrency", "prefix_ms", "prefix_gain"},
             f"speed.{key}: incomplete sse fields")
         check_speed_fields(run, f"speed.{key}")
         check_artifact(run, key, "speed", f"speed.{key}")
-        art_rel = run.get("source", {}).get("artifact")
-        if art_rel:
-            art_data = load_strict_json_file(ROOT / art_rel, f"speed.{key}")
-            if "context_sweep" in art_data:
-                is_ready = status.get(key) == "ready"
-                check_context_sweep(
-                    art_data["context_sweep"],
-                    f"speed.{key}",
-                    is_ready=is_ready,
-                    expected_effort="none" if is_ready else None,
-                    profile_key=key,
-                    expected_revision=run["source"].get("revision") if is_ready else None,
-                )
+        if art_data is not None and "context_sweep" in art_data:
+            check_context_sweep(
+                art_data["context_sweep"],
+                f"speed.{key}",
+                is_ready=is_ready,
+                expected_effort="none" if is_ready else None,
+                profile_key=key,
+                expected_revision=run["source"].get("revision") if is_ready else None,
+                is_legacy=is_legacy,
+            )
 
     # Quality
-    quality = data["quality"]
     req(set(quality) <= set(PROFILES), "quality contains unknown profile")
     for key, run in quality.items():
         model, sparks, topo = PROFILES[key]
         req(run.get("model") == model and is_exact_int(run.get("sparks")) and run.get("sparks") == sparks and run.get("topology") == topo,
             f"quality.{key}: hardware/model mismatch")
         check_source(run["source"], {"eval"}, f"quality.{key}")
+        if status.get(key) == "ready" and not _is_legacy_pair(key, speed.get(key), run):
+            check_artifact_schema(load_strict_json_file(ROOT / run["source"]["artifact"], f"quality.{key}"), "eval", f"quality.{key}")
         check_artifact(run, key, "quality", f"quality.{key}")
         fields = set(run) - {"model", "sparks", "topology", "source"}
         req(fields <= {"scores", "exact_match_ar", "reference_scores", "index_v1"}, f"quality.{key}: unexpected keys")
@@ -1405,6 +1511,12 @@ def validate():
                             else:
                                 req(sec[hw_k] == hw_exp, f"variants.{slug}.{section}: hardware/model mismatch")
                     check_source(sec.get("source"), {"sse" if section == "speed" else "eval"}, f"variants.{slug}.{section}")
+                    if vst == "ready":
+                        check_artifact_schema(
+                            load_strict_json_file(ROOT / sec["source"]["artifact"], f"variants.{slug}.{section}"),
+                            "speed" if section == "speed" else "eval",
+                            f"variants.{slug}.{section}",
+                        )
                     check_artifact(sec, prof, section, f"variants.{slug}.{section}")
                     if section == "quality" and "scores" in sec:
                         check_score_map(sec["scores"], f"variants.{slug}.quality.scores", allow_pct=False)
@@ -1463,6 +1575,7 @@ def validate_cloud(cloud_path: Path):
             ev_path = resolve_repo_artifact(f"bench/results/runs/cloud/{slug}/eval.json", f"cloud.{slug}.eval")
             req(hashlib.sha256(ev_path.read_bytes()).hexdigest() == entry["eval_sha256"], f"cloud.{slug}: eval_sha256 mismatch")
             ev = load_strict_json_file(ev_path, f"cloud.{slug}.eval")
+            check_artifact_schema(ev, "cloud_eval", f"cloud.{slug}.eval")
             req(ev.get("model_id") == entry["model_id"] and ev.get("reasoning_effort") == eff, f"cloud.{slug}: eval metadata mismatch")
             req(isinstance(ev.get("model_version"), str) and ev["model_version"] == mv, f"cloud.{slug}: eval model_version mismatch")
             req(ev.get("protocol_sha256") == expected_proto, f"cloud.{slug}: eval protocol_sha256 mismatch")
@@ -1482,6 +1595,7 @@ def validate_cloud(cloud_path: Path):
             sp_path = resolve_repo_artifact(f"bench/results/runs/cloud/{slug}/speed.json", f"cloud.{slug}.speed")
             req(hashlib.sha256(sp_path.read_bytes()).hexdigest() == entry["speed_sha256"], f"cloud.{slug}: speed_sha256 mismatch")
             sp = load_strict_json_file(sp_path, f"cloud.{slug}.speed")
+            check_artifact_schema(sp, "cloud_speed", f"cloud.{slug}.speed")
             req(sp.get("model_id") == entry["model_id"] and sp.get("reasoning_effort") == eff
                 and is_exact_int(sp.get("output_budget")) and sp.get("output_budget") == 256,
                 f"cloud.{slug}: speed metadata mismatch")

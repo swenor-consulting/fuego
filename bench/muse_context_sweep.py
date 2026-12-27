@@ -121,9 +121,7 @@ def main():
 
     model, max_seq, supported_efforts = detect_model_info(args.url)
     if args.reasoning_effort not in supported_efforts:
-        raise ValueError(
-            f"--reasoning-effort must be one of {supported_efforts} for model {model!r}, got {args.reasoning_effort!r}"
-        )
+        raise ValueError(f"--reasoning-effort {args.reasoning_effort!r} is not supported by the server")
     # Warmup (unmeasured; may end without visible text)
     _ = sse_chat(
         args.url, model, [{"role": "user", "content": "Say ready in one word."}],

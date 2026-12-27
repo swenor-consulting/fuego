@@ -656,8 +656,11 @@ class FixtureEnv:
             "access_path": "subscription-cli",
             "tools_enabled": False,
             "web_search_enabled": False,
+            "measured_at": "2026-12-26T12:00:00Z",
             "scores": {sk: [40, 60] for sk in validate.FIRE_SUITES},
+            "task_ids_sha256": {sk: "a" * 64 for sk in validate.FIRE_SUITES},
             "reasoning_usage": {"requests": 240, "reported": 240, "nonzero": 0, "total_tokens": 0, "max_tokens": 0},
+            "token_usage": {"requests": 240, "reported": 240, "input_tokens": 24000, "output_tokens": 24000, "max_input_tokens": 500},
             "solve_time": {
                 "clock": "claude_launch_to_exit",
                 "requests": 240,
@@ -673,6 +676,10 @@ class FixtureEnv:
             "model_id": "test-model-v1",
             "model_version": "test-model-v1-202612",
             "reasoning_effort": "none",
+            "access_path": "subscription-cli",
+            "tools_enabled": False,
+            "web_search_enabled": False,
+            "measured_at": "2026-12-26T12:00:00Z",
             "output_budget": 256,
             "sizes": {
                 "short": {
@@ -765,6 +772,10 @@ class FixtureEnv:
             "model_id": "test-model-buf",
             "model_version": "test-model-buf-202612",
             "reasoning_effort": "none",
+            "access_path": "subscription-cli",
+            "tools_enabled": False,
+            "web_search_enabled": False,
+            "measured_at": "2026-12-26T12:00:00Z",
             "output_budget": 256,
             "sizes": {
                 "8192": {
@@ -2383,7 +2394,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
     (
         "`eval.json` references non-symlink `stage1.json` (`artifact` + `sha256`)",
         [
-            ("missing stage1 reference", _mut_stage1_missing_ref, r"eval artifact requires stage1"),
+            ("missing stage1 reference", _mut_stage1_missing_ref, r"missing required keys \['stage1'\]"),
             ("symlink stage1.json", _mut_stage1_symlink, r"must not traverse symlink"),
             ("stage1.sha256 mismatch", _mut_stage1_sha_mismatch, r"stage1 artifact sha256 mismatch"),
         ],
@@ -2488,7 +2499,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
     (
         "`truncated_count` (`4` suites in `0..60`)",
         [
-            ("missing suite key", _mut_tc_missing_suite, r"bad truncated_count keys"),
+            ("missing suite key", _mut_tc_missing_suite, r"truncated_count: missing required keys \['gpqa'\]"),
             ("count > 60", _mut_tc_gt_60, r"invalid truncated_count\.gpqa"),
             ("negative count", _mut_tc_negative, r"invalid truncated_count\.gpqa"),
         ],
@@ -2552,7 +2563,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         [
             ("prefill prompt_tokens below target - 64", _mut_pf_pt_below_band, r"prefill\.512\.tokens out of calibrated range"),
             ("prefill prompt_tokens above target + 256", _mut_pf_pt_above_band, r"prefill\.512\.tokens out of calibrated range"),
-            ("prefill cached_prefix_tokens missing", _mut_pf_cached_missing, r"cached_prefix_tokens must be 0 or 68"),
+            ("prefill cached_prefix_tokens missing", _mut_pf_cached_missing, r"prefill\.512: missing required keys \['cached_prefix_tokens'\]"),
             ("prefill cached_prefix_tokens invalid on Muse", _mut_pf_cached_bad_muse, r"cached_prefix_tokens must be 0 or 68"),
             ("prefill cached_prefix_tokens=68 on DeepSeek", _mut_pf_cached_68_on_deep, r"cached_prefix_tokens must be 0"),
             ("prefill completion_tokens > budget", _mut_pf_ct_exceeds_budget, r"completion_tokens .* exceeds budget"),
@@ -2578,7 +2589,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
     (
         "baseline `concurrency` `conc_tokens == 128`, `users`, `total_tokens` cap, `avg_ttft_ms <= wall_s`, and `agg_tps` formula",
         [
-            ("missing conc_tokens", _mut_conc_tokens_missing, r"artifact requires conc_tokens=128"),
+            ("missing conc_tokens", _mut_conc_tokens_missing, r"missing required keys \['conc_tokens'\]"),
             ("diagnostic conc_tokens=64 refused for publication", _mut_conc_tokens_not_128, r"artifact requires conc_tokens=128"),
             ("users != concurrency level", _mut_conc_users_mismatch, r"users must match level"),
             ("total_tokens exceeds cap", _mut_conc_total_tokens_gt_cap, r"total_tokens .* outside"),
@@ -2639,7 +2650,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         [
             ("artifact SHA-256 mismatch", _mut_stage4_sha_mismatch, r"concurrency_sweep\.muse1: sha256 mismatch"),
             ("symlink artifact", _mut_stage4_symlink, r"must not traverse symlink"),
-            ("artifact missing version", _mut_stage4_missing_version, r"version: must be exact int"),
+            ("artifact missing version", _mut_stage4_missing_version, r"missing required keys \['version'\]"),
             ("artifact version != 1", _mut_stage4_bad_version, r"version: must be 1, got 2"),
             ("meta.revision != speed revision", _mut_stage4_meta_rev_mismatch, r"revision must match speed revision"),
             ("artifact setup mismatch", _mut_stage4_setup_mismatch, r"artifact setup/revision mismatch"),
@@ -2665,7 +2676,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         'valid `stop_reason` and `peak_confirmed` (`false` on `safety_limit`) with `1, 2, 4, 8` coverage unless `stop_reason == "capacity_exceeded"`',
         [
             ("invalid stop_reason", _mut_stage4_bad_stop_reason, r"invalid stop_reason"),
-            ("missing peak_confirmed", _mut_stage4_missing_peak_confirmed, r"missing peak_confirmed"),
+            ("missing peak_confirmed", _mut_stage4_missing_peak_confirmed, r"missing required keys \['peak_confirmed'\]"),
             ("safety_limit with peak_confirmed=true", _mut_stage4_safety_limit_peak_confirmed_true, r"safety_limit must have peak_confirmed=false"),
             ("decline missing level 8", _mut_stage4_decline_missing_8, r"decline sweep must cover at least 1, 2, 4, 8"),
         ],
@@ -2759,13 +2770,22 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
+        "closed-key typed schema (`check_artifact_schema`) on cloud `eval.json` and `speed.json`",
+        [
+            ("unknown key in cloud eval.json", lambda f: (f.cloud_eval_art.__setitem__("extra", 1), f.sync_all()), r"cloud\.test-cloud-none\.eval: unexpected keys \['extra'\]"),
+            ("missing required key in cloud eval.json", lambda f: (f.cloud_eval_art.pop("token_usage"), f.sync_all()), r"cloud\.test-cloud-none\.eval: missing required keys \['token_usage'\]"),
+            ("unknown key in cloud speed.json", lambda f: (f.cloud_speed_art.__setitem__("extra", 1), f.sync_all()), r"cloud\.test-cloud-none\.speed: unexpected keys \['extra'\]"),
+            ("missing required key in cloud speed.json", lambda f: (f.cloud_speed_art.pop("measured_at"), f.sync_all()), r"cloud\.test-cloud-none\.speed: missing required keys \['measured_at'\]"),
+        ],
+    ),
+    (
         "cloud `eval.json` non-symlink SHA-256, 4x60 suites, `reasoning_usage` (`240/240`, exact integer counts and bounds, `nonzero == 0`, `total_tokens == 0`, and `max_tokens == 0` for `none`), and optional provider-matched `solve_time`",
         [
             ("symlink cloud eval.json", _mut_cloud_eval_symlink, r"must not traverse symlink"),
             ("eval_sha256 mismatch", _mut_cloud_eval_sha_mismatch, r"eval_sha256 mismatch"),
             ("suite denominator != 60", _mut_cloud_eval_bad_suite_denom, r"eval missing gpqa/60"),
             ("reasoning_usage reported != 240", _mut_cloud_eval_ru_reported_239, r"reasoning_usage\.reported: must be 240"),
-            ("reasoning_usage reported float 240.0", _mut_cloud_eval_ru_bad_type_reported, r"reasoning_usage\.reported: must be exact int"),
+            ("reasoning_usage reported float 240.0", _mut_cloud_eval_ru_bad_type_reported, r"reasoning_usage\.reported: expected int, got float"),
             ("reasoning_usage nonzero != 0 for none", _mut_cloud_eval_ru_nonzero_on_none, r"effort=none observed reasoning"),
             ("reasoning_usage total_tokens != 0 for none", _mut_cloud_eval_ru_total_nonzero_on_none, r"nonzero=0 requires 0 reasoning tokens"),
             ("reasoning_usage max_tokens != 0 for none", _mut_cloud_eval_ru_max_nonzero_on_none, r"inconsistent reasoning_usage bounds"),
@@ -2796,7 +2816,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
             ("reasoning_tokens < 0", _mut_cloud_speed_rt_neg, r"reasoning_tokens must be non-negative int"),
             ("reasoning_tokens != 0 for none", _mut_cloud_speed_rt_nonzero_none, r"effort=none trial must have reasoning_tokens=0"),
             ("prompt_tokens outside +/- 32", _mut_cloud_speed_pt_oob, r"prompt_tokens outside \+/-32"),
-            ("short missing prompt_tokens", _mut_cloud_speed_short_missing_pt, r"short\.prompt_tokens: must be positive int"),
+            ("short missing prompt_tokens", _mut_cloud_speed_short_missing_pt, r"missing required keys \['prompt_tokens'\]"),
             ("short zero prompt_tokens", _mut_cloud_speed_short_zero_pt, r"short\.prompt_tokens: must be positive int"),
         ],
     ),
@@ -2818,24 +2838,24 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
     (
         "one strict JSON loader across every validated file (`v1.json`, `cloud_v1.json`, manifests, `speed.json`, `eval.json`, `stage1.json`, `concurrency_sweep.json`, anchor, and `observations.json`) refusing repeated keys, `NaN`, `Infinity`, and `1e309`",
         [
-            ("v1.json duplicate key (raw text)", _mut_strict_json_v1_dup, r"v1\.json: invalid JSON \(Duplicate JSON key 'version'"),
-            ("cloud_v1.json duplicate key (raw text)", _mut_strict_json_cloud_v1_dup, r"cloud_v1\.json: invalid JSON \(Duplicate JSON key 'version'"),
-            ("v1_5 manifest duplicate key (raw text)", _mut_strict_json_manifest_v15_dup, r"quality_v1_5_protocol\.json: invalid JSON \(Duplicate JSON key 'version'"),
-            ("cloud manifest NaN (raw text)", _mut_strict_json_manifest_cloud_nan, r"quality_v1_protocol\.json: invalid JSON \(Non-standard JSON constant 'NaN'"),
-            ("local speed.json 1e309 (raw text)", _mut_strict_json_local_speed_1e309, r"speed\.muse1\.artifact: invalid JSON \(Non-finite float '1e309'"),
-            ("local eval.json Infinity (raw text)", _mut_strict_json_local_eval_inf, r"quality\.muse1\.artifact: invalid JSON \(Non-standard JSON constant 'Infinity'"),
-            ("stage1.json NaN (raw text)", _mut_strict_json_stage1_nan, r"stage1: invalid JSON \(Non-standard JSON constant 'NaN'"),
-            ("concurrency_sweep.json duplicate key (raw text)", _mut_strict_json_stage4_dup, r"concurrency_sweep\.muse1: invalid JSON \(Duplicate JSON key 'version'"),
-            ("cloud eval.json NaN (raw text)", _mut_strict_json_cloud_eval_nan, r"cloud\.test-cloud-none\.eval: invalid JSON \(Non-standard JSON constant 'NaN'"),
-            ("cloud speed.json -Infinity (raw text)", _mut_strict_json_cloud_speed_neg_inf, r"cloud\.test-cloud-none\.speed: invalid JSON \(Non-standard JSON constant '-Infinity'"),
-            ("cloud observations.json duplicate key (raw text)", _mut_strict_json_cloud_obs_dup, r"cloud\.test-cloud-none\.observations: invalid JSON \(Duplicate JSON key 'note'"),
+            ("v1.json duplicate key (raw text)", _mut_strict_json_v1_dup, r"v1\.json: invalid JSON \(Duplicate JSON key"),
+            ("cloud_v1.json duplicate key (raw text)", _mut_strict_json_cloud_v1_dup, r"cloud_v1\.json: invalid JSON \(Duplicate JSON key"),
+            ("v1_5 manifest duplicate key (raw text)", _mut_strict_json_manifest_v15_dup, r"quality_v1_5_protocol\.json: invalid JSON \(Duplicate JSON key"),
+            ("cloud manifest NaN (raw text)", _mut_strict_json_manifest_cloud_nan, r"quality_v1_protocol\.json: invalid JSON \(Non-standard JSON constant"),
+            ("local speed.json 1e309 (raw text)", _mut_strict_json_local_speed_1e309, r"speed\.muse1(?:\.artifact)?: invalid JSON \(Non-finite float"),
+            ("local eval.json Infinity (raw text)", _mut_strict_json_local_eval_inf, r"quality\.muse1(?:\.artifact)?: invalid JSON \(Non-standard JSON constant"),
+            ("stage1.json NaN (raw text)", _mut_strict_json_stage1_nan, r"stage1: invalid JSON \(Non-standard JSON constant"),
+            ("concurrency_sweep.json duplicate key (raw text)", _mut_strict_json_stage4_dup, r"concurrency_sweep\.muse1: invalid JSON \(Duplicate JSON key"),
+            ("cloud eval.json NaN (raw text)", _mut_strict_json_cloud_eval_nan, r"cloud\.test-cloud-none\.eval: invalid JSON \(Non-standard JSON constant"),
+            ("cloud speed.json -Infinity (raw text)", _mut_strict_json_cloud_speed_neg_inf, r"cloud\.test-cloud-none\.speed: invalid JSON \(Non-standard JSON constant"),
+            ("cloud observations.json duplicate key (raw text)", _mut_strict_json_cloud_obs_dup, r"cloud\.test-cloud-none\.observations: invalid JSON \(Duplicate JSON key"),
         ],
     ),
     (
-        'one typed schema check across every allowed field of every new `"ready"` local artifact and Stage 4 `concurrency_sweep` artifact (int, finite number, bool, short text `<= 128` chars, or named container, refusing unknown keys and wrong types such as objects under number fields)',
+        'one closed-key typed schema check (`check_artifact_schema`, refusing missing required keys, unknown keys, and wrong types before any other field access) across every new `"ready"` local artifact, Stage 4 `concurrency_sweep` artifact, and cloud `eval.json`/`speed.json` artifact (int, finite number, bool, short text `<= 128` chars, or named container, with legacy published pairs grandfathered)',
         [
-            ("unknown key in eval.json", _mut_schema_unknown_key_eval, r"\.eval: unexpected keys \['raw_prompts'\]"),
-            ("unknown key in speed.json", _mut_schema_unknown_key_speed, r"\.speed: unexpected keys \['preview'\]"),
+            ("unknown key in eval.json", _mut_schema_unknown_key_eval, r"quality\.muse1: unexpected keys \['raw_prompts'\]"),
+            ("unknown key in speed.json", _mut_schema_unknown_key_speed, r"speed\.muse1: unexpected keys \['preview'\]"),
             ("unknown key in stage1.json", _mut_schema_unknown_key_stage1, r"\.stage1: unexpected keys \['extra'\]"),
             ("unknown key in concurrency_sweep.json", _mut_schema_unknown_key_stage4, r"unexpected keys \['extra'\]"),
             ("object under number field", _mut_schema_obj_under_number, r"avg_tok_per_round: expected finite number, got dict"),
@@ -2967,10 +2987,12 @@ def _p_eval_fuego_parity_empty_or_mismatch(tc: unittest.TestCase, tmp: Path):
     tc.assertEqual(summary["parity_matched"], 0)
     tc.assertEqual(calls, [(0.0, False), (0.0, True), (0.0, False), (0.0, True)])
 
-    # Parity refuses identical AR mode on both arms or spec mode on AR arm.
+    # Parity refuses identical AR mode on both arms, spec mode on AR arm, or mismatched setup prefixes.
     for ar_mode, sp_mode, pat in (
         ("always-ar", "always-ar", r"speculative parity arm reported AR mode"),
         ("tp1-dflash2", "tp1-dflash2", r"autoregressive parity arm reported non-AR mode"),
+        ("tp1-ar", "tp4-dflash2", r"mismatched setup prefix across timings\.mode"),
+        ("ds1214-tp4-switch-ar", "ds1214-tp4-ring-dspark", r"mismatched setup prefix across timings\.mode"),
     ):
         def bad_parity(url, model, msgs, max_tokens=512, temperature=0.0, use_spec=True, reasoning_effort="none", _a=ar_mode, _s=sp_mode):
             return {
@@ -2982,6 +3004,26 @@ def _p_eval_fuego_parity_empty_or_mismatch(tc: unittest.TestCase, tmp: Path):
              mock.patch.object(eval_fuego, "post_chat", side_effect=bad_parity):
             with tc.assertRaisesRegex(RuntimeError, pat):
                 eval_fuego.main()
+    # Diagnostic mode setup prefix must also match parity arms (e.g. ds1214-tp4-switch vs ds1214-tp4-ring).
+    ed_prefix = tmp / "evaldata_prefix"
+    ed_prefix.mkdir(exist_ok=True)
+    (ed_prefix / "gsm8k_test.jsonl").write_text(json.dumps({"question": "1+1?", "answer": "#### 2"}) + "\n", encoding="utf-8")
+    p_calls = [0]
+    def mismatch_diag_parity(url, model, msgs, max_tokens=512, temperature=0.0, use_spec=True, reasoning_effort="none"):
+        p_calls[0] += 1
+        if p_calls[0] == 1:
+            mode = "ds1214-tp4-switch-dspark"
+        else:
+            mode = "ds1214-tp4-ring-dspark" if use_spec else "ds1214-tp4-ring-ar"
+        return {
+            "choices": [{"message": {"content": "#### 2"}}],
+            "usage": _full_usage(prompt_tokens=20, completion_tokens=4, rt=0, cached_tokens=0),
+            "timings": _full_timings(prompt_tokens=20, cached_prefix_tokens=0, completion_tokens=4, mode=mode),
+        }
+    with mock.patch.object(sys, "argv", ["eval_fuego.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--evaldata", str(ed_prefix), "--gsm8k", "1", "--humaneval", "0", "--parity-prompts", "1"]), \
+         mock.patch.object(eval_fuego, "post_chat", side_effect=mismatch_diag_parity):
+        with tc.assertRaisesRegex(RuntimeError, r"mismatched setup prefix across timings\.mode"):
+            eval_fuego.main()
     # Parity also forbids the reasoning_content key (non-empty, empty, or null) when reasoning_effort="none".
     for rc_val in ("step", "", None):
         def bad_parity_rc(url, model, msgs, max_tokens=512, temperature=0.0, use_spec=True, reasoning_effort="none", _rc=rc_val):
@@ -3138,18 +3180,22 @@ def _p_stage3_temp_and_effort_args(tc: unittest.TestCase, tmp: Path):
                 with tc.assertRaisesRegex(RuntimeError, r"data\.supported_reasoning_efforts must be non-empty list"):
                     mod.main()
 
-    # Effort not in the server's supported_reasoning_efforts stops in both Stage 3 programs.
+    # Effort not in the server's supported_reasoning_efforts stops in both Stage 3 programs without leaking server model/efforts.
     for detected_model, server_effs, bad_eff in (
         ("deepseek-v4.1-flash", ["none", "enabled"], "xhigh"),
         ("deepseek-v4.1-flash", ["none", "enabled"], "medium"),
         ("muse-glimmer-1.5-30b-nvfp4", ["none", "low", "medium", "high", "xhigh"], "enabled"),
-        ("custom-model", ["none", "low"], "ultra"),
+        ("SECRET_MODEL_991", ["none", "SECRET_EFFORT_991"], "ultra"),
     ):
         for mod, base in ((ds1214_head_to_head, h2h_base), (muse_context_sweep, cs_base)):
             with mock.patch.object(sys, "argv", base + ["--reasoning-effort", bad_eff, "--max-reasoning-tokens", "256"]), \
                  mock.patch.object(mod.urllib.request, "urlopen", return_value=_FakeJsonResp({"data": [{"id": detected_model, "max_model_len": 36864, "supported_reasoning_efforts": server_effs}]})):
-                with tc.assertRaisesRegex(ValueError, rf"--reasoning-effort must be one of .* for model '{re.escape(detected_model)}'"):
+                with tc.assertRaisesRegex(ValueError, r"--reasoning-effort .* is not supported by the server") as cm:
                     mod.main()
+                tc.assertNotIn(detected_model, str(cm.exception))
+                for se in server_effs:
+                    if se != bad_eff:
+                        tc.assertNotIn(se, str(cm.exception))
 
 def _mark_bad_stream(lines: list[bytes], marker: str) -> list[bytes]:
     """Embed marker into a bad SSE stream (in content/reasoning text or failing line) without changing its error kind."""
@@ -3376,9 +3422,14 @@ def _p_sse_reader_contract(tc: unittest.TestCase, tmp: Path):
         ("LAST with error: null", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": valid_timings, "error": None}), *done_term], {}, r"event has unknown key"),
         ("zero choices in TEXT", [*_ev({**base_ev, "choices": []}), *done_ev, *done_term], {}, r"event\.choices must be list of length 1"),
         ("missing finish_reason key in TEXT", [*_ev({**base_ev, "choices": [{"index": 0, "delta": {"content": "ok"}}]}), *done_ev, *done_term], {}, r"choice missing required field finish_reason"),
+        # Event id consistency across stream
+        ("event.id changes between TEXT and LAST", [*tok_ev, *_ev({**base_ev, "id": "other-stream", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": valid_timings}), *done_term], {}, r"event\.id mismatch"),
         # Timings field validation
-        ("non-string timings.mode", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "mode": 7}}), *done_term], {}, r"timings\.mode must be non-empty str"),
-        ("empty string timings.mode", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "mode": ""}}), *done_term], {}, r"timings\.mode must be non-empty str"),
+        ("non-string timings.mode", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "mode": 7}}), *done_term], {}, r"timings\.mode must match"),
+        ("empty string timings.mode", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "mode": ""}}), *done_term], {}, r"timings\.mode must match"),
+        ("uppercase timings.mode", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "mode": "TP1-dflash2"}}), *done_term], {}, r"timings\.mode must match"),
+        ("spaces in timings.mode", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "mode": "tp1 dflash2"}}), *done_term], {}, r"timings\.mode must match"),
+        ("overlong timings.mode (>40 chars)", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "mode": "a" * 41}}), *done_term], {}, r"timings\.mode must match"),
         ("bool timings.cached_prefix_tokens", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "cached_prefix_tokens": True}}), *done_term], {}, r"timings\.cached_prefix_tokens must be non-negative int"),
         ("negative timings.prefill_ms", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "prefill_ms": -1.0}}), *done_term], {}, r"timings\.prefill_ms must be finite non-negative number"),
         # Line, encoding, and JSON rules
@@ -3556,6 +3607,34 @@ def _p_sse_reader_contract(tc: unittest.TestCase, tmp: Path):
             tc.assertNotIn(marker, tb_text)
         else:
             tc.fail("Expected eval_fuego._extract_diag_reply to fail")
+
+    # HTTP errors from urlopen never echo reason phrase or body, and direct loads_strict_json never echoes keys/constants.
+    http_err = urllib.error.HTTPError("http://127.0.0.1:18080/v1/models", 502, marker, {}, BytesIO(marker.encode("utf-8")))
+    for call_fn in (
+        lambda: sse_reader.detect_model_info("http://127.0.0.1:18080"),
+        lambda: sse_reader.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 16),
+        lambda: eval_fuego.post_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}]),
+    ):
+        with mock.patch.object(urllib.request, "urlopen", side_effect=http_err):
+            try:
+                call_fn()
+            except RuntimeError as exc:
+                tb_text = traceback.format_exc()
+                tc.assertIn("HTTP 502", str(exc))
+                tc.assertIsNone(exc.__cause__)
+                tc.assertNotIn(marker, str(exc))
+                tc.assertNotIn(marker, tb_text)
+            else:
+                tc.fail("Expected HTTP error to raise RuntimeError")
+    for raw_json in (f'{{"{marker}": 1, "{marker}": 2}}', '{"x": NaN}', '{"x": 1e309}'):
+        try:
+            sse_reader.loads_strict_json(raw_json)
+        except json.JSONDecodeError as exc:
+            tc.assertNotIn(marker, str(exc))
+            tc.assertNotIn("NaN", str(exc))
+            tc.assertNotIn("1e309", str(exc))
+        else:
+            tc.fail("Expected loads_strict_json to fail")
 
     for stage4_side_effect in (
         [_FakeSSEResp(_sse_lines(prompt_tokens=10, completion_tokens=2)), _FakeSSEResp([f'data: {{"choices":[{{"content":"{marker}"}}\n'.encode("utf-8"), b"\n"])],
@@ -3821,10 +3900,10 @@ def _p_stage4_checkpoint_binding(tc: unittest.TestCase, tmp: Path):
             muse_concurrency_sweep.load_or_init_checkpoint(ckpt, bad_meta)
     # Raw TEXT strict JSON checks on checkpoint (repeated key, NaN, Infinity, 1e309).
     for label, raw_txt, pat in (
-        ("dup key", '{"_meta": {"a": 1, "a": 2}, "sizes": {}}\n', r"Duplicate JSON key 'a'"),
-        ("NaN", '{"_meta": {"x": NaN}, "sizes": {}}\n', r"Non-standard JSON constant 'NaN'"),
-        ("Infinity", '{"_meta": {"x": Infinity}, "sizes": {}}\n', r"Non-standard JSON constant 'Infinity'"),
-        ("1e309", '{"_meta": {"x": 1e309}, "sizes": {}}\n', r"Non-finite float '1e309'"),
+        ("dup key", '{"_meta": {"a": 1, "a": 2}, "sizes": {}}\n', r"Duplicate JSON key"),
+        ("NaN", '{"_meta": {"x": NaN}, "sizes": {}}\n', r"Non-standard JSON constant"),
+        ("Infinity", '{"_meta": {"x": Infinity}, "sizes": {}}\n', r"Non-standard JSON constant"),
+        ("1e309", '{"_meta": {"x": 1e309}, "sizes": {}}\n', r"Non-finite float"),
     ):
         bad_ckpt = tmp / f"bad_ckpt_{label.replace(' ', '_')}.json"
         bad_ckpt.write_text(raw_txt, encoding="utf-8")
@@ -3847,8 +3926,8 @@ def _p_stage4_capacity_reproducible_and_noncap(tc: unittest.TestCase, tmp: Path)
     tc.assertTrue(muse_concurrency_sweep.is_server_capacity_http_error(urllib.error.HTTPError("http://127.0.0.1:18080", 507, "Insufficient", {}, BytesIO(b""))))
     tc.assertFalse(muse_concurrency_sweep.is_server_capacity_http_error(urllib.error.HTTPError("http://127.0.0.1:18080", 503, "Unavailable", {}, BytesIO(b"capacity planning service not available"))))
     for code, body, pat in (
-        (500, b"boom", r"HTTP Error 500"),
-        (503, b"capacity planning service not available", r"HTTP Error 503"),
+        (500, b"boom", r"HTTP 500"),
+        (503, b"capacity planning service not available", r"HTTP 503"),
     ):
         calls = [0]
         def err_http(req, timeout=None, _c=code, _b=body):
@@ -3950,8 +4029,8 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     ("`muse_context_sweep.py` stops if `timings.mode` is missing or changes across trials", _p_cs_timings_mode),
     # Row 2
     ("`eval_fuego.py` rejects negative or non-finite `--temperature`", _p_eval_fuego_bad_temp),
-    ('`eval_fuego.py` validates every diagnostic reply before scoring (shared `usage`/`timings` check with `bench/sse_reader.py`, consistent non-empty `timings.mode`, no `reasoning_content` key (even empty or null) when `reasoning_effort == "none"`, and positive `rounds`/`decode_ms`/`tok_per_sec` when `completion_tokens >= 2`)', _p_eval_fuego_diag_validation),
-    ("`eval_fuego.py` writes `temperature` and `parity_tokens`, runs parity at `temperature = 0.0` (`use_spec=False` vs `True`), verifies each arm reports the requested mode (AR vs consistent non-AR), and sets `exact_match_ar = false` on empty or mismatched outputs", _p_eval_fuego_parity_empty_or_mismatch),
+    ('`eval_fuego.py` validates every diagnostic reply before scoring (shared `usage`/`timings` check with `bench/sse_reader.py`, consistent `timings.mode`, no `reasoning_content` key (even empty or null) when `reasoning_effort == "none"`, and positive `rounds`/`decode_ms`/`tok_per_sec` when `completion_tokens >= 2`)', _p_eval_fuego_diag_validation),
+    ('`eval_fuego.py` writes `temperature` and `parity_tokens`, runs parity at `temperature = 0.0` (`use_spec=False` vs `True`), verifies each arm reports the requested mode (AR vs consistent non-AR) with the same setup prefix before the last `"-"` across both arms and diagnostic replies, and sets `exact_match_ar = false` on empty or mismatched outputs', _p_eval_fuego_parity_empty_or_mismatch),
     ("`eval_fuego.py` stops if `gsm8k_test.jsonl` or `humaneval.jsonl` has fewer rows than requested", _p_eval_fuego_short_dataset),
     # Row 3
     ("`eval_broad.py --protocol` stops on `harness_sha256` mismatch against the manifest", _p_eval_broad_harness_sha),
@@ -3961,7 +4040,7 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     ("`eval_broad.py --protocol` uses each suite's manifest `max_tokens`, sends `use_spec = true`, and never sends `max_reasoning_tokens` in `post_chat`", _p_eval_broad_post_chat_fields),
     # Row 4
     ("both Stage 3 programs hardcode `temperature = 0.0` and check `--reasoning-effort` against `/v1/models` `supported_reasoning_efforts` (stopping if missing, not a list, or effort not in it) and `--max-reasoning-tokens` (`1..16384`, forbidden for `none`)", _p_stage3_temp_and_effort_args),
-    ('`bench/sse_reader.py` (used by both Stage 3 programs and through `muse_context_sweep.py` by Stage 4) accepts only streams matching this rule: stream = any number of TEXT events, then exactly one LAST event, then exactly one "data: [DONE]" event, then nothing. event = one "data:" line (removing at most one leading ASCII space) and one empty line behind it, with ":" comment lines (each followed by one empty line) allowed before and between events. Every JSON object has a closed set of keys (any missing or unknown key stops): TEXT = {id (non-empty str), object ("chat.completion.chunk"), model (requested model), choices ([choice])}. LAST = {id, object, model, choices ([choice]), usage, timings}. choice = {index (0), delta, finish_reason} (finish_reason is null in TEXT and "stop" or "length" in LAST). delta = exactly one of content or reasoning_content (str) in TEXT, and {} in LAST. usage = {prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details ({cached_tokens}), completion_tokens_details ({reasoning_tokens})}. timings = the exact 13 fields of struct Timings (validated types, non-empty mode, non-negative values). If our server gets a new field one day, the reader changes in the same PR. Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere). Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309). Token counts come only as exact ints from usage with no fallback to timings, and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens <= timings.completion_tokens <= max_tokens + max_reasoning_tokens (0 if not sent)). Measured requests require visible content (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content in delta and non-zero reasoning_tokens, and refusal errors never echo server text, keys, or values.', _p_sse_reader_contract),
+    ('`bench/sse_reader.py` (used by both Stage 3 programs and through `muse_context_sweep.py` by Stage 4) accepts only streams matching this rule: stream = any number of TEXT events, then exactly one LAST event, then exactly one "data: [DONE]" event, then nothing. event = one "data:" line (removing at most one leading ASCII space) and one empty line behind it, with ":" comment lines (each followed by one empty line) allowed before and between events. Every JSON object has a closed set of keys (any missing or unknown key stops): TEXT = {id (non-empty str, equal in all events), object ("chat.completion.chunk"), model (requested model), choices ([choice])}. LAST = {id, object, model, choices ([choice]), usage, timings}. choice = {index (0), delta, finish_reason} (finish_reason is null in TEXT and "stop" or "length" in LAST). delta = exactly one of content or reasoning_content (str) in TEXT, and {} in LAST. usage = {prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details ({cached_tokens}), completion_tokens_details ({reasoning_tokens})}. timings = the exact 13 fields of struct Timings (validated types, mode matching [a-z0-9-]{1,40}, non-negative values). If our server gets a new field one day, the reader changes in the same PR. Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere). Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309). Token counts come only as exact ints from usage with no fallback to timings, and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens <= timings.completion_tokens <= max_tokens + max_reasoning_tokens (0 if not sent)). Measured requests require visible content (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content in delta and non-zero reasoning_tokens, and refusal errors never echo server text, keys, or values.', _p_sse_reader_contract),
     ("`timings.cached_prefix_tokens` is required in workloads, prefix probe Turn 2, and every context-sweep request", _p_cached_prefix_required),
     ("`timings.prefill_ms` and cold `timings.cached_prefix_tokens` (`0`, or `0`/`68` for Muse) are required in every prefill request, recording `cached_prefix_tokens` and `prefill_tps = 1000 * (prompt_tokens - cached_prefix_tokens) / prefill_ms`", _p_prefill_ms_required),
     ('Thinking On `finish_reason != "stop"` stops in workloads, prefix probe (checking Turn 1 before Turn 2 is sent), and context-sweep trials', _p_thinking_finish_reason_stop),
@@ -3970,7 +4049,7 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     # Row 5
     ("`muse_concurrency_sweep.py` routes every request through `muse_context_sweep.sse_chat` (`bench/sse_reader.py`, `temperature = 0.0`)", _p_stage4_routes_through_sse_chat),
     ("`muse_concurrency_sweep.py` confirms HTTP `429`/`507` server capacity rejections twice and stops on non-reproducible capacity rejections or any `5xx` / other non-capacity error", _p_stage4_capacity_reproducible_and_noncap),
-    ('`muse_concurrency_sweep.py` stops on invalid `completion_tokens` (must match `--max-tokens`, or `64..--max-tokens` + `finish_reason == "stop"` with `--allow-natural-stop`, where publication requires `output_budget == 256` in `validate.py`), `prompt_tokens` (`+/- 32`), or `cached_prefix_tokens` (not `0` or `68`)', _p_stage4_invalid_slot_fields),
+    ('`muse_concurrency_sweep.py` stops on invalid `completion_tokens` (must match `--max-tokens`, or with `--allow-natural-stop`, `64..--max-tokens` with `finish_reason == "stop"` below `--max-tokens` and `"stop"` or `"length"` at `--max-tokens`, where publication requires `output_budget == 256` in `validate.py`), `prompt_tokens` (`+/- 32`), or `cached_prefix_tokens` (not `0` or `68`)', _p_stage4_invalid_slot_fields),
     # Row 7
     ("Stage 3 and Stage 4 scripts omit generated text and `preview` from output JSON artifacts", _p_scripts_omit_text_and_preview),
 ]
@@ -4017,18 +4096,126 @@ class TestProtocolTableClaims(unittest.TestCase):
                     check_fn(self, tmp)
 
     def test_unified_schema_refuses_objects_and_long_strings_across_all_artifacts(self):
+        def _skeleton(sname: str) -> dict:
+            out = {}
+            opt = validate.OPTIONAL_ARTIFACT_KEYS.get(sname, {})
+            for k, sp in validate.ARTIFACT_SCHEMAS[sname].items():
+                if k in opt:
+                    continue
+                if sp == "int":
+                    out[k] = 1
+                elif sp == "number":
+                    out[k] = 1.0
+                elif sp == "bool":
+                    out[k] = False
+                elif sp == "short_text":
+                    out[k] = "x"
+                elif sp[0] == "schema":
+                    out[k] = _skeleton(sp[1])
+                elif sp[0] in ("dict_of", "dict_of_prim", "scores"):
+                    out[k] = {}
+                elif sp[0] == "list_of":
+                    out[k] = []
+            return out
+
         for schema_name, fields in validate.ARTIFACT_SCHEMAS.items():
+            base = _skeleton(schema_name)
             for field, spec in fields.items():
                 if isinstance(spec, str):
                     with self.subTest(schema=schema_name, field=field):
                         with self.assertRaisesRegex(ValueError, r"expected .*, got dict"):
-                            validate.check_artifact_schema({field: {"bad": 1}}, schema_name, schema_name)
+                            validate.check_artifact_schema({**base, field: {"bad": 1}}, schema_name, schema_name)
                         if spec == "short_text":
                             with self.assertRaisesRegex(ValueError, r"expected short text"):
-                                validate.check_artifact_schema({field: "x" * (validate.MAX_SHORT_TEXT + 1)}, schema_name, schema_name)
+                                validate.check_artifact_schema({**base, field: "x" * (validate.MAX_SHORT_TEXT + 1)}, schema_name, schema_name)
                         elif spec in ("int", "number"):
                             with self.assertRaisesRegex(ValueError, r"expected .*, got bool"):
-                                validate.check_artifact_schema({field: True}, schema_name, schema_name)
+                                validate.check_artifact_schema({**base, field: True}, schema_name, schema_name)
+
+    def test_missing_key_removal_accepts_only_optional(self):
+        """Remove every key of every new ready artifact once; zero KeyErrors and only OPTIONAL removals pass."""
+        env = FixtureEnv()
+        try:
+            root = env.root
+            reg = [validate.REPORT, root / "bench/results/cloud_v1.json"]
+            arts = {
+                k: root / getattr(env, k)
+                for k in (
+                    "stage1_rel", "speed_none_rel", "speed_med_rel", "eval_none_rel", "eval_med_rel",
+                    "stage4_rel", "deep_stage1_rel", "deep_speed_rel", "deep_eval_rel", "deep_stage4_rel",
+                )
+            }
+            for slug, label in ((env.cloud_slug, "cloud"), (env.cloud_buf_slug, "cloud_buf")):
+                for kind in ("eval", "speed"):
+                    arts[f"{label}_{kind}"] = root / f"bench/results/runs/cloud/{slug}/{kind}.json"
+            files = list(arts.values()) + reg
+            orig = {p: p.read_bytes() for p in files}
+
+            def _paths(o, p=()):
+                if isinstance(o, dict):
+                    for k in o:
+                        yield p + (k,)
+                        yield from _paths(o[k], p + (k,))
+                elif isinstance(o, list) and o:
+                    for i in sorted({0, len(o) - 1}):
+                        yield from _paths(o[i], p + (i,))
+
+            def _swap(p, new_bytes):
+                cur = {q: orig[q] for q in files}
+                cur[p] = new_bytes
+                pend = [(hashlib.sha256(orig[p]).hexdigest().encode(), hashlib.sha256(new_bytes).hexdigest().encode())]
+                while pend:
+                    a, b = pend.pop()
+                    for q in files:
+                        if a in cur[q]:
+                            old = cur[q]
+                            cur[q] = old.replace(a, b)
+                            if q not in reg:
+                                pend.append((hashlib.sha256(old).hexdigest().encode(), hashlib.sha256(cur[q]).hexdigest().encode()))
+                for q in files:
+                    if q.read_bytes() != cur[q]:
+                        q.write_bytes(cur[q])
+
+            accepted = set()
+            crashes = []
+            for name, p in arts.items():
+                obj = json.loads(orig[p])
+                for path in _paths(obj):
+                    mut = copy.deepcopy(obj)
+                    q = mut
+                    for step in path[:-1]:
+                        q = q[step]
+                    del q[path[-1]]
+                    _swap(p, (json.dumps(mut, indent=2) + "\n").encode("utf-8"))
+                    label = name.replace("_rel", "") + ": " + ".".join("*" if isinstance(s, int) else str(s) for s in path)
+                    try:
+                        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                            validate.validate()
+                        accepted.add(label)
+                    except ValueError:
+                        pass
+                    except Exception as exc:
+                        crashes.append(f"{label} ({type(exc).__name__}: {exc})")
+                    finally:
+                        for qf in files:
+                            if qf.read_bytes() != orig[qf]:
+                                qf.write_bytes(orig[qf])
+
+            self.assertEqual(crashes, [], f"Unexpected non-ValueError crashes on missing keys: {crashes}")
+            expected_optional = {
+                "eval_none: scores.gsm8k",
+                "eval_none: scores.humaneval",
+                "eval_med: scores.gsm8k",
+                "eval_med: scores.humaneval",
+                "deep_eval: scores.gsm8k",
+                "deep_eval: scores.humaneval",
+                "cloud_eval: solve_time",
+                "cloud_buf_eval: solve_time",
+                "cloud_speed: sizes.short",
+            }
+            self.assertEqual(accepted, expected_optional)
+        finally:
+            env.close()
 
     def test_stage4_capacity_exceeded_passes_with_confirmed_level(self):
         env = FixtureEnv()
@@ -4142,10 +4329,10 @@ class TestProtocolTableClaims(unittest.TestCase):
         # Directly exercise the anchor loader in both validate.check_concurrency_sweep_meta
         # and muse_concurrency_sweep.load_level1_anchor_tps using raw TEXT (not Python dicts).
         bad_cases = [
-            ("dup_key", '"model": "muse-glimmer-1.5-30b-nvfp4",', '"model": "other", "model": "muse-glimmer-1.5-30b-nvfp4",', r"Duplicate JSON key 'model'"),
-            ("nan", '"prefill_ms": 20.0', '"prefill_ms": NaN', r"Non-standard JSON constant 'NaN'"),
-            ("infinity", '"prefill_ms": 20.0', '"prefill_ms": Infinity', r"Non-standard JSON constant 'Infinity'"),
-            ("1e309", '"prefill_ms": 20.0', '"prefill_ms": 1e309', r"Non-finite float '1e309'"),
+            ("dup_key", '"model": "muse-glimmer-1.5-30b-nvfp4",', '"model": "other", "model": "muse-glimmer-1.5-30b-nvfp4",', r"Duplicate JSON key"),
+            ("nan", '"prefill_ms": 20.0', '"prefill_ms": NaN', r"Non-standard JSON constant"),
+            ("infinity", '"prefill_ms": 20.0', '"prefill_ms": Infinity', r"Non-standard JSON constant"),
+            ("1e309", '"prefill_ms": 20.0', '"prefill_ms": 1e309', r"Non-finite float"),
         ]
         for name, old, new, pat in bad_cases:
             with self.subTest(anchor_case=name):

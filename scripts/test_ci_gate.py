@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tests for scripts/ci_gate.py and the ci_spark.sh run around it. No GPU, no cargo, no network."""
+import io
 import json
 import os
 import shutil
@@ -8,6 +9,8 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -318,6 +321,16 @@ class TestSpeed(unittest.TestCase):
              ):
             with self.assertRaisesRegex(RuntimeError, r"/v1/models: duplicate JSON key"):
                 spark_speed.measure("http://127.0.0.1:18080", "head", "a" * 40)
+        canary = "GATE_HTTP_REASON_CANARY_9012"
+        http_err = urllib.error.HTTPError("http://127.0.0.1:18080/health", 503, canary, {}, io.BytesIO(canary.encode("utf-8")))
+        for fn in (
+            lambda: spark_speed.get_health("http://127.0.0.1:18080"),
+            lambda: ci_gate.get_json("http://127.0.0.1:18080", "/health"),
+        ):
+            with mock.patch.object(urllib.request, "urlopen", side_effect=http_err):
+                with self.assertRaisesRegex(ci_gate.GateError, r"HTTP 503") as cm:
+                    fn()
+                self.assertNotIn(canary, str(cm.exception))
 
 
 class FakeServer(BaseHTTPRequestHandler):

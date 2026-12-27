@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -18,6 +19,7 @@ _BENCH_DIR = str(Path(__file__).resolve().parents[1] / "bench")
 if _BENCH_DIR not in sys.path:
     sys.path.insert(0, _BENCH_DIR)
 from sse_reader import (  # noqa: E402
+    HttpStatusError,
     detect_model_info,
     loads_strict_json,
     strict_json_error_kind,
@@ -44,8 +46,11 @@ def post_chat(base_url: str, model: str, messages, max_tokens: int = 384, temper
         data=body,
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=180) as r:
-        raw = r.read()
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r:
+            raw = r.read()
+    except urllib.error.HTTPError as exc:
+        raise HttpStatusError(exc.code, "/v1/chat/completions") from None
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -120,6 +125,13 @@ def check_humaneval(prompt: str, completion: str, test_code: str, entry_point: s
 def _is_ar_mode(mode: str) -> bool:
     low = mode.lower()
     return low == "autoregressive" or low == "ar" or low.endswith("-ar")
+
+
+def _mode_setup(mode: str) -> str:
+    setup, sep, _ = mode.rpartition("-")
+    if not sep or not setup:
+        raise RuntimeError("timings.mode missing setup prefix")
+    return setup
 
 
 def _extract_chat_reply(resp, *, max_tokens: int, reasoning_effort: str, ctx: str) -> tuple[str, str, dict]:
@@ -335,6 +347,8 @@ def main():
             )
             if ar_mode == sp_mode:
                 raise RuntimeError(f"Parity #{pi+1}: AR and speculative arms reported identical timings.mode")
+            if _mode_setup(ar_mode) != _mode_setup(sp_mode) or (mode_name and _mode_setup(mode_name) != _mode_setup(sp_mode)):
+                raise RuntimeError(f"Parity #{pi+1}: mismatched setup prefix across timings.mode")
             if parity_ar_mode is not None and ar_mode != parity_ar_mode:
                 raise RuntimeError(f"Parity #{pi+1}: inconsistent AR timings.mode")
             if parity_sp_mode is not None and sp_mode != parity_sp_mode:

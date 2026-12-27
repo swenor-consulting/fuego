@@ -45,8 +45,11 @@ class TestValidateGuards(unittest.TestCase):
                 "access_path": "subscription-cli",
                 "tools_enabled": False,
                 "web_search_enabled": False,
+                "measured_at": "2026-12-25T12:00:00Z",
                 "scores": {"mmlu_pro": [50, 60], "gpqa": [40, 60], "livecodebench": [45, 60], "ifeval": [55, 60]},
+                "task_ids_sha256": {sk: "a" * 64 for sk in validate.FIRE_SUITES},
                 "reasoning_usage": {"requests": 240, "reported": 240, "nonzero": 1, "total_tokens": 12, "max_tokens": 12},
+                "token_usage": {"requests": 240, "reported": 240, "input_tokens": 24000, "output_tokens": 24000, "max_input_tokens": 500},
             }
             ev_path = root / "bench/results/runs/cloud/test-none/eval.json"
             ev_bytes = json.dumps(eval_obj).encode("utf-8")
@@ -99,8 +102,11 @@ class TestValidateGuards(unittest.TestCase):
                 "access_path": "subscription-cli",
                 "tools_enabled": False,
                 "web_search_enabled": False,
+                "measured_at": "2026-12-25T12:00:00Z",
                 "scores": {"mmlu_pro": [50, 60], "gpqa": [40, 60], "livecodebench": [45, 60], "ifeval": [55, 60]},
+                "task_ids_sha256": {sk: "a" * 64 for sk in validate.FIRE_SUITES},
                 "reasoning_usage": {"requests": 240, "reported": 240, "nonzero": 0, "total_tokens": 0, "max_tokens": 0},
+                "token_usage": {"requests": 240, "reported": 240, "input_tokens": 24000, "output_tokens": 24000, "max_input_tokens": 500},
             }
             ev_bytes = json.dumps(eval_obj).encode("utf-8")
             (root / "bench/results/runs/cloud/test-buf/eval.json").write_bytes(ev_bytes)
@@ -109,6 +115,10 @@ class TestValidateGuards(unittest.TestCase):
                 "model_id": "test-model",
                 "model_version": "test-model-202612",
                 "reasoning_effort": "none",
+                "access_path": "subscription-cli",
+                "tools_enabled": False,
+                "web_search_enabled": False,
+                "measured_at": "2026-12-25T12:00:00Z",
                 "output_budget": 256,
                 "sizes": {
                     "8192": {
@@ -223,11 +233,13 @@ class TestArtifactClaims(unittest.TestCase):
         self.reject("quality.muse1: artifact mismatch scores")
 
     def test_revision(self):
+        self.data["status"]["muse1"] = "tuning"
         for section in ("speed", "quality"):
             self.data[section]["muse1"]["source"]["revision"] = "f" * 40
         self.reject("speed.muse1: artifact mismatch engine_revision")
 
     def test_profile(self):
+        self.data["status"]["muse1"] = "tuning"
         for section in ("speed", "quality"):
             src = self.data[section]["muse1"]["source"]
             other = self.data[section]["muse4"]["source"]
@@ -235,6 +247,7 @@ class TestArtifactClaims(unittest.TestCase):
         self.reject("speed.muse1: artifact mismatch topology")
 
     def mutate_artifact(self, section, field, value):
+        self.data["status"]["muse1"] = "tuning"
         src = self.data[section]["muse1"]["source"]
         path = self.root / src["artifact"]
         artifact = json.loads(path.read_text())
@@ -272,6 +285,7 @@ class TestArtifactClaims(unittest.TestCase):
         self.reject("quality.muse1: artifact mismatch index_v1")
 
     def test_index_protocol(self):
+        self.data["status"]["muse1"] = "tuning"
         src = self.data["quality"]["muse1"]["source"]
         path = self.root / src["artifact"]
         artifact = json.loads(path.read_text())
@@ -283,6 +297,7 @@ class TestArtifactClaims(unittest.TestCase):
         self.reject("quality.muse1: artifact mismatch index_v1")
 
     def test_exact_match(self):
+        self.data["status"]["muse1"] = "tuning"
         src = self.data["quality"]["muse1"]["source"]
         path = self.root / src["artifact"]
         artifact = json.loads(path.read_text())
@@ -564,7 +579,7 @@ class TestArtifactClaims(unittest.TestCase):
         ev.pop("truncated_count")
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_notrunc.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("variants.muse1-medium: eval artifact missing truncated_count")
+        self.reject(r"missing required keys \['truncated_count'\]")
 
         # Invalid truncated_count (> 60)
         sp, q, _, ev = self._build_v15_pair("medium", "q_badtrunc")
@@ -578,28 +593,28 @@ class TestArtifactClaims(unittest.TestCase):
         ev.pop("solve_time")
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_nosolve.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("variants.muse1-medium: eval artifact missing solve_time")
+        self.reject(r"missing required keys \['solve_time'\]")
 
         # Missing / mismatched reasoning_effort in eval artifact
         sp, q, _, ev = self._build_v15_pair("medium", "q_noeff")
         ev.pop("reasoning_effort")
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_noeff.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("variants.muse1-medium: eval artifact reasoning_effort mismatch")
+        self.reject(r"missing required keys \['reasoning_effort'\]")
 
         # Missing top-level protocol_sha256 in eval artifact
         sp, q, _, ev = self._build_v15_pair("medium", "q_noproto")
         ev.pop("protocol_sha256")
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_noproto.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("variants.muse1-medium: eval artifact missing or mismatched protocol_sha256")
+        self.reject(r"missing required keys \['protocol_sha256'\]")
 
         # Missing or wrong task_ids_sha256 in eval artifact
         sp, q, _, ev = self._build_v15_pair("medium", "q_notasks")
         ev.pop("task_ids_sha256")
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_notasks.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("variants.muse1-medium: eval artifact task_ids_sha256 mismatch")
+        self.reject(r"missing required keys \['task_ids_sha256'\]")
 
         sp, q, _, ev = self._build_v15_pair("medium", "q_badtask")
         ev["task_ids_sha256"]["gpqa"] = "0" * 64
@@ -669,13 +684,13 @@ class TestArtifactClaims(unittest.TestCase):
         ev.pop("engine_revision", None)
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_no_engrev.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("eval artifact requires engine_revision matching source.revision")
+        self.reject(r"missing required keys \['engine_revision'\]")
 
         sp, q, _, ev = self._build_v15_pair("medium", "q_no_stage1")
         ev.pop("stage1", None)
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_no_stage1.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("eval artifact requires stage1")
+        self.reject(r"missing required keys \['stage1'\]")
 
         sp, q, _, ev = self._build_v15_pair("medium", "q_bad_stage1_rev")
         st1_p = self.root / ev["stage1"]["artifact"]
@@ -702,7 +717,7 @@ class TestArtifactClaims(unittest.TestCase):
         # Thinking variant omitting Stage 1 GSM8K/40 or HumanEval/20 must be refused (P1.2).
         sp, q, _, ev = self._build_v15_pair("medium", "q_med_nodiag", include_diagnostics=False)
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("variants.muse1-medium: missing diagnostic gsm8k/40")
+        self.reject(r"missing required keys \['gsm8k_correct', 'gsm8k_total', 'humaneval_pass', 'humaneval_total'\]")
 
         # Non-legacy ready run using old quality_v1_4 manifest must be refused (P1.4).
         v14_sha = hashlib.sha256((validate.ROOT / "bench/results/quality_v1_4_protocol_medium.json").read_bytes()).hexdigest()
@@ -746,7 +761,7 @@ class TestArtifactClaims(unittest.TestCase):
         ev.pop("token_usage")
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_notu.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("missing or malformed token_usage")
+        self.reject(r"missing required keys \['token_usage'\]")
 
         # reasoning_usage.max_tokens exceeding manifest limit (16385 > 16384) must be refused
         sp, q, _, ev = self._build_v15_pair("medium", "q_overlim")
@@ -758,14 +773,14 @@ class TestArtifactClaims(unittest.TestCase):
         # Off variant omitting Stage 1 diagnostics must be refused (same rule as base Off profile)
         sp, q, _, ev = self._build_v15_pair("none", "q_off_nodiag", include_diagnostics=False)
         self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("variants.muse1-none: missing diagnostic gsm8k/40")
+        self.reject(r"missing required keys \['gsm8k_correct', 'gsm8k_total', 'humaneval_pass', 'humaneval_total'\]")
 
         # Ready profile missing GSM8K/40 diagnostic is refused.
         self.data.pop("variants", None)
         sp_p, q_p, _, ev_p = self._build_v15_pair("none", "prof_nodiag", include_diagnostics=False)
         self.data["speed"]["muse1"] = sp_p
         self.data["quality"]["muse1"] = q_p
-        self.reject("ready profile muse1: missing diagnostic gsm8k/40")
+        self.reject(r"missing required keys \['gsm8k_correct', 'gsm8k_total', 'humaneval_pass', 'humaneval_total'\]")
 
     def test_ready_variant_and_profile_speed_rules(self):
         def check_variant_speed_mutation(tag, mutate_fn, expected_err):
@@ -787,15 +802,15 @@ class TestArtifactClaims(unittest.TestCase):
             art["context_sweep"]["engine_revision"] = "f" * 40
         check_variant_speed_mutation("sp_rev", bad_rev, "variants.muse1-medium: speed and quality revisions must match")
         # Missing top-level engine_revision on new ready speed.json (P1.3)
-        check_variant_speed_mutation("sp_no_engrev", lambda sp, q, art: art.pop("engine_revision"), "artifact requires engine_revision matching source.revision")
+        check_variant_speed_mutation("sp_no_engrev", lambda sp, q, art: art.pop("engine_revision"), r"missing required keys \['engine_revision'\]")
         # Top-level speed reasoning_effort mismatch (e.g. none workloads paired with medium context_sweep)
         check_variant_speed_mutation("sp_top_eff", lambda sp, q, art: art.__setitem__("reasoning_effort", "none"), "variants.muse1-medium.speed: artifact reasoning_effort mismatch")
         # context_sweep reasoning_effort mismatch
         check_variant_speed_mutation("sp_cs_eff", lambda sp, q, art: art["context_sweep"].__setitem__("reasoning_effort", "none"), "variants.muse1-medium.speed: context_sweep reasoning_effort mismatch")
         # Missing context_sweep
-        check_variant_speed_mutation("sp_nocs", lambda sp, q, art: art.pop("context_sweep"), "variants.muse1-medium: speed artifact must include 18-trial context_sweep")
+        check_variant_speed_mutation("sp_nocs", lambda sp, q, art: art.pop("context_sweep"), r"missing required keys \['context_sweep'\]")
         # Empty context_sweep: {}
-        check_variant_speed_mutation("sp_emptycs", lambda sp, q, art: art.__setitem__("context_sweep", {}), "variants.muse1-medium.speed: context_sweep reasoning_effort mismatch")
+        check_variant_speed_mutation("sp_emptycs", lambda sp, q, art: art.__setitem__("context_sweep", {}), r"context_sweep: missing required keys")
         # Bad output_budget
         check_variant_speed_mutation("sp_budget", lambda sp, q, art: art["context_sweep"].__setitem__("output_budget", 128), "output_budget: must be 256")
         # Fresh prompt_tokens out of +/- 32 range
@@ -816,10 +831,10 @@ class TestArtifactClaims(unittest.TestCase):
             tr["cached_prefix_tokens"] = 400
         check_variant_speed_mutation("sp_fup_pt", bad_fup_pt, "must exceed fresh prompt_tokens")
         # Missing or 'length' finish_reason on thinking sweep trial
-        check_variant_speed_mutation("sp_nofr", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].pop("finish_reason"), "must end with finish_reason='stop'")
+        check_variant_speed_mutation("sp_nofr", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].pop("finish_reason"), r"missing required keys \['finish_reason'\]")
         check_variant_speed_mutation("sp_lenfr", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].__setitem__("finish_reason", "length"), "must end with finish_reason='stop'")
         # Missing reasoning_tokens
-        check_variant_speed_mutation("sp_nort", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].pop("reasoning_tokens"), "missing reasoning_tokens")
+        check_variant_speed_mutation("sp_nort", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].pop("reasoning_tokens"), r"missing required keys \['reasoning_tokens'\]")
         # Thinking sweep missing/mismatched max_reasoning_tokens, exceeding 256+max_reasoning_tokens, or below 80 visible tokens
         check_variant_speed_mutation("sp_nomrt", lambda sp, q, art: art.pop("max_reasoning_tokens"), "artifact requires max_reasoning_tokens")
         check_variant_speed_mutation("sp_cs_nomrt", lambda sp, q, art: art["context_sweep"].pop("max_reasoning_tokens"), "context_sweep requires max_reasoning_tokens")
@@ -857,13 +872,13 @@ class TestArtifactClaims(unittest.TestCase):
             tr["cached_prefix_tokens"] = 1
         check_variant_speed_mutation("sp_fup_huge", bad_fup_huge, r"max_seq .* must be >= largest prompt \(1000000\)")
         # Removing required context_sweep metadata (model / setup / topology / engine_revision)
-        check_variant_speed_mutation("sp_nomodel", lambda sp, q, art: art["context_sweep"].pop("model"), "context_sweep missing or mismatched model")
-        check_variant_speed_mutation("sp_nosetup", lambda sp, q, art: art["context_sweep"].pop("setup"), "context_sweep missing or mismatched setup")
+        check_variant_speed_mutation("sp_nomodel", lambda sp, q, art: art["context_sweep"].pop("model"), r"context_sweep: missing required keys \['model'\]")
+        check_variant_speed_mutation("sp_nosetup", lambda sp, q, art: art["context_sweep"].pop("setup"), r"context_sweep: missing required keys \['setup'\]")
         # Workload with 0 visible completion_tokens, missing timestamps, negative TTFT, missing reasoning_tokens, or over-limit reasoning
         check_variant_speed_mutation("sp_wl0", lambda sp, q, art: art["workloads"]["code_python"].__setitem__("completion_tokens", 0), "thinking completion_tokens must be in 80..16384")
-        check_variant_speed_mutation("sp_wl_notimes", lambda sp, q, art: (art["workloads"]["code_python"].pop("ttft_ms"), art["workloads"]["code_python"].pop("total_ms")), "ttft_ms: must be finite > 0")
+        check_variant_speed_mutation("sp_wl_notimes", lambda sp, q, art: (art["workloads"]["code_python"].pop("ttft_ms"), art["workloads"]["code_python"].pop("total_ms")), r"missing required keys \['total_ms', 'ttft_ms'\]")
         check_variant_speed_mutation("sp_wl_negttft", lambda sp, q, art: art["workloads"]["code_python"].__setitem__("ttft_ms", -100.0), "ttft_ms: must be finite > 0")
-        check_variant_speed_mutation("sp_wl_nort", lambda sp, q, art: art["workloads"]["code_python"].pop("reasoning_tokens"), "missing reasoning_tokens")
+        check_variant_speed_mutation("sp_wl_nort", lambda sp, q, art: art["workloads"]["code_python"].pop("reasoning_tokens"), r"missing required keys \['reasoning_tokens'\]")
         check_variant_speed_mutation("sp_wl_lenfr", lambda sp, q, art: art["workloads"]["code_python"].__setitem__("finish_reason", "length"), "must end with finish_reason='stop'")
         check_variant_speed_mutation("sp_wl_budget", lambda sp, q, art: art["workloads"]["code_python"].__setitem__("reasoning_tokens", 4129), "exceeds 256 \\+ max_reasoning_tokens")
         # Workload decode_tps contradicting elapsed time, or missing prompt_tokens
@@ -871,7 +886,7 @@ class TestArtifactClaims(unittest.TestCase):
             art["workloads"]["code_rust"]["decode_tps"] = 99999.0
             sp["decode"]["code_rust"] = 99999.0
         check_variant_speed_mutation("sp_wl_rate", bad_wl_rate, "disagrees with elapsed time")
-        check_variant_speed_mutation("sp_wl_nopt", lambda sp, q, art: art["workloads"]["code_rust"].pop("prompt_tokens"), "prompt_tokens: must be positive int")
+        check_variant_speed_mutation("sp_wl_nopt", lambda sp, q, art: art["workloads"]["code_rust"].pop("prompt_tokens"), r"missing required keys \['prompt_tokens'\]")
         # Bogus 1-token prefill
         def bad_prefill(sp, q, art):
             sp["prefill"]["512"]["tokens"] = 1
@@ -926,7 +941,7 @@ class TestArtifactClaims(unittest.TestCase):
         self._rewrite_section(sp_leg, sp_leg_art, "bench/results/runs/muse1/speed_v15_legacy_bypass.json")
         self._rewrite_section(q_leg, ev_leg, "bench/results/runs/muse1/eval_v15_legacy_bypass.json")
         self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp_leg, "quality": q_leg}}
-        self.reject("missing reasoning_tokens")
+        self.reject(r"missing required keys \['reasoning_tokens'\]")
 
         # Profile-level check: ready effort='none' profile rejects nonzero reasoning_tokens and top-level effort mismatch.
         self.data.pop("variants", None)
@@ -1050,31 +1065,31 @@ class TestArtifactClaims(unittest.TestCase):
         self.assertEqual({k for k, _ in validate.LEGACY_PUBLISHED_READY_PAIRS}, ready_in_main)
         # Flipping only deep4-switch to "ready" in the unchanged v1.json must be refused without exception.
         self.data["status"]["deep4-switch"] = "ready"
-        self.reject("ready profile deep4-switch: protocol_sha256 must match quality_v1_5 for effort none")
+        self.reject(r"speed\.deep4-switch: missing required keys")
 
     def test_p1_2_thinking_variant_requires_stage1_diagnostics_and_provenance(self):
         sp, q, _, ev = self._build_v15_pair("high", "p12_nodiag", include_diagnostics=False)
         self.data["variants"] = {"muse1-high": {"profile": "muse1", "reasoning_effort": "high", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("variants.muse1-high: missing diagnostic gsm8k/40")
+        self.reject(r"missing required keys \['gsm8k_correct', 'gsm8k_total', 'humaneval_pass', 'humaneval_total'\]")
 
         sp, q, _, ev = self._build_v15_pair("high", "p12_nostage1", include_diagnostics=True)
         ev.pop("stage1")
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_p12_nostage1.json")
         self.data["variants"] = {"muse1-high": {"profile": "muse1", "reasoning_effort": "high", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("eval artifact requires stage1")
+        self.reject(r"missing required keys \['stage1'\]")
 
     def test_p1_3_new_ready_run_requires_engine_revision_in_all_stages(self):
         sp, q, sp_art, ev = self._build_v15_pair("medium", "p13_sp_rev", include_diagnostics=True)
         sp_art.pop("engine_revision")
         self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_p13_sp_rev.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("artifact requires engine_revision matching source.revision")
+        self.reject(r"missing required keys \['engine_revision'\]")
 
         sp, q, sp_art, ev = self._build_v15_pair("medium", "p13_ev_rev", include_diagnostics=True)
         ev.pop("engine_revision")
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_p13_ev_rev.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("eval artifact requires engine_revision matching source.revision")
+        self.reject(r"missing required keys \['engine_revision'\]")
 
     def test_p1_4_legacy_exceptions_limited_to_published_artifact_shas(self):
         # Copying published legacy muse2 (v1_4 + 1/240 reasoning + no engine_revision/stage1) into a variant must fail.
@@ -1087,7 +1102,7 @@ class TestArtifactClaims(unittest.TestCase):
                 "quality": copy.deepcopy(self.data["quality"]["muse2"]),
             }
         }
-        self.reject("variants.muse2-none: protocol_sha256 must match quality_v1_5")
+        self.reject(r"variants\.muse2-none\.speed: missing required keys")
 
     def test_p2_max_reasoning_tokens_bounds_1_to_16384(self):
         from unittest import mock
@@ -1162,11 +1177,11 @@ class TestArtifactClaims(unittest.TestCase):
         rev = "a" * 40
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "bogus", "--max-reasoning-tokens", "4096"]), \
              mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864, ["none", "enabled"])):
-            with self.assertRaisesRegex(ValueError, "--reasoning-effort must be one of"):
+            with self.assertRaisesRegex(ValueError, "is not supported by the server"):
                 ds1214_head_to_head.main()
         with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "deep4-switch", "--topology", "switch", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "xhigh", "--max-reasoning-tokens", "4096"]), \
              mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("deepseek-v4.1-flash", 36864, ["none", "enabled"])):
-            with self.assertRaisesRegex(ValueError, "--reasoning-effort must be one of"):
+            with self.assertRaisesRegex(ValueError, "is not supported by the server"):
                 muse_context_sweep.main()
 
         # 3. All-zero SHA rejected in validator and both CLIs; conflicting Stage 1 scores for same (profile, rev) rejected.
@@ -1207,7 +1222,7 @@ class TestArtifactClaims(unittest.TestCase):
         self.data.pop("variants", None)
         sp_new, _, _, _ = self._build_v15_pair("none", "aud_mix_sp", include_diagnostics=True)
         self.data["speed"]["muse1"] = sp_new
-        self.reject("ready profile muse1: protocol_sha256 must match quality_v1_5")
+        self.reject(r"quality\.muse1: missing required keys \['stage1'\]")
 
         # 6. Privacy checks: private LAN url, preview in speed.json, raw_answers in eval.json all rejected.
         self.data["speed"]["muse1"] = orig_muse1_sp
@@ -1233,7 +1248,7 @@ class TestArtifactClaims(unittest.TestCase):
         ev["messages"] = [{"role": "user", "content": "secret"}]
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_aud_raw.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject(r"\.eval: unexpected keys")
+        self.reject(r"\.(?:eval|quality): unexpected keys")
 
         # 7. Truncated Muse eval with low output tokens (header stops) passes; negative turn2_cached_tokens, timings bounds, variant concurrency_sweep, and manifest drift fail.
         sp, q, _, ev = self._build_v15_pair("none", "aud_trunc_tok", include_diagnostics=True)
@@ -1260,7 +1275,7 @@ class TestArtifactClaims(unittest.TestCase):
         sp_art["workloads"]["code_python"]["timings"] = {"mode": "tp1-dflash2"}
         self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_aud_tm_only_mode.json")
         self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("timings.prompt_tokens missing")
+        self.reject(r"timings: missing required keys")
 
         # Variant concurrency_sweep is refused with a clear message (planned for TASK-35).
         sp, q, _, _ = self._build_v15_pair("medium", "aud_var_cs", include_diagnostics=True)
@@ -1502,7 +1517,7 @@ class TestArtifactClaims(unittest.TestCase):
             "revision": self.data["speed"]["muse1"]["source"]["revision"],
             "measured_at": "2026-12-26T12:00:00Z",
         }
-        self.reject("request must have ok=true")
+        self.reject(r"missing required keys")
         self.data["concurrency_sweep"]["muse1"] = orig_cs
 
         # 5. Premature EOF without [DONE] rejected in both SSE helpers; calibration allows empty completion.
@@ -1553,7 +1568,7 @@ class TestArtifactClaims(unittest.TestCase):
         ev["stage1"]["sha256"] = hashlib.sha256(st1_raw).hexdigest()
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_r23f_no_ptok.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("stage1 artifact requires parity_tokens=64")
+        self.reject(r"missing required keys \['parity_tokens'\]")
 
         st1_obj["parity_tokens"] = 32
         st1_raw2 = json.dumps(st1_obj).encode()
@@ -1567,14 +1582,14 @@ class TestArtifactClaims(unittest.TestCase):
         sp_art["workloads"]["code_python"]["timings"].pop("cached_prefix_tokens")
         self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_r23f_no_tmcache.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("timings missing cached_prefix_tokens")
+        self.reject(r"missing required keys \['cached_prefix_tokens'\]")
 
         # 3. Removing avg_decode_tps on a new ready run must fail.
         sp, q, sp_art, _ = self._build_v15_pair("medium", "r23f_no_avg", include_diagnostics=True)
         sp_art.pop("avg_decode_tps")
         self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_r23f_no_avg.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("artifact missing avg_decode_tps")
+        self.reject(r"missing required keys \['avg_decode_tps'\]")
 
         # 4. Removing exact_match_ar from a ready profile or ready variant in v1.json must fail.
         sp, q, _, ev = self._build_v15_pair("medium", "r23f_no_emar_var", include_diagnostics=True)
@@ -1582,7 +1597,7 @@ class TestArtifactClaims(unittest.TestCase):
         q.pop("exact_match_ar", None)
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_r23f_no_emar_var.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("requires exact_match_ar=true")
+        self.reject(r"missing required keys \['exact_match_ar'\]")
 
         orig_sp_m1 = copy.deepcopy(self.data["speed"]["muse1"])
         orig_q_m1 = copy.deepcopy(self.data["quality"]["muse1"])
@@ -1593,7 +1608,7 @@ class TestArtifactClaims(unittest.TestCase):
         self._rewrite_section(q_p, ev_p, "bench/results/runs/muse1/eval_r23f_no_emar_prof.json")
         self.data["speed"]["muse1"] = sp_p
         self.data["quality"]["muse1"] = q_p
-        self.reject("quality.muse1: ready profile missing exact_match_ar")
+        self.reject(r"quality\.muse1: missing required keys \['exact_match_ar'\]")
         self.data["speed"]["muse1"] = orig_sp_m1
         self.data["quality"]["muse1"] = orig_q_m1
 
@@ -1629,7 +1644,7 @@ class TestArtifactClaims(unittest.TestCase):
         cs_nopk_raw = json.dumps(cs_nopk).encode()
         (self.root / cs_rel).write_bytes(cs_nopk_raw)
         self.data["concurrency_sweep"]["muse1"]["sha256"] = hashlib.sha256(cs_nopk_raw).hexdigest()
-        self.reject("missing peak_concurrency")
+        self.reject(r"missing required keys \['peak_concurrency'\]")
         self.data["concurrency_sweep"]["muse1"] = orig_cs
 
     def test_rev23g_no_silent_defaults_in_validator_or_producers(self):
@@ -1647,7 +1662,7 @@ class TestArtifactClaims(unittest.TestCase):
             sp_art["prefix_cache"].pop(key)
             self._rewrite_section(sp, sp_art, f"bench/results/runs/muse1/speed_r23g_no_{key}.json")
             self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
-            self.reject(f"{key} must be present and 0")
+            self.reject(rf"missing required keys \['{key}'\]")
 
         # 2. ds1214_head_to_head requires reasoning_tokens and timings.cached_prefix_tokens (no silent 0/omission)
         #    and sse_chat rejects missing prompt_tokens / completion_tokens instead of falling back to 0 / chunks.
@@ -1787,7 +1802,7 @@ class TestArtifactClaims(unittest.TestCase):
         sp_cs_art["context_sweep"]["sizes"]["1024"]["fresh"][0].pop("reasoning_tokens")
         self._rewrite_section(sp_cs, sp_cs_art, "bench/results/runs/muse1/speed_r23g_prev_nort.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp_cs, "quality": q_cs}}
-        self.reject("missing reasoning_tokens")
+        self.reject(r"missing required keys \['reasoning_tokens'\]")
 
     def test_rev23h_variant_cs_refused_temperature_max_seq_and_full_prefix_turn2(self):
         from unittest import mock
@@ -1844,7 +1859,7 @@ class TestArtifactClaims(unittest.TestCase):
             ev["stage1"]["sha256"] = hashlib.sha256(st1_raw).hexdigest()
             self._rewrite_section(q, ev, f"bench/results/runs/muse1/eval_r23h_t_{bad_temp}.json")
             self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-            self.reject(r"(?:stage1 artifact requires temperature=0|stage1\.temperature: expected finite number, got bool)")
+            self.reject(r"(?:stage1 artifact requires temperature=0|stage1\.temperature: expected finite number, got bool|missing required keys \['temperature'\])")
 
         # 3. Both Stage 3 programs read max_model_len from /v1/models, write max_seq, and stop if missing.
         class _JsonResp:
@@ -1893,13 +1908,13 @@ class TestArtifactClaims(unittest.TestCase):
         sp_art.pop("max_seq")
         self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_r23h_noms.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("speed.max_seq: must be positive int")
+        self.reject(r"missing required keys \['max_seq'\]")
 
         sp, q, sp_art, _ = self._build_v15_pair("medium", "r23h_nocsms", include_diagnostics=True)
         sp_art["context_sweep"].pop("max_seq")
         self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_r23h_nocsms.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("context_sweep.max_seq: must be positive int")
+        self.reject(r"context_sweep: missing required keys \['max_seq'\]")
 
         sp, q, sp_art, _ = self._build_v15_pair("medium", "r23h_diffms", include_diagnostics=True)
         sp_art["context_sweep"]["max_seq"] = 65536

@@ -4,12 +4,12 @@
 stream = any number of TEXT events, then exactly one LAST event, then exactly one "data: [DONE]" event, then nothing.
 event = one "data:" line (removing at most one leading ASCII space) and one empty line behind it, with ":" comment lines (each followed by one empty line) allowed before and between events.
 Every JSON object has a closed set of keys (any missing or unknown key stops):
-TEXT = {id (non-empty str), object ("chat.completion.chunk"), model (requested model), choices ([choice])}.
+TEXT = {id (non-empty str, equal in all events), object ("chat.completion.chunk"), model (requested model), choices ([choice])}.
 LAST = {id, object, model, choices ([choice]), usage, timings}.
 choice = {index (0), delta, finish_reason} (finish_reason is null in TEXT and "stop" or "length" in LAST).
 delta = exactly one of content or reasoning_content (str) in TEXT, and {} in LAST.
 usage = {prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details ({cached_tokens}), completion_tokens_details ({reasoning_tokens})}.
-timings = the exact 13 fields of struct Timings (validated types, non-empty mode, non-negative values).
+timings = the exact 13 fields of struct Timings (validated types, mode matching [a-z0-9-]{1,40}, non-negative values).
 If our server gets a new field one day, the reader changes in the same PR.
 Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere).
 Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309).
@@ -18,8 +18,20 @@ Measured requests require visible content (unmeasured warm-up, reset, and calibr
 """
 import json
 import math
+import re
 import time
+import urllib.error
 import urllib.request
+
+TIMINGS_MODE_RE = re.compile(r"^[a-z0-9-]{1,40}\Z")
+
+
+class HttpStatusError(RuntimeError):
+    """HTTP error carrying only the status code (no server reason text or body)."""
+
+    def __init__(self, code: int, ctx: str = ""):
+        self.code = int(code)
+        super().__init__(f"{ctx}: HTTP {self.code}" if ctx else f"HTTP {self.code}")
 
 EVENT_TEXT_KEYS = frozenset({"id", "object", "model", "choices"})
 EVENT_LAST_KEYS = frozenset({"id", "object", "model", "choices", "usage", "timings"})
@@ -71,14 +83,14 @@ KNOWN_TIMINGS_FIELDS = (
 TIMINGS_KEYS = frozenset(KNOWN_TIMINGS_FIELDS)
 
 
-def _reject_json_constant(constant: str):
-    raise json.JSONDecodeError(f"Non-standard JSON constant {constant!r}", constant, 0)
+def _reject_json_constant(_constant: str):
+    raise json.JSONDecodeError("Non-standard JSON constant", "", 0)
 
 
 def _parse_finite_float(token: str) -> float:
     val = float(token)
     if not math.isfinite(val):
-        raise json.JSONDecodeError(f"Non-finite float {token!r}", token, 0)
+        raise json.JSONDecodeError("Non-finite float", "", 0)
     return val
 
 
@@ -86,7 +98,7 @@ def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
     out: dict = {}
     for key, val in pairs:
         if key in out:
-            raise json.JSONDecodeError(f"Duplicate JSON key {key!r}", key, 0)
+            raise json.JSONDecodeError("Duplicate JSON key", "", 0)
         out[key] = val
     return out
 
@@ -172,8 +184,8 @@ def validate_usage_and_timings(
     for k in KNOWN_TIMINGS_FIELDS:
         v = t[k]
         if k == "mode":
-            if type(v) is not str or not v:
-                raise RuntimeError(f"{ctx}: timings.mode must be non-empty str, got {type(v).__name__}")
+            if type(v) is not str or not TIMINGS_MODE_RE.match(v):
+                raise RuntimeError(f"{ctx}: timings.mode must match [a-z0-9-]{{1,40}}, got {type(v).__name__}")
         elif k in KNOWN_TIMINGS_INT_FIELDS:
             if type(v) is not int or v < 0:
                 raise RuntimeError(f"{ctx}: timings.{k} must be non-negative int, got {type(v).__name__}")
@@ -208,8 +220,11 @@ def detect_model_info(
     """Query /v1/models and return (model_id, max_model_len, supported_reasoning_efforts)."""
     hdrs = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     mreq = urllib.request.Request(f"{base_url.rstrip('/')}/v1/models", headers=hdrs)
-    with urllib.request.urlopen(mreq, timeout=15) as r:
-        raw = r.read()
+    try:
+        with urllib.request.urlopen(mreq, timeout=15) as r:
+            raw = r.read()
+    except urllib.error.HTTPError as exc:
+        raise HttpStatusError(exc.code, "/v1/models") from None
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -269,6 +284,7 @@ def read_sse_stream(
     t_first = t_end = None
     text_parts: list[str] = []
     usage = timings = finish_reason = None
+    stream_id: str | None = None
     last_ev_no = 0
     phase = "text"  # "text" -> "last" -> "done"
     need_blank: str | None = None
@@ -343,6 +359,10 @@ def read_sse_stream(
         ev_id = obj["id"]
         if type(ev_id) is not str or not ev_id:
             raise RuntimeError(f"{ev_ctx}: event.id must be non-empty str, got {type(ev_id).__name__}")
+        if stream_id is None:
+            stream_id = ev_id
+        elif ev_id != stream_id:
+            raise RuntimeError(f"{ev_ctx}: event.id mismatch")
         ev_object = obj["object"]
         if type(ev_object) is not str or ev_object != "chat.completion.chunk":
             raise RuntimeError(f"{ev_ctx}: event.object must be 'chat.completion.chunk', got {type(ev_object).__name__}")
@@ -457,13 +477,16 @@ def sse_chat(
     )
     t0 = time.perf_counter()
     extra_d = extra or {}
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return read_sse_stream(
-            resp,
-            model=model,
-            max_tokens=max_tokens,
-            reasoning_effort=extra_d.get("reasoning_effort"),
-            max_reasoning_tokens=extra_d.get("max_reasoning_tokens"),
-            allow_empty_completion=allow_empty_completion,
-            t0=t0,
-        )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return read_sse_stream(
+                resp,
+                model=model,
+                max_tokens=max_tokens,
+                reasoning_effort=extra_d.get("reasoning_effort"),
+                max_reasoning_tokens=extra_d.get("max_reasoning_tokens"),
+                allow_empty_completion=allow_empty_completion,
+                t0=t0,
+            )
+    except urllib.error.HTTPError as exc:
+        raise HttpStatusError(exc.code, "/v1/chat/completions") from None
