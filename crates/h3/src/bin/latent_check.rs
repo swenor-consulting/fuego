@@ -1,13 +1,14 @@
 use fuego_bundle::{Dtype, MemoryBudget, Reservation};
 use fuego_h3::{
     bundle::Recipe,
+    case::LatentCase,
     cuda::{bf16_values, Capture, CaptureView, Denoiser, FrontData, FrontRows, StepSpec},
     ends::StepBundle,
     fixture::{rope_pairs, Fixture, FIXTURE_HEADER_BUDGET},
     latent_rows::{self, AUDIO_ROW, VIDEO_ROW},
     layout::{Conditioning, Reference, Source, TextKind, Times, Video},
     metrics::{difference, Difference},
-    sampler::{NoiseLevels, Streams},
+    sampler::{NoiseLevels, Passes, Schedule, Streams},
 };
 use std::{env, ffi::OsString, path::Path, process::ExitCode};
 
@@ -18,26 +19,50 @@ struct Geometry {
     frames: usize,
     audio: usize,
     rows: usize,
-    video_limit: f64,
-    audio_limit: f64,
+    video_limit: VelocityLimit,
+    audio_limit: VelocityLimit,
+}
+
+struct VelocityLimit(f64);
+
+impl VelocityLimit {
+    fn accepts(&self, relative_l2: f64) -> bool {
+        relative_l2 <= self.0
+    }
 }
 
 impl Geometry {
-    fn real(recipe: Recipe, early: bool) -> Self {
+    fn real(recipe: Recipe, sigma: f32) -> Result<Self, String> {
+        let (passes, late) = match recipe {
+            Recipe::Fl2va => (Passes::Eight, 7),
+            Recipe::Singularity => (Passes::Four, 3),
+        };
+        let schedule = Schedule::new(passes);
+        let levels = schedule.levels();
+        let early = if sigma == levels[1].video {
+            true
+        } else if sigma == levels[late].video {
+            false
+        } else {
+            return Err(
+                "H3 capture video sigma is not an exact pinned early or late level for this recipe"
+                    .into(),
+            );
+        };
         let (text, frames, audio, rows, video_limit, audio_limit) = match (recipe, early) {
             (Recipe::Fl2va, true) => (335, 17, 93, 2649, 0.052, 0.035),
             (Recipe::Fl2va, false) => (335, 17, 93, 2649, 0.031, 0.034),
             (Recipe::Singularity, true) => (844, 12, 65, 2654, 0.145, 0.069),
             (Recipe::Singularity, false) => (844, 12, 65, 2654, 0.067, 0.045),
         };
-        Self {
+        Ok(Self {
             text,
             frames,
             audio,
             rows,
-            video_limit,
-            audio_limit,
-        }
+            video_limit: VelocityLimit(video_limit),
+            audio_limit: VelocityLimit(audio_limit),
+        })
     }
 }
 
@@ -81,24 +106,29 @@ fn report(name: &str, against_original: Difference, against_fp32: Difference) {
     );
 }
 
+fn open_captures(
+    case: &LatentCase,
+    original: &Path,
+    fp32: &Path,
+) -> Result<(Fixture, Fixture), String> {
+    Ok((
+        Fixture::open(original, &case.bf16_sha256, "H3 original BF16 capture")?,
+        Fixture::open(fp32, &case.fp32_sha256, "H3 FP32 capture")?,
+    ))
+}
+
 fn run(args: &[OsString]) -> Result<(), String> {
-    let [root, step, original_file, original_sha, fp32_file, fp32_sha, phase, sv, sa, mib] = args
-    else {
-        return Err("usage: h3-latent-check STEP_ROOT STEP_SHA256 ORIGINAL_BF16 SHA256 FP32 SHA256 early|late VIDEO_SIGMA AUDIO_SIGMA BUDGET_MIB".into());
+    let [root, case_file, case_sha, original_file, fp32_file, mib] = args else {
+        return Err(
+            "usage: h3-latent-check STEP_ROOT CASE_JSON CASE_SHA256 ORIGINAL_BF16 FP32 BUDGET_MIB"
+                .into(),
+        );
     };
-    let early = match text(phase)? {
-        "early" => true,
-        "late" => false,
-        _ => return Err("capture phase must be early or late".into()),
-    };
-    let sigma = |value| -> Result<f32, String> {
-        text(value)?
-            .parse::<f32>()
-            .map_err(|_| "invalid capture sigma".into())
-    };
+    let case = LatentCase::open(Path::new(case_file), text(case_sha)?)?;
+    let geo = Geometry::real(case.recipe, case.video_sigma)?;
     let times = Times::from_noise(NoiseLevels {
-        video: sigma(sv)?,
-        audio: sigma(sa)?,
+        video: case.video_sigma,
+        audio: case.audio_sigma,
     })?;
     let mib = text(mib)?
         .parse::<u64>()
@@ -106,21 +136,23 @@ fn run(args: &[OsString]) -> Result<(), String> {
         .and_then(|n| n.checked_mul(1 << 20))
         .ok_or("invalid capture memory budget")?;
     let budget = MemoryBudget::system(mib)?;
-    let bundle = StepBundle::open(Path::new(root), text(step)?)?;
+    let bundle = StepBundle::open(Path::new(root), &case.step_sha256)?;
     let recipe = bundle.recipe();
-    let geo = Geometry::real(recipe, early);
+    if recipe != case.recipe {
+        return Err("H3 latent case recipe does not match the step bundle".into());
+    }
     // Two parsed headers, reference witnesses, typed arrays and readback.
     let host = 2 * FIXTURE_HEADER_BUDGET + geo.rows as u64 * WIDTH as u64 * 24;
     budget.admit(Reservation {
         load_peak_bytes: host,
         peak_bytes: host,
     })?;
-    let mut original = Fixture::open(
-        Path::new(original_file),
-        text(original_sha)?,
-        "H3 original BF16 capture",
-    )?;
-    let mut fp32 = Fixture::open(Path::new(fp32_file), text(fp32_sha)?, "H3 FP32 capture")?;
+    let (mut original, mut fp32) =
+        open_captures(&case, Path::new(original_file), Path::new(fp32_file))?;
+    println!(
+        "{recipe:?} video_sigma={} audio_sigma={} velocity_relative_l2_limit video={:.4} audio={:.4}",
+        case.video_sigma, case.audio_sigma, geo.video_limit.0, geo.audio_limit.0,
+    );
     let video_shape = Video {
         frames: geo.frames,
         height: 28,
@@ -259,11 +291,11 @@ fn run(args: &[OsString]) -> Result<(), String> {
                 }
                 Capture::VideoVelocity => {
                     shape = [video_rows, VIDEO_ROW];
-                    ("output.video_vel", Dtype::F32, Some(geo.video_limit))
+                    ("output.video_vel", Dtype::F32, Some(&geo.video_limit))
                 }
                 Capture::AudioVelocity => {
                     shape = [audio_rows, AUDIO_ROW];
-                    ("output.audio_vel", Dtype::F32, Some(geo.audio_limit))
+                    ("output.audio_vel", Dtype::F32, Some(&geo.audio_limit))
                 }
             };
             readback.resize(view.len(), 0);
@@ -282,9 +314,8 @@ fn run(args: &[OsString]) -> Result<(), String> {
                     baseline.relative_l2
                 );
             }
-            if let Some(max) = limit {
-                pass &= a.relative_l2 <= max;
-                println!("{name} original_relative_l2_limit {max:.4}");
+            if let Some(limit) = limit {
+                pass &= limit.accepts(a.relative_l2);
             }
             Ok(())
         },
@@ -309,5 +340,90 @@ fn main() -> ExitCode {
             eprintln!("{err}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    #[test]
+    fn four_percent_video_error_passes_only_the_early_fl2va_limit() {
+        let late = Geometry::real(Recipe::Fl2va, 0.63157895).unwrap();
+        let early = Geometry::real(Recipe::Fl2va, 0.98823529).unwrap();
+        let error = difference(&[1.04], &[1.0], None).unwrap().relative_l2;
+        assert!(!late.video_limit.accepts(error));
+        assert!(early.video_limit.accepts(error));
+    }
+
+    #[test]
+    fn neighbouring_and_other_recipe_sigmas_are_refused() {
+        for (recipe, sigma) in [
+            (Recipe::Fl2va, 0.98823529f32),
+            (Recipe::Fl2va, 0.63157895f32),
+            (Recipe::Singularity, 0.97297297f32),
+            (Recipe::Singularity, 0.8f32),
+        ] {
+            assert!(Geometry::real(recipe, sigma).is_ok());
+            for offset in [-1, 1] {
+                assert!(Geometry::real(
+                    recipe,
+                    f32::from_bits(sigma.to_bits().wrapping_add_signed(offset))
+                )
+                .is_err());
+            }
+        }
+        assert!(Geometry::real(Recipe::Fl2va, 0.8).is_err());
+    }
+
+    #[test]
+    fn case_rejects_exchanged_bf16_and_fp32_files() {
+        let digest = |bytes| {
+            String::from_utf8(fuego_bundle::digest_hex(Sha256::digest(bytes).as_ref()).to_vec())
+                .unwrap()
+        };
+        let snapshot = |label| {
+            let header = format!(r#"{{"__metadata__":{{"precision":"{label}"}}}}"#);
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(header.as_bytes());
+            bytes
+        };
+        let bf16 = snapshot("BF16");
+        let fp32 = snapshot("FP32");
+        let json = serde_json::to_vec(&serde_json::json!({
+            "recipe": "fl2va", "step_sha256": "a".repeat(64),
+            "bf16_sha256": digest(&bf16), "fp32_sha256": digest(&fp32),
+            "video_sigma": 0.63157895, "audio_sigma": 0.3,
+        }))
+        .unwrap();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = env::temp_dir().join(format!(
+            "fuego-h3-latent-check-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let original = directory.join("original.safetensors");
+        let comparator = directory.join("fp32.safetensors");
+        let case_file = directory.join("case.json");
+        fs::write(&original, &bf16).unwrap();
+        fs::write(&comparator, &fp32).unwrap();
+        fs::write(&case_file, &json).unwrap();
+        let case = LatentCase::open(&case_file, &digest(&json)).unwrap();
+        let correct = open_captures(&case, &original, &comparator);
+        let exchanged = open_captures(&case, &comparator, &original);
+        fs::remove_dir_all(&directory).unwrap();
+        assert!(correct.is_ok());
+        assert_eq!(
+            exchanged.err().as_deref(),
+            Some("H3 original BF16 capture: safetensors file: SHA-256 mismatch")
+        );
     }
 }

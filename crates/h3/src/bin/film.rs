@@ -123,15 +123,19 @@ fn text_kinds(arg: &str, tokens: usize) -> Result<Vec<TextKind>, String> {
         .collect()
 }
 
-fn keyframes(arg: &str) -> Result<Vec<usize>, String> {
+fn keyframes(arg: &str, latent_frames: usize) -> Result<Vec<usize>, String> {
     if arg == "-" {
         return Ok(Vec::new());
     }
+    // The target timeline spans 1,4,4,4,4 pixel frames per five latent frames.
+    let pixel_frames = latent_frames.saturating_mul(4) - 3 * latent_frames.div_ceil(5);
     arg.split(',')
         .map(|index| {
             index
                 .parse::<usize>()
-                .map_err(|_| "invalid pixel frame index".into())
+                .ok()
+                .filter(|&i| i < pixel_frames)
+                .ok_or_else(|| "FL2VA keyframe index is outside the target video timeline".into())
         })
         .collect()
 }
@@ -272,7 +276,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
         return Err("expected 4- or 8-pass H3 video sigmas".into());
     }
     let schedule = Schedule::from_video_sigmas(&read_f32(&input, "sigmas", dims_s)?)?;
-    let anchors = keyframes(argument(anchors)?)?;
+    let anchors = keyframes(argument(anchors)?, video.frames)?;
     let references = references(&input)?;
     if recipe == Recipe::Fl2va && anchors.len() != references.len() {
         return Err("supply one FL2VA pixel frame index per keyframe".into());
@@ -362,6 +366,14 @@ mod tests {
         os::unix::fs::PermissionsExt,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn fl2va_keyframe_indices_stop_at_the_target_timeline_end() {
+        assert_eq!(keyframes("0,55", 17).unwrap(), [0, 55]);
+        assert!(keyframes("56", 17).is_err());
+        assert_eq!(keyframes("0,21", 7).unwrap(), [0, 21]);
+        assert!(keyframes("22", 7).is_err());
+    }
 
     #[test]
     fn decoder_exchange_has_private_distinct_tensors_and_never_replaces_output() {
