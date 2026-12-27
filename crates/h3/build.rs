@@ -13,6 +13,7 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda/block.cu");
     println!("cargo:rerun-if-changed=cuda/attention.cuh");
     println!("cargo:rerun-if-changed=cuda/front.cuh");
+    println!("cargo:rerun-if-changed=cuda/back.cuh");
     assert!(
         Command::new("/usr/local/cuda/bin/nvcc")
             .args([
