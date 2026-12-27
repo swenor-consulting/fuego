@@ -21,43 +21,26 @@ struct BlockWeights {
     const void *mod_weight, *mod_bias;
 };
 
-// Own one layout for checked sizing and partitioning. The only quadratic
-// allocation is one score matrix shared by all heads (at most 4,096 rows).
-struct Scratch {
-    size_t bytes = 0;
-    char* base;
-    template<typename T> T* take(size_t elements) {
-        char* start = base ? base + bytes : nullptr;
-        bytes += (elements * sizeof(T) + 255) & ~size_t(255);
-        return reinterpret_cast<T*>(start);
-    }
-};
-int padded_rows(int rows) { return (rows + key_tile - 1) / key_tile * key_tile; }
-
 struct Layout {
-    int padded;
     int chunk;
-    float *q, *k;
-    bf16 *v, *attention_out, *x, *projected, *activated;
-    bf16 *mod, *temb;
-    float *attention_state, *mod_acc;
-    void* score_workspace;
+    bf16 *q, *k, *attention_out, *x, *projected, *activated, *mod, *temb;
+    float *v, *mod_acc;
+    void* attention_work;
     size_t bytes;
-    Layout(void* base, int rows) : padded(padded_rows(rows)), chunk(rows < slab ? rows : slab) {
+    Layout(void* base, const AttentionShape& a) : chunk(min(a.rows, slab)) {
         Scratch s{0, static_cast<char*>(base)};
-        q = s.take<float>(size_t(padded) * qkv);
-        k = s.take<float>(size_t(padded) * qkv);
-        v = s.take<bf16>(size_t(padded) * qkv);
-        attention_out = s.take<bf16>(size_t(rows) * qkv);
+        const size_t channels = size_t(a.padded) * qkv;
+        q = s.take<bf16>(channels);
+        k = s.take<bf16>(channels);
+        v = s.take<float>(channels);
+        attention_out = s.take<bf16>(size_t(a.rows) * qkv);
         x = s.take<bf16>(size_t(chunk) * width);
         projected = s.take<bf16>(size_t(chunk) * (2 * ff)); // packed QKV or MLP
         activated = s.take<bf16>(size_t(chunk) * ff);
         mod = s.take<bf16>(2 * affine);
         temb = s.take<bf16>(2 * dense_time);
         mod_acc = s.take<float>(2 * affine);
-        // Process heads serially and reuse one FP32 score/probability matrix.
-        attention_state = s.take<float>(size_t(rows) * padded);
-        score_workspace = s.take<char>(score_workspace_bytes);
+        attention_work = s.take<char>(AttentionScratch(nullptr, a).bytes);
         bytes = s.bytes;
     }
 };
@@ -103,14 +86,14 @@ __global__ void norm_affine(bf16* out, const bf16* x, const bf16* weight,
     }
 }
 
-__global__ void pack_qkv(float* q, float* k, bf16* v, const bf16* projected,
+__global__ void pack_qkv(bf16* q, bf16* k, float* v, const bf16* projected,
                          const bf16* nq, const bf16* nk, const bf16* coeff,
                          int start, int padded) {
     int local = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
     int r = start + local;
     size_t offset = (size_t(head) * padded + r) * head_dim + d;
     size_t src = size_t(local) * 3 * qkv + head * head_dim + d;
-    v[offset] = projected[src + 2 * qkv];
+    v[offset] = __bfloat162float(projected[src + 2 * qkv]);
     __shared__ float normed[head_dim];
     for (int component = 0; component < 2; ++component) {
         float x = __bfloat162float(projected[src + component * qkv]);
@@ -125,8 +108,8 @@ __global__ void pack_qkv(float* q, float* k, bf16* v, const bf16* projected,
             float a = normed[j], b = normed[j + rope];
             out = d < rope ? c * a - s * b : s * a + c * b;
         }
-        // Keep Q and K in FP32 from RMSNorm through the score GEMM.
-        (component ? k : q)[offset] = out;
+        // Round Q and K exactly once, after normalization and RoPE.
+        (component ? k : q)[offset] = __float2bfloat16(out);
         __syncthreads();
     }
 }
@@ -180,12 +163,19 @@ bool gemm(int rows, int inner, int cols, const bf16* input, const bf16* weight, 
 }
 } // namespace h3
 
-extern "C" size_t h3_workspace_bytes(int rows) { return h3::Layout(nullptr, rows).bytes; }
+extern "C" size_t h3_workspace_bytes(int rows) {
+    return h3::Layout(nullptr, h3::AttentionShape(rows, false)).bytes;
+}
 
-extern "C" int h3_score_create(h3::ScorePlan** out, int rows) {
-    auto plan = new (std::nothrow) h3::ScorePlan;
+extern "C" size_t h3_attention_workspace_bytes(const h3::AttentionPlan* plan) {
+    return h3::AttentionScratch(nullptr, plan->shape).bytes;
+}
+
+extern "C" int h3_attention_create(h3::AttentionPlan** out, int rows, int witness) {
+    if (rows < 1 || rows > (witness ? h3::witness_rows : h3::max_rows)) return CUBLAS_STATUS_INVALID_VALUE;
+    auto plan = new (std::nothrow) h3::AttentionPlan(rows, witness != 0);
     if (!plan) return CUBLAS_STATUS_ALLOC_FAILED;
-    auto status = plan->init(rows, h3::padded_rows(rows));
+    auto status = plan->init();
     if (status != CUBLAS_STATUS_SUCCESS) {
         delete plan;
         return status;
@@ -194,13 +184,26 @@ extern "C" int h3_score_create(h3::ScorePlan** out, int rows) {
     return CUBLAS_STATUS_SUCCESS;
 }
 
-extern "C" void h3_score_destroy(h3::ScorePlan* plan) { delete plan; }
+extern "C" void h3_attention_destroy(h3::AttentionPlan* plan) { delete plan; }
 
-extern "C" int h3_forward(const h3::ScorePlan* plan, const h3::BlockWeights* w, int fl2va,
-                          int rows, const h3::bf16* input, const void* time, const unsigned char* tags,
+extern "C" int h3_attention(const h3::AttentionPlan* plan, const void* q, const void* k,
+                            const void* v, h3::bf16* out, void* work) {
+    using namespace h3;
+    AttentionScratch s(work, plan->shape);
+    if (plan->shape.witness)
+        return dense_witness(*plan, static_cast<const float*>(q), static_cast<const float*>(k),
+                             static_cast<const bf16*>(v), out, s);
+    return tiled_attention(*plan, static_cast<const bf16*>(q), static_cast<const bf16*>(k),
+                           static_cast<const float*>(v), out, s);
+}
+
+extern "C" int h3_forward(const h3::AttentionPlan* plan, const h3::BlockWeights* w, int fl2va,
+                          const h3::bf16* input, const void* time, const unsigned char* tags,
                           const h3::bf16* coeff, h3::bf16* output, void* work) {
     using namespace h3;
-    Layout s(work, rows);
+    const auto& a = plan->shape;
+    const int rows = a.rows;
+    Layout s(work, a);
     if (fl2va) {
         fl2va_mod<<<(2 * affine + 255) / 256, 256>>>(s.mod, static_cast<const float*>(time),
                                                      static_cast<const __half*>(w->mod_weight),
@@ -216,11 +219,9 @@ extern "C" int h3_forward(const h3::ScorePlan* plan, const h3::BlockWeights* w, 
         norm_affine<<<count, 256>>>(s.x, input + size_t(start) * width, w->norm1, s.mod, tags + start);
         if (!gemm(count, width, 3 * qkv, s.x, w->qkv_proj, s.projected)) return -2;
         pack_qkv<<<dim3(count, heads), head_dim>>>(s.q, s.k, s.v, s.projected,
-                                                  w->norm_q, w->norm_k, coeff, start, s.padded);
+                                                  w->norm_q, w->norm_k, coeff, start, a.padded);
     }
-    if (int status = attention(*plan, s.q, s.k, s.v, s.attention_out, s.attention_state,
-                               s.score_workspace, rows, s.padded))
-        return status;
+    if (int status = h3_attention(plan, s.q, s.k, s.v, s.attention_out, s.attention_work)) return status;
     for (int start = 0; start < rows; start += s.chunk) {
         int count = min(rows - start, s.chunk);
         auto x = input + size_t(start) * width;

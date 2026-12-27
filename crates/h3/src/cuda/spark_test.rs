@@ -269,3 +269,161 @@ fn synthetic_block_matches_scalar_oracle() {
         synthetic(recipe);
     }
 }
+
+fn attention_sample(component: usize, rows: usize, row: usize, h: usize, d: usize) -> f32 {
+    if row >= rows {
+        // Padding is deliberately attractive to attention if it leaks in.
+        return if component == 2 { -32.0 } else { 64.0 };
+    }
+    if d == 0 && component < 2 {
+        return if component == 0 {
+            1.0
+        } else {
+            // Raise the running max on every key tile and on the final key.
+            ((row / 2048) * 2 + usize::from(row + 1 == rows) * 32) as f32
+        };
+    }
+    let seed = (row as u32)
+        .wrapping_mul(2654435761)
+        .wrapping_add(((h * HEAD_DIM + d) as u32).wrapping_mul(2246822519))
+        ^ ((component as u32 + 1).wrapping_mul(3266489917));
+    let signal = (seed.rotate_left(13) % 31) as f32 / 32.0 - 0.5;
+    if component == 2 {
+        signal + 0.25
+    } else {
+        signal
+    }
+}
+
+fn attention_operand(
+    backend: &mut CudaUpload,
+    rows: usize,
+    component: usize,
+    fp32: bool,
+) -> CudaWeight {
+    let padded = rows.div_ceil(64) * 64;
+    let mut bytes = Vec::with_capacity(padded * QKV * if fp32 { 4 } else { 2 });
+    for h in 0..HEADS {
+        for row in 0..padded {
+            for d in 0..HEAD_DIM {
+                let x = attention_sample(component, rows, row, h, d);
+                if fp32 {
+                    bytes.extend_from_slice(&x.to_le_bytes());
+                } else {
+                    bytes.extend_from_slice(&bf16(f64::from(x)).to_le_bytes());
+                }
+            }
+        }
+    }
+    upload(backend, &bytes).unwrap()
+}
+
+fn run_attention(rows: usize, witness: bool) -> CudaWeight {
+    let plan = AttentionPlan::new(rows, witness).unwrap();
+    let mut backend = CudaUpload;
+    // The test operands are BF16-exact before they reach either GEMM. Only
+    // implementation/layout, not Q/K rounding, differs between these arms.
+    let q = attention_operand(&mut backend, rows, 0, witness);
+    let k = attention_operand(&mut backend, rows, 1, witness);
+    let v = attention_operand(&mut backend, rows, 2, !witness);
+    let out = backend.allocate(rows * QKV * 2).unwrap();
+    let work = backend
+        .allocate(unsafe { h3_attention_workspace_bytes(plan.0) })
+        .unwrap();
+    check(
+        unsafe {
+            h3_attention(
+                plan.0,
+                q.as_device_ptr(),
+                k.as_device_ptr(),
+                v.as_device_ptr(),
+                out.as_device_ptr(),
+                work.as_device_ptr(),
+            )
+        },
+        "H3 attention witness forward",
+    )
+    .unwrap();
+    check(unsafe { spark_cuda_sync() }, "H3 attention witness sync").unwrap();
+    out
+}
+
+fn read_attention(out: &CudaWeight, offset: usize, count: usize) -> Vec<f32> {
+    let mut raw = vec![0; count * 2];
+    check(
+        unsafe {
+            spark_cuda_memcpy_d2h(
+                raw.as_mut_ptr().cast(),
+                out.as_device_ptr().cast::<u8>().add(offset * 2).cast(),
+                raw.len(),
+            )
+        },
+        "H3 attention witness download",
+    )
+    .unwrap();
+    bf16_values(&raw).collect()
+}
+
+#[test]
+#[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
+fn tiled_attention_matches_dense_at_boundaries() {
+    for rows in [
+        1, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096,
+    ] {
+        let expected = read_attention(&run_attention(rows, true), 0, rows * QKV);
+        let actual = read_attention(&run_attention(rows, false), 0, rows * QKV);
+        let delta = difference(&actual, &expected, None).unwrap();
+        assert!(
+            delta.passes_output(0.004, 0.99999),
+            "{rows} rows: tiled attention disagrees with dense FP32 scores: {delta:?}"
+        );
+        eprintln!("{rows} rows: tiled vs dense attention PASS");
+    }
+    assert!(AttentionPlan::new(4097, true).is_err());
+    let rows = 4097;
+    let tiled = run_attention(rows, false);
+    check_attention_queries(&tiled, rows);
+    eprintln!("{rows} rows: tiled vs selected all-key queries PASS");
+}
+
+fn check_attention_queries(actual: &CudaWeight, rows: usize) {
+    for (query, head) in [(0, 0), (1023, 41), (1024, 42), (rows - 1, HEADS - 1)] {
+        let q = std::array::from_fn::<_, HEAD_DIM, _>(|d| {
+            f64::from(attention_sample(0, rows, query, head, d))
+        });
+        let scores: Vec<f64> = (0..rows)
+            .map(|r| {
+                q.iter()
+                    .enumerate()
+                    .map(|(d, x)| x * f64::from(attention_sample(1, rows, r, head, d)))
+                    .sum::<f64>()
+                    / (HEAD_DIM as f64).sqrt()
+            })
+            .collect();
+        let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mut sums = [0.0; HEAD_DIM];
+        let mut total = 0.0;
+        for (r, score) in scores.into_iter().enumerate() {
+            let weight = (score - max).exp();
+            total += weight;
+            for (d, sum) in sums.iter_mut().enumerate() {
+                *sum += weight * f64::from(attention_sample(2, rows, r, head, d));
+            }
+        }
+        let expected = sums.map(|x| (x / total) as f32);
+        let candidate = read_attention(actual, query * QKV + head * HEAD_DIM, HEAD_DIM);
+        let delta = difference(&candidate, &expected, None).unwrap();
+        assert!(
+            delta.passes_output(0.004, 0.99999),
+            "{rows} rows, query {query}, head {head}: disagrees with all-key scalar oracle: {delta:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
+fn tiled_attention_matches_all_key_queries_at_full_length() {
+    let tiled = run_attention(MAX_ROWS, false);
+    check_attention_queries(&tiled, MAX_ROWS);
+    eprintln!("{MAX_ROWS} rows: tiled vs selected all-key queries PASS");
+}

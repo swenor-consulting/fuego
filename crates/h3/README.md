@@ -52,8 +52,10 @@ cargo run --locked --release -p fuego-h3 --features cuda --bin h3-block-check --
   them from time and levels. The Singularity capture supplies BF16 at the block
   boundary before SiLU; Diffusers applies SiLU to its FP32 embedding and rounds
   afterwards. Embedding generation and that rounding choice are not part of this check.
-  It processes one unmasked, noncausal attention document.
-  Inputs over 4,096 rows are refused; this is a correctness path, not long-video attention.
+  Attention processes every pair of rows in one unmasked, noncausal document, up
+  to 55,730 rows. It normalizes and rotates Q and K in FP32, rounds them once to
+  BF16, and computes FP32 scores, softmax and weighted sums in tiles. The
+  materialized FP32-score witness is test-only and limited to 4,096 rows.
 - `FP32` and `BF16` are separate local safetensors files, each containing `bBLOCK.out`
   with the matching shape, from the same input and effective weights. Use an
   independent no-TF32 FP32 reference and the original's BF16 SDPA path, not an INT8 output.
@@ -96,3 +98,12 @@ cargo test --locked --release -p fuego-h3 --features cuda \
 The test allocates one model-sized synthetic block at a time, compares both
 recipes to the scalar FP64 implementation at 529 rows, and prints elapsed time
 for each recipe including synthetic weight creation and upload.
+
+The attention-only CUDA tests compare identical BF16-exact operands between
+the tiled and dense paths at tile and row limits, then check selected queries
+against every key at 4,097 and 55,730 rows:
+
+```sh
+cargo test --locked --release -p fuego-h3 --features cuda \
+  tiled_attention_matches -- --ignored --nocapture --test-threads=1
+```

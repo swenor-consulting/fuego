@@ -16,13 +16,23 @@ use crate::fixture::MAX_ROWS;
 extern "C" {
     fn h3_workspace_bytes(rows: i32) -> usize;
     fn fuego_cublaslt_workspace_bytes() -> usize;
-    fn h3_score_create(plan: *mut *mut c_void, rows: i32) -> i32;
-    fn h3_score_destroy(plan: *mut c_void);
+    fn h3_attention_create(plan: *mut *mut c_void, rows: i32, witness: i32) -> i32;
+    fn h3_attention_destroy(plan: *mut c_void);
+    #[cfg(test)]
+    fn h3_attention_workspace_bytes(plan: *const c_void) -> usize;
+    #[cfg(test)]
+    fn h3_attention(
+        plan: *const c_void,
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut c_void,
+        work: *mut c_void,
+    ) -> i32;
     fn h3_forward(
         plan: *const c_void,
         weights: *const *mut c_void,
         fl2va: i32,
-        rows: i32,
         input: *mut c_void,
         time: *mut c_void,
         tags: *mut c_void,
@@ -150,26 +160,26 @@ fn upload(backend: &mut CudaUpload, data: &[u8]) -> Result<CudaWeight, String> {
     Ok(dst)
 }
 
-struct ScorePlan(*mut c_void);
+struct AttentionPlan(*mut c_void);
 
-impl ScorePlan {
-    fn new(rows: usize) -> Result<Self, String> {
+impl AttentionPlan {
+    fn new(rows: usize, witness: bool) -> Result<Self, String> {
         let mut plan = ptr::null_mut();
         check(
-            unsafe { h3_score_create(&mut plan, rows as i32) },
-            "H3 FP32 score GEMM plan",
+            unsafe { h3_attention_create(&mut plan, rows as i32, i32::from(witness)) },
+            "H3 attention GEMM plan",
         )?;
         Ok(Self(plan))
     }
 }
-impl Drop for ScorePlan {
+impl Drop for AttentionPlan {
     fn drop(&mut self) {
-        unsafe { h3_score_destroy(self.0) };
+        unsafe { h3_attention_destroy(self.0) };
     }
 }
 
 struct DeviceBlock<'a> {
-    scores: ScorePlan,
+    attention: AttentionPlan,
     weights: &'a [CudaWeight; 10],
     recipe: Recipe,
     rows: usize,
@@ -191,7 +201,7 @@ impl<'a> DeviceBlock<'a> {
         work_bytes: usize,
     ) -> Result<Self, String> {
         Ok(Self {
-            scores: ScorePlan::new(rows)?,
+            attention: AttentionPlan::new(rows, false)?,
             weights,
             recipe,
             rows,
@@ -209,10 +219,9 @@ impl<'a> DeviceBlock<'a> {
         check(
             unsafe {
                 h3_forward(
-                    self.scores.0,
+                    self.attention.0,
                     weights.as_ptr(),
                     i32::from(self.recipe == Recipe::Fl2va),
-                    self.rows as i32,
                     self.x.as_device_ptr(),
                     self.modulation.as_device_ptr(),
                     self.tags.as_device_ptr(),
