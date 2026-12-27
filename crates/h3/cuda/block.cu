@@ -66,12 +66,13 @@ template<int threads> __device__ float norm_scale(float local, int cols) {
     return inv;
 }
 
+template<bool Modulated = true>
 __global__ void norm_affine(bf16* out, const bf16* x, const bf16* weight,
                             const bf16* mod, const unsigned char* tags) {
     int r = blockIdx.x;
     x += size_t(r) * width;
     out += size_t(r) * width;
-    mod += size_t(tags[r]) * 6 * width;
+    if constexpr (Modulated) mod += size_t(tags[r]) * 6 * width;
     float sum = 0.0f;
     for (int i = threadIdx.x; i < width; i += blockDim.x) {
         float value = __bfloat162float(x[i]);
@@ -81,11 +82,13 @@ __global__ void norm_affine(bf16* out, const bf16* x, const bf16* weight,
     for (int i = threadIdx.x; i < width; i += blockDim.x) {
         // Norm and affine stay FP32 until the next BF16 projection.
         float n = __bfloat162float(x[i]) * inv * __bfloat162float(weight[i]);
-        out[i] = __float2bfloat16(n * (1.0f + __bfloat162float(mod[width + i])) +
-                                __bfloat162float(mod[i]));
+        if constexpr (Modulated)
+            n = n * (1.0f + __bfloat162float(mod[width + i])) + __bfloat162float(mod[i]);
+        out[i] = __float2bfloat16(n);
     }
 }
 
+template<bool Rotary = true>
 __global__ void pack_qkv(bf16* q, bf16* k, bf16* v, const bf16* projected,
                          const bf16* nq, const bf16* nk, const bf16* coeff,
                          int start, int padded) {
@@ -101,7 +104,7 @@ __global__ void pack_qkv(bf16* q, bf16* k, bf16* v, const bf16* projected,
         normed[d] = x * inv * __bfloat162float((component ? nk : nq)[d]);
         __syncthreads();
         float out = normed[d];
-        if (d < 2 * rope) {
+        if (Rotary && d < 2 * rope) {
             int j = d % rope;
             const bf16* pair = coeff + (size_t(r) * rope + j) * 2;
             float c = __bfloat162float(pair[0]), s = __bfloat162float(pair[1]);
@@ -114,14 +117,16 @@ __global__ void pack_qkv(bf16* q, bf16* k, bf16* v, const bf16* projected,
     }
 }
 
+template<bool Gated = true>
 __global__ void residual(bf16* out, const bf16* x, const bf16* delta, const bf16* gate,
                          const unsigned char* tags) {
     size_t base = size_t(blockIdx.x) * width;
-    gate += size_t(tags[blockIdx.x]) * 6 * width;
+    if constexpr (Gated) gate += size_t(tags[blockIdx.x]) * 6 * width;
     for (int i = threadIdx.x; i < width; i += blockDim.x) {
         // A single BF16 rounding at the residual boundary.
-        out[base + i] = __float2bfloat16(__bfloat162float(x[base + i]) +
-                         __bfloat162float(gate[i]) * __bfloat162float(delta[base + i]));
+        float change = __bfloat162float(delta[base + i]);
+        if constexpr (Gated) change = __bfloat162float(gate[i]) * change;
+        out[base + i] = __float2bfloat16(__bfloat162float(x[base + i]) + change);
     }
 }
 
@@ -273,3 +278,5 @@ extern "C" int h3_forward(const h3::AttentionPlan* plan, const h3::BlockWeights*
                           const h3::bf16* coeff, h3::bf16* output, void* work) {
     return h3::forward(plan, w, fl2va, levels, input, time, tags, coeff, output, work, h3::MergedProjection{*w});
 }
+
+#include "front.cuh"
