@@ -38,7 +38,7 @@ These code paths are not part of any published setup:
 - **`crates/spec`**: Exact lossless speculative verification primitives (`UniVer` tree verification, `Saguaro` async pre-draft cache, continuous batch scheduler).
 - **`crates/model`**: Safetensors weight loaders and GPU forward-pass runners:
   - `muse.rs` + `dflash2.rs`: `Muse-Glimmer-1.5-30B-NVFP4` (52 dense layers, 3 sliding-2048 + 1 global NoPE) + 5-layer `DFlash2` drafter (`block_size=16`, CUDA-graphed `T=1`, `T=16`, and batched decode).
-  - `deepseek_v41.rs` + `engram.rs`: `DeepSeek-V4.1-Flash` (40 layers, FP8 dense + MXFP4 routed experts, compressed KV indexer, `Engram` table, 3-layer `DSpark` drafter).
+  - `deepseek_v41.rs` + `engram.rs`: `DeepSeek-V4.1-Flash` (40 layers, compressed KV indexer, `Engram` table, 3-layer `DSpark` drafter). The target keeps the checkpoint’s FP8 attention and shared-expert projections, BF16 vocabulary head, and MXFP4 routed experts. Avoiding a second rounding of dense weights reduces thinking loops. DSpark retains its separate draft-head and Markov paths.
   - Exact full-vocabulary multi-shard `top_p` nucleus sampler (`try_nucleus_from_shard_summaries` with exact shard `(max, sum_exp)` -> `Z_full` and automatic full-vocabulary fallback on flat distributions).
 - **`crates/engine`**: OpenAI-compatible HTTP/SSE servers for Muse and DeepSeek (`GET /health`, `GET /v1/models`, `POST /tokenize`, `POST /v1/chat/completions`, `POST /v1/completions`).
   - **Trusted networks only:** The server has no login or TLS. Do not expose it directly to the internet.

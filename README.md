@@ -26,6 +26,8 @@ Live Quality Score (FIRE) and Speed Score comparisons against frontier cloud mod
 | **4 Sparks** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP4, Switch 1-Hop) | Fastest overall Muse setup; `DeepSeek-V4.1-Flash` (FP8+MXFP4 + DSpark) also supported on 4 Sparks |
 | **8 Sparks** | Coming next | Single-switch `TP = 8` lane in development |
 
+Published DeepSeek speeds used an MXFP4 copy of the dense weights. The current engine keeps the checkpoint's FP8 attention and shared-expert projections and BF16 output head; routed experts remain MXFP4.
+
 ## Quick Start
 
 **Trusted networks only:** The server has no login or TLS, and the examples below bind its HTTP API to all interfaces (`0.0.0.0`).
@@ -200,7 +202,7 @@ The live contract suite checks `/health` and `/v1/models` capabilities, thinking
 - **Zero-NCCL dual-rail 200GbE RoCEv2 (`fuego-rdma`):**
   - Direct `libibverbs` UMA RDMA with dual-rail striping, Switch 1-Hop Direct collectives (`TP = 1, 2, 4`), and zero GPU idle spin on worker ranks
 - **Speculative decoding, scheduling, and OpenAI API (`fuego-spec` + `fuego`):**
-  - Lossless DFlash-2 (Muse) and DSpark (DeepSeek) block-diffusion speculative decoding (`EXACT_MATCH_AR=true`)
+  - Lossless DFlash-2 (Muse) and DSpark (DeepSeek) block-diffusion speculative decoding (`EXACT_MATCH_AR=true`). DSpark uses linear drafts by default. `FUEGO_TREE_DSPARK=1` opts into experimental branched drafts, which can change greedy output.
   - Continuous multi-user batching, multi-turn prefix KV cache reuse, channel-isolated SSE streaming (`reasoning_content` + `completion_tokens_details.reasoning_tokens`), and native tool-call parsing
 
 ## Workspace Layout
