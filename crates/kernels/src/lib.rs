@@ -417,9 +417,9 @@ extern "C" {
         w_fp8: *const c_void, s_ue8: *const u8, m_emb: *const c_void, base_logits: *const f32,
         v: i32, mr: i32, out_id: *mut i32, out_val: *mut f32, stream: CudaStream,
     );
-    pub fn fuego_launch_ds_dspark_markov_fp8_top2(
+    pub fn fuego_launch_ds_dspark_markov_fp8_scores(
         w_fp8: *const c_void, s_ue8: *const u8, m_emb: *const c_void, base_logits: *const f32,
-        v: i32, mr: i32, out_ids2: *mut i32, out_vals2: *mut f32, stream: CudaStream,
+        v: i32, mr: i32, out_id: *mut i32, out_vals2: *mut f32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_indexer_score_tc_bf16(
         idx_q: *const c_void, idx_k: *const c_void, weights: *const f32, out_scores_bf16: *mut c_void,
@@ -427,12 +427,6 @@ extern "C" {
     ) -> i32;
     pub fn fuego_launch_ds_bf16_add4_inplace(
         dst: *mut c_void, r1: *const c_void, r2: *const c_void, r3: *const c_void, n_elems: i32, stream: CudaStream,
-    );
-    pub fn fuego_launch_ds_tree_stage_window_kv(
-        kv_cur: *const c_void, window_kv: *mut c_void, t: i32, win: i32, head_dim: i32, stream: CudaStream,
-    );
-    pub fn fuego_launch_ds_tree_commit_window_kv(
-        window_kv: *mut c_void, acc_nodes: *const i32, n_commit: i32, start_pos: i32, win: i32, head_dim: i32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_scatter_window_kv_linear(
         kv_cur: *const c_void, window_kv: *mut c_void, start_pos: i32, t: i32, win: i32, head_dim: i32, stream: CudaStream,

@@ -3789,8 +3789,7 @@ __global__ void __launch_bounds__(256) ds_dspark_markov_fp8_argmax_stage1_kernel
     }
 }
 
-// Lossless L2-resident FP8 DSpark Markov Head + Add(base_logits) + Top-2!
-// Zero extra memory traffic vs Argmax: returns BOTH best & runner-up for Markov-Branching Tree-DSpark!
+// L2-resident FP8 DSpark Markov head: reduce the two best logits in each vocab shard.
 __device__ __forceinline__ void top2_insert(float v, int i, float& b1_v, int& b1_i, float& b2_v, int& b2_i) {
     if (v > b1_v || (v == b1_v && i < b1_i)) {
         b2_v = b1_v; b2_i = b1_i;
@@ -3885,7 +3884,7 @@ __global__ void __launch_bounds__(64) ds_dspark_markov_top2_stage2_kernel(
     const int32_t* __restrict__ blk_ids,
     const float* __restrict__ blk_vals,
     int n_blocks,
-    int32_t* __restrict__ out_ids2,
+    int32_t* __restrict__ out_id,
     float* __restrict__ out_vals2
 ) {
     int tid = threadIdx.x;
@@ -3916,8 +3915,8 @@ __global__ void __launch_bounds__(64) ds_dspark_markov_top2_stage2_kernel(
         int fi1 = si1[0], fi2 = si2[0];
         top2_insert(sv1[1], si1[1], fv1, fi1, fv2, fi2);
         top2_insert(sv2[1], si2[1], fv1, fi1, fv2, fi2);
-        out_ids2[0] = fi1; out_vals2[0] = fv1;
-        out_ids2[1] = fi2; out_vals2[1] = fv2;
+        *out_id = fi1; out_vals2[0] = fv1;
+        out_vals2[1] = fv2;
     }
 }
 
@@ -7161,9 +7160,9 @@ void fuego_launch_ds_dspark_markov_fp8_argmax(
     );
 }
 
-void fuego_launch_ds_dspark_markov_fp8_top2(
+void fuego_launch_ds_dspark_markov_fp8_scores(
     const void* W_fp8, const uint8_t* S_ue8, const void* m_emb, const float* base_logits,
-    int V, int mr, int32_t* out_ids2, float* out_vals2, cudaStream_t stream
+    int V, int mr, int32_t* out_id, float* out_vals2, cudaStream_t stream
 ) {
     static int32_t* d_blk_ids2 = nullptr;
     static float* d_blk_vals2 = nullptr;
@@ -7177,7 +7176,7 @@ void fuego_launch_ds_dspark_markov_fp8_top2(
         base_logits, V, mr, d_blk_ids2, d_blk_vals2
     );
     ds_dspark_markov_top2_stage2_kernel<<<1, 64, 0, stream>>>(
-        d_blk_ids2, d_blk_vals2, 64, out_ids2, out_vals2
+        d_blk_ids2, d_blk_vals2, 64, out_id, out_vals2
     );
 }
 
@@ -7211,59 +7210,6 @@ void fuego_launch_ds_bf16_add4_inplace(
         reinterpret_cast<const __nv_bfloat16*>(r2),
         reinterpret_cast<const __nv_bfloat16*>(r3),
         n_elems
-    );
-}
-
-// Tree-DSpark 1-kernel window_kv staging: copies kv_cur[0..T] -> window_kv[win..win+T] inside captured CUDA Graphs!
-__global__ void __launch_bounds__(256) ds_tree_stage_window_kv_kernel(
-    const __nv_bfloat16* __restrict__ kv_cur,
-    __nv_bfloat16* __restrict__ window_kv,
-    int T, int win, int head_dim
-) {
-    int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
-    int total = T * head_dim;
-    if (idx + 7 < total) {
-        *reinterpret_cast<uint4*>(window_kv + (size_t)win * head_dim + idx) =
-            __ldg(reinterpret_cast<const uint4*>(kv_cur + idx));
-    }
-}
-
-void fuego_launch_ds_tree_stage_window_kv(
-    const void* kv_cur, void* window_kv, int T, int win, int head_dim, cudaStream_t stream
-) {
-    int n8 = (T * head_dim) >> 3;
-    ds_tree_stage_window_kv_kernel<<<(n8 + 255) / 256, 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(kv_cur),
-        reinterpret_cast<__nv_bfloat16*>(window_kv),
-        T, win, head_dim
-    );
-}
-
-// Tree-DSpark 1-kernel window_kv commit: copies accepted window_kv[win + node] -> window_kv[(start_pos + d) % win]
-__global__ void __launch_bounds__(256) ds_tree_commit_window_kv_kernel(
-    __nv_bfloat16* __restrict__ window_kv,
-    const int32_t* __restrict__ acc_nodes,
-    int n_commit, int start_pos, int win, int head_dim
-) {
-    int d = blockIdx.x;
-    if (d >= n_commit) return;
-    int node = acc_nodes[d];
-    int dst_slot = (start_pos + d) % win;
-    int src_slot = win + node;
-    int n8 = head_dim >> 3;
-    const uint4* src4 = reinterpret_cast<const uint4*>(window_kv + (size_t)src_slot * head_dim);
-    uint4* dst4 = reinterpret_cast<uint4*>(window_kv + (size_t)dst_slot * head_dim);
-    for (int i = threadIdx.x; i < n8; i += 256) {
-        dst4[i] = __ldg(&src4[i]);
-    }
-}
-
-void fuego_launch_ds_tree_commit_window_kv(
-    void* window_kv, const int32_t* acc_nodes, int n_commit, int start_pos, int win, int head_dim, cudaStream_t stream
-) {
-    if (n_commit <= 0) return;
-    ds_tree_commit_window_kv_kernel<<<n_commit, 256, 0, stream>>>(
-        reinterpret_cast<__nv_bfloat16*>(window_kv), acc_nodes, n_commit, start_pos, win, head_dim
     );
 }
 

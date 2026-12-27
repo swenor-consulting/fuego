@@ -4,7 +4,7 @@
 //! - True token-by-token SSE streaming (`stream: true`) + full JSON mode (`stream: false`)
 //! - Exact multi-turn Prefix KV Cache reuse (aligned to even ratio-2 Compressor boundary!)
 //! - Official DS1214 chat template + optional `<think>` mode + OpenAI `tools` prompt injection
-//! - DSpark 3-layer block-diffusion speculative decode with raw-logit confidence gating + copy-window
+//! - DSpark 3-layer block-diffusion speculative decode with adaptive greedy drafts and copy-window
 
 use crate::server::{
     chat_token_usage, check_token_ids, invalid_prompt_response, parse_tool_calls, requested_effort,
@@ -17,7 +17,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use fuego_model::deepseek_v41::{DSparkDrafter, DeepSeekCheckpoint, DeepSeekV41Runner, DsKvSlot};
+use fuego_model::deepseek_v41::{
+    verify_rows_before_index_cutoff, DSparkDrafter, DeepSeekCheckpoint, DeepSeekV41Runner, DsKvSlot,
+};
 use fuego_rdma::{RdmaGroup, Topology};
 use serde::Serialize;
 use std::convert::Infallible;
@@ -36,6 +38,100 @@ const DS_THINK_END: u32 = 128822; // </think>
 
 const DS_MODEL_ID: &str = "deepseek-v4.1-flash";
 const BATCH_MAX_SEQ: usize = 10240;
+
+const MAX_VERIFY_T: usize = 16;
+
+#[derive(Clone, Copy)]
+struct DraftGain {
+    accepted: f32,
+    survival: f32,
+    len: usize,
+}
+
+impl DraftGain {
+    fn root() -> Self {
+        Self { accepted: 1.0, survival: 1.0, len: 1 }
+    }
+
+    fn extend(&mut self, probability: f32) {
+        self.survival *= probability;
+        self.accepted += self.survival;
+        self.len += 1;
+    }
+
+    fn rate(self) -> f32 {
+        // TP4 Switch draft and verifier latencies, including the root row.
+        const VERIFY_MS: [f32; MAX_VERIFY_T] = [
+            14.5, 18.0, 21.5, 25.0, 28.5, 32.5, 36.0, 39.5,
+            43.0, 46.5, 50.0, 53.5, 57.0, 60.5, 64.0, 67.5,
+        ];
+        self.accepted / (3.4 + VERIFY_MS[self.len - 1])
+    }
+}
+
+fn greedy_verify_limit(max_tokens: usize, emitted: usize, max_seq: usize, kv_len: usize) -> usize {
+    // Each verified input can produce one output, including the root's next token.
+    MAX_VERIFY_T.min(max_tokens - emitted).min(max_seq - kv_len)
+}
+
+fn greedy_draft_gain(confs: &[f32], margins: &[f32], max_t: usize, bias: f32, ema_acc: f32) -> DraftGain {
+    let bias = if ema_acc >= 3.5 { bias + 1.4 } else { bias };
+    let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
+    let mut gain = DraftGain::root();
+    let mut best = gain;
+    for (&conf, &margin) in confs.iter().zip(margins).take(max_t - 1) {
+        gain.extend(0.65 * sigmoid(0.95 * margin + 0.10) + 0.35 * sigmoid(conf + bias));
+        if gain.rate() > best.rate() {
+            best = gain;
+        }
+    }
+    best
+}
+
+struct DraftCopy {
+    enabled: bool,
+    max_t: usize,
+    min_ng: usize,
+}
+
+impl DraftCopy {
+    fn suffix<'a>(&self, block: &[u32], history: &'a [u32], max_t: usize) -> (&'a [u32], usize) {
+        let max_t = self.max_t.min(max_t);
+        if !self.enabled || block.len() >= max_t || history.len() < 10 {
+            return (&[], 0);
+        }
+        for ng in (self.min_ng..=block.len().min(6)).rev() {
+            let tail = &block[block.len() - ng..];
+            // Exclude the last position, which has no following tokens to copy.
+            for pos in (0..history.len() - ng).rev() {
+                if history[pos..pos + ng] == *tail {
+                    let start = pos + ng;
+                    let len = (history.len() - start).min(4).min(max_t - block.len());
+                    return (&history[start..start + len], ng);
+                }
+            }
+        }
+        (&[], 0)
+    }
+
+    fn profitable_suffix<'a>(
+        &self, block: &[u32], history: &'a [u32], max_t: usize, mut gain: DraftGain,
+    ) -> &'a [u32] {
+        let (suffix, ng) = self.suffix(block, history, max_t);
+        let probability = if ng >= 5 { 0.90 } else if ng == 4 { 0.82 } else { 0.70 };
+        let mut best_rate = gain.rate();
+        let mut best = 0;
+        for i in 1..=suffix.len() {
+            gain.extend(probability);
+            let rate = gain.rate();
+            if rate > best_rate {
+                best_rate = rate;
+                best = i;
+            }
+        }
+        &suffix[..best]
+    }
+}
 
 fn is_stop(token: u32, ignore_eos: bool) -> bool {
     token == DS_EOS && !ignore_eos
@@ -766,17 +862,14 @@ fn run_ds1214_worker_loop(
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(-1e9);
-    let enable_copy_ext = std::env::var("FUEGO_DSPARK_COPY").map(|v| v != "0").unwrap_or(true);
-    // Greedy output must match plain decode. Keep branches opt-in until TASK-42 resolves their divergence.
-    let enable_tree = std::env::var("FUEGO_TREE_DSPARK").as_deref() == Ok("1");
-    let tree_margin: f32 = std::env::var("FUEGO_TREE_MARGIN")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(2.0);
-    let tree_max_nodes: usize = std::env::var("FUEGO_TREE_MAX_NODES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(7);
+    let enable_copy_ext = std::env::var("FUEGO_DSPARK_COPY").as_deref() != Ok("0");
+    let draft_copy = DraftCopy {
+        enabled: enable_copy_ext,
+        max_t: std::env::var("FUEGO_C1_SAM_MAX_T").ok().and_then(|s| s.parse().ok()).unwrap_or(8),
+        min_ng: std::env::var("FUEGO_C1_SAM_MIN_NG").ok().and_then(|s| s.parse().ok()).unwrap_or(5),
+    };
+    let conf_bias = std::env::var("FUEGO_DSPARK_CONF_BIAS").ok().and_then(|s| s.parse().ok()).unwrap_or(2.2);
+    let log_ero = std::env::var("FUEGO_LOG_ERO").as_deref() == Ok("1");
     const MAX_BATCH: usize = 16;
     let mut slot_pool: Vec<DsKvSlot> = (0..MAX_BATCH)
         .map(|_| runner.alloc_kv_slot(BATCH_MAX_SEQ))
@@ -1503,7 +1596,9 @@ fn run_ds1214_worker_loop(
                                     ku = ku.min(2);
                                 }
                             }
-                            ku_raw[i] = ku;
+                            ku_raw[i] = verify_rows_before_index_cutoff(
+                                poss[i], ku + 1, runner.cfg.index_topk, &runner.cfg.compress_ratios,
+                            ) - 1;
                         }
                         // Stay under T <= 16 fast f16/k32_smallt cliff for b == 4 (kills +22 ms T=17 verify jump!)
                         if b == 4 && c4_max_t >= b && c4_max_t <= 16 {
@@ -1542,8 +1637,15 @@ fn run_ds1214_worker_loop(
                             // Lockstep Per-User Fuego-SAM Copy Extension (4..6-gram suffix match, up to +3 free tokens!)
                             let sid = sids[i];
                             let seq = &slot_seqs[sid];
-                            let max_ext = (if b <= 4 { 3usize } else { 2usize }).min(rem_c4_slack);
-                            if enable_copy_ext && max_ext > 0 && ku == bs && d_vec.len() >= 3 && seq.len() >= 10 && poss[i] + d_vec.len() + max_ext + 2 < BATCH_MAX_SEQ {
+                            let max_ext = if enable_copy_ext && ku == bs && d_vec.len() >= 3 && seq.len() >= 10 {
+                                let ext = (if b <= 4 { 3usize } else { 2usize }).min(rem_c4_slack);
+                                verify_rows_before_index_cutoff(
+                                    poss[i], ku + 1 + ext, runner.cfg.index_topk, &runner.cfg.compress_ratios,
+                                ) - (ku + 1)
+                            } else {
+                                0
+                            };
+                            if max_ext > 0 && poss[i] + ku + max_ext + 2 < BATCH_MAX_SEQ {
                                 let mut blk_tmp = Vec::with_capacity(d_vec.len() + 1);
                                 blk_tmp.push(ctoks[i]);
                                 blk_tmp.extend_from_slice(&d_vec);
@@ -1739,91 +1841,8 @@ fn run_ds1214_worker_loop(
                                 as *const std::ffi::c_void
                         }
                     };
-                    if enable_tree && !is_sampled {
-                        let draft = ds.draft_block_tree(
-                            cur_tok,
-                            mh_ptr,
-                            pending_prev_n,
-                            kv_len - 1,
-                            runner.embed_w.as_ref().unwrap(),
-                            runner.head_w.as_ref().unwrap(),
-                            runner.cos_win.ptr as *const f32,
-                            runner.sin_win.ptr as *const f32,
-                            &mut runner.scratch,
-                            runner.rdma.as_mut(),
-                            runner.stream,
-                            conf_thresh,
-                            tree_margin,
-                            tree_max_nodes,
-                            enable_copy_ext,
-                            &full_seq,
-                            ema_acc,
-                        );
-                        draft_ms += td0.elapsed().as_secs_f64() * 1e3;
-
-                        let tv0 = Instant::now();
-                        let preds = runner
-                            .verify_block_tree_greedy(&draft.tokens, &draft.parents, kv_len)
-                            .expect("tree verify failed");
-                        verify_ms += tv0.elapsed().as_secs_f64() * 1e3;
-
-                        let mut accepted_nodes: Vec<usize> = Vec::with_capacity(draft.tokens.len());
-                        let mut accepted_tokens: Vec<u32> = Vec::with_capacity(draft.tokens.len());
-                        accepted_nodes.push(0);
-                        accepted_tokens.push(draft.tokens[0]);
-                        let mut cur_node = 0usize;
-                        let mut hit_eos = false;
-                        loop {
-                            let pred_tok = preds[cur_node].0;
-                            if is_stop(pred_tok, ignore_eos) {
-                                finish_reason = "stop".to_string();
-                                hit_eos = true;
-                                break;
-                            }
-                            if let Some(child_idx) = (cur_node + 1..draft.tokens.len())
-                                .find(|&j| draft.parents[j] == cur_node as i32 && draft.tokens[j] == pred_tok)
-                            {
-                                full_seq.push(pred_tok);
-                                if out_ids.len() < max_tokens {
-                                    out_ids.push(pred_tok);
-                                    if rank == 0 {
-                                        emit_tok(&stream_tx, pred_tok);
-                                    }
-                                }
-                                accepted_nodes.push(child_idx);
-                                accepted_tokens.push(pred_tok);
-                                cur_node = child_idx;
-                                if out_ids.len() >= max_tokens {
-                                    break;
-                                }
-                            } else {
-                                full_seq.push(pred_tok);
-                                if out_ids.len() < max_tokens {
-                                    out_ids.push(pred_tok);
-                                    if rank == 0 {
-                                        emit_tok(&stream_tx, pred_tok);
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                        let next_tok = preds[cur_node].0;
-                        let n_commit = accepted_nodes.len();
-                        runner.commit_verify_tree_state(kv_len, &draft.parents, &accepted_nodes, &accepted_tokens);
-                        // Defer DSpark KV append so next round's single main_proj projects ALL n_commit rows at once!
-                        pending_prev_n = n_commit - 1;
-                        last_mh_idx = n_commit - 1;
-                        cur_tok = next_tok;
-                        kv_len += n_commit;
-                        rounds += 1;
-                        total_acc += n_commit;
-                        ema_acc = 0.65 * ema_acc + 0.35 * (n_commit as f32);
-                        if hit_eos {
-                            break;
-                        }
-                        continue;
-                    }
-                    let (draft_toks, confs) = ds.draft_block_greedy_deferred(
+                    // Greedy uses FP8 Markov margins; sampled proposals keep their original arithmetic.
+                    let (draft_toks, confs, margins) = ds.draft_block_deferred(
                         cur_tok,
                         mh_ptr,
                         pending_prev_n,
@@ -1835,94 +1854,34 @@ fn run_ds1214_worker_loop(
                         &mut runner.scratch,
                         runner.rdma.as_mut(),
                         runner.stream,
-                        -1e9, // evaluate all draft confidences for ERO optimal verify length!
+                        !is_sampled,
                     );
                     draft_ms += td0.elapsed().as_secs_f64() * 1e3;
 
-                    // Adaptive Rolling-Acceptance ERO Controller:
-                    // When this request is accepting well (ema_acc >= 3.3, e.g. code/JSON/agentic), keep full bs=5
-                    // so noisy conf_dot never cuts high-acceptance rounds short; on low-acc prose (ema_acc < 3.3),
-                    // dynamically trim uncertain tail drafts to save ~7 ms/round!
-                    let ero_acc_thresh: f32 = std::env::var("FUEGO_DSPARK_ERO_ACC_THRESH")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(2.85);
-                    let use_ero = std::env::var("FUEGO_DSPARK_ERO").map(|v| v == "1").unwrap_or(false)
-                        && ema_acc < ero_acc_thresh;
-                    let conf_bias: f32 = std::env::var("FUEGO_DSPARK_CONF_BIAS")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(3.8);
-                    let ero_slope: f32 = std::env::var("FUEGO_DSPARK_ERO_SLOPE")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(3.3);
-                    let mut k_ver = draft_toks.len();
-                    if use_ero && !draft_toks.is_empty() {
-                        const DRAFT_MS: f32 = 3.4;
-                        const VER_BASE: f32 = 15.5;
-                        let mut surv = 1.0f32;
-                        let mut cur_exp = 1.0f32;
-                        let mut best_tps = 1.0f32 / (DRAFT_MS + VER_BASE);
-                        let mut best_k = 0usize;
-                        for (j, &cf) in confs.iter().enumerate() {
-                            let p = 1.0f32 / (1.0f32 + (-(cf + conf_bias)).exp());
-                            surv *= p;
-                            cur_exp += surv;
-                            let t_n = (j + 2).min(16);
-                            let ver_est = VER_BASE + ((t_n - 1) as f32) * ero_slope;
-                            let tps = cur_exp / (DRAFT_MS + ver_est);
-                            if tps > best_tps {
-                                best_tps = tps;
-                                best_k = j + 1;
-                            }
-                        }
-                        if best_k == 0 && !confs.is_empty() {
-                            let p0 = 1.0f32 / (1.0f32 + (-(confs[0] + conf_bias)).exp());
-                            if p0 >= 0.25 {
-                                best_k = 1;
-                            }
-                        }
-                        k_ver = best_k.max(1).min(draft_toks.len());
+                    let cutoff_limit = verify_rows_before_index_cutoff(
+                        kv_len, usize::MAX, runner.cfg.index_topk, &runner.cfg.compress_ratios,
+                    );
+                    let max_t = greedy_verify_limit(max_tokens, out_ids.len(), runner.max_seq, kv_len)
+                        .min(cutoff_limit);
+                    let gain = (!is_sampled).then(|| greedy_draft_gain(&confs, &margins, max_t, conf_bias, ema_acc));
+                    let k_ver = if let Some(gain) = gain {
+                        gain.len - 1
                     } else if conf_thresh > -1e8 {
-                        for j in 1..draft_toks.len() {
-                            if confs[j] < conf_thresh {
-                                k_ver = j;
-                                break;
-                            }
-                        }
-                    }
-                    let mut blk = Vec::with_capacity(16);
+                        (1..confs.len()).find(|&j| confs[j] < conf_thresh).unwrap_or(confs.len())
+                    } else {
+                        draft_toks.len()
+                    }.min(cutoff_limit - 1);
+                    let mut blk = Vec::with_capacity(MAX_VERIFY_T);
                     blk.push(cur_tok);
                     blk.extend_from_slice(&draft_toks[..k_ver]);
-                    // High-precision 4..6-gram Fuego-SAM prompt/output copy extension (up to T <= 16 inside CUDA Graph!)
-                    // Gate strictly on raw conf >= 0.0 (kills dead copy tokens on low-conf prose like chat_tech!)
-                    let c1_sam_max_t: usize = std::env::var("FUEGO_C1_SAM_MAX_T")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(8);
-                    let sam_ok = k_ver == draft_toks.len()
-                        || (k_ver >= 3 && confs.get(k_ver - 1).copied().unwrap_or(-10.0) >= 0.0);
-                    let c1_sam_min_ng: usize = std::env::var("FUEGO_C1_SAM_MIN_NG")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(5);
-                    if enable_copy_ext && sam_ok && blk.len() >= c1_sam_min_ng && blk.len() < c1_sam_max_t && full_seq.len() >= 10 {
-                        let max_ng = blk.len().min(6);
-                        'ng_loop: for ng in (c1_sam_min_ng..=max_ng).rev() {
-                            if full_seq.len() <= ng { continue; }
-                            let tail = &blk[blk.len() - ng..];
-                            let h_end = full_seq.len() - ng;
-                            for pos in (0..h_end).rev() {
-                                if full_seq[pos..pos + ng] == *tail {
-                                    let avail = (full_seq.len() - (pos + ng)).min(4).min(c1_sam_max_t - blk.len());
-                                    for j in 0..avail {
-                                        blk.push(full_seq[pos + ng + j]);
-                                    }
-                                    break 'ng_loop;
-                                }
-                            }
-                        }
+                    let sam_ok = k_ver == draft_toks.len() || (k_ver >= 3 && confs[k_ver - 1] >= 0.0);
+                    if sam_ok {
+                        let suffix = if let Some(gain) = gain {
+                            draft_copy.profitable_suffix(&blk, &full_seq, max_t, gain)
+                        } else {
+                            draft_copy.suffix(&blk, &full_seq, cutoff_limit).0
+                        };
+                        blk.extend_from_slice(suffix);
                     }
                     let draft_slice = &blk[1..];
 
@@ -1967,7 +1926,7 @@ fn run_ds1214_worker_loop(
                     } else if runner.profile_enabled {
                         runner.reset_profile();
                     }
-                    if rank == 0 && rounds < 6 && std::env::var("FUEGO_LOG_ERO").map(|v| v == "1").unwrap_or(false) {
+                    if rank == 0 && !is_sampled && rounds < 6 && log_ero {
                         println!("[ERO r={}] k_ver={} blk={} match={} ver={:.1}ms confs={:?}", rounds, k_ver, blk.len(), n_match, this_ver_ms, confs);
                     }
                     let mut hit_eos = false;
@@ -2756,6 +2715,44 @@ mod tests {
                 .vocab([("test".to_owned(), 100)].into_iter().collect())
                 .build().unwrap(),
         ))
+    }
+
+    #[test]
+    fn ds_greedy_draft_gain_selects_short_or_full_trunk() {
+        let margins = [0.0; 5];
+        let low_conf = [-20.0; 5];
+        assert_eq!(greedy_draft_gain(&low_conf, &margins, 16, 2.2, 4.2).len, 2);
+
+        let high_conf = [4.0; 5];
+        let wide_margins = [8.0; 5];
+        assert_eq!(greedy_draft_gain(&high_conf, &wide_margins, 16, 2.2, 4.2).len, 6);
+        assert_eq!(greedy_draft_gain(&high_conf, &wide_margins, 1, 2.2, 4.2).len, 1);
+    }
+
+    #[test]
+    fn ds_greedy_draft_respects_output_and_context_limits() {
+        let confs = [4.0; 5];
+        let margins = [8.0; 5];
+        for (emitted, kv_len, expected) in [(0, 100, 6), (98, 100, 2), (0, 126, 2), (0, 127, 1)] {
+            let max_t = greedy_verify_limit(100, emitted, 128, kv_len);
+            assert_eq!(greedy_draft_gain(&confs, &margins, max_t, 2.2, 4.2).len, expected);
+        }
+    }
+
+    #[test]
+    fn ds_greedy_copied_draft_must_pay_for_added_rows() {
+        let policy = DraftCopy { enabled: true, max_t: 10, min_ng: 5 };
+        let block = [1, 2, 3, 4, 5];
+        let history = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let strong = greedy_draft_gain(&[4.0; 4], &[8.0; 4], 16, 2.2, 4.2);
+        assert_eq!(policy.profitable_suffix(&block, &history, 7, strong), &[6, 7]);
+
+        let mut weak = DraftGain::root();
+        for p in [0.99, 0.99, 0.99, 0.20] {
+            weak.extend(p);
+        }
+        assert!(policy.profitable_suffix(&block, &history, 10, weak).is_empty());
+        assert!(policy.profitable_suffix(&block, &history, 5, strong).is_empty());
     }
 
     #[test]

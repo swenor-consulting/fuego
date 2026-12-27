@@ -4,7 +4,7 @@ mod server;
 
 use saguaro::{run_saguaro_worker, SaguaroClient};
 use server::{run_http_server, EngineWorker};
-use fuego_model::deepseek_v41::DeepSeekV41Runner;
+use fuego_model::deepseek_v41::{verify_rows_before_index_cutoff, DSparkDrafter, DeepSeekV41Runner};
 use fuego_model::dflash2::DFlash2Runner;
 use fuego_model::muse::{MuseGlimmerRunner, Nvfp4Linear};
 use fuego_model::safetensors::SafetensorsStore;
@@ -1658,16 +1658,22 @@ fn run_ds1214_tp4(
                     }
                 }
             }
-            // Verify `[cur_tok, draft_0..k_ver]` (+ up to 2 lossless 3-gram copy-window extension tokens when all 5 pass!)
+            // Verify `[cur_tok, draft_0..k_ver]` with up to two copied tokens.
+            let max_t = verify_rows_before_index_cutoff(
+                kv_len, k_ver + 3, runner.cfg.index_topk, &runner.cfg.compress_ratios,
+            );
+            k_ver = k_ver.min(max_t - 1);
             let mut blk = Vec::with_capacity(8);
             blk.push(cur_tok);
             blk.extend_from_slice(&draft_toks[..k_ver]);
-            if enable_copy_ext && k_ver == draft_toks.len() && blk.len() >= 4 && tok_hist.len() >= 6 {
+            if enable_copy_ext && k_ver == draft_toks.len() && blk.len() >= 4
+                && blk.len() < max_t && tok_hist.len() >= 6
+            {
                 let tail3 = &blk[blk.len() - 3..];
                 let h_end = tok_hist.len() - 3;
                 for pos in (0..h_end).rev() {
                     if tok_hist[pos..pos + 3] == *tail3 {
-                        let avail = (tok_hist.len() - (pos + 3)).min(2);
+                        let avail = (tok_hist.len() - (pos + 3)).min(2).min(max_t - blk.len());
                         for j in 0..avail {
                             blk.push(tok_hist[pos + 3 + j]);
                         }
@@ -1816,13 +1822,32 @@ fn run_ds1214_parity(model_dir: &str, layers_csv: &str, prompt: &[u32], out_bin:
         std::fs::write(path, raw).expect("failed to write out_bin");
         println!("[Fuego DS1214 Parity] Wrote {} floats to {}", hidden.len(), path);
     }
-    // Check T=1 vs T=6 decode/verify causal equivalence at pos = prompt.len()!
+    // Compare one query with six, without straddling a verifier path change.
     if std::env::var("FUEGO_CHECK_T1_T6").as_deref() == Ok("1") {
-        let p_len = prompt.len();
-        let h_t1 = runner.forward_tokens(&[3654], p_len).expect("t1 failed");
-        let (t1_tok, t1_logit) = runner.greedy_head_last_token(1).expect("t1 head failed");
-        let _ = runner.forward_tokens(prompt, 0).expect("re-prefill failed");
         let blk = [3654u32, 2014, 1184, 94, 36490, 94];
+        let mut p_len = prompt.len();
+        loop {
+            let rows = verify_rows_before_index_cutoff(
+                p_len, blk.len(), runner.cfg.index_topk, &runner.cfg.compress_ratios,
+            );
+            if rows == blk.len() {
+                break;
+            }
+            p_len += rows;
+        }
+        let mut extended = Vec::new();
+        let prefix = if p_len == prompt.len() {
+            prompt
+        } else {
+            extended.reserve_exact(p_len);
+            extended.extend_from_slice(prompt);
+            extended.resize(p_len, blk[0]);
+            runner.forward_tokens_gpu(&extended, 0).expect("extended prefill failed");
+            &extended
+        };
+        let h_t1 = runner.forward_tokens(&blk[..1], p_len).expect("t1 failed");
+        let (t1_tok, t1_logit) = runner.greedy_head_last_token(1).expect("t1 head failed");
+        runner.forward_tokens_gpu(prefix, 0).expect("re-prefill failed");
         let h_t6 = runner.forward_tokens(&blk, p_len).expect("t6 failed");
         let preds = runner.verify_block_greedy(&blk, p_len).expect("verify failed");
         let hd = runner.cfg.hidden_size;
