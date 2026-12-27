@@ -806,14 +806,15 @@ class TestArtifactClaims(unittest.TestCase):
         def bad_fup_gt_earlier(sp, q, art):
             fr = art["context_sweep"]["sizes"]["1024"]["fresh"][0]
             fu = art["context_sweep"]["sizes"]["1024"]["followup"][0]
-            fu["cached_prefix_tokens"] = fr["prompt_tokens"] + fr["completion_tokens"] + 20
+            fu["prompt_tokens"] = fr["prompt_tokens"] + fr["completion_tokens"] + fr["reasoning_tokens"] + 30
+            fu["cached_prefix_tokens"] = fr["prompt_tokens"] + fr["completion_tokens"] + fr["reasoning_tokens"] + 9
         check_variant_speed_mutation("sp_fup_ct_high", bad_fup_gt_earlier, "exceeds earlier conversation")
-        # Followup prompt_tokens inconsistent with fresh trial
+        # Followup prompt_tokens <= fresh prompt_tokens must fail
         def bad_fup_pt(sp, q, art):
             tr = art["context_sweep"]["sizes"]["1024"]["followup"][0]
             tr["prompt_tokens"] = 500
             tr["cached_prefix_tokens"] = 400
-        check_variant_speed_mutation("sp_fup_pt", bad_fup_pt, "inconsistent with fresh trial")
+        check_variant_speed_mutation("sp_fup_pt", bad_fup_pt, "must exceed fresh prompt_tokens")
         # Missing or 'length' finish_reason on thinking sweep trial
         check_variant_speed_mutation("sp_nofr", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].pop("finish_reason"), "must end with finish_reason='stop'")
         check_variant_speed_mutation("sp_lenfr", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].__setitem__("finish_reason", "length"), "must end with finish_reason='stop'")
@@ -849,12 +850,12 @@ class TestArtifactClaims(unittest.TestCase):
             lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].__setitem__("ttft_ms", art["context_sweep"]["sizes"]["1024"]["fresh"][0]["total_ms"] + 10.0),
             "total_ms must exceed ttft_ms",
         )
-        # Followup absurd prompt_tokens (1000000) with cached_prefix_tokens=1
+        # Followup absurd prompt_tokens (1000000) exceeds max_seq
         def bad_fup_huge(sp, q, art):
             tr = art["context_sweep"]["sizes"]["1024"]["followup"][0]
             tr["prompt_tokens"] = 1000000
             tr["cached_prefix_tokens"] = 1
-        check_variant_speed_mutation("sp_fup_huge", bad_fup_huge, "inconsistent with fresh trial")
+        check_variant_speed_mutation("sp_fup_huge", bad_fup_huge, r"max_seq .* must be >= largest prompt \(1000000\)")
         # Removing required context_sweep metadata (model / setup / topology / engine_revision)
         check_variant_speed_mutation("sp_nomodel", lambda sp, q, art: art["context_sweep"].pop("model"), "context_sweep missing or mismatched model")
         check_variant_speed_mutation("sp_nosetup", lambda sp, q, art: art["context_sweep"].pop("setup"), "context_sweep missing or mismatched setup")
@@ -1029,15 +1030,15 @@ class TestArtifactClaims(unittest.TestCase):
         fr["reasoning_tokens"] = 100
         fr["completion_tokens"] = 1932
         fr["decode_tps"] = round(1000.0 * (fr["completion_tokens"] - 1) / (fr["total_ms"] - fr["ttft_ms"]), 2)
-        fu["prompt_tokens"] = 8191 + 1932 + 42
-        for idx, ct_val in enumerate((0, 68, 8191, 8192, 8200, 8191 + 1932, 8191 + 1932 + 4)):
+        fu["prompt_tokens"] = 8191 + 1932 + 100 + 42
+        for idx, ct_val in enumerate((0, 68, 8191, 8192, 8200, 8191 + 1932, 8191 + 1932 + 100 + 8)):
             fu["cached_prefix_tokens"] = ct_val
             self._rewrite_section(sp, sp_art, f"bench/results/runs/muse1/speed_p11_ok_{idx}.json")
             self.data["variants"] = {"muse1-low": {"profile": "muse1", "reasoning_effort": "low", "status": "ready", "speed": sp, "quality": q}}
             validate.REPORT.write_text(json.dumps(self.data))
             validate.validate()
-        # Cached prefix beyond the earlier conversation (while still < pt) must fail.
-        fu["cached_prefix_tokens"] = 8191 + 1932 + 20
+        # Cached prefix beyond prompt + completion + reasoning + 8 (while still < pt) must fail.
+        fu["cached_prefix_tokens"] = 8191 + 1932 + 100 + 9
         self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_p11_bad.json")
         validate.REPORT.write_text(json.dumps(self.data))
         self.reject("exceeds earlier conversation")
@@ -1234,13 +1235,14 @@ class TestArtifactClaims(unittest.TestCase):
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
         self.reject(r"\.eval: unexpected keys")
 
-        # 7. Contradictory truncated_count vs token_usage, negative turn2_cached_tokens, timings bounds, variant concurrency_sweep, and manifest drift.
+        # 7. Truncated Muse eval with low output tokens (header stops) passes; negative turn2_cached_tokens, timings bounds, variant concurrency_sweep, and manifest drift fail.
         sp, q, _, ev = self._build_v15_pair("none", "aud_trunc_tok", include_diagnostics=True)
         ev["truncated_count"] = {sk: 60 for sk in validate.FIRE_SUITES}
         ev["token_usage"]["output_tokens"] = 165
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_aud_trunc_tok.json")
         self.data["variants"] = {"muse1-none": {"profile": "muse1", "reasoning_effort": "none", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("truncated_count .* requires at least")
+        validate.REPORT.write_text(json.dumps(self.data))
+        validate.validate()
 
         sp, q, sp_art, _ = self._build_v15_pair("none", "aud_t2c_neg", include_diagnostics=True)
         sp_art["prefix_cache"]["turn2_cached_tokens"] = -1
@@ -1698,8 +1700,9 @@ class TestArtifactClaims(unittest.TestCase):
         calls = [0]
         def missing_pc_rt_http(req, timeout=None):
             calls[0] += 1
+            mt = json.loads(req.data.decode("utf-8"))["max_tokens"]
             rt = None if calls[0] == 12 else 0  # 1 warmup + 5 workloads + 4 prefill + turn1 + turn2
-            return _FakeResp(make_sse_lines(reasoning_tokens=rt))
+            return _FakeResp(make_sse_lines(completion_tokens=mt, reasoning_tokens=rt))
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
              mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864, ["none"])), \
              mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=missing_pc_rt_http):
@@ -1710,7 +1713,8 @@ class TestArtifactClaims(unittest.TestCase):
         calls = [0]
         def missing_t2_cached_http(req, timeout=None):
             calls[0] += 1
-            return _FakeResp(make_sse_lines(cached_prefix_tokens=None if calls[0] == 12 else 0))
+            mt = json.loads(req.data.decode("utf-8"))["max_tokens"]
+            return _FakeResp(make_sse_lines(completion_tokens=mt, cached_prefix_tokens=None if calls[0] == 12 else 0))
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
              mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864, ["none"])), \
              mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=missing_t2_cached_http):
@@ -1721,8 +1725,9 @@ class TestArtifactClaims(unittest.TestCase):
         calls = [0]
         def missing_wl_rt_http(req, timeout=None):
             calls[0] += 1
+            mt = json.loads(req.data.decode("utf-8"))["max_tokens"]
             rt = None if calls[0] == 2 else 0
-            return _FakeResp(make_sse_lines(reasoning_tokens=rt))
+            return _FakeResp(make_sse_lines(completion_tokens=mt, reasoning_tokens=rt))
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
              mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864, ["none"])), \
              mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=missing_wl_rt_http):
@@ -1733,9 +1738,10 @@ class TestArtifactClaims(unittest.TestCase):
         calls = [0]
         def cs_missing_rt_http(req, timeout=None):
             calls[0] += 1
+            mt = json.loads(req.data.decode("utf-8"))["max_tokens"]
             # 1 warmup + 1 reset + 1st fresh trial
             rt = None if calls[0] == 3 else 0
-            return _FakeResp(make_sse_lines(prompt_tokens=1024, completion_tokens=256, reasoning_tokens=rt, finish_reason="length"))
+            return _FakeResp(make_sse_lines(prompt_tokens=1024, completion_tokens=mt, reasoning_tokens=rt, finish_reason="length"))
         with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", rev, "--sizes", "1024", "--reps", "1", "--out", str(self.root / "cs_r23g.json")]), \
              mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("m", 36864, ["none"])), \
              mock.patch.object(muse_context_sweep, "build_prompt_for_target", return_value="tag\nbody"), \
@@ -1747,8 +1753,9 @@ class TestArtifactClaims(unittest.TestCase):
         calls = [0]
         def conc_missing_rt_http(req, timeout=None):
             calls[0] += 1
+            mt = json.loads(req.data.decode("utf-8"))["max_tokens"]
             rt = None if calls[0] == 2 else 0  # call 1 is reset, call 2 is slot 0
-            return _FakeResp(make_sse_lines(prompt_tokens=1024, completion_tokens=256, reasoning_tokens=rt, finish_reason="length"))
+            return _FakeResp(make_sse_lines(prompt_tokens=1024, completion_tokens=mt, reasoning_tokens=rt, finish_reason="length"))
         with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=conc_missing_rt_http):
             with self.assertRaisesRegex(RuntimeError, "Missing reasoning_tokens"):
                 muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256)
@@ -1756,8 +1763,9 @@ class TestArtifactClaims(unittest.TestCase):
         calls = [0]
         def conc_missing_fr_http(req, timeout=None):
             calls[0] += 1
+            mt = json.loads(req.data.decode("utf-8"))["max_tokens"]
             fr = None if calls[0] == 2 else "length"
-            return _FakeResp(make_sse_lines(prompt_tokens=1024, completion_tokens=256, reasoning_tokens=0, finish_reason=fr))
+            return _FakeResp(make_sse_lines(prompt_tokens=1024, completion_tokens=mt, reasoning_tokens=0, finish_reason=fr))
         with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=conc_missing_fr_http):
             with self.assertRaisesRegex(RuntimeError, "Unexpected usage key in TEXT SSE event"):
                 muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256)
@@ -2039,13 +2047,14 @@ class TestArtifactClaims(unittest.TestCase):
             calls = [0]
             def fake_http(req, timeout=None, _target=target_call, _kind=mode_kind):
                 calls[0] += 1
+                mt = json.loads(req.data.decode("utf-8"))["max_tokens"]
                 if calls[0] == _target:
                     if _kind == "missing_rt":
-                        return _FakeResp(make_lines(rt="__MISSING__"))
+                        return _FakeResp(make_lines(completion_tokens=mt, rt="__MISSING__"))
                     if _kind == "nonzero_rt":
-                        return _FakeResp(make_lines(rt=2))
+                        return _FakeResp(make_lines(completion_tokens=mt, rt=2))
                     return _FakeResp([b"data: {broken\n", b"\n", b"data: [DONE]\n", b"\n"])
-                return _FakeResp(make_lines(completion_tokens=256 if 2 <= calls[0] <= 6 else 32))
+                return _FakeResp(make_lines(completion_tokens=mt))
             with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
                  mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864, ["none"])), \
                  mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=fake_http):
@@ -2056,9 +2065,10 @@ class TestArtifactClaims(unittest.TestCase):
         calls = [0]
         def conc_bad_json(req, timeout=None):
             calls[0] += 1
+            mt = json.loads(req.data.decode("utf-8"))["max_tokens"]
             if calls[0] == 2:
                 return _FakeResp([b"data: {broken\n", b"\n", b"data: [DONE]\n", b"\n"])
-            return _FakeResp(make_lines(prompt_tokens=1024, completion_tokens=256, finish_reason="length"))
+            return _FakeResp(make_lines(prompt_tokens=1024, completion_tokens=mt, finish_reason="length"))
         with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=conc_bad_json):
             with self.assertRaisesRegex(RuntimeError, "Malformed JSON in SSE data line"):
                 muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256)

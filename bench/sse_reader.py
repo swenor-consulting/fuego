@@ -8,8 +8,8 @@ LAST = one JSON object, exactly one choice (index 0 or absent), finish_reason "s
 Other top-level keys (id, object, model, created) are ignored.
 Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere).
 Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309).
-Token counts come only as exact ints from usage with no fallback to timings (equal reasoning_tokens when both usage.reasoning_tokens and completion_tokens_details.reasoning_tokens are present), and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens <= timings.completion_tokens).
-timings keeps only the 13 known fields with validated types and non-negative values, measured requests require visible content (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids the reasoning_content key (even empty or null) and non-zero reasoning_tokens, and Thinking On requires completion_tokens + reasoning_tokens <= max_tokens + max_reasoning_tokens.
+Token counts come only as exact ints from usage with no fallback to timings (equal reasoning_tokens when both usage.reasoning_tokens and completion_tokens_details.reasoning_tokens are present), and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens <= timings.completion_tokens <= max_tokens + max_reasoning_tokens (0 if not sent)).
+timings keeps only the 13 known fields with validated types and non-negative values, measured requests require visible content (unmeasured warm-up, reset, and calibration may end empty), and reasoning_effort "none" forbids the reasoning_content key (even empty or null) and non-zero reasoning_tokens.
 """
 import json
 import math
@@ -297,8 +297,6 @@ def read_sse_stream(
 
     if reasoning_effort == "none" and reasoning_toks != 0:
         raise RuntimeError(f"Emitted reasoning_tokens={reasoning_toks} while reasoning_effort='none'")
-    if max_reasoning_tokens is not None and comp_toks + reasoning_toks > max_tokens + max_reasoning_tokens:
-        raise RuntimeError(f"Token total ({comp_toks} + {reasoning_toks}) exceeds {max_tokens + max_reasoning_tokens}")
 
     clean_timings: dict = {}
     for k in KNOWN_TIMINGS_FIELDS:
@@ -335,6 +333,11 @@ def read_sse_stream(
     if comp_toks + reasoning_toks > clean_timings["completion_tokens"]:
         raise RuntimeError(
             f"SSE completion_tokens + reasoning_tokens ({comp_toks + reasoning_toks}) > timings.completion_tokens ({clean_timings['completion_tokens']})"
+        )
+    budget = max_tokens + (0 if max_reasoning_tokens is None else max_reasoning_tokens)
+    if clean_timings["completion_tokens"] > budget:
+        raise RuntimeError(
+            f"SSE timings.completion_tokens ({clean_timings['completion_tokens']}) exceeds budget ({budget})"
         )
 
     decode_tps = ((comp_toks - 1) / gen_s) if comp_toks > 1 else (comp_toks / max(total_ms * 1e-3, 1e-6))

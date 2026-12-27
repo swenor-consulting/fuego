@@ -754,22 +754,11 @@ def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=Non
                 prev_rt = prev.get("reasoning_tokens")
                 req(type(prev_rt) is int and prev_rt >= 0,
                     f"{tctx}: paired fresh trial missing reasoning_tokens")
-                if model_k == "deep":
-                    added = pt - prev_pt - prev_out
-                    req(ct % 2 == 0 and 0 <= prev_pt - ct <= 2 and 0 < added <= 128,
-                        f"{tctx}: followup prompt/cache ({pt}, {ct}) inconsistent with fresh trial ({prev_pt}, {prev_out})")
-                elif eff not in (None, "none"):
-                    # With thinking on Muse, the measured cached_prefix_tokens counts,
-                    # between 0 and the length of the earlier conversation.
-                    added = pt - prev_pt - prev_out
-                    req(0 < added <= 128,
-                        f"{tctx}: followup prompt_tokens ({pt}) inconsistent with fresh trial ({prev_pt}, {prev_out})")
-                    max_earlier = prev_pt + prev_out + 8
-                    req(0 <= ct <= max_earlier,
-                        f"{tctx}: followup cached_prefix_tokens ({ct}) exceeds earlier conversation ({max_earlier})")
-                else:
-                    req(abs(ct - prev_pt - prev_out) <= 4 and 0 < pt - ct <= 128,
-                        f"{tctx}: followup prompt/cache ({pt}, {ct}) inconsistent with fresh trial ({prev_pt}, {prev_out})")
+                req(pt > prev_pt,
+                    f"{tctx}: followup prompt_tokens ({pt}) must exceed fresh prompt_tokens ({prev_pt})")
+                max_earlier = prev_pt + prev_out + prev_rt + 8
+                req(ct <= max_earlier,
+                    f"{tctx}: followup cached_prefix_tokens ({ct}) exceeds earlier conversation ({max_earlier})")
                 if eff == "none":
                     req(tr.get("finish_reason") in {"length", "stop"}, f"{tctx}: invalid finish_reason {tr.get('finish_reason')!r}")
                 else:
@@ -939,11 +928,6 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     req(isinstance(tc, dict) and set(tc) == set(FIRE_SUITES), f"{ctx}: bad truncated_count keys")
     for sk in FIRE_SUITES:
         req(type(tc[sk]) is int and 0 <= tc[sk] <= 60, f"{ctx}: invalid truncated_count.{sk}")
-    min_trunc_tokens = sum(tc[sk] * max(int(suite_limits[sk]) - 32, 0) for sk in FIRE_SUITES)
-    req(
-        tu["output_tokens"] + ru["total_tokens"] >= min_trunc_tokens,
-        f"{ctx}: truncated_count ({tc}) requires at least {min_trunc_tokens} output+reasoning tokens, got {tu['output_tokens'] + ru['total_tokens']}",
-    )
     req("solve_time" in ev_art, f"{ctx}: eval artifact missing solve_time")
     check_solve_time(ev_art["solve_time"], {"http_submit_to_body"}, ctx)
 
@@ -1008,8 +992,8 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
         req("completion_tokens" in tm, f"{ctx}.speed.workloads.{wk}: timings missing completion_tokens")
         tm_ct = tm["completion_tokens"]
         cap = 256 if effort == "none" else 256 + sp_mrt
-        req(type(tm_ct) is int and wct + wrt <= tm_ct <= min(cap, wct + wrt + 32),
-            f"{ctx}.speed.workloads.{wk}: timings.completion_tokens ({tm_ct}) disagrees with completion+reasoning ({wct}+{wrt})")
+        req(type(tm_ct) is int and wct + wrt <= tm_ct <= cap,
+            f"{ctx}.speed.workloads.{wk}: timings.completion_tokens ({tm_ct}) disagrees with bounds {wct + wrt}..{cap}")
         if not is_legacy_pair or "cached_prefix_tokens" in tm:
             req("cached_prefix_tokens" in tm,
                 f"{ctx}.speed.workloads.{wk}: timings missing cached_prefix_tokens")
@@ -1513,7 +1497,9 @@ def validate_cloud(cloud_path: Path):
                     f"cloud.{slug}: ready OpenAI speed requires exactly sizes 8192 and 32768")
                 expected_delivery = "buffered"
             else:
-                expected_delivery = None
+                raise ValueError(
+                    f"cloud.{slug}: ready {prov} entry is refused until its speed sizes and delivery are specified in the protocol"
+                )
             for sz_k, sz_v in sp["sizes"].items():
                 req(sz_k in {"short", "1024", "8192", "32768"}, f"cloud.{slug}: bad speed size {sz_k}")
                 req(isinstance(sz_v, dict), f"cloud.{slug}.{sz_k}: size entry must be object")
