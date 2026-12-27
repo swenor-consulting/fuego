@@ -182,10 +182,12 @@ class Reference:
                 })['token_map']
             else:
                 with open(token_map, encoding='utf-8') as f:
-                    lookup = json.load(f)['token_map']
-                vocab = len(set(lookup))
-                if (vocab != config['engram_compressed_vocab_size'] or len(lookup) != config['vocab_size']
-                        or min(lookup) != 0 or max(lookup) != vocab - 1):
+                    data = json.load(f)
+                lookup = data.get('token_map') if isinstance(data, dict) else None
+                vocab = config['engram_compressed_vocab_size']
+                if (not isinstance(lookup, list) or len(lookup) != config['vocab_size']
+                        or any(type(token) is not int or not 0 <= token < vocab for token in lookup)
+                        or len(set(lookup)) != vocab):
                     raise ValueError('Engram token map does not match the checkpoint configuration')
             self.lookup = torch.tensor(lookup, dtype=torch.int64)
             self.pad = lookup[pad_id]

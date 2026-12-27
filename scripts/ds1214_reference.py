@@ -71,6 +71,10 @@ class Checkpoint:
     def has(self, name):
         return name in self._locations
 
+    def shard_paths(self):
+        for filename in {filename for filename, _ in self._locations.values()}:
+            yield self.directory / filename
+
     @contextmanager
     def layer(self):
         with ExitStack() as stack:
@@ -162,6 +166,20 @@ def save_json(path, value):
         output.write("\n")
 
 
+def paths_alias(first, second):
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return first.samefile(second)
+    except FileNotFoundError:
+        return False
+
+
+def protect_inputs(output, inputs, flag):
+    if output is not None and any(paths_alias(output, source) for source in inputs if source is not None):
+        raise ValueError(f"{flag} must not overwrite an input file")
+
+
 def read_bitcmp(document, names, label, *, scores):
     entries = document.get("read") if isinstance(document, dict) else None
     if not isinstance(entries, dict):
@@ -182,6 +200,11 @@ def read_bitcmp(document, names, label, *, scores):
 
 
 def score(args, *, reference_factory=None, mode=None):
+    inputs = (args.config, args.tokens, args.token_map, args.checkpoint / INDEX_NAME,
+              args.checkpoint / "tokenizer.json")
+    outputs = (("--output", args.output), ("--hidden-output", args.hidden_output))
+    for flag, output in outputs:
+        protect_inputs(output, inputs, flag)
     config = load_json(args.config, "inference config")
     if not isinstance(config, dict) or type(config.get("vocab_size")) is not int or config["vocab_size"] <= 0:
         raise ValueError("inference config: expected a positive integer vocab_size")
@@ -203,7 +226,7 @@ def score(args, *, reference_factory=None, mode=None):
             raise ValueError("--hidden-case needs an existing --read-case and hidden positions")
         hidden_sequence = names.index(args.hidden_case)
     if positions:
-        if args.hidden_output.suffix != ".pt" or args.hidden_output.resolve() == args.output.resolve():
+        if args.hidden_output.suffix != ".pt" or paths_alias(args.hidden_output, args.output):
             raise ValueError("--hidden-output must be a separate .pt file")
         shortest = min(map(len, token_lists)) if hidden_sequence is None else len(token_lists[hidden_sequence])
         if len(set(positions)) != len(positions) or min(positions) < 0 or max(positions) >= shortest:
@@ -211,6 +234,9 @@ def score(args, *, reference_factory=None, mode=None):
             raise ValueError(f"--position must give unique 0-based indexes valid in {scope}")
 
     checkpoint = Checkpoint(args.checkpoint)
+    for flag, output in outputs:
+        if output is not None and output.exists():
+            protect_inputs(output, checkpoint.shard_paths(), flag)
     rounding = not args.no_activation_rounding
     if mode is None:
         mode = "official" if rounding else "no-activation-rounding"
@@ -406,6 +432,7 @@ def compare_scores(reference, engines):
 def compare(args):
     if len(args.engines) > 3:
         raise ValueError("compare expects one to three engine files")
+    protect_inputs(args.output, (args.reference, *args.engines), "--output")
     reference = load_json(args.reference, "reference")
     engines = [load_json(path, f"engine {i}") for i, path in enumerate(args.engines, 1)]
     result = compare_scores(reference, engines)

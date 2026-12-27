@@ -194,6 +194,19 @@ class ReferenceModelTest(unittest.TestCase):
                         self.assertTrue(torch.equal(record.pop('hidden'), alone[i]['hidden']))
                         self.assertEqual(record, {k: v for k, v in alone[i].items() if k != 'hidden'})
 
+    def test_engram_sidecar_rejects_noninteger_ids_before_conversion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            cfg, sidecar = self.fixture(path)
+            checkpoint = Checkpoint(path)
+            payload = json.loads(sidecar.read_text())
+            for value in (4.5, True, -1):
+                with self.subTest(value=value):
+                    payload['token_map'][3] = value
+                    sidecar.write_text(json.dumps(payload))
+                    with self.assertRaisesRegex(ValueError, 'Engram token map does not match'):
+                        Reference(checkpoint, cfg, 'cpu', token_map=sidecar)
+
     def test_engram_offsets_and_left_padding(self):
         cfg = dict(engram_layer_ids=[1], engram_num_embeddings=[23], engram_vocab_size=5,
                    engram_n_heads=1, engram_max_ngram_size=4, engram_compressed_vocab_size=99092)

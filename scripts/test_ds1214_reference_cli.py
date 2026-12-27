@@ -150,6 +150,26 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(json.loads(output.read_text())["engines"][0]["mean_abs_delta"], 0.5)
             self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
 
+    def test_compare_cannot_overwrite_an_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            reference, engine = (folder / name for name in ("ref.json", "engine.json"))
+            for path in (reference, engine):
+                path.write_text(json.dumps(envelope()), encoding="utf-8")
+            alias = folder / "alias"
+            alias.symlink_to(folder, target_is_directory=True)
+            hardlink = folder / "hardlink.json"
+            hardlink.hardlink_to(engine)
+            command = [sys.executable, "-S", str(SCRIPTS / "ds1214_reference.py"), "compare",
+                       str(reference), str(engine), "--output"]
+            for output in (reference, alias / engine.name, hardlink):
+                with self.subTest(output=output):
+                    run = subprocess.run(command + [str(output)], capture_output=True, text=True, timeout=5)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertIn("must not overwrite an input file", run.stderr)
+            for path in (reference, engine):
+                self.assertEqual(json.loads(path.read_text()), envelope())
+
     def test_compare_rejects_four_engine_files_before_opening_them(self):
         command = [sys.executable, "-S", str(SCRIPTS / "ds1214_reference.py"), "compare",
                    "ref.json", "a.json", "b.json", "c.json", "d.json"]
@@ -159,6 +179,29 @@ class CompareTests(unittest.TestCase):
 
 
 class ScoreInputTests(unittest.TestCase):
+    def test_score_cannot_overwrite_an_input_or_checkpoint_shard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            cfg, tokens, shard = (folder / name for name in ("config.json", "tokens.json", "input.safetensors"))
+            cfg.write_text('{"vocab_size":2}', encoding="utf-8")
+            tokens.write_text('[[1]]', encoding="utf-8")
+            shard.write_bytes(b'not loaded')
+            (folder / cli.INDEX_NAME).write_text('{"weight_map":{"not_loaded":"input.safetensors"}}')
+            hidden = folder / "tokens.pt"
+            hidden.symlink_to(tokens)
+            command = [sys.executable, "-S", str(SCRIPTS / "ds1214_reference.py"), "score",
+                       "--checkpoint", str(folder), "--config", str(cfg), "--tokens", str(tokens), "--output"]
+            for options, flag in (([str(tokens)], "--output"), ([str(shard)], "--output"),
+                                  ([str(folder / "out.json"), "--hidden-output", str(hidden), "--position", "0"],
+                                   "--hidden-output")):
+                with self.subTest(options=options):
+                    run = subprocess.run(command + options, capture_output=True, text=True, timeout=5)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertIn(f"{flag} must not overwrite an input file", run.stderr)
+            self.assertEqual(tokens.read_text(), '[[1]]')
+            self.assertEqual(shard.read_bytes(), b'not loaded')
+            self.assertTrue(hidden.is_symlink())
+
     def test_require_release_refuses_unknown_index_before_weight_io(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
