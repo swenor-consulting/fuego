@@ -302,13 +302,15 @@ impl Layout {
             .checked_mul(patches)
             .ok_or("H3 video shape is too large")?;
         let positions = self.segment(source, rows)?;
+        let mut elapsed = 0.0;
         for (frame, plane) in positions.chunks_exact_mut(patches).enumerate() {
-            let t = origin + video_time(frame);
+            let t = origin + elapsed;
             for (p, pos) in plane.iter_mut().enumerate() {
                 *pos = [t, grid.h.at(p / grid.columns), grid.w.at(p % grid.columns)];
             }
+            elapsed += scaled(if frame % 5 == 0 { 1 } else { 4 });
         }
-        Ok(video_time(frames))
+        Ok(elapsed)
     }
 
     fn audio(
@@ -331,11 +333,6 @@ impl Layout {
 
 fn scaled(frames: usize) -> f64 {
     (5.0 / 3.0) * frames as f64
-}
-
-fn video_time(frame: usize) -> f64 {
-    const PARTIAL: [usize; 5] = [0, 1, 5, 9, 13];
-    scaled(frame / 5 * 17 + PARTIAL[frame % 5])
 }
 
 pub(crate) fn bf16(x: f32) -> u16 {
