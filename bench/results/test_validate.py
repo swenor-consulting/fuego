@@ -39,6 +39,7 @@ class TestValidateGuards(unittest.TestCase):
 
             eval_obj = {
                 "model_id": "test-model",
+                "model_version": "test-model-202612",
                 "reasoning_effort": "none",
                 "protocol_sha256": proto_sha,
                 "access_path": "subscription-cli",
@@ -58,6 +59,7 @@ class TestValidateGuards(unittest.TestCase):
                         "status": "tuning",
                         "provider": "Anthropic",
                         "model_id": "test-model",
+                        "model_version": "test-model-202612",
                         "display_name": "Test Model",
                         "access_path": "subscription-cli",
                         "tools_enabled": False,
@@ -73,7 +75,7 @@ class TestValidateGuards(unittest.TestCase):
             cp.write_text(json.dumps(cloud), encoding="utf-8")
             validate.ROOT = root
             try:
-                with self.assertRaisesRegex(ValueError, "0 observed reasoning tokens"):
+                with self.assertRaisesRegex(ValueError, "effort=none observed reasoning"):
                     validate.validate_cloud(cp)
             finally:
                 validate.ROOT = orig_root
@@ -91,6 +93,7 @@ class TestValidateGuards(unittest.TestCase):
 
             eval_obj = {
                 "model_id": "test-model",
+                "model_version": "test-model-202612",
                 "reasoning_effort": "none",
                 "protocol_sha256": proto_sha,
                 "access_path": "subscription-cli",
@@ -104,6 +107,7 @@ class TestValidateGuards(unittest.TestCase):
 
             speed_obj = {
                 "model_id": "test-model",
+                "model_version": "test-model-202612",
                 "reasoning_effort": "none",
                 "output_budget": 256,
                 "sizes": {
@@ -122,7 +126,21 @@ class TestValidateGuards(unittest.TestCase):
                             }
                             for i in range(3)
                         ]
-                    }
+                    },
+                    "32768": {
+                        "fresh": [
+                            {
+                                "prompt_id": f"p32_{i}",
+                                "prompt_tokens": 32768,
+                                "completion_tokens": 200,
+                                "reasoning_tokens": 0,
+                                "delivery": "buffered",
+                                "token_source": "provider",
+                                "total_ms": 2700.0,
+                            }
+                            for i in range(3)
+                        ]
+                    },
                 },
             }
             sp_bytes = json.dumps(speed_obj).encode("utf-8")
@@ -136,6 +154,7 @@ class TestValidateGuards(unittest.TestCase):
                         "status": "ready",
                         "provider": "OpenAI",
                         "model_id": "test-model",
+                        "model_version": "test-model-202612",
                         "display_name": "Test Buffered",
                         "access_path": "subscription-cli",
                         "tools_enabled": False,
@@ -152,7 +171,7 @@ class TestValidateGuards(unittest.TestCase):
             cp.write_text(json.dumps(cloud), encoding="utf-8")
             validate.ROOT = root
             try:
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, "buffered delivery must omit ttft_ms and decode_tps"):
                     validate.validate_cloud(cp)
             finally:
                 validate.ROOT = orig_root
@@ -778,7 +797,7 @@ class TestArtifactClaims(unittest.TestCase):
         # Empty context_sweep: {}
         check_variant_speed_mutation("sp_emptycs", lambda sp, q, art: art.__setitem__("context_sweep", {}), "variants.muse1-medium.speed: context_sweep reasoning_effort mismatch")
         # Bad output_budget
-        check_variant_speed_mutation("sp_budget", lambda sp, q, art: art["context_sweep"].__setitem__("output_budget", 128), "output_budget must be 256")
+        check_variant_speed_mutation("sp_budget", lambda sp, q, art: art["context_sweep"].__setitem__("output_budget", 128), "output_budget: must be 256")
         # Fresh prompt_tokens out of +/- 32 range
         check_variant_speed_mutation("sp_pt", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].__setitem__("prompt_tokens", 100), "fresh prompt_tokens 100 outside 1024")
         # Fresh cached_prefix_tokens invalid (500)
@@ -995,7 +1014,7 @@ class TestArtifactClaims(unittest.TestCase):
         out_p = self.root / "h2h_ok.json"
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
              mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864)), \
-             mock.patch.object(ds1214_head_to_head, "sse_chat", side_effect=lambda *a, **k: dict(ok_resp)):
+             mock.patch.object(ds1214_head_to_head, "sse_chat", side_effect=lambda *a, **k: {**ok_resp, "completion_tokens": min(a[3], 256)}):
             ds1214_head_to_head.main()
         written = json.loads(out_p.read_text(encoding="utf-8"))
         self.assertEqual(written["engine_revision"], rev)
@@ -1916,7 +1935,7 @@ class TestArtifactClaims(unittest.TestCase):
         ev_c_p.write_bytes(bad_ev_raw)
         cloud_data["models"][slug]["eval_sha256"] = hashlib.sha256(bad_ev_raw).hexdigest()
         cloud_p.write_text(json.dumps(cloud_data))
-        with self.assertRaisesRegex(ValueError, "reasoning_usage must report all 240 items"):
+        with self.assertRaisesRegex(ValueError, r"reasoning_usage\.reported: must be 240"):
             validate.validate()
         ev_c_p.write_bytes(orig_ev_raw)
         cloud_data["models"][slug]["eval_sha256"] = hashlib.sha256(orig_ev_raw).hexdigest()

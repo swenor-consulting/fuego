@@ -43,17 +43,7 @@ def rank_key(tps: float, c: int) -> tuple[float, int]:
 
 
 def is_server_capacity_http_error(exc: Exception) -> bool:
-    if isinstance(exc, urllib.error.HTTPError):
-        if exc.code in (429, 507):
-            return True
-        if exc.code == 503:
-            try:
-                body = exc.read().decode("utf-8", errors="ignore").lower()
-                if any(k in body for k in ("capacity", "out of memory", "queue full", "slots exhausted", "too many requests", "kv cache full", "server overloaded")):
-                    return True
-            except Exception:
-                pass
-    return False
+    return isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 507)
 
 
 def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c: int, pass_idx: int, rep: int, max_tokens: int, reasoning_effort: str = "none", allow_natural_stop: bool = False):

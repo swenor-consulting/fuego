@@ -412,10 +412,10 @@ LEGACY_PUBLISHED_READY_PAIRS = {
 def v15_protocol_manifest_for_effort(effort: str) -> tuple[str, Path]:
     req(effort in EFFORTS, f"unknown reasoning_effort: {effort}")
     fname = "quality_v1_5_protocol.json" if effort == "none" else f"quality_v1_5_protocol_{effort}.json"
-    p = ROOT / "bench/results" / fname
-    req(p.is_file(), f"missing quality_v1_5 protocol manifest {fname}")
+    p = resolve_repo_artifact(f"bench/results/{fname}", fname)
     digest = hashlib.sha256(p.read_bytes()).hexdigest()
     req(digest == V15_MANIFEST_SHAS[effort], f"{fname}: manifest SHA-256 drifted from pinned digest")
+    load_strict_json_file(p, fname)
     return digest, p
 
 
@@ -476,12 +476,48 @@ def req(cond, msg):
         raise ValueError(msg)
 
 
+def is_exact_int(v) -> bool:
+    return type(v) is int
+
+
+def req_int(v, name: str, *, eq: int | None = None, lo: int | None = None, hi: int | None = None) -> int:
+    req(type(v) is int, f"{name}: must be exact int, got {type(v).__name__}")
+    if eq is not None:
+        req(v == eq, f"{name}: must be {eq}, got {v!r}")
+    if lo is not None:
+        req(v >= lo, f"{name}: must be >= {lo}, got {v!r}")
+    if hi is not None:
+        req(v <= hi, f"{name}: must be <= {hi}, got {v!r}")
+    return v
+
+
 def pos(v, name):
     req(type(v) in (int, float) and math.isfinite(v) and v > 0, f"{name}: must be finite > 0")
 
 
 def pos_int(v, name):
     req(type(v) is int and v > 0, f"{name}: must be positive int")
+
+
+def check_reasoning_usage(ru, effort: str, ctx: str, *, max_off_nonzero: int = 0):
+    req(isinstance(ru, dict) and set(ru) == {"requests", "reported", "nonzero", "total_tokens", "max_tokens"},
+        f"{ctx}: eval artifact missing or malformed reasoning_usage")
+    req_int(ru["requests"], f"{ctx}.reasoning_usage.requests", eq=240)
+    req_int(ru["reported"], f"{ctx}.reasoning_usage.reported", eq=240)
+    for rk in ("nonzero", "total_tokens", "max_tokens"):
+        req_int(ru[rk], f"{ctx}.reasoning_usage.{rk}", lo=0)
+    req(ru["nonzero"] <= 240 and ru["max_tokens"] <= ru["total_tokens"], f"{ctx}: inconsistent reasoning_usage bounds")
+    if ru["nonzero"] == 0:
+        req(ru["total_tokens"] == 0 and ru["max_tokens"] == 0, f"{ctx}: nonzero=0 requires 0 reasoning tokens")
+    else:
+        req(
+            ru["total_tokens"] >= ru["max_tokens"] + (ru["nonzero"] - 1)
+            and ru["total_tokens"] <= ru["nonzero"] * ru["max_tokens"]
+            and ru["max_tokens"] >= 1,
+            f"{ctx}: impossible reasoning_usage totals ({ru})",
+        )
+    if effort == "none":
+        req(ru["nonzero"] <= max_off_nonzero, f"{ctx}: effort=none observed reasoning in {ru['nonzero']}/240 items (max {max_off_nonzero})")
 
 
 def is_valid_iso_utc(val) -> bool:
@@ -544,6 +580,8 @@ def check_artifact(run, key, section, ctx):
         for suite, field in (("gsm8k", "gsm8k_correct"), ("humaneval", "humaneval_pass")):
             if field in art or suite + "_total" in art:
                 req(field in art and suite + "_total" in art, f"{ctx}: incomplete {suite} diagnostic fields in artifact")
+                req(is_exact_int(art[field]) and is_exact_int(art[suite + "_total"]),
+                    f"{ctx}: {suite} diagnostic fields must be exact ints")
                 value = [art[field], art[suite + "_total"]]
                 if suite in scores:
                     match("scores", scores[suite], value)
@@ -645,7 +683,7 @@ def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=Non
     cs_mrt = cs.get("max_reasoning_tokens")
     if is_ready:
         check_artifact_schema(cs, "context_sweep", f"{ctx}.context_sweep")
-        req(cs.get("output_budget") == 256, f"{ctx}: context_sweep output_budget must be 256")
+        req_int(cs.get("output_budget"), f"{ctx}.context_sweep.output_budget", eq=256)
         if eff == "none":
             req("max_reasoning_tokens" not in cs, f"{ctx}: context_sweep must not set max_reasoning_tokens when effort='none'")
         else:
@@ -814,7 +852,8 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     ev_art = load_strict_json_file(ROOT / ev_art_rel, f"{ctx}.eval")
     req(ev_art.get("model") == expected_model, f"{ctx}: eval artifact missing or mismatched model")
     req(ev_art.get("topology") == topo_k, f"{ctx}: eval artifact missing or mismatched topology")
-    req(ev_art.get("gsm8k_total") == 40 and ev_art.get("humaneval_total") == 20,
+    req(is_exact_int(ev_art.get("gsm8k_total")) and ev_art.get("gsm8k_total") == 40
+        and is_exact_int(ev_art.get("humaneval_total")) and ev_art.get("humaneval_total") == 20,
         f"{ctx}: eval artifact must record gsm8k_total=40 and humaneval_total=20")
     if not is_legacy_pair:
         req("measured_at" in sp_entry["source"] and "measured_at" in q_entry["source"],
@@ -840,15 +879,20 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
         req(type(st1_temp) in (int, float) and math.isfinite(st1_temp) and st1_temp == 0,
             f"{ctx}: stage1 artifact requires temperature=0")
         req(st1_art.get("engine_revision") == rev, f"{ctx}: stage1 artifact engine_revision must match source.revision")
-        req(st1_art.get("gsm8k_total") == 40 and st1_art.get("humaneval_total") == 20,
+        req(is_exact_int(st1_art.get("gsm8k_total")) and st1_art.get("gsm8k_total") == 40
+            and is_exact_int(st1_art.get("humaneval_total")) and st1_art.get("humaneval_total") == 20,
             f"{ctx}: stage1 artifact must record gsm8k_total=40 and humaneval_total=20")
-        req(st1_art.get("parity_matched") == 5 and st1_art.get("parity_total") == 5 and st1_art.get("exact_match_ar") is True,
+        req(is_exact_int(st1_art.get("parity_matched")) and st1_art.get("parity_matched") == 5
+            and is_exact_int(st1_art.get("parity_total")) and st1_art.get("parity_total") == 5
+            and st1_art.get("exact_match_ar") is True,
             f"{ctx}: stage1 artifact must record 5/5 exact_match_ar=true")
         req(type(st1_art.get("parity_tokens")) is int and st1_art["parity_tokens"] == 64,
             f"{ctx}: stage1 artifact requires parity_tokens=64")
-        req(st1_art.get("gsm8k_correct") == ev_art.get("gsm8k_correct") == scores["gsm8k"][0],
+        req(is_exact_int(st1_art.get("gsm8k_correct")) and is_exact_int(ev_art.get("gsm8k_correct"))
+            and st1_art.get("gsm8k_correct") == ev_art.get("gsm8k_correct") == scores["gsm8k"][0],
             f"{ctx}: stage1 artifact gsm8k_correct disagrees with eval.json")
-        req(st1_art.get("humaneval_pass") == ev_art.get("humaneval_pass") == scores["humaneval"][0],
+        req(is_exact_int(st1_art.get("humaneval_pass")) and is_exact_int(ev_art.get("humaneval_pass"))
+            and st1_art.get("humaneval_pass") == ev_art.get("humaneval_pass") == scores["humaneval"][0],
             f"{ctx}: stage1 artifact humaneval_pass disagrees with eval.json")
         pos_int(st1_art.get("total_completion_tokens"), f"{ctx}.stage1.total_completion_tokens")
         pos(st1_art.get("total_decode_s"), f"{ctx}.stage1.total_decode_s")
@@ -861,31 +905,15 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     req(ev_art.get("protocol_sha256") == proto_sha, f"{ctx}: eval artifact missing or mismatched protocol_sha256")
     expected_task_ids = {sk: proto_obj["suites"][sk]["task_ids_sha256"] for sk in FIRE_SUITES}
     req(ev_art.get("task_ids_sha256") == expected_task_ids, f"{ctx}: eval artifact task_ids_sha256 mismatch")
-    req(ev_art.get("parity_matched") == 5 and ev_art.get("parity_total") == 5,
+    req(is_exact_int(ev_art.get("parity_matched")) and ev_art.get("parity_matched") == 5
+        and is_exact_int(ev_art.get("parity_total")) and ev_art.get("parity_total") == 5,
         f"{ctx}: eval artifact must record parity_matched=5, parity_total=5")
     req(
         ev_art.get("reasoning_effort") == effort,
         f"{ctx}: eval artifact reasoning_effort mismatch (expected {effort!r}, got {ev_art.get('reasoning_effort')!r})",
     )
     ru = ev_art.get("reasoning_usage")
-    req(isinstance(ru, dict) and set(ru) == {"requests", "reported", "nonzero", "total_tokens", "max_tokens"},
-        f"{ctx}: eval artifact missing or malformed reasoning_usage")
-    req(ru["requests"] == 240 and ru["reported"] == 240, f"{ctx}: reasoning_usage must report all 240 items")
-    for rk in ("nonzero", "total_tokens", "max_tokens"):
-        req(type(ru[rk]) is int and ru[rk] >= 0, f"{ctx}: invalid reasoning_usage.{rk}")
-    req(ru["nonzero"] <= 240 and ru["max_tokens"] <= ru["total_tokens"], f"{ctx}: inconsistent reasoning_usage bounds")
-    if ru["nonzero"] == 0:
-        req(ru["total_tokens"] == 0 and ru["max_tokens"] == 0, f"{ctx}: nonzero=0 requires 0 reasoning tokens")
-    else:
-        req(
-            ru["total_tokens"] >= ru["max_tokens"] + (ru["nonzero"] - 1)
-            and ru["total_tokens"] <= ru["nonzero"] * ru["max_tokens"]
-            and ru["max_tokens"] >= 1,
-            f"{ctx}: impossible reasoning_usage totals ({ru})",
-        )
-    if effort == "none":
-        max_nonzero = legacy_pair[2] if is_legacy_pair else 0
-        req(ru["nonzero"] <= max_nonzero, f"{ctx}: effort=none observed reasoning in {ru['nonzero']}/240 items (max {max_nonzero})")
+    check_reasoning_usage(ru, effort, ctx, max_off_nonzero=legacy_pair[2] if is_legacy_pair else 0)
     tu = ev_art.get("token_usage")
     req(isinstance(tu, dict) and set(tu) == {"requests", "reported", "input_tokens", "output_tokens", "max_input_tokens"},
         f"{ctx}: eval artifact missing or malformed token_usage")
@@ -958,7 +986,7 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
         wrt = sample.get("reasoning_tokens")
         req(type(wrt) is int and wrt >= 0, f"{ctx}.speed.workloads.{wk}: missing reasoning_tokens")
         if effort == "none":
-            req(wct == 256, f"{ctx}.speed.workloads.{wk}: completion_tokens must be 256, got {wct!r}")
+            req(is_exact_int(wct) and wct == 256, f"{ctx}.speed.workloads.{wk}: completion_tokens must be 256, got {wct!r}")
             req(wrt == 0, f"{ctx}.speed.workloads.{wk}: effort=none requires reasoning_tokens=0, got {wrt!r}")
             if "finish_reason" in sample or not is_legacy_pair:
                 req(sample.get("finish_reason") in {"length", "stop"},
@@ -975,7 +1003,7 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
             for tk, tv in tm.items():
                 req(type(tv) in (int, float, bool, str) and (not isinstance(tv, str) or len(tv) <= 64),
                     f"{ctx}.speed.workloads.{wk}.timings.{tk}: non-scalar or oversized telemetry value")
-        req("prompt_tokens" in tm and tm["prompt_tokens"] == sample["prompt_tokens"],
+        req("prompt_tokens" in tm and is_exact_int(tm["prompt_tokens"]) and tm["prompt_tokens"] == sample["prompt_tokens"],
             f"{ctx}.speed.workloads.{wk}: timings.prompt_tokens missing or disagrees with prompt_tokens")
         req("completion_tokens" in tm, f"{ctx}.speed.workloads.{wk}: timings missing completion_tokens")
         tm_ct = tm["completion_tokens"]
@@ -1060,7 +1088,7 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     for c_str, cv in sp_art["concurrency"].items():
         if not is_legacy_pair:
             req(set(cv) <= ALLOWED_CONCURRENCY_KEYS, f"{ctx}.speed.concurrency.{c_str}: unexpected keys")
-        req(cv.get("users") == int(c_str), f"{ctx}.speed.concurrency.{c_str}: users must match level {c_str}")
+        req(is_exact_int(cv.get("users")) and cv.get("users") == int(c_str), f"{ctx}.speed.concurrency.{c_str}: users must match level {c_str}")
         pos_int(cv.get("total_tokens"), f"{ctx}.speed.concurrency.{c_str}.total_tokens")
         conc_per_user_cap = 128 if effort == "none" else 128 + sp_mrt
         req(cv["users"] <= cv["total_tokens"] <= cv["users"] * conc_per_user_cap,
@@ -1136,13 +1164,14 @@ def check_concurrency_sweep_meta(meta, profile_key, ctx, expected_effort="none",
     req(hashlib.sha256(art.read_bytes()).hexdigest() == meta["sha256"], f"{ctx}: sha256 mismatch")
     art_obj = load_strict_json_file(art, ctx)
     check_artifact_schema(art_obj, "stage4", ctx)
+    req_int(art_obj.get("version"), f"{ctx}.version", eq=1)
     req(art_obj.get("setup") == profile_key and art_obj.get("engine_revision") == meta["revision"],
         f"{ctx}: artifact setup/revision mismatch")
     req(art_obj.get("model") == expected_model, f"{ctx}: artifact model mismatch")
     req(art_obj.get("topology") == topo_k, f"{ctx}: artifact topology mismatch")
     req(art_obj.get("reasoning_effort") == expected_effort,
         f"{ctx}: artifact reasoning_effort mismatch (expected {expected_effort!r}, got {art_obj.get('reasoning_effort')!r})")
-    req(art_obj.get("output_budget") == 256, f"{ctx}: output_budget must be 256")
+    req_int(art_obj.get("output_budget"), f"{ctx}.output_budget", eq=256)
     req(type(art_obj.get("max_concurrent_slots")) is int and art_obj["max_concurrent_slots"] > 0,
         f"{ctx}: missing positive max_concurrent_slots")
     req(isinstance(art_obj.get("sizes"), dict) and len(art_obj["sizes"]) > 0,
@@ -1159,7 +1188,7 @@ def check_concurrency_sweep_meta(meta, profile_key, ctx, expected_effort="none",
         and anchor_cs.get("setup") == art_obj["setup"]
         and anchor_cs.get("reasoning_effort") == art_obj["reasoning_effort"]
         and anchor_cs.get("engine_revision") == art_obj["engine_revision"]
-        and anchor_cs.get("output_budget") == 256,
+        and is_exact_int(anchor_cs.get("output_budget")) and anchor_cs.get("output_budget") == 256,
         f"{ctx}: sweep metadata disagrees with Stage 3 context_sweep anchor")
     anchor_sizes = anchor_cs.get("sizes") if isinstance(anchor_cs.get("sizes"), dict) else anchor_cs
     anchor_seen_pids = set()
@@ -1243,9 +1272,12 @@ def check_concurrency_sweep_meta(meta, profile_key, ctx, expected_effort="none",
 
 
 def validate():
+    for v15_effort in V15_MANIFEST_SHAS:
+        v15_protocol_manifest_for_effort(v15_effort)
+
     data = load_strict_json_file(REPORT, "v1.json")
     req({"version", "status", "references", "speed", "quality"} <= set(data) <= {"version", "status", "references", "speed", "quality", "concurrency_sweep", "variants"}, "Unexpected top-level keys")
-    req(data["version"] == 1, "version must be 1")
+    req_int(data.get("version"), "version", eq=1)
 
     # References
     refs = data["references"]
@@ -1275,7 +1307,7 @@ def validate():
     req(set(speed) == set(PROFILES), "speed must cover every profile")
     for key, run in speed.items():
         model, sparks, topo = PROFILES[key]
-        req(run.get("model") == model and run.get("sparks") == sparks and run.get("topology") == topo,
+        req(run.get("model") == model and is_exact_int(run.get("sparks")) and run.get("sparks") == sparks and run.get("topology") == topo,
             f"speed.{key}: hardware/model mismatch")
         fields = set(run) - {"model", "sparks", "topology", "source"}
         check_source(run["source"], {"sse"}, f"speed.{key}")
@@ -1302,7 +1334,7 @@ def validate():
     req(set(quality) <= set(PROFILES), "quality contains unknown profile")
     for key, run in quality.items():
         model, sparks, topo = PROFILES[key]
-        req(run.get("model") == model and run.get("sparks") == sparks and run.get("topology") == topo,
+        req(run.get("model") == model and is_exact_int(run.get("sparks")) and run.get("sparks") == sparks and run.get("topology") == topo,
             f"quality.{key}: hardware/model mismatch")
         check_source(run["source"], {"eval"}, f"quality.{key}")
         check_artifact(run, key, "quality", f"quality.{key}")
@@ -1377,7 +1409,10 @@ def validate():
                     req(isinstance(sec, dict), f"variants.{slug}.{section}: must be object")
                     for hw_k, hw_exp in (("model", model_p), ("sparks", sparks_p), ("topology", topo_p)):
                         if hw_k in sec:
-                            req(sec[hw_k] == hw_exp, f"variants.{slug}.{section}: hardware/model mismatch")
+                            if hw_k == "sparks":
+                                req(is_exact_int(sec[hw_k]) and sec[hw_k] == hw_exp, f"variants.{slug}.{section}: hardware/model mismatch")
+                            else:
+                                req(sec[hw_k] == hw_exp, f"variants.{slug}.{section}: hardware/model mismatch")
                     check_source(sec.get("source"), {"sse" if section == "speed" else "eval"}, f"variants.{slug}.{section}")
                     check_artifact(sec, prof, section, f"variants.{slug}.{section}")
                     if section == "quality" and "scores" in sec:
@@ -1389,15 +1424,14 @@ def validate():
 
     print(f"OK: {REPORT.relative_to(ROOT)} validated ({len(speed)} speed, {len(quality)} quality, ready={[k for k,v in status.items() if v=='ready']})")
 
-    cloud_path = ROOT / "bench/results/cloud_v1.json"
-    if cloud_path.is_file():
-        validate_cloud(cloud_path)
+    cloud_path = resolve_repo_artifact("bench/results/cloud_v1.json", "cloud_v1.json")
+    validate_cloud(cloud_path)
 
 
 def validate_cloud(cloud_path: Path):
     data = load_strict_json_file(cloud_path, "cloud_v1.json")
     req(set(data) == {"version", "protocol_sha256", "models"}, "cloud_v1.json: unexpected top-level keys")
-    req(data["version"] == 1, "cloud_v1.json: version must be 1")
+    req_int(data.get("version"), "cloud_v1.json.version", eq=1)
     req(data["protocol_sha256"] == pinned_protocol_sha_for_effort("none"), "cloud_v1.json: top-level protocol_sha256 must match none protocol")
     models = data["models"]
     req(isinstance(models, dict), "cloud_v1.json: models must be object")
@@ -1428,7 +1462,8 @@ def validate_cloud(cloud_path: Path):
         req(is_valid_iso_utc(entry.get("measured_at")), f"cloud.{slug}: invalid measured_at")
         expected_proto = pinned_protocol_sha_for_effort(eff)
         req(entry.get("protocol_sha256") == expected_proto, f"cloud.{slug}: protocol_sha256 mismatch for effort {eff}")
-        mv = entry.get("model_version") or entry["model_id"]
+        mv = entry.get("model_version")
+        req(isinstance(mv, str) and len(mv.strip()) > 0, f"cloud.{slug}: model_version must be non-empty string")
         ident = (entry["provider"], entry["model_id"], mv, eff)
         req(ident not in seen_ident, f"cloud.{slug}: duplicate (provider, model_id, version, effort) {ident}")
         seen_ident.add(ident)
@@ -1438,19 +1473,15 @@ def validate_cloud(cloud_path: Path):
             req(hashlib.sha256(ev_path.read_bytes()).hexdigest() == entry["eval_sha256"], f"cloud.{slug}: eval_sha256 mismatch")
             ev = load_strict_json_file(ev_path, f"cloud.{slug}.eval")
             req(ev.get("model_id") == entry["model_id"] and ev.get("reasoning_effort") == eff, f"cloud.{slug}: eval metadata mismatch")
+            req(isinstance(ev.get("model_version"), str) and ev["model_version"] == mv, f"cloud.{slug}: eval model_version mismatch")
             req(ev.get("protocol_sha256") == expected_proto, f"cloud.{slug}: eval protocol_sha256 mismatch")
             req(ev.get("access_path") == "subscription-cli" and ev.get("tools_enabled") is False and ev.get("web_search_enabled") is False,
                 f"cloud.{slug}: eval flags mismatch")
             for sk in FIRE_SUITES:
                 sv = (ev.get("scores") or {}).get(sk)
-                req(isinstance(sv, list) and len(sv) == 2 and type(sv[0]) is int and 0 <= sv[0] <= 60 and sv[1] == 60, f"cloud.{slug}: eval missing {sk}/60")
-            ru = ev.get("reasoning_usage")
-            req(isinstance(ru, dict) and set(ru) == {"requests", "reported", "nonzero", "total_tokens", "max_tokens"},
-                f"cloud.{slug}: eval missing reasoning_usage")
-            req(ru["requests"] == 240 and ru["reported"] == 240, f"cloud.{slug}: reasoning_usage must report all 240 items")
-            if eff == "none":
-                req(ru["reported"] == 240 and ru["nonzero"] == 0 and ru["total_tokens"] == 0,
-                    f"cloud.{slug}: effort=none requires 0 observed reasoning tokens across all 240 items")
+                req(isinstance(sv, list) and len(sv) == 2 and is_exact_int(sv[0]) and is_exact_int(sv[1]) and 0 <= sv[0] <= 60 and sv[1] == 60,
+                    f"cloud.{slug}: eval missing {sk}/60")
+            check_reasoning_usage(ev.get("reasoning_usage"), eff, f"cloud.{slug}", max_off_nonzero=0)
             if "solve_time" in ev:
                 expected_clk = {"claude_launch_to_exit"} if str(entry["provider"]).lower() == "anthropic" else {"codex_turn_to_exit"}
                 check_solve_time(ev["solve_time"], expected_clk, f"cloud.{slug}")
@@ -1460,9 +1491,22 @@ def validate_cloud(cloud_path: Path):
             sp_path = resolve_repo_artifact(f"bench/results/runs/cloud/{slug}/speed.json", f"cloud.{slug}.speed")
             req(hashlib.sha256(sp_path.read_bytes()).hexdigest() == entry["speed_sha256"], f"cloud.{slug}: speed_sha256 mismatch")
             sp = load_strict_json_file(sp_path, f"cloud.{slug}.speed")
-            req(sp.get("model_id") == entry["model_id"] and sp.get("reasoning_effort") == eff and sp.get("output_budget") == 256,
+            req(sp.get("model_id") == entry["model_id"] and sp.get("reasoning_effort") == eff
+                and is_exact_int(sp.get("output_budget")) and sp.get("output_budget") == 256,
                 f"cloud.{slug}: speed metadata mismatch")
+            req(isinstance(sp.get("model_version"), str) and sp["model_version"] == mv, f"cloud.{slug}: speed model_version mismatch")
             req(isinstance(sp.get("sizes"), dict) and len(sp["sizes"]) > 0, f"cloud.{slug}: speed sizes empty")
+            prov = entry["provider"]
+            if prov == "Anthropic":
+                req({"1024", "8192", "32768"} <= set(sp["sizes"]),
+                    f"cloud.{slug}: ready Anthropic speed requires sizes 1024, 8192, and 32768")
+                expected_delivery = "streamed"
+            elif prov == "OpenAI":
+                req({"8192", "32768"} <= set(sp["sizes"]),
+                    f"cloud.{slug}: ready OpenAI speed requires sizes 8192 and 32768")
+                expected_delivery = "buffered"
+            else:
+                expected_delivery = None
             for sz_k, sz_v in sp["sizes"].items():
                 req(sz_k in {"short", "1024", "8192", "32768"}, f"cloud.{slug}: bad speed size {sz_k}")
                 req(isinstance(sz_v, dict), f"cloud.{slug}.{sz_k}: size entry must be object")
@@ -1479,6 +1523,9 @@ def validate_cloud(cloud_path: Path):
                     ct = tr.get("completion_tokens")
                     deliv = tr.get("delivery")
                     req(deliv in {"streamed", "buffered"}, f"cloud.{slug}.{sz_k}: invalid delivery {deliv}")
+                    if expected_delivery is not None:
+                        req(deliv == expected_delivery,
+                            f"cloud.{slug}.{sz_k}: ready {prov} speed requires {expected_delivery!r} delivery, got {deliv!r}")
                     deliveries.add(deliv)
                     req(type(ct) is int and ct >= 80 and tr.get("token_source") == "provider",
                         f"cloud.{slug}.{sz_k}: >=80 visible tokens and provider provenance required")

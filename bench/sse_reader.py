@@ -25,6 +25,24 @@ VALID_EFFORTS = {"none", "low", "medium", "high", "xhigh", "enabled"}
 MUSE_EFFORTS = {"none", "low", "medium", "high", "xhigh"}
 DEEP_EFFORTS = {"none", "enabled"}
 
+KNOWN_TIMINGS_INT_FIELDS = frozenset({
+    "prompt_tokens",
+    "cached_prefix_tokens",
+    "completion_tokens",
+    "rounds",
+    "saguaro_hits",
+    "saguaro_misses",
+})
+
+KNOWN_TIMINGS_NUM_FIELDS = frozenset({
+    "prefill_ms",
+    "decode_ms",
+    "tok_per_sec",
+    "avg_tok_per_round",
+    "draft_ms_avg",
+    "verify_ms_avg",
+})
+
 KNOWN_TIMINGS_FIELDS = (
     "mode",
     "prompt_tokens",
@@ -115,7 +133,9 @@ def read_sse_stream(
         elif text.endswith("\n"):
             line = text[:-1]
         else:
-            line = text
+            if "\r" in text:
+                raise RuntimeError(f"Bare CR in SSE line: {text!r}")
+            raise RuntimeError(f"Unterminated SSE line (missing LF or CRLF): {text!r}")
         if "\r" in line:
             raise RuntimeError(f"Bare CR in SSE line: {line!r}")
         if "\n" in line:
@@ -241,7 +261,22 @@ def read_sse_stream(
     if max_reasoning_tokens is not None and comp_toks + reasoning_toks > max_tokens + max_reasoning_tokens:
         raise RuntimeError(f"Token total ({comp_toks} + {reasoning_toks}) exceeds {max_tokens + max_reasoning_tokens}")
 
-    clean_timings = {k: timings[k] for k in KNOWN_TIMINGS_FIELDS if k in timings} if timings is not None else {}
+    clean_timings: dict = {}
+    if timings is not None:
+        for k in KNOWN_TIMINGS_FIELDS:
+            if k not in timings:
+                continue
+            v = timings[k]
+            if k == "mode":
+                if not isinstance(v, str):
+                    raise RuntimeError(f"Invalid timings.mode (expected str, got {type(v).__name__})")
+            elif k in KNOWN_TIMINGS_INT_FIELDS:
+                if type(v) is not int or v < 0:
+                    raise RuntimeError(f"Invalid timings.{k} (expected non-negative int, got {v!r})")
+            else:
+                if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
+                    raise RuntimeError(f"Invalid timings.{k} (expected finite non-negative number, got {v!r})")
+            clean_timings[k] = v
     decode_tps = ((comp_toks - 1) / gen_s) if comp_toks > 1 else (comp_toks / max(total_ms * 1e-3, 1e-6))
     return {
         "prompt_tokens": prompt_toks,

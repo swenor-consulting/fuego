@@ -309,6 +309,13 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
             outs = list(ex.map(run_one, range(c)))
         wall_s = max(time.perf_counter() - t_c0, 1e-6)
+        per_req_cap = args.conc_tokens if max_rsn is None else (args.conc_tokens + max_rsn)
+        for idx, o in enumerate(outs):
+            used = o["completion_tokens"] if max_rsn is None else (o["completion_tokens"] + o["reasoning_tokens"])
+            if used > per_req_cap:
+                raise RuntimeError(
+                    f"Concurrency c={c} request {idx} used {used} tokens, exceeding per-request budget {per_req_cap}"
+                )
         tot_toks = sum(o["completion_tokens"] for o in outs)
         if tot_toks <= 0:
             raise RuntimeError(f"Concurrency c={c} produced 0 visible tokens across {c} requests")
