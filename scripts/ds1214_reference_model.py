@@ -154,7 +154,6 @@ def quantized_linear(x, weight, scale, activation_rounding=True):
 class _Sequence:
     ids: torch.Tensor   # CPU IDs for sparse Engram reads
     length: int
-    span: slice
     window: torch.Tensor
     compressed: torch.Tensor | None = None
     index_k: torch.Tensor | None = None
@@ -205,18 +204,15 @@ class Reference:
         return _hc_mixes(h, *(self._weight(f'{prefix}_{part}') for part in ('fn', 'scale', 'base')),
                          self.eps, self.cfg['hc_sinkhorn_iters'], self.cfg['hc_eps'])
 
-    def _engram(self, prefix, h, sequences, layer):
+    def _engram(self, prefix, h, seq, layer):
         emb = prefix + '.embed'
-        data = []
-        for seq in sequences:
-            ids = engram_ids(seq.ids, self.lookup, self.pad, self.engram[layer])
-            unique, gather = ids.flatten().unique(sorted=True, return_inverse=True)
-            row_ids = unique.tolist()
-            values = self.ckpt.rows(emb + '.weight', row_ids).to(self.device).float()
-            scales = decode_e8m0(self.ckpt.rows(emb + '.scale', row_ids).to(self.device)).unsqueeze(-1)
-            rows = (values.unflatten(-1, (-1, 32)) * scales).flatten(-2).to(_BF16)
-            data.append(rows[gather.to(self.device)].reshape(seq.length, -1))
-        kv = self._qlinear(prefix + '.wkv', torch.cat(data))
+        ids = engram_ids(seq.ids, self.lookup, self.pad, self.engram[layer])
+        unique, gather = ids.flatten().unique(sorted=True, return_inverse=True)
+        row_ids = unique.tolist()
+        values = self.ckpt.rows(emb + '.weight', row_ids).to(self.device).float()
+        scales = decode_e8m0(self.ckpt.rows(emb + '.scale', row_ids).to(self.device)).unsqueeze(-1)
+        rows = (values.unflatten(-1, (-1, 32)) * scales).flatten(-2).to(_BF16)
+        kv = self._engram_wkv(prefix + '.wkv', rows[gather.to(self.device)].reshape(seq.length, -1))
         key, value = kv.split([h.size(-2) * h.size(-1), h.size(-1)], dim=-1)
         key = key.float().unflatten(-1, h.shape[-2:])
         h = h.float()
@@ -226,19 +222,18 @@ class Reference:
         gate = torch.copysign(dot.abs().clamp_min(1e-6).sqrt(), dot).sigmoid()
         return (h + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(_BF16)
 
-    def _compress(self, prefix, x, ratio, sequences):
+    def _engram_wkv(self, name, x):
+        return self._qlinear(name, x)
+
+    def _compress(self, prefix, x, ratio):
         if ratio == 1:
-            latent = self._rms(prefix + '.norm', self._linear(prefix + '.wkv', x))
-            return [latent[s.span] for s in sequences]
+            return self._rms(prefix + '.norm', self._linear(prefix + '.wkv', x))
         kv = self._linear(prefix + '.wkv', x, torch.float32)
         gate = self._linear(prefix + '.wgate', x, torch.float32)
-        groups = []
-        for s in sequences:
-            stop = s.length - s.length % ratio
-            v = kv[s.span][:stop].unflatten(0, (stop // ratio, ratio))
-            p = gate[s.span][:stop].unflatten(0, (stop // ratio, ratio)).softmax(dim=1)
-            groups.append((v * p).sum(dim=1).to(_BF16))
-        return [self._rms(prefix + '.norm', group) for group in groups]
+        stop = x.size(0) - x.size(0) % ratio
+        v = kv[:stop].unflatten(0, (stop // ratio, ratio))
+        p = gate[:stop].unflatten(0, (stop // ratio, ratio)).softmax(dim=1)
+        return self._rms(prefix + '.norm', (v * p).sum(dim=1).to(_BF16))
 
     def _index(self, seq, layer, q, weights, ratio):
         c = self.cfg
@@ -271,7 +266,7 @@ class Reference:
             seq.candidates = torch.cat(keep)
         seq.selected = torch.cat(best)
 
-    def _attention(self, prefix, layer, x, sequences, freqs):
+    def _attention(self, prefix, layer, x, seq, freqs):
         c = self.cfg
         ratio = c['compress_ratios'][layer]
         qr = self._rms(prefix + '.q_norm', self._qlinear(prefix + '.wq_a', x))
@@ -281,33 +276,26 @@ class Reference:
         is_index_source = ratio and layer in c['index_source_layers']
         idx_prefix = prefix + '.indexer'
         if owns_k:
-            raw = self._compress(prefix + '.compressor', x, ratio, sequences)
-            sizes = [group.size(0) for group in raw]
-            keys = self._rms(idx_prefix + '.k_norm', self._linear(idx_prefix + '.wk', torch.cat(raw))).split(sizes)
-            for seq, latent, key in zip(sequences, raw, keys):
-                f = freqs[:seq.length:ratio][:latent.size(0)]
-                seq.index_k = act4(rotate(key, f), 32, e4m3=False, enabled=self.rounding)
-                seq.compressed = act4(rotate(latent, f), 16, e4m3=True, enabled=self.rounding)
-        if is_index_source:
-            iq = self._qlinear(idx_prefix + '.wq_b', qr).unflatten(-1, (c['index_n_heads'], c['index_head_dim']))
-            w = self._linear(idx_prefix + '.weights_proj', x)
+            latent = self._compress(prefix + '.compressor', x, ratio)
+            key = self._rms(idx_prefix + '.k_norm', self._linear(idx_prefix + '.wk', latent))
+            f = freqs[::ratio][:latent.size(0)]
+            seq.index_k = act4(rotate(key, f), 32, e4m3=False, enabled=self.rounding)
+            seq.compressed = act4(rotate(latent, f), 16, e4m3=True, enabled=self.rounding)
+        local_q = rotate(q, freqs)
+        local_kv = act8(rotate(kv, freqs), self.rounding).to(_BF16)
+        ids = seq.window
+        if ratio:
+            if is_index_source:
+                iq = self._qlinear(idx_prefix + '.wq_b', qr).unflatten(-1, (c['index_n_heads'], c['index_head_dim']))
+                w = self._linear(idx_prefix + '.weights_proj', x)
+                local_iq = act4(rotate(iq, freqs), 32, e4m3=False, enabled=self.rounding)
+                self._index(seq, layer, local_iq, w, ratio)
+            cmp_ids = torch.where(seq.selected >= 0, seq.selected + seq.length, -1)
+            ids = torch.cat((ids, cmp_ids), dim=-1)
+            local_kv = torch.cat((local_kv, seq.compressed))
         sink = self._weight(prefix + '.attn_sink').float()
-        out = []
-        for seq in sequences:
-            f = freqs[:seq.length]
-            local_q = rotate(q[seq.span], f)
-            local_kv = act8(rotate(kv[seq.span], f), self.rounding).to(_BF16)
-            ids = seq.window
-            if ratio:
-                if is_index_source:
-                    local_iq = act4(rotate(iq[seq.span], f), 32, e4m3=False, enabled=self.rounding)
-                    self._index(seq, layer, local_iq, w[seq.span], ratio)
-                cmp_ids = torch.where(seq.selected >= 0, seq.selected + seq.length, -1)
-                ids = torch.cat((ids, cmp_ids), dim=-1)
-                local_kv = torch.cat((local_kv, seq.compressed))
-            o = sparse_attention(local_q, local_kv, sink, ids)
-            out.append(rotate(o, f, inverse=True))
-        grouped = torch.cat(out).reshape(x.size(0), c['o_groups'], -1)
+        o = sparse_attention(local_q, local_kv, sink, ids)
+        grouped = rotate(o, freqs, inverse=True).reshape(x.size(0), c['o_groups'], -1)
         grouped = act8(grouped, self.rounding).to(_BF16)
         a = self._decoded(prefix + '.wo_a').to(_BF16).reshape(c['o_groups'], c['o_lora_rank'], -1)
         low = torch.einsum('tgd,grd->tgr', grouped.float(), a.float()).to(_BF16)
@@ -349,54 +337,67 @@ class Reference:
         routed += self._expert(prefix + '.shared_experts', x).float()
         return routed.to(_BF16)
 
-    def _block(self, layer, h, pre, sequences, freqs):
+    def _block(self, layer, h, pre, seq, freqs):
         prefix = f'layers.{layer}'
         if layer in self.engram:
-            h = self._engram(prefix + '.engram', h, sequences, layer)
+            h = self._engram(prefix + '.engram', h, seq, layer)
         attn_pre, post, comb = self._hc(prefix + '.hc_attn', h)
         x = self._rms(prefix + '.attn_norm', _hc_pre(h, pre))
-        x = self._attention(prefix + '.attn', layer, x, sequences, freqs)
+        x = self._attention(prefix + '.attn', layer, x, seq, freqs)
         h = _hc_post(x, h, post, comb)
         pre, post, comb = self._hc(prefix + '.hc_ffn', h)
         x = self._rms(prefix + '.ffn_norm', _hc_pre(h, attn_pre))
         return _hc_post(self._ffn(prefix + '.ffn', x), h, post, comb), pre
 
+    def _head_input(self, h, pre, norm):
+        return rms(_hc_pre(h, pre), norm, self.eps)
+
     @torch.inference_mode()
     def score_many(self, token_lists, *, layers=False, positions=(), hidden_sequence=None):
+        if not token_lists:
+            raise ValueError('expected at least one sequence')
         c = self.cfg
-        sequences = []
-        total = 0
+        sequences, states = [], []
+        freqs = {}
+        cuda = self.device.type == 'cuda'
+        if cuda:
+            torch.cuda.reset_peak_memory_stats(self.device)
         for number, tokens in enumerate(token_lists):
             t = len(tokens)
             if not t or any(type(i) is not int or not 0 <= i < c['vocab_size'] for i in tokens):
                 raise ValueError('expected nonempty sequences of in-vocabulary token IDs')
             if (hidden_sequence is None or hidden_sequence == number) and any(not 0 <= p < t for p in positions):
                 raise ValueError('hidden position is outside an input sequence')
-            sequences.append(_Sequence(torch.tensor(tokens), t, slice(total, total+t),
-                                       _window_indices(t, c['window_size'], self.device)))
-            total += t
-        longest = max(s.length for s in sequences)
-        freqs = {cmp: rope_freqs(c, longest, cmp, self.device) for cmp in (False, True)}
-        ids = torch.cat([s.ids for s in sequences])
-        unique, inv = ids.unique(sorted=True, return_inverse=True)
-        embedding = self.ckpt.rows('embed.weight', unique.tolist()).to(self.device)
-        h = embedding[inv.to(self.device)].unsqueeze(1).expand(-1, c['hc_mult'], -1)
-        del embedding
-        pre = torch.zeros((total, c['hc_mult']), dtype=torch.float32, device=self.device)
-        pre[:, 0] = 1
+            ids = torch.tensor(tokens)
+            sequences.append(_Sequence(ids, t, _window_indices(t, c['window_size'], self.device)))
+            if t not in freqs:
+                freqs[t] = tuple(rope_freqs(c, t, cmp, self.device) for cmp in (False, True))
+        with self.ckpt.layer():
+            for seq in sequences:
+                unique, inv = seq.ids.unique(sorted=True, return_inverse=True)
+                embedding = self.ckpt.rows('embed.weight', unique.tolist()).to(self.device)
+                h = embedding[inv.to(self.device)].unsqueeze(1).expand(-1, c['hc_mult'], -1)
+                del embedding
+                pre = torch.zeros((seq.length, c['hc_mult']), dtype=torch.float32, device=self.device)
+                pre[:, 0] = 1
+                states.append((h, pre))
         norms = [[] for _ in sequences]
         hidden = [[] for _ in sequences]
+        total = sum(seq.length for seq in sequences)
         score_started = time.monotonic()
         for layer in range(c['n_layers']):
             started = time.monotonic()
+            compressed = c['compress_ratios'][layer] > 0
+            # Share checkpoint mappings, never a token/expert GEMM across cases.
             with self.ckpt.layer():
-                h, pre = self._block(layer, h, pre, sequences, freqs[c['compress_ratios'][layer] > 0])
-            for i, seq in enumerate(sequences):
-                if layers:
-                    norms[i].append(h[seq.span].float().flatten(-2).norm(dim=-1).tolist())
-                if positions and (hidden_sequence is None or hidden_sequence == i):
-                    hidden[i].append(h[seq.span][list(positions)].cpu())
-            if self.device.type == 'cuda':
+                for i, seq in enumerate(sequences):
+                    h, pre = self._block(layer, *states[i], seq, freqs[seq.length][compressed])
+                    states[i] = h, pre
+                    if layers:
+                        norms[i].append(h.float().flatten(-2).norm(dim=-1).tolist())
+                    if positions and (hidden_sequence is None or hidden_sequence == i):
+                        hidden[i].append(h[list(positions)].cpu())
+            if cuda:
                 torch.cuda.synchronize(self.device)
             print(f'layer {layer+1}/{c["n_layers"]}: {total} tokens, {time.monotonic()-started:.2f} s',
                   file=sys.stderr, flush=True)
@@ -405,14 +406,17 @@ class Reference:
                 note = ' (>60 minutes; continuing)' if forecast > 60 else ''
                 print(f'first-three-layer estimate: {forecast:.1f} minutes{note}', file=sys.stderr, flush=True)
 
-        h = self._rms('norm', _hc_pre(h, pre))
-        head = self._weight('head.weight').float()
+        with self.ckpt.layer():
+            norm = self._weight('norm.weight')
+            head = self._weight('head.weight').float()
         result = []
         for i, seq in enumerate(sequences):
+            h, pre = states[i]
+            h = self._head_input(h, pre, norm)
             logprobs, best = [None], [None]
             for first in range(0, seq.length-1, 32):
                 last = min(seq.length-1, first+32)
-                logits = F.linear(h[seq.span][first:last].float(), head)
+                logits = F.linear(h[first:last].float(), head)
                 lp = logits.log_softmax(dim=-1)
                 targets = seq.ids[first+1:last+1].to(self.device)
                 logprobs.extend(lp.gather(1, targets[:, None]).squeeze(1).tolist())
@@ -425,6 +429,10 @@ class Reference:
             if hidden[i]:
                 record['hidden'] = torch.stack(hidden[i])
             result.append(record)
+        if cuda:
+            print(f'CUDA peak allocated {torch.cuda.max_memory_allocated(self.device)/(1<<20):.0f} MiB, '
+                  f'peak reserved {torch.cuda.max_memory_reserved(self.device)/(1<<20):.0f} MiB',
+                  file=sys.stderr, flush=True)
         return result
 
     def score(self, token_ids, *, layers=False, positions=()):

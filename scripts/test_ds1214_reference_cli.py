@@ -128,6 +128,13 @@ class CompareTests(unittest.TestCase):
                 corrupted["sequences"][0][field] = scores
                 cli.compare_scores(envelope(), [corrupted])
 
+    def test_compare_warns_when_mixing_reference_execution_modes(self):
+        serial = dict(envelope(), checkpoint_index_sha256="fixture", execution_mode=cli.EXECUTION_MODE)
+        legacy = dict(envelope(), checkpoint_index_sha256="fixture")
+        with self.assertWarnsRegex(UserWarning, r"serial-singleton-v1 vs unmarked"):
+            comparison = cli.compare_scores(serial, [legacy])
+        self.assertEqual(comparison["engines"][0]["mean_abs_delta"], 0)
+
     def test_compare_cli_without_site_packages_replaces_output_privately(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

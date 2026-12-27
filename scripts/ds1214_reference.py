@@ -10,12 +10,14 @@ import statistics
 import sys
 import tempfile
 import time
+import warnings
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 
 INDEX_NAME = "model.safetensors.index.json"
 RELEASE_PREFIXES = {"74b0686a3d28": "1017", "defec104573a": "1214"}
+EXECUTION_MODE = "serial-singleton-v1"
 
 
 def release_for_digest(digest):
@@ -179,7 +181,7 @@ def read_bitcmp(document, names, label, *, scores):
     return sequences
 
 
-def score(args):
+def score(args, *, reference_factory=None, mode=None):
     config = load_json(args.config, "inference config")
     if not isinstance(config, dict) or type(config.get("vocab_size")) is not int or config["vocab_size"] <= 0:
         raise ValueError("inference config: expected a positive integer vocab_size")
@@ -210,16 +212,20 @@ def score(args):
 
     checkpoint = Checkpoint(args.checkpoint)
     rounding = not args.no_activation_rounding
-    mode = "official" if rounding else "no-activation-rounding"
-    print(f"checkpoint release={checkpoint.release} index_sha256={checkpoint.index_sha256} mode={mode}",
+    if mode is None:
+        mode = "official" if rounding else "no-activation-rounding"
+    print(f"checkpoint release={checkpoint.release} index_sha256={checkpoint.index_sha256} "
+          f"mode={mode} execution_mode={EXECUTION_MODE}",
           file=sys.stderr, flush=True)
     if args.require_release and args.require_release != checkpoint.release:
         raise ValueError(f"checkpoint release does not match --require-release {args.require_release}")
 
-    from ds1214_reference_model import Reference
+    if reference_factory is None:
+        from ds1214_reference_model import Reference
+        reference_factory = Reference
 
     start = time.perf_counter()
-    model = Reference(checkpoint, config, args.device, activation_rounding=rounding, token_map=args.token_map)
+    model = reference_factory(checkpoint, config, args.device, activation_rounding=rounding, token_map=args.token_map)
     sequences = model.score_many(token_lists, layers=args.layer_norms, positions=positions,
                                  hidden_sequence=hidden_sequence)
     elapsed = time.perf_counter() - start
@@ -248,6 +254,7 @@ def score(args):
         "release": checkpoint.release,
         "checkpoint_index_sha256": checkpoint.index_sha256,
         "mode": mode,
+        "execution_mode": EXECUTION_MODE,
         "activation_rounding": rounding,
         "sequences": sequences,
     })
@@ -322,6 +329,18 @@ def nearest(totals):
     return [i for i, total in enumerate(totals, 1) if total == min(finite)] if finite else []
 
 
+def warn_execution_modes(reference, candidate, label):
+    """Only model-reference artifacts carry an execution mode, not engine outputs."""
+    if not isinstance(candidate, dict) or not (
+            "checkpoint_index_sha256" in candidate or "execution_mode" in candidate):
+        return
+    ref_mode = reference.get("execution_mode", "unmarked (possibly joined)")
+    candidate_mode = candidate.get("execution_mode", "unmarked (possibly joined)")
+    if ref_mode != candidate_mode:
+        warnings.warn(f"{label}: different reference execution modes ({ref_mode} vs {candidate_mode}); "
+                      "shape-dependent scores may not be comparable", stacklevel=2)
+
+
 def compare_scores(reference, engines):
     if not 1 <= len(engines) <= 3:
         raise ValueError("compare expects one to three engine files")
@@ -330,6 +349,7 @@ def compare_scores(reference, engines):
     outputs, labels = [], []
     for i, document in enumerate(engines, 1):
         label = f"engine {i}"
+        warn_execution_modes(reference, document, label)
         labels.append(document.get("label") if isinstance(document, dict) else None)
         if isinstance(document, dict) and "read" in document:
             if any(not isinstance(name, str) or not name for name in names) or len(set(names)) != len(names):

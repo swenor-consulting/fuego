@@ -24,7 +24,7 @@ class ReferenceModelTest(unittest.TestCase):
     def tearDownClass(cls):
         torch.set_num_threads(cls.threads)
 
-    def fixture(self, path):
+    def fixture(self, path, *, shape_sensitive=False):
         cfg = dict(vocab_size=99092, dim=32, n_layers=4, n_heads=2, head_dim=32, rope_head_dim=16,
                    q_lora_rank=32, o_groups=2, o_lora_rank=32, norm_eps=1e-20, window_size=3,
                    compress_ratios=[0, 2, 1, 1], kv_source_layers=[1, 2], index_source_layers=[1, 2, 3],
@@ -66,6 +66,8 @@ class ReferenceModelTest(unittest.TestCase):
             weights.clear()
 
         plain('embed.weight', (cfg['vocab_size'], 32))
+        if shape_sensitive:
+            weights['embed.weight'][[27, 8]] = 1
         plain('head.weight', (cfg['vocab_size'], 32))
         norm('norm')
         flush('shared.safetensors')
@@ -95,6 +97,11 @@ class ReferenceModelTest(unittest.TestCase):
                 plain(f'{layer}.hc_{name}_fn', (24, 128), torch.float32)
                 plain(f'{layer}.hc_{name}_scale', (3,), torch.float32)
                 plain(f'{layer}.hc_{name}_base', (24,), torch.float32)
+                if shape_sensitive and lid == 0 and name == 'attn':
+                    # Cancellation makes different GEMM reduction orders observable.
+                    mix = weights[f'{layer}.hc_{name}_fn'][4:8].zero_()
+                    mix[:, [0, 7, 8]] = torch.tensor([2**25, 1, -(2**25)], dtype=torch.float32)
+                    weights[f'{layer}.hc_{name}_scale'][1] = 1
             ffn = layer + '.ffn'
             plain(ffn + '.gate.weight', (3, 32))
             plain(ffn + '.gate.bias', (3,), torch.float32)
@@ -157,6 +164,7 @@ class ReferenceModelTest(unittest.TestCase):
             payload = json.loads(output.read_text())
             self.assertEqual(payload['release'], 'unknown')
             self.assertEqual(payload['mode'], 'official')
+            self.assertEqual(payload['execution_mode'], 'serial-singleton-v1')
             self.assertEqual([s['name'] for s in payload['sequences']], ['varied 1', 'varied 7'])
             self.assertEqual(payload['sequences'][1]['logprobs'], full['logprobs'])
             self.assertNotIn('hidden', payload['sequences'][1])
@@ -167,6 +175,24 @@ class ReferenceModelTest(unittest.TestCase):
             self.assertIn('first-three-layer estimate:', progress.getvalue())
             self.assertEqual(output.stat().st_mode & 0o777, 0o600)
             self.assertEqual(hidden.stat().st_mode & 0o777, 0o600)
+
+    def test_text_scores_and_hidden_are_independent_of_other_cases(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()):
+            path = Path(tmp)
+            cfg, sidecar = self.fixture(path, shape_sensitive=True)
+            model = Reference(Checkpoint(path), cfg, 'cpu', token_map=sidecar)
+            a = [27, 8]
+            b = [301 + (i * 31) % 739 for i in range(41)]
+            c = [101 + (i * 17) % 919 for i in range(67)]
+            positions = [0, 1]
+            texts = (a, b, c)
+            alone = [model.score(text, layers=True, positions=positions) for text in texts]
+            for layout in ((0, 1, 2), (2, 1, 0), (1, 0, 2, 0, 1)):
+                with self.subTest(layout=layout):
+                    results = model.score_many([texts[i] for i in layout], layers=True, positions=positions)
+                    for i, record in zip(layout, results, strict=True):
+                        self.assertTrue(torch.equal(record.pop('hidden'), alone[i]['hidden']))
+                        self.assertEqual(record, {k: v for k, v in alone[i].items() if k != 'hidden'})
 
     def test_engram_offsets_and_left_padding(self):
         cfg = dict(engram_layer_ids=[1], engram_num_embeddings=[23], engram_vocab_size=5,
