@@ -214,6 +214,7 @@ impl<R: Read + Seek> Fixture<R> {
         let item_bytes = match dtype {
             "F32" => 4,
             "BF16" => 2,
+            "F64" | "I64" => 8,
             _ => return Err("unsupported fixture dtype".into()),
         };
         let len = shape

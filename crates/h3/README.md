@@ -184,6 +184,19 @@ prepared text and reference latents and runs all 50 blocks. The heads produce
 raw FP32 `x0 - noise`; at model exit, the velocity rounds once to BF16 and
 returns in original latent order as FP32 with its sign unchanged.
 
+`h3-latent-check STEP_ROOT STEP_SHA256 ORIGINAL_BF16 SHA256 FP32 SHA256
+early|late VIDEO_SIGMA AUDIO_SIGMA BUDGET_MIB` checks one of the four pinned
+real-input geometries from TASK-37. Keep both captures private and unmodified
+while replaying. Supply the actual capture sigmas (not rounded labels).
+The BF16 capture contains the target latents, BF16 text, text tags, FP64
+positions and BF16 rotary matrices. Supply **prepared** FP32 conditioning as
+`input.prepared_cond_video_0` and `_1` for FL2VA or
+`input.prepared_ref_img_0` through `_2` for Singularity; do not substitute
+the pre-augmentation references. Both captures carry `proof.t_emb`,
+`state.b0.in`, `state.b0.out`, `state.b25.out`, and the two raw FP32
+`output.*_vel` tensors. The check reports scalar distances only and fails
+if block or velocity parity exceeds the predeclared bounds.
+
 ## Sampler
 
 `fuego_h3::sampler` is CPU-only. It accepts the exact four- or eight-pass
