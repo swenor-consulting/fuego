@@ -1,11 +1,16 @@
 //! Read only the maintainer-selected tensors from local safetensors fixtures.
 use crate::case::check_digest;
-use serde::Deserialize;
+use serde::{
+    de::{self, MapAccess, Visitor},
+    Deserialize, Deserializer,
+};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
-    fs::File,
+    collections::{btree_map::Entry as MapEntry, BTreeMap},
+    fmt,
+    fs::{File, OpenOptions},
     io::{Cursor, Read, Seek, SeekFrom},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
@@ -22,11 +27,53 @@ struct Entry {
     data_offsets: [u64; 2],
 }
 
+struct Header(BTreeMap<String, Entry>);
+
+impl<'de> Deserialize<'de> for Header {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UniqueNames;
+
+        impl<'de> Visitor<'de> for UniqueNames {
+            type Value = Header;
+
+            fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                out.write_str("a safetensors header with unique names")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut source: M) -> Result<Header, M::Error> {
+                let mut entries = BTreeMap::new();
+                let mut metadata = false;
+                while let Some(name) = source.next_key::<String>()? {
+                    if name == "__metadata__" {
+                        if metadata {
+                            return Err(de::Error::duplicate_field("__metadata__"));
+                        }
+                        metadata = true;
+                        source.next_value::<BTreeMap<String, String>>()?;
+                        continue;
+                    }
+                    match entries.entry(name) {
+                        MapEntry::Occupied(_) => {
+                            return Err(de::Error::custom("duplicate safetensors header name"));
+                        }
+                        MapEntry::Vacant(slot) => {
+                            slot.insert(source.next_value()?);
+                        }
+                    }
+                }
+                Ok(Header(entries))
+            }
+        }
+
+        deserializer.deserialize_map(UniqueNames)
+    }
+}
+
 pub struct Fixture<R = File> {
     reader: R,
     data: u64,
     bytes: u64,
-    entries: BTreeMap<String, serde_json::Value>,
+    entries: BTreeMap<String, Entry>,
 }
 
 impl Fixture {
@@ -43,11 +90,16 @@ impl Fixture {
 impl Fixture<Cursor<Vec<u8>>> {
     /// Retain the verified bytes when a proof cannot assume a stable source file.
     pub fn open_snapshot(path: &Path, sha256: &str, max_bytes: u64) -> Result<Self, String> {
-        if !path.metadata().map_err(|e| e.to_string())?.is_file() {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        if !metadata.is_file() {
             return Err("safetensors snapshots require a regular file".into());
         }
-        let mut file = File::open(path).map_err(|e| e.to_string())?;
-        let bytes = file.metadata().map_err(|e| e.to_string())?.len();
+        let bytes = metadata.len();
         if bytes > max_bytes {
             return Err("safetensors file exceeds snapshot byte limit".into());
         }
@@ -63,15 +115,11 @@ impl Fixture<Cursor<Vec<u8>>> {
     }
 
     fn validate_snapshot_ranges(&self) -> Result<(), String> {
-        let mut ranges = Vec::with_capacity(self.entries.len());
-        for (name, value) in &self.entries {
-            if name == "__metadata__" {
-                continue;
-            }
-            let entry =
-                Entry::deserialize(value).map_err(|e| format!("fixture tensor {name}: {e}"))?;
-            ranges.push(entry.data_offsets);
-        }
+        let mut ranges: Vec<_> = self
+            .entries
+            .values()
+            .map(|entry| entry.data_offsets)
+            .collect();
         ranges.sort_unstable();
         let data_bytes = self.bytes - self.data;
         let mut filled = 0;
@@ -123,7 +171,7 @@ impl<R: Read + Seek> Fixture<R> {
             return Err("safetensors file size changed during hashing".into());
         }
         check_digest(hash, sha256, "safetensors file")?;
-        let entries = serde_json::from_slice(&header).map_err(|e| e.to_string())?;
+        let Header(entries) = serde_json::from_slice(&header).map_err(|e| e.to_string())?;
         Ok(Self {
             reader,
             data: length + 8,
@@ -132,12 +180,10 @@ impl<R: Read + Seek> Fixture<R> {
         })
     }
 
-    fn entry(&self, name: &str) -> Result<Entry, String> {
-        let entry = self
-            .entries
+    fn entry(&self, name: &str) -> Result<&Entry, String> {
+        self.entries
             .get(name)
-            .ok_or_else(|| format!("missing fixture tensor {name}"))?;
-        Entry::deserialize(entry).map_err(|e| format!("fixture tensor {name}: {e}"))
+            .ok_or_else(|| format!("missing fixture tensor {name}"))
     }
 
     pub fn rows(&self, name: &str, width: usize) -> Result<usize, String> {
@@ -310,6 +356,25 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.contains("payload without overlaps or gaps"));
+    }
+
+    #[test]
+    fn pinned_snapshot_refuses_duplicate_tensor_declaration_hidden_by_a_valid_one() {
+        let (file, hash) = LocalFile::safetensors(
+            br#"{"after":{"dtype":"BF16","shape":[1],"data_offsets":[1,3]},"after":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#,
+        );
+        let err = Fixture::open_snapshot(&file.path(), &hash, 1024)
+            .err()
+            .unwrap();
+        assert!(err.contains("duplicate safetensors header name"));
+
+        let (file, hash) = LocalFile::safetensors(
+            br#"{"after":{"dtype":"BF16","shape":[1],"data_offsets":[1,3],"data_offsets":[0,2]}}"#,
+        );
+        let err = Fixture::open_snapshot(&file.path(), &hash, 1024)
+            .err()
+            .unwrap();
+        assert!(err.contains("duplicate field `data_offsets`"));
     }
 
     #[test]
