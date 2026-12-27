@@ -23,7 +23,7 @@ import sys
 import time
 import urllib.request
 
-from sse_reader import VALID_EFFORTS, allowed_efforts_for_model, sse_chat
+from sse_reader import VALID_EFFORTS, allowed_efforts_for_model, loads_strict_json, sse_chat
 
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
 ZERO_SHA = "0" * 40
@@ -62,7 +62,12 @@ def detect_model_info(base_url, requested_model=None, api_key=None):
     hdrs = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     mreq = urllib.request.Request(f"{base_url.rstrip('/')}/v1/models", headers=hdrs)
     with urllib.request.urlopen(mreq, timeout=15) as r:
-        mdata = json.loads(r.read().decode("utf-8"))
+        try:
+            mdata = loads_strict_json(r.read().decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"/v1/models returned invalid JSON: {exc}") from exc
+    if not isinstance(mdata, dict):
+        raise RuntimeError(f"/v1/models expected JSON object, got {type(mdata).__name__}")
     entries = mdata.get("data")
     if not isinstance(entries, list) or not entries:
         raise RuntimeError("/v1/models returned empty data")
@@ -237,6 +242,10 @@ def main():
     shared_doc = f"[PREFIX_TEST_{int(time.time())}]\n" + make_filler_prompt(1024)
     t1 = sse_chat(args.url, model, [{"role": "user", "content": shared_doc}], 32, extra=workload_extra, api_key=api_key)
     t1_text = t1.pop("_text", None)
+    if max_rsn is not None and t1["finish_reason"] != "stop":
+        raise RuntimeError(
+            f"Prefix probe turn1 ended with finish_reason={t1['finish_reason']!r} (must be 'stop' for thinking runs; budget reached)"
+        )
     if not isinstance(t1_text, str) or not t1_text:
         raise RuntimeError("Prefix probe turn1 missing full assistant text")
     t2 = sse_chat(
@@ -252,12 +261,10 @@ def main():
         api_key=api_key,
     )
     t2.pop("_text", None)
-    if max_rsn is not None:
-        for turn_name, turn_res in (("turn1", t1), ("turn2", t2)):
-            if turn_res["finish_reason"] != "stop":
-                raise RuntimeError(
-                    f"Prefix probe {turn_name} ended with finish_reason={turn_res['finish_reason']!r} (must be 'stop' for thinking runs; budget reached)"
-                )
+    if max_rsn is not None and t2["finish_reason"] != "stop":
+        raise RuntimeError(
+            f"Prefix probe turn2 ended with finish_reason={t2['finish_reason']!r} (must be 'stop' for thinking runs; budget reached)"
+        )
     t2_cached = (t2.get("timings") or {}).get("cached_prefix_tokens")
     if type(t2_cached) is not int or t2_cached < 0:
         raise RuntimeError(f"Prefix probe turn2 missing measured timings.cached_prefix_tokens (got {t2_cached!r})")

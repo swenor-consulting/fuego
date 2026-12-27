@@ -160,6 +160,7 @@ class FixtureEnv:
         shutil.copytree(REPO_ROOT / "scripts", self.root / "scripts")
         self._orig_root = validate.ROOT
         self._orig_report = validate.REPORT
+        self._orig_v15_shas = dict(validate.V15_MANIFEST_SHAS)
         validate.ROOT = self.root
         validate.REPORT = self.root / "bench/results/v1.json"
 
@@ -170,6 +171,8 @@ class FixtureEnv:
     def close(self):
         validate.ROOT = self._orig_root
         validate.REPORT = self._orig_report
+        validate.V15_MANIFEST_SHAS.clear()
+        validate.V15_MANIFEST_SHAS.update(self._orig_v15_shas)
         self.tmp.cleanup()
 
     def _write_json(self, rel: str, obj: dict) -> str:
@@ -1838,6 +1841,79 @@ def _mut_url_public(f: FixtureEnv):
     f.speed_none_art["url"] = "https://example.com"
     f.sync_all()
 
+def _inject_text_once(path: Path, old: str, new: str) -> str:
+    txt = path.read_text(encoding="utf-8")
+    assert old in txt, f"Pattern {old!r} not found in {path}"
+    raw = txt.replace(old, new, 1).encode("utf-8")
+    path.write_bytes(raw)
+    return _sha256_bytes(raw)
+
+def _mut_strict_json_v1_dup(f: FixtureEnv):
+    _inject_text_once(f.root / "bench/results/v1.json", '"version": 1,', '"version": 2, "version": 1,')
+
+def _mut_strict_json_cloud_v1_dup(f: FixtureEnv):
+    _inject_text_once(f.root / "bench/results/cloud_v1.json", '"version": 1,', '"version": 2, "version": 1,')
+
+def _mut_strict_json_manifest_v15_dup(f: FixtureEnv):
+    mp = f.root / "bench/results/quality_v1_5_protocol.json"
+    sha = _inject_text_once(mp, '"version":', '"version": "fake", "version":')
+    validate.V15_MANIFEST_SHAS["none"] = sha
+    f.eval_none_art["protocol_sha256"] = sha
+    f.eval_none_art["index_v1"]["protocol_sha256"] = sha
+    f.deep_eval_art["protocol_sha256"] = sha
+    f.deep_eval_art["index_v1"]["protocol_sha256"] = sha
+    f.sync_all()
+
+def _mut_strict_json_manifest_cloud_nan(f: FixtureEnv):
+    mp = f.root / "bench/results/quality_v1_protocol.json"
+    _inject_text_once(mp, '"temperature": 0.0', '"temperature": NaN')
+
+def _mut_strict_json_local_speed_1e309(f: FixtureEnv):
+    sha = _inject_text_once(f.root / f.speed_none_rel, '"prefill_ms": 20.0', '"prefill_ms": 1e309')
+    f.v1["speed"]["muse1"]["source"]["sha256"] = sha
+    f.write_registries()
+
+def _mut_strict_json_local_eval_inf(f: FixtureEnv):
+    sha = _inject_text_once(f.root / f.eval_none_rel, '"mean_ms": 1000.0', '"mean_ms": Infinity')
+    f.v1["quality"]["muse1"]["source"]["sha256"] = sha
+    f.write_registries()
+
+def _mut_strict_json_stage1_nan(f: FixtureEnv):
+    sha = _inject_text_once(f.root / f.stage1_rel, '"avg_draft_ms": 3.0', '"avg_draft_ms": NaN')
+    f.eval_none_art["stage1"]["sha256"] = sha
+    f.eval_med_art["stage1"]["sha256"] = sha
+    ev_none_sha = f._write_json(f.eval_none_rel, f.eval_none_art)
+    ev_med_sha = f._write_json(f.eval_med_rel, f.eval_med_art)
+    f.v1["quality"]["muse1"]["source"]["sha256"] = ev_none_sha
+    f.v1["variants"]["muse1-medium"]["quality"]["source"]["sha256"] = ev_med_sha
+    f.write_registries()
+
+def _mut_strict_json_stage4_dup(f: FixtureEnv):
+    sha = _inject_text_once(f.root / f.stage4_rel, '"version": 1,', '"version": 2, "version": 1,')
+    f.v1["concurrency_sweep"]["muse1"]["sha256"] = sha
+    f.write_registries()
+
+def _mut_strict_json_cloud_eval_nan(f: FixtureEnv):
+    p = f.root / f"bench/results/runs/cloud/{f.cloud_slug}/eval.json"
+    sha = _inject_text_once(p, '"mean_ms": 1000.0', '"mean_ms": NaN')
+    f.cloud_entry["eval_sha256"] = sha
+    f.write_registries(refresh_cloud_shas=False)
+
+def _mut_strict_json_cloud_speed_neg_inf(f: FixtureEnv):
+    p = f.root / f"bench/results/runs/cloud/{f.cloud_slug}/speed.json"
+    sha = _inject_text_once(p, '"total_ms": 2200.0', '"total_ms": -Infinity')
+    f.cloud_entry["speed_sha256"] = sha
+    f.write_registries(refresh_cloud_shas=False)
+
+def _mut_strict_json_cloud_obs_dup(f: FixtureEnv):
+    f.cloud_entry["status"] = "tuning"
+    f.cloud_entry.pop("speed_sha256", None)
+    obs_p = f.root / f"bench/results/runs/cloud/{f.cloud_slug}/observations.json"
+    raw = b'{"note": "first", "note": "second"}\n'
+    obs_p.write_bytes(raw)
+    f.cloud_entry["observations_sha256"] = _sha256_bytes(raw)
+    f.write_registries(refresh_cloud_shas=False)
+
 def _mut_schema_unknown_key_eval(f: FixtureEnv):
     f.eval_none_art["raw_prompts"] = ["secret"]
     f.sync_all()
@@ -2406,6 +2482,22 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
+        "one strict JSON loader across every validated file (`v1.json`, `cloud_v1.json`, manifests, `speed.json`, `eval.json`, `stage1.json`, `concurrency_sweep.json`, anchor, and `observations.json`) refusing repeated keys, `NaN`, `Infinity`, and `1e309`",
+        [
+            ("v1.json duplicate key (raw text)", _mut_strict_json_v1_dup, r"v1\.json: invalid JSON \(Duplicate JSON key 'version'"),
+            ("cloud_v1.json duplicate key (raw text)", _mut_strict_json_cloud_v1_dup, r"cloud_v1\.json: invalid JSON \(Duplicate JSON key 'version'"),
+            ("v1_5 manifest duplicate key (raw text)", _mut_strict_json_manifest_v15_dup, r"manifest: invalid JSON \(Duplicate JSON key 'version'"),
+            ("cloud manifest NaN (raw text)", _mut_strict_json_manifest_cloud_nan, r"quality_v1_protocol\.json: invalid JSON \(Non-standard JSON constant 'NaN'"),
+            ("local speed.json 1e309 (raw text)", _mut_strict_json_local_speed_1e309, r"speed\.muse1\.artifact: invalid JSON \(Non-finite float '1e309'"),
+            ("local eval.json Infinity (raw text)", _mut_strict_json_local_eval_inf, r"quality\.muse1\.artifact: invalid JSON \(Non-standard JSON constant 'Infinity'"),
+            ("stage1.json NaN (raw text)", _mut_strict_json_stage1_nan, r"stage1: invalid JSON \(Non-standard JSON constant 'NaN'"),
+            ("concurrency_sweep.json duplicate key (raw text)", _mut_strict_json_stage4_dup, r"concurrency_sweep\.muse1: invalid JSON \(Duplicate JSON key 'version'"),
+            ("cloud eval.json NaN (raw text)", _mut_strict_json_cloud_eval_nan, r"cloud\.test-cloud-none\.eval: invalid JSON \(Non-standard JSON constant 'NaN'"),
+            ("cloud speed.json -Infinity (raw text)", _mut_strict_json_cloud_speed_neg_inf, r"cloud\.test-cloud-none\.speed: invalid JSON \(Non-standard JSON constant '-Infinity'"),
+            ("cloud observations.json duplicate key (raw text)", _mut_strict_json_cloud_obs_dup, r"cloud\.test-cloud-none\.observations: invalid JSON \(Duplicate JSON key 'note'"),
+        ],
+    ),
+    (
         'one typed schema check across every allowed field of every new `"ready"` local artifact and Stage 4 `concurrency_sweep` artifact (int, finite number, bool, short text `<= 128` chars, or named container, refusing unknown keys and wrong types such as objects under number fields)',
         [
             ("unknown key in eval.json", _mut_schema_unknown_key_eval, r"\.eval: unexpected keys \['raw_prompts'\]"),
@@ -2687,8 +2779,32 @@ def _p_sse_reader_contract(tc: unittest.TestCase, tmp: Path):
     )
     tc.assertEqual(empty_ok["completion_tokens"], 0)
 
+    # CRLF line endings, data: with zero leading space, and timings filtering to only known fields.
+    crlf_and_extra_timings_stream = [
+        b": keep-alive\r\n",
+        b"\r\n",
+        f'data:{json.dumps({"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}]})}\r\n'.encode("utf-8"),
+        f'data: {json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "debug_secret": "drop-me", "hostname": "internal"}})}\r\n'.encode("utf-8"),
+        b"data:[DONE]\r\n",
+        b"\r\n",
+    ]
+    c_res = sse_reader.read_sse_stream(crlf_and_extra_timings_stream, max_tokens=256, reasoning_effort="none")
+    tc.assertEqual(c_res["timings"], valid_timings)
+    tc.assertNotIn("debug_secret", c_res["timings"])
+    tc.assertNotIn("hostname", c_res["timings"])
+    tc.assertEqual(set(sse_reader.KNOWN_TIMINGS_FIELDS), set(validate.ARTIFACT_SCHEMAS["timings"]))
+
     # 2. ONE table of bad streams against the single reader, each with its exact refusal message.
     bad_streams: list[tuple[str, list[bytes], dict, str]] = [
+        ("bare CR inside comment hiding event line", [b": keep-alive\revent: error\n", tok_ev, done_ev, b"data: [DONE]\n"], {}, r"Bare CR in SSE line"),
+        ("CR-only line ending on data line", [b'data: {"choices":[]}\r', b"data: [DONE]\n"], {}, r"Bare CR in SSE line"),
+        ("CR-only line ending on [DONE]", [tok_ev, done_ev, b"data: [DONE]\r"], {}, r"Bare CR in SSE line"),
+        ("bare CR before CRLF", [b": ok\r\r\n", tok_ev, done_ev, b"data: [DONE]\n"], {}, r"Bare CR in SSE line"),
+        ("non-breaking space after 'data: '", ['data: \u00a0{"choices":[]}\n'.encode("utf-8"), b"data: [DONE]\n"], {}, r"Malformed JSON in SSE data line"),
+        ("non-breaking space directly after 'data:'", ['data:\u00a0{"choices":[]}\n'.encode("utf-8"), b"data: [DONE]\n"], {}, r"Malformed JSON in SSE data line"),
+        ("trailing non-breaking space after JSON", ['data: {"choices":[]}\u00a0\n'.encode("utf-8"), b"data: [DONE]\n"], {}, r"Malformed JSON in SSE data line"),
+        ("trailing space on [DONE]", [tok_ev, done_ev, b"data: [DONE] \n"], {}, r"Malformed JSON in SSE data line"),
+        ("two spaces before [DONE]", [tok_ev, done_ev, b"data:  [DONE]\n"], {}, r"Malformed JSON in SSE data line"),
         ("unexpected event: line", [b"event: error\n", tok_ev, done_ev, b"data: [DONE]\n"], {}, r"Unexpected SSE line: 'event: error'"),
         ("whitespace-only non-empty line", [b"   \n", tok_ev, done_ev, b"data: [DONE]\n"], {}, r"Unexpected SSE line: '   '"),
         ("bad UTF-8 bytes", [b"data: \xff\xfe\n", b"data: [DONE]\n"], {}, r"Invalid UTF-8 in SSE stream"),
@@ -2870,6 +2986,8 @@ def _p_thinking_finish_reason_stop(tc: unittest.TestCase, tmp: Path):
              mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=h2h_http):
             with tc.assertRaisesRegex(RuntimeError, pat):
                 ds1214_head_to_head.main()
+        # Verify stop happened immediately at the failing call (in particular, prefix turn 1 stops before turn 2 is sent).
+        tc.assertEqual(calls[0], target_call)
     # 2. Context-sweep fresh trial in muse_context_sweep
     def cs_sse(url, model, msgs, max_tokens=256, reasoning_effort="none", max_reasoning_tokens=None, allow_empty_completion=False):
         if allow_empty_completion:
@@ -2969,6 +3087,17 @@ def _p_stage4_checkpoint_binding(tc: unittest.TestCase, tmp: Path):
     ):
         with tc.assertRaisesRegex(RuntimeError, r"Checkpoint metadata mismatch"):
             muse_concurrency_sweep.load_or_init_checkpoint(ckpt, bad_meta)
+    # Raw TEXT strict JSON checks on checkpoint (repeated key, NaN, Infinity, 1e309).
+    for label, raw_txt, pat in (
+        ("dup key", '{"_meta": {"a": 1, "a": 2}, "sizes": {}}\n', r"Duplicate JSON key 'a'"),
+        ("NaN", '{"_meta": {"x": NaN}, "sizes": {}}\n', r"Non-standard JSON constant 'NaN'"),
+        ("Infinity", '{"_meta": {"x": Infinity}, "sizes": {}}\n', r"Non-standard JSON constant 'Infinity'"),
+        ("1e309", '{"_meta": {"x": 1e309}, "sizes": {}}\n', r"Non-finite float '1e309'"),
+    ):
+        bad_ckpt = tmp / f"bad_ckpt_{label.replace(' ', '_')}.json"
+        bad_ckpt.write_text(raw_txt, encoding="utf-8")
+        with tc.assertRaisesRegex(RuntimeError, pat):
+            muse_concurrency_sweep.load_or_init_checkpoint(bad_ckpt, {"setup": "muse1"})
 
 def _p_stage4_capacity_reproducible_and_noncap(tc: unittest.TestCase, tmp: Path):
     # 1. Two consecutive capacity hits -> confirmed capacity_exceeded
@@ -3089,10 +3218,10 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     ("`eval_broad.py --protocol` uses each suite's manifest `max_tokens`, sends `use_spec = true`, and never sends `max_reasoning_tokens` in `post_chat`", _p_eval_broad_post_chat_fields),
     # Row 4
     ("both Stage 3 programs hardcode `temperature = 0.0` and reject invalid `--reasoning-effort` (checked against the detected model's supported list) or `--max-reasoning-tokens` (`1..16384`, forbidden for `none`)", _p_stage3_temp_and_effort_args),
-    ('`bench/sse_reader.py` (used by both Stage 3 programs and through `muse_context_sweep.py` by Stage 4) accepts only a stream of this form: (1) strict UTF-8 with only `data:`, empty, and `:` comment lines, (2) every `data:` line is one JSON object with no repeated keys (`object_pairs_hook`), finite numbers only (`parse_constant` and `parse_float`), and no non-null `"error"`, (3) at most one choice per event (index `0` or absent), non-null `finish_reason` (`"stop"` or `"length"`) once, `usage` once in or after that event, and `timings` at most once in or after that event with no duplicates, (4) no content or reasoning after the `finish_reason` event, then `[DONE]` once with nothing behind it, (5) whole-number counts only from `usage` with no fallback and equal reasoning counts when both `usage.reasoning_tokens` and `completion_tokens_details.reasoning_tokens` are present (plus visible text on measured requests, unmeasured warm-up/reset/calibration may end empty, no reasoning on `none`, and Thinking On `completion_tokens + reasoning_tokens <= max_tokens + max_reasoning_tokens`)', _p_sse_reader_contract),
+    ('`bench/sse_reader.py` (used by both Stage 3 programs and through `muse_context_sweep.py` by Stage 4) accepts only a stream of this form: (1) strict UTF-8 with LF or CRLF line endings only (CR-only streams and bare CR anywhere are refused), only `data:` (removing at most one leading ASCII space), empty, and `:` comment lines, (2) every `data:` line is one JSON object with no repeated keys (`object_pairs_hook`), finite numbers only (`parse_constant` and `parse_float`), and no non-null `"error"`, (3) at most one choice per event (index `0` or absent), non-null `finish_reason` (`"stop"` or `"length"`) once, `usage` once in or after that event, and `timings` at most once in or after that event with no duplicates (copying only the 13 known fields into the output), (4) no content or reasoning after the `finish_reason` event, then `[DONE]` once with nothing behind it, (5) whole-number counts only from `usage` with no fallback and equal reasoning counts when both `usage.reasoning_tokens` and `completion_tokens_details.reasoning_tokens` are present (plus visible text on measured requests, unmeasured warm-up/reset/calibration may end empty, no reasoning on `none`, and Thinking On `completion_tokens + reasoning_tokens <= max_tokens + max_reasoning_tokens`)', _p_sse_reader_contract),
     ("`timings.cached_prefix_tokens` is required in workloads, prefix probe Turn 2, and every context-sweep request", _p_cached_prefix_required),
     ("`timings.prefill_ms` and cold `timings.cached_prefix_tokens` (`0`, or `0`/`68` for Muse) are required in every prefill request, recording `cached_prefix_tokens` and `prefill_tps = 1000 * (prompt_tokens - cached_prefix_tokens) / prefill_ms`", _p_prefill_ms_required),
-    ('Thinking On `finish_reason != "stop"` stops in workloads, prefix probe, and context-sweep trials', _p_thinking_finish_reason_stop),
+    ('Thinking On `finish_reason != "stop"` stops in workloads, prefix probe (checking Turn 1 before Turn 2 is sent), and context-sweep trials', _p_thinking_finish_reason_stop),
     ("prefix probe Turn 2 sends the full Turn 1 answer", _p_prefix_full_turn2),
     ("`ds1214_head_to_head.py` records the `--conc-tokens` budget it used as `conc_tokens` (diagnostic budgets are allowed, publication requires `128` in `validate.py`)", _p_h2h_conc_tokens_recorded),
     # Row 5
@@ -3178,6 +3307,37 @@ class TestProtocolTableClaims(unittest.TestCase):
             _p_stage4_anchor_meta_and_count(self, tmp)
             _p_stage4_checkpoint_binding(self, tmp)
             _p_stage4_recheck_doubling_midpoint(self, tmp)
+
+    def test_strict_json_anchor_in_validator_and_stage4_raw_text(self):
+        # Directly exercise the anchor loader in both validate.check_concurrency_sweep_meta
+        # and muse_concurrency_sweep.load_level1_anchor_tps using raw TEXT (not Python dicts).
+        bad_cases = [
+            ("dup_key", '"model": "muse-glimmer-1.5-30b-nvfp4",', '"model": "other", "model": "muse-glimmer-1.5-30b-nvfp4",', r"Duplicate JSON key 'model'"),
+            ("nan", '"prefill_ms": 20.0', '"prefill_ms": NaN', r"Non-standard JSON constant 'NaN'"),
+            ("infinity", '"prefill_ms": 20.0', '"prefill_ms": Infinity', r"Non-standard JSON constant 'Infinity'"),
+            ("1e309", '"prefill_ms": 20.0', '"prefill_ms": 1e309', r"Non-finite float '1e309'"),
+        ]
+        for name, old, new, pat in bad_cases:
+            with self.subTest(anchor_case=name):
+                env = FixtureEnv()
+                try:
+                    anchor_path = env.root / env.speed_none_rel
+                    _inject_text_once(anchor_path, old, new)
+                    meta = env.v1["concurrency_sweep"]["muse1"]
+                    sp_entry = env.v1["speed"]["muse1"]
+                    with self.assertRaisesRegex(ValueError, pat):
+                        validate.check_concurrency_sweep_meta(
+                            meta, "muse1", "concurrency_sweep.muse1",
+                            expected_effort="none",
+                            expected_revision=sp_entry["source"]["revision"],
+                            anchor_speed=sp_entry,
+                        )
+                    with self.assertRaisesRegex(RuntimeError, pat):
+                        muse_concurrency_sweep.load_level1_anchor_tps(
+                            str(anchor_path), "muse1", "muse-glimmer-1.5-30b-nvfp4", "local", NEW_REV, "1024"
+                        )
+                finally:
+                    env.close()
 
     def test_committed_validate_cli_exits_zero(self):
         res = subprocess.run([sys.executable, str(REPO_ROOT / "bench/results/validate.py")], capture_output=True, text=True)

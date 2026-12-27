@@ -27,6 +27,7 @@ import urllib.error
 from pathlib import Path
 
 from muse_context_sweep import build_prompt_for_target, detect_model, sse_chat
+from sse_reader import loads_strict_json
 
 
 def unrounded_median_total_tps(repeats) -> float:
@@ -140,7 +141,12 @@ def save_checkpoint(path: Path | None, ckpt: dict):
 
 def load_or_init_checkpoint(path: Path | None, expected_meta: dict) -> dict:
     if path and path.is_file():
-        ckpt = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            ckpt = loads_strict_json(path.read_text(encoding="utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Invalid checkpoint JSON: {exc}") from exc
+        if not isinstance(ckpt, dict):
+            raise RuntimeError(f"Checkpoint JSON must be an object, got {type(ckpt).__name__}")
         meta = ckpt.get("_meta")
         if meta != expected_meta:
             raise RuntimeError(f"Checkpoint metadata mismatch (refusing cross-setup/setting reuse): {meta} != {expected_meta}")
@@ -199,7 +205,12 @@ def measure_pass_resumable(
 def load_level1_anchor_tps(speed_json_path: str, expected_setup: str, expected_model: str, expected_topo: str, expected_rev: str, sz_str: str) -> tuple[float, str]:
     raw = Path(speed_json_path).read_bytes()
     anchor_sha = hashlib.sha256(raw).hexdigest()
-    sp = json.loads(raw.decode("utf-8"))
+    try:
+        sp = loads_strict_json(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Invalid anchor speed.json: {exc}") from exc
+    if not isinstance(sp, dict):
+        raise RuntimeError(f"Anchor speed.json must be an object, got {type(sp).__name__}")
     if sp.get("model") != expected_model:
         raise RuntimeError(f"Anchor speed.json model mismatch: {sp.get('model')} != {expected_model}")
     if sp.get("topology") != expected_topo:

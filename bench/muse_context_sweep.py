@@ -11,7 +11,7 @@ import re
 import time
 import urllib.request
 
-from sse_reader import DEEP_EFFORTS, MUSE_EFFORTS, VALID_EFFORTS, allowed_efforts_for_model, sse_chat as _sse_chat
+from sse_reader import DEEP_EFFORTS, MUSE_EFFORTS, VALID_EFFORTS, allowed_efforts_for_model, loads_strict_json, sse_chat as _sse_chat
 
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
 ZERO_SHA = "0" * 40
@@ -38,7 +38,12 @@ FOLLOWUP_Q = (
 
 def detect_model_info(url: str) -> tuple[str, int]:
     with urllib.request.urlopen(f"{url.rstrip('/')}/v1/models", timeout=15) as r:
-        data = json.loads(r.read().decode("utf-8"))
+        try:
+            data = loads_strict_json(r.read().decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"/v1/models returned invalid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"/v1/models expected JSON object, got {type(data).__name__}")
     entries = data.get("data")
     if not isinstance(entries, list) or not entries or not isinstance(entries[0], dict):
         raise RuntimeError("/v1/models returned empty data")

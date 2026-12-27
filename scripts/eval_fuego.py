@@ -12,12 +12,18 @@ import subprocess
 import sys
 import time
 import urllib.request
+from pathlib import Path
+
+_BENCH_DIR = str(Path(__file__).resolve().parents[1] / "bench")
+if _BENCH_DIR not in sys.path:
+    sys.path.insert(0, _BENCH_DIR)
+from sse_reader import loads_strict_json  # noqa: E402
 
 
 def detect_model(base_url: str) -> str:
     req = urllib.request.Request(f"{base_url.rstrip('/')}/v1/models")
     with urllib.request.urlopen(req, timeout=15) as r:
-        data = json.loads(r.read().decode("utf-8"))
+        data = loads_strict_json(r.read().decode("utf-8"))
         return data["data"][0]["id"]
 
 
@@ -37,7 +43,7 @@ def post_chat(base_url: str, model: str, messages, max_tokens: int = 384, temper
         headers={"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=180) as r:
-        return json.loads(r.read().decode("utf-8"))
+        return loads_strict_json(r.read().decode("utf-8"))
 
 
 def extract_gsm8k_gold(ans: str) -> str:

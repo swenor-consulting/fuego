@@ -12,6 +12,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 REPORT = ROOT / "bench/results/v1.json"
 
+_BENCH_DIR = str(ROOT / "bench")
+if _BENCH_DIR not in sys.path:
+    sys.path.insert(0, _BENCH_DIR)
+from sse_reader import loads_strict_json  # noqa: E402
+
+
+def load_strict_json_file(path: Path, ctx: str):
+    try:
+        return loads_strict_json(path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{ctx}: invalid JSON ({exc})") from exc
+
 PROFILES = {
     "muse1": ("muse", 1, "local"),
     "muse2": ("muse", 2, "switch"),
@@ -412,6 +424,7 @@ def pinned_protocol_sha_for_effort(effort: str) -> str:
     fname = "quality_v1_protocol.json" if effort == "none" else f"quality_v1_protocol_{effort}.json"
     p = ROOT / "bench/results" / fname
     req(p.is_file(), f"missing pinned protocol manifest {fname}")
+    load_strict_json_file(p, fname)
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
@@ -499,7 +512,7 @@ def check_source(src, kinds, ctx):
 
 def check_artifact(run, key, section, ctx):
     src = run["source"]
-    art = json.loads((ROOT / src["artifact"]).read_text(encoding="utf-8"))
+    art = load_strict_json_file(ROOT / src["artifact"], f"{ctx}.artifact")
     model, sparks, topology = PROFILES[key]
     expected_model = {"muse": "muse-glimmer-1.5-30b-nvfp4", "deep": "deepseek-v4.1-flash"}[model]
     mode = f"tp{sparks}-dflash2" if model == "muse" else f"ds1214-tp4-{topology}-dspark"
@@ -771,11 +784,11 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     if is_legacy_pair:
         manifests = allowed_protocol_manifests_for_effort(effort)
         req(proto_sha in manifests, f"{ctx}: protocol_sha256 mismatch for effort {effort}")
-        proto_obj = json.loads(manifests[proto_sha].read_text(encoding="utf-8"))
+        proto_obj = load_strict_json_file(manifests[proto_sha], f"{ctx}.manifest")
     else:
         v15_sha, v15_path = v15_protocol_manifest_for_effort(effort)
         req(proto_sha == v15_sha, f"{ctx}: protocol_sha256 must match quality_v1_5 for effort {effort}")
-        proto_obj = json.loads(v15_path.read_text(encoding="utf-8"))
+        proto_obj = load_strict_json_file(v15_path, f"{ctx}.manifest")
 
     scores = q_entry.get("scores")
     req(isinstance(scores, dict), f"{ctx}: missing quality scores")
@@ -798,7 +811,7 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
             stage1_registry[st1_key] = st1_scores
     ev_art_rel = q_entry["source"].get("artifact")
     req(bool(ev_art_rel), f"{ctx}: requires quality artifact")
-    ev_art = json.loads((ROOT / ev_art_rel).read_text(encoding="utf-8"))
+    ev_art = load_strict_json_file(ROOT / ev_art_rel, f"{ctx}.eval")
     req(ev_art.get("model") == expected_model, f"{ctx}: eval artifact missing or mismatched model")
     req(ev_art.get("topology") == topo_k, f"{ctx}: eval artifact missing or mismatched topology")
     req(ev_art.get("gsm8k_total") == 40 and ev_art.get("humaneval_total") == 20,
@@ -816,7 +829,7 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
         req(isinstance(st1_sha, str) and bool(HEX64.match(st1_sha)), f"{ctx}: invalid stage1.sha256")
         st1_path = resolve_repo_artifact(st1_rel, f"{ctx}.stage1")
         req(hashlib.sha256(st1_path.read_bytes()).hexdigest() == st1_sha, f"{ctx}: stage1 artifact sha256 mismatch")
-        st1_art = json.loads(st1_path.read_text(encoding="utf-8"))
+        st1_art = load_strict_json_file(st1_path, f"{ctx}.stage1")
         check_artifact_schema(st1_art, "stage1", f"{ctx}.stage1")
         expected_mode = f"tp{PROFILES[profile_key][1]}-dflash2" if model_k == "muse" else f"ds1214-tp4-{topo_k}-dspark"
         req(st1_art.get("model") == expected_model, f"{ctx}: stage1 artifact model mismatch")
@@ -914,7 +927,7 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     check_artifact(sp_entry, profile_key, "speed", f"{ctx}.speed")
     sp_art_rel = sp_entry["source"].get("artifact")
     req(bool(sp_art_rel), f"{ctx}: requires speed artifact")
-    sp_art = json.loads((ROOT / sp_art_rel).read_text(encoding="utf-8"))
+    sp_art = load_strict_json_file(ROOT / sp_art_rel, f"{ctx}.speed")
     req(sp_art.get("model") == expected_model, f"{ctx}.speed: artifact missing or mismatched model")
     req(sp_art.get("topology") == topo_k, f"{ctx}.speed: artifact missing or mismatched topology")
     sp_max_seq = None
@@ -1121,7 +1134,7 @@ def check_concurrency_sweep_meta(meta, profile_key, ctx, expected_effort="none",
     req(is_valid_iso_utc(meta["measured_at"]), f"{ctx}: invalid measured_at")
     art = resolve_repo_artifact(meta["artifact"], ctx)
     req(hashlib.sha256(art.read_bytes()).hexdigest() == meta["sha256"], f"{ctx}: sha256 mismatch")
-    art_obj = json.loads(art.read_text(encoding="utf-8"))
+    art_obj = load_strict_json_file(art, ctx)
     check_artifact_schema(art_obj, "stage4", ctx)
     req(art_obj.get("setup") == profile_key and art_obj.get("engine_revision") == meta["revision"],
         f"{ctx}: artifact setup/revision mismatch")
@@ -1139,7 +1152,7 @@ def check_concurrency_sweep_meta(meta, profile_key, ctx, expected_effort="none",
         f"{ctx}: revision disagrees with anchor speed revision")
     anchor_rel = anchor_speed.get("source", {}).get("artifact")
     anchor_path = resolve_repo_artifact(anchor_rel, f"{ctx}.anchor")
-    anchor_sp = json.loads(anchor_path.read_text(encoding="utf-8"))
+    anchor_sp = load_strict_json_file(anchor_path, f"{ctx}.anchor")
     anchor_cs = anchor_sp.get("context_sweep")
     req(isinstance(anchor_cs, dict), f"{ctx}: anchor speed artifact missing context_sweep")
     req(anchor_cs.get("model") == art_obj["model"] and anchor_cs.get("topology") == art_obj["topology"]
@@ -1230,7 +1243,7 @@ def check_concurrency_sweep_meta(meta, profile_key, ctx, expected_effort="none",
 
 
 def validate():
-    data = json.loads(REPORT.read_text(encoding="utf-8"))
+    data = load_strict_json_file(REPORT, "v1.json")
     req({"version", "status", "references", "speed", "quality"} <= set(data) <= {"version", "status", "references", "speed", "quality", "concurrency_sweep", "variants"}, "Unexpected top-level keys")
     req(data["version"] == 1, "version must be 1")
 
@@ -1272,7 +1285,7 @@ def validate():
         check_artifact(run, key, "speed", f"speed.{key}")
         art_rel = run.get("source", {}).get("artifact")
         if art_rel:
-            art_data = json.loads((ROOT / art_rel).read_text(encoding="utf-8"))
+            art_data = load_strict_json_file(ROOT / art_rel, f"speed.{key}")
             if "context_sweep" in art_data:
                 is_ready = status.get(key) == "ready"
                 check_context_sweep(
@@ -1382,7 +1395,7 @@ def validate():
 
 
 def validate_cloud(cloud_path: Path):
-    data = json.loads(cloud_path.read_text(encoding="utf-8"))
+    data = load_strict_json_file(cloud_path, "cloud_v1.json")
     req(set(data) == {"version", "protocol_sha256", "models"}, "cloud_v1.json: unexpected top-level keys")
     req(data["version"] == 1, "cloud_v1.json: version must be 1")
     req(data["protocol_sha256"] == pinned_protocol_sha_for_effort("none"), "cloud_v1.json: top-level protocol_sha256 must match none protocol")
@@ -1423,7 +1436,7 @@ def validate_cloud(cloud_path: Path):
         if st in ("ready", "tuning") and "eval_sha256" in entry:
             ev_path = resolve_repo_artifact(f"bench/results/runs/cloud/{slug}/eval.json", f"cloud.{slug}.eval")
             req(hashlib.sha256(ev_path.read_bytes()).hexdigest() == entry["eval_sha256"], f"cloud.{slug}: eval_sha256 mismatch")
-            ev = json.loads(ev_path.read_text(encoding="utf-8"))
+            ev = load_strict_json_file(ev_path, f"cloud.{slug}.eval")
             req(ev.get("model_id") == entry["model_id"] and ev.get("reasoning_effort") == eff, f"cloud.{slug}: eval metadata mismatch")
             req(ev.get("protocol_sha256") == expected_proto, f"cloud.{slug}: eval protocol_sha256 mismatch")
             req(ev.get("access_path") == "subscription-cli" and ev.get("tools_enabled") is False and ev.get("web_search_enabled") is False,
@@ -1446,7 +1459,7 @@ def validate_cloud(cloud_path: Path):
             req("eval_sha256" in entry and "speed_sha256" in entry, f"cloud.{slug}: ready entry requires eval_sha256 and speed_sha256")
             sp_path = resolve_repo_artifact(f"bench/results/runs/cloud/{slug}/speed.json", f"cloud.{slug}.speed")
             req(hashlib.sha256(sp_path.read_bytes()).hexdigest() == entry["speed_sha256"], f"cloud.{slug}: speed_sha256 mismatch")
-            sp = json.loads(sp_path.read_text(encoding="utf-8"))
+            sp = load_strict_json_file(sp_path, f"cloud.{slug}.speed")
             req(sp.get("model_id") == entry["model_id"] and sp.get("reasoning_effort") == eff and sp.get("output_budget") == 256,
                 f"cloud.{slug}: speed metadata mismatch")
             req(isinstance(sp.get("sizes"), dict) and len(sp["sizes"]) > 0, f"cloud.{slug}: speed sizes empty")
@@ -1488,6 +1501,8 @@ def validate_cloud(cloud_path: Path):
         elif "observations_sha256" in entry:
             obs_path = resolve_repo_artifact(f"bench/results/runs/cloud/{slug}/observations.json", f"cloud.{slug}.observations")
             req(hashlib.sha256(obs_path.read_bytes()).hexdigest() == entry["observations_sha256"], f"cloud.{slug}: observations_sha256 mismatch")
+            obs = load_strict_json_file(obs_path, f"cloud.{slug}.observations")
+            req(isinstance(obs, dict), f"cloud.{slug}: observations artifact must be object")
 
     print(f"OK: {cloud_path.relative_to(ROOT)} validated ({len(models)} cloud entries)")
 

@@ -2,7 +2,9 @@
 """Strict shared SSE chat-completion reader for Fuego benchmark scripts.
 
 Accepts only streams matching:
-1. Strict UTF-8 (no errors="replace"); only "data:", empty lines, and ":" comments.
+1. Strict UTF-8 (no errors="replace"); LF or CRLF line endings only (CR-only streams
+   and bare CR anywhere are refused); only "data:" (removing at most one leading ASCII
+   space), empty lines, and ":" comments.
 2. Every data line (except [DONE]) is one JSON object with no repeated keys at any depth,
    finite numbers only, and no non-null "error".
 3. At most one choice per event (index 0 or absent); non-null finish_reason ("stop" or
@@ -22,6 +24,22 @@ import urllib.request
 VALID_EFFORTS = {"none", "low", "medium", "high", "xhigh", "enabled"}
 MUSE_EFFORTS = {"none", "low", "medium", "high", "xhigh"}
 DEEP_EFFORTS = {"none", "enabled"}
+
+KNOWN_TIMINGS_FIELDS = (
+    "mode",
+    "prompt_tokens",
+    "cached_prefix_tokens",
+    "completion_tokens",
+    "prefill_ms",
+    "decode_ms",
+    "tok_per_sec",
+    "rounds",
+    "avg_tok_per_round",
+    "draft_ms_avg",
+    "verify_ms_avg",
+    "saguaro_hits",
+    "saguaro_misses",
+)
 
 
 def allowed_efforts_for_model(model: str) -> set[str]:
@@ -53,6 +71,16 @@ def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
     return out
 
 
+def loads_strict_json(text: str):
+    """Parse JSON strictly: refuse repeated keys at any depth, NaN/Infinity, and non-finite floats (e.g. 1e309)."""
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_float,
+        object_pairs_hook=_reject_duplicate_keys,
+    )
+
+
 def _require_obj(val, label: str) -> dict:
     if not isinstance(val, dict):
         raise RuntimeError(f"Expected JSON object for {label}, got {type(val).__name__}")
@@ -82,7 +110,16 @@ def read_sse_stream(
             text = bytes(raw).decode("utf-8")
         except UnicodeDecodeError as exc:
             raise RuntimeError(f"Invalid UTF-8 in SSE stream: {exc}") from exc
-        line = text[:-2] if text.endswith("\r\n") else (text[:-1] if text.endswith(("\n", "\r")) else text)
+        if text.endswith("\r\n"):
+            line = text[:-2]
+        elif text.endswith("\n"):
+            line = text[:-1]
+        else:
+            line = text
+        if "\r" in line:
+            raise RuntimeError(f"Bare CR in SSE line: {line!r}")
+        if "\n" in line:
+            raise RuntimeError(f"Embedded LF in SSE line: {line!r}")
 
         if saw_done:
             if line == "":
@@ -93,19 +130,14 @@ def read_sse_stream(
         if not line.startswith("data:"):
             raise RuntimeError(f"Unexpected SSE line: {line!r}")
 
-        payload = line[5:].strip()
+        payload = line[6:] if line.startswith("data: ") else line[5:]
         if payload == "[DONE]":
             saw_done = True
             t_end = time.perf_counter()
             continue
 
         try:
-            obj = json.loads(
-                payload,
-                parse_constant=_reject_json_constant,
-                parse_float=_parse_finite_float,
-                object_pairs_hook=_reject_duplicate_keys,
-            )
+            obj = loads_strict_json(payload)
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"Malformed JSON in SSE data line: {exc}") from exc
         if not isinstance(obj, dict):
@@ -209,6 +241,7 @@ def read_sse_stream(
     if max_reasoning_tokens is not None and comp_toks + reasoning_toks > max_tokens + max_reasoning_tokens:
         raise RuntimeError(f"Token total ({comp_toks} + {reasoning_toks}) exceeds {max_tokens + max_reasoning_tokens}")
 
+    clean_timings = {k: timings[k] for k in KNOWN_TIMINGS_FIELDS if k in timings} if timings is not None else {}
     decode_tps = ((comp_toks - 1) / gen_s) if comp_toks > 1 else (comp_toks / max(total_ms * 1e-3, 1e-6))
     return {
         "prompt_tokens": prompt_toks,
@@ -218,7 +251,7 @@ def read_sse_stream(
         "total_ms": round(total_ms, 2),
         "decode_tps": round(decode_tps, 2) if decode_tps >= 0.01 else float(f"{decode_tps:.6g}"),
         "finish_reason": finish_reason,
-        "timings": timings if timings is not None else {},
+        "timings": clean_timings,
         "_text": "".join(text_parts),
     }
 
