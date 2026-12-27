@@ -45,7 +45,7 @@ impl StackRun<'_> {
         let rows = self.input.check(recipe)?;
         let state_bytes = self.input.hidden.len();
         let metadata = self.input.tags.len() + self.input.rope.len() + self.input.modulation.len();
-        let work_bytes = unsafe { h3_workspace_bytes(rows as i32) };
+        let work_bytes = unsafe { h3_workspace_bytes(rows as i32, self.input.levels.len() as i32) };
         let projection_bytes = unsafe { fuego_cublaslt_workspace_bytes() };
         let transfer_bytes = STAGING_BYTES.min(state_bytes);
         let run_bytes =
