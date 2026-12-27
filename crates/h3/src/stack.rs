@@ -7,7 +7,7 @@ use fuego_bundle::{MemoryBudget, PreparedBundle, Reservation, Upload, STAGING_BY
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
+    fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
 };
@@ -49,7 +49,8 @@ impl Index {
             ));
         }
         if index.upstream_repository.is_empty()
-            || !lower_hex(&index.upstream_revision, 40)
+            || !matches!(index.upstream_revision.len(), 40 | 64)
+            || !lower_hex(&index.upstream_revision, index.upstream_revision.len())
             || !lower_hex(&index.adapter_sha256, 64)
         {
             return Err("invalid H3 stack model or adapter identity".into());
@@ -82,7 +83,12 @@ impl Stack {
     /// Full file hashes are checked during `verify` or `load`, not preflight.
     pub fn open(root: &Path, sha256: &str) -> Result<Self, String> {
         let mut bytes = Vec::new();
-        File::open(root.join("stack.json"))
+        let index_path = root.join("stack.json");
+        let meta = fs::symlink_metadata(&index_path).map_err(|e| format!("H3 stack.json: {e}"))?;
+        if !meta.is_file() {
+            return Err("H3 stack.json: expected a regular file".into());
+        }
+        File::open(index_path)
             .and_then(|f| f.take(MAX_INDEX_BYTES + 1).read_to_end(&mut bytes))
             .map_err(|e| format!("H3 stack.json: {e}"))?;
         if bytes.len() as u64 > MAX_INDEX_BYTES {

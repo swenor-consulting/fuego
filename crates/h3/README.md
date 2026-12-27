@@ -121,7 +121,8 @@ order, each with integer `block` and the lowercase `bundle_sha256` of that
 block's `bundle.json`. `b00/` through `b49/` use the standalone block-bundle
 format above, with the corresponding ordinal in `block.json`. Export the same
 effective weights as the original (add the adapter, round once); loading
-never merges or casts weights. Pin the SHA-256 of `stack.json` independently.
+never merges or casts weights. Use stable local files and pin the SHA-256 of
+the regular `stack.json` file independently.
 
 ```sh
 cargo run --locked --release -p fuego-h3 --bin h3-stack-check -- \

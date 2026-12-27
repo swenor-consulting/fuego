@@ -25,7 +25,10 @@ impl Inventory {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&root).unwrap();
-        let revision = "a".repeat(40);
+        let revision = "a".repeat(match recipe {
+            Recipe::Fl2va => 40,
+            Recipe::Singularity => 64,
+        });
         let adapter = "b".repeat(64);
         let repository = "local/synthetic";
         let mut size = 0;
