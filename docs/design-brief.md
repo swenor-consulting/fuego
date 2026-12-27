@@ -34,7 +34,7 @@ Changing one of these needs the owner's approval and a `Gate:` line in the pull 
 | Workspace Rust types | Linux with Rust, `gcc`, `ar`, and `libibverbs-dev`, no CUDA | `FUEGO_SKIP_CUDA=1 cargo check --locked --workspace` |
 | Model and engine pure Rust logic | Linux with Rust, `gcc`, `ar`, and `libibverbs-dev`, no CUDA | `FUEGO_SKIP_CUDA=1 RUSTFLAGS="-C link-arg=-Wl,--unresolved-symbols=ignore-all" cargo test --locked -p fuego -p fuego-model` |
 | Kernels, model, engine with CUDA | DGX Spark with CUDA 13.0 | `cargo test --locked -p fuego -p fuego-model` |
-| Live HTTP and SSE contract | DGX Spark with a running server | `scripts/ci_spark.sh --url URL` |
+| Live HTTP and SSE contract | DGX Spark with a running server | `python3 bench/test_engine_contract.py --url URL` |
 
 The Fleet lanes have no CUDA compiler. The CPU checks cover Rust types and pure logic; they do not build or run GPU code or replace Spark proof. Run the Spark checks without the skip switch or the test linker flag. A change to GPU code, the model, the engine or the transport is not verified until it ran on a Spark. Say so in the pull request instead of claiming it, and keep the pull request open until Main has arranged the run.
 

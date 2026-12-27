@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -134,6 +135,7 @@ def sessions(commits=None, slow=1.0, order=spark_speed.ORDER):
         out.append({
             "build": build, "commit": commits[build], "started": 1000.0 + 100 * i, "machine": "m",
             "binary_sha256": build, "model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 1, "samples": samples,
+            "warmup_workloads": [name for name, _, _ in spark_speed.WORKLOADS],
         })
     return out
 
@@ -218,7 +220,7 @@ class TestSpeed(unittest.TestCase):
                 else:
                     self.assertRaises(ci_gate.GateError, spark_speed.server_pid)
 
-    def test_measure_allows_empty_reset_and_warmup(self):
+    def test_measure_excludes_each_cold_workload(self):
         import sse_reader  # noqa: E402
 
         class _FakeSSEResp:
@@ -229,7 +231,7 @@ class TestSpeed(unittest.TestCase):
             def __exit__(self, *a):
                 return False
 
-        def make_stream(empty: bool, max_tok: int):
+        def make_stream(empty: bool, max_tok: int, cold=False):
             ct = 0 if empty else max_tok
             lines = []
             if not empty:
@@ -255,7 +257,8 @@ class TestSpeed(unittest.TestCase):
                     "completion_tokens": ct + (1 if empty else 0),
                     "prefill_ms": 5.0, "decode_ms": 100.0 if not empty else 0.0,
                     "tok_per_sec": 50.0 if not empty else 0.0,
-                    "rounds": 10 if not empty else 0, "avg_tok_per_round": 2.0 if not empty else 0.0,
+                    "rounds": (99 if cold else 10) if not empty else 0,
+                    "avg_tok_per_round": 2.0 if not empty else 0.0,
                     "draft_ms_avg": 1.0 if not empty else 0.0, "verify_ms_avg": 2.0 if not empty else 0.0,
                     "saguaro_hits": 0, "saguaro_misses": 0,
                 },
@@ -263,12 +266,14 @@ class TestSpeed(unittest.TestCase):
             lines.extend([f"data: {json.dumps(last)}\n".encode("utf-8"), b"\n", b"data: [DONE]\n", b"\n"])
             return lines
 
-        calls = [0]
+        seen = set()
         def fake_urlopen(req, timeout=None):
-            calls[0] += 1
             body = json.loads(req.data.decode("utf-8"))
-            # Call 1 = 1-token AR reset (empty ok), call 2 = unmeasured warmup (empty ok), calls 3.. = measured
-            return _FakeSSEResp(make_stream(empty=(calls[0] <= 2), max_tok=body["max_tokens"]))
+            prompt = body["messages"][0]["content"]
+            cold = prompt not in seen
+            seen.add(prompt)
+            return _FakeSSEResp(make_stream(empty=(body.get("use_spec") is False),
+                                            max_tok=body["max_tokens"], cold=cold))
 
         with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
              mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
@@ -276,13 +281,18 @@ class TestSpeed(unittest.TestCase):
              mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=fake_urlopen):
             pid, sess = spark_speed.measure("http://127.0.0.1:18080", "head", "a" * 40)
         self.assertEqual(pid, os.getpid())
-        self.assertEqual(len(sess["samples"]), len(spark_speed.WORKLOADS) * spark_speed.ROUNDS)
+        self.assertEqual(
+            [(s["workload"], s["rounds"]) for s in sess["samples"]],
+            [(name, 10) for name, _, _ in spark_speed.WORKLOADS] * spark_speed.ROUNDS,
+        )
+        self.assertEqual(sess["warmup_workloads"], [name for name, _, _ in spark_speed.WORKLOADS])
         # A measured workload returning empty completion must still fail.
-        calls[0] = 0
+        calls = [0]
         def empty_measured_urlopen(req, timeout=None):
             calls[0] += 1
             body = json.loads(req.data.decode("utf-8"))
-            return _FakeSSEResp(make_stream(empty=(calls[0] == 3), max_tok=body["max_tokens"]))
+            first_timed = len(spark_speed.WORKLOADS) + 2
+            return _FakeSSEResp(make_stream(empty=(calls[0] in (1, 2, first_timed)), max_tok=body["max_tokens"]))
         with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
              mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
              mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])), \
@@ -339,18 +349,67 @@ class TestSpeed(unittest.TestCase):
 
 
 class FakeServer(BaseHTTPRequestHandler):
+    model = "muse-glimmer-1.5-30b-nvfp4"
+    deep_model = "deepseek-v4.1-flash"
+
     def reply(self, body):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(json.dumps(body).encode())
 
     def do_GET(self):
-        model = "muse-glimmer-1.5-30b-nvfp4"
-        self.reply({"model": model, "tp_size": 1} if self.path == "/health" else {"data": [{"id": model}]})
+        model = self.server.model
+        tp = 4 if model == self.deep_model else 1
+        self.reply({"model": model, "tp_size": tp} if self.path == "/health" else {"data": [{"id": model}]})
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
-        self.reply({"choices": [{"message": {"content": "x"}}], "timings": {}})
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/tokenize":
+            self.reply({"count": len(body["prompt"].split())})
+            return
+        model, scenario = self.server.model, self.server.scenario
+        with self.server.arrival_lock:
+            n = self.server.arrivals
+            self.server.arrivals += 1
+        spec = body["use_spec"]
+        ct = body["max_tokens"]
+        pt = len(body["messages"][0]["content"].split()) + 8
+        setup, draft = ("ds1214-tp4-switch", "dspark") if model == self.deep_model else ("tp1", "dflash2")
+        width = 4 if n >= 13 else (2 if n >= 9 else 1)
+        if width == 1 or scenario == "no-batch":
+            suffix = draft if spec else "ar"
+        else:
+            suffix = f"bdspark{width}" if model == self.deep_model else "dflash2-batch"
+        mismatch = ((scenario == "late-repeat" and n == 1)
+                    or (scenario == "spec-only" and spec and width == 1)
+                    or (scenario == "c4-only" and width == 4))
+        text = "word " * (ct - 1) + ("other" if mismatch else "word")
+        common = {"id": "test", "object": "chat.completion.chunk", "model": model}
+        first = common | {"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}]}
+        last = common | {
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+            "usage": {
+                "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct,
+                "prompt_tokens_details": {"cached_tokens": 0},
+                "completion_tokens_details": {"reasoning_tokens": 0},
+            },
+            "timings": {
+                "mode": f"{setup}-{suffix}", "prompt_tokens": pt, "cached_prefix_tokens": 0,
+                "completion_tokens": ct, "prefill_ms": 5.0, "decode_ms": 100.0,
+                "tok_per_sec": 50.0, "rounds": ct // 2 if spec else ct,
+                "avg_tok_per_round": 2.0 if spec else 1.0, "draft_ms_avg": 1.0 if spec else 0.0,
+                "verify_ms_avg": 2.0, "saguaro_hits": 0, "saguaro_misses": 0,
+            },
+        }
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(f"data: {json.dumps(first)}\n\n".encode())
+        self.wfile.flush()
+        if width > 1:
+            self.server.waves[(n - 9) // 2 if width == 2 else 2].wait(timeout=3)
+            time.sleep(0.025)
+        self.wfile.write(f"data: {json.dumps(last)}\n\ndata: [DONE]\n\n".encode())
 
     def log_message(self, *args):
         pass
@@ -377,7 +436,8 @@ class TestScript(unittest.TestCase):
         nvcc = "/usr/local/cuda/bin/nvcc"
         self.assertEqual(script.count(nvcc), 1)
         self.write("scripts/ci_spark.sh", script.replace(nvcc, str(self.bin / "nvcc")))
-        for name in ("scripts/ci_gate.py", "scripts/spark_speed.py", "bench/ds1214_head_to_head.py", "bench/sse_reader.py", "bench/results/v1.json"):
+        for name in ("scripts/ci_gate.py", "scripts/spark_speed.py", "scripts/spark_parity.py",
+                     "bench/ds1214_head_to_head.py", "bench/sse_reader.py", "bench/results/v1.json"):
             self.write(name, (ROOT / name).read_text(encoding="utf-8"))
         self.write("bench/results/validate.py", "")
         for test in ("bench/results/test_validate.py", "scripts/test_ci_gate.py"):
@@ -412,18 +472,27 @@ class TestScript(unittest.TestCase):
         self.write(name, text)
         self.commit()
 
-    def serve(self):
+    def serve(self, *, scenario="equal", deep=False):
         server = ThreadingHTTPServer(("127.0.0.1", 0), FakeServer)
+        server.model = FakeServer.deep_model if deep else FakeServer.model
+        server.scenario = scenario
+        server.arrival_lock = threading.Lock()
+        server.arrivals = 0
+        server.waves = [threading.Barrier(n) for n in (2, 2, 4)]
         threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return ["--url", f"http://127.0.0.1:{server.server_port}"]
 
-    def speed(self, slow=1.0, **commits):
+    def speed(self, slow=1.0, *, deep=False, **commits):
         """Arguments with a measurement of main against HEAD."""
         built = {"base": self.git("rev-parse", "main"), "head": self.git("rev-parse", "HEAD"), **commits}
         path = self.tmp / "speed.json"
-        path.write_text(json.dumps({"sessions": sessions(built, slow)}), encoding="utf-8")
+        data = sessions(built, slow)
+        if deep:
+            for session in data:
+                session.update(model=FakeServer.deep_model, tp_size=4)
+        path.write_text(json.dumps({"sessions": data}), encoding="utf-8")
         return ["--speed-file", str(path)]
 
     def run_gate(self, *args, base="main"):
@@ -453,19 +522,73 @@ class TestScript(unittest.TestCase):
         self.assertEqual((code, receipt["overall_status"]), (0, "PASSED"), out)
         self.assertEqual((receipt["verified_models"], receipt["pending_maintainer_models"]), (["muse"], ["deepseek"]))
         self.assertEqual(receipt["engine_contract_suite"], "passed (15/15)")
+        parity = receipt["exact_ar_parity"]
+        self.assertIn("passed (C=1 contexts", parity)
+        self.assertIn("decode boundaries 2048; prefill chunk 1024", parity)
+        self.assertIn("C=2 4/4 equal (measured, not required); C=4 4/4 equal", parity)
         self.assertIn("passed (head against base, 5 workloads", receipt["decode_speed_check"])
         self.assertNotIn("max_drop_pct", receipt)
 
+    def test_repeat_ar_that_differs_late_fails_at_its_context(self):
+        self.change()
+        config = self.tmp / "config.json"
+        config.write_text(json.dumps({"text_config": {
+            "index_topk": 480, "compress_ratios": [0, 1, 2], "sliding_window": 128,
+        }}))
+        code, out, receipt = self.run_gate(*self.serve(scenario="late-repeat", deep=True),
+                                           "--profile", "deep4-switch", "--model-config", str(config), *self.speed(deep=True))
+        parity = receipt["exact_ar_parity"]
+        self.assertEqual(code, 1, out)
+        self.assertIn("decode boundaries 128, 480, 961", parity)
+        self.assertIn("prompt 1 repeat AR: first difference at context ~1033", parity)
+
+    def test_speculative_only_difference_fails(self):
+        self.change()
+        code, out, receipt = self.run_gate(*self.serve(scenario="spec-only"), "--profile", "muse1", *self.speed())
+        self.assertEqual(code, 1, out)
+        self.assertIn("prompt 1 spec vs AR: first difference at context", receipt["exact_ar_parity"])
+        self.assertNotIn("repeat AR:", receipt["exact_ar_parity"])
+
+    def test_four_request_difference_is_measured_but_not_required(self):
+        self.change()
+        code, out, receipt = self.run_gate(*self.serve(scenario="c4-only"), "--profile", "muse1", *self.speed())
+        self.assertEqual(code, 0, out)
+        parity = receipt["exact_ar_parity"]
+        self.assertIn("C=2 4/4 equal (measured, not required)", parity)
+        self.assertIn("C=4 0/4 equal (measured, not required): group 1 prompt 1: first difference at context", parity)
+
+    def test_unbatched_requests_do_not_prove_batch_coverage(self):
+        self.change()
+        code, out, receipt = self.run_gate(*self.serve(scenario="no-batch"), "--profile", "muse1", *self.speed())
+        self.assertEqual(code, 1, out)
+        self.assertIn("no matching speculative batch mode", receipt["exact_ar_parity"])
+
+    def test_needles_runner_success_does_not_pass_quality(self):
+        self.change()
+        smb = self.tmp / "smb"
+        (smb / ".git").mkdir(parents=True)
+        (smb / "run.py").write_text("print('Needles: 6/12')\n")
+        code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed(),
+                                           "--sparkmodelbench", "--smb-dir", str(smb),
+                                           "--smb-out", str(self.tmp / "smb-out"), "--smb-lanes", "needles",
+                                           "--smb-metadata", str(self.tmp / "smb-meta.json"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("Needles: 6/12", out)
+        self.assertEqual(receipt["needles"], "measured (no base comparison or quality threshold)")
+
     def test_speed_needs_a_measurement_of_these_builds(self):
         self.change()
-        server = [*self.serve(), "--profile", "muse1"]
-        self.assert_refused("not found", *server, "--speed-file", str(self.tmp / "missing.json"))
-        self.assert_incomplete(["speed: not run"], *server)
+
+        def server():
+            return [*self.serve(), "--profile", "muse1"]
+
+        self.assert_refused("not found", *server(), "--speed-file", str(self.tmp / "missing.json"))
+        self.assert_incomplete(["speed: not run"], *server())
         head = self.git("rev-parse", "HEAD")[:12]
         old = self.speed(head="c" * 40)
-        self.assert_incomplete([f"speed: inconclusive (head was measured at cccccccccccc, this run needs {head})"], *server, *old)
+        self.assert_incomplete([f"speed: inconclusive (head was measured at cccccccccccc, this run needs {head})"], *server(), *old)
         (self.tmp / "speed.json").write_text("{}", encoding="utf-8")
-        self.assert_incomplete(["speed: failed (check stopped with an error, see log)"], *server, *old)
+        self.assert_incomplete(["speed: failed (check stopped with an error, see log)"], *server(), *old)
 
     def test_speed_base_is_the_merge_base(self):
         self.change()
@@ -496,7 +619,7 @@ class TestScript(unittest.TestCase):
             ["cargo: failed (see log)", "contract: failed (13/15)", f"speed: failed ({slow}; limit -2%)"],
             *self.serve(), "--profile", "muse1", *self.speed(slow=0.9),
         )
-        self.assertEqual(receipt["exact_ar_parity"], "passed (5/5 exact AR)")
+        self.assertTrue(receipt["exact_ar_parity"].startswith("passed ("))
 
     def test_contract_suite_without_summary(self):
         self.change("bench/test_engine_contract.py", "")

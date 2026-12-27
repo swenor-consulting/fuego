@@ -34,6 +34,7 @@ GATE_FILES = {
     "scripts/ci_spark.sh",
     "scripts/ci_gate.py",
     "scripts/spark_speed.py",
+    "scripts/spark_parity.py",
     "scripts/test_ci_gate.py",
     "bench/ds1214_head_to_head.py",
     "bench/sse_reader.py",
@@ -164,7 +165,8 @@ def verdict(required, gates, served, dirty):
         missing.append(f"{'/'.join(LIVE_GATES)}: not run against {target}")
     elif target:
         needed += LIVE_GATES
-    needed += [g for g, (status, _) in gates.items() if status != "passed" and g not in needed]
+    needed += [g for g, (status, _) in gates.items()
+               if (g, status) != ("needles", "measured") and status != "passed" and g not in needed]
     missing = [p for p in map(problem, needed) if p] + missing
     if dirty:
         missing.append(f"clean commit: {dirty} uncommitted files")
@@ -216,6 +218,7 @@ def report(a):
         "exact_ar_parity": show("parity"),
         "decode_speed_check": show("speed"),
         "sparkmodelbench": show("sparkmodelbench"),
+        "needles": show("needles"),
     }
     custom_drop = a.max_drop_pct != DEFAULT_MAX_DROP_PCT
     if custom_drop:
@@ -242,6 +245,7 @@ def report(a):
     print(f"- Exact AR Parity: `{show('parity')}`")
     print(f"- Decode Speed Check: `{show('speed')}`" + (f" (non-default `--max-drop-pct {a.max_drop_pct:g}`)" if custom_drop else ""))
     print(f"- SparkModelBench Protocol 4: `{show('sparkmodelbench')}`")
+    print(f"- SparkModelBench Needles quality: `{show('needles')}`")
     print(f"- Receipt: `{a.out}` (sha256 prefix `{digest}`)")
     print("========================================")
 

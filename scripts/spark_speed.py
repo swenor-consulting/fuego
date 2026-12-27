@@ -82,6 +82,7 @@ def measure(url, build, commit):
         "binary_sha256": hashlib.sha256(Path(f"/proc/{pid}/exe").read_bytes()).hexdigest(),
         "model": health.get("model"),
         "tp_size": health.get("tp_size"),
+        "warmup_workloads": [],
         "samples": [],
     }
     # A plain AR request drops the prefix cache. Otherwise its values, and with them the tokens per round,
@@ -90,15 +91,17 @@ def measure(url, build, commit):
         url, model, [{"role": "user", "content": "Say hello."}], 1,
         extra={"reasoning_effort": "none", "use_spec": False}, allow_empty_completion=True,
     )
-    # The last workload is the warmup: each measured request then follows the same request as in later rounds.
-    for i, (name, prompt, max_tokens) in enumerate([WORKLOADS[-1]] + WORKLOADS * ROUNDS):
+    # Warm each workload before either measured round, in the same order as measurement.
+    for i, (name, prompt, max_tokens) in enumerate(WORKLOADS * (ROUNDS + 1)):
+        warmup = i < len(WORKLOADS)
         r = sse_chat(
             url, model, [{"role": "user", "content": prompt}], max_tokens,
-            extra={"reasoning_effort": "none"}, allow_empty_completion=(i == 0),
+            extra={"reasoning_effort": "none"}, allow_empty_completion=warmup,
         )
         if server_pid() != pid:
             raise GateError("the server changed during the measurement")
-        if i == 0:
+        if warmup:
+            session["warmup_workloads"].append(name)
             continue
         rounds = r["timings"].get("rounds") or 0
         sample = {
@@ -154,6 +157,8 @@ def problem(sessions, max_drop_pct, expected=None, same_binary_ok=True):
 
     names = [w[0] for w in WORKLOADS]
     for s in sessions:
+        if s.get("warmup_workloads") != names:
+            return "a session did not warm every workload; remeasure both builds"
         if [x["workload"] for x in s["samples"]] != names * ROUNDS:
             return "a session does not hold every workload"
     for name in names:
