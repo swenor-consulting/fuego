@@ -57,14 +57,14 @@ These code paths are not part of any published setup:
 
 ## 4. Measurement & Ranking Model
 
-- **Quality Score (FIRE):** Accuracy across 240 stratified tasks (60 GPQA Diamond, 60 MMLU-Pro, 60 IFEval, 60 LiveCodeBench). The current `quality_v1_4_protocol*.json` manifests use `max_tokens=4096, temperature=0.0, top_p=1.0` for Thinking Off and `max_tokens=16384, temperature=1.0, top_p=0.95` with deterministic per-item seeds for Thinking On. Published results keep the manifest used to measure them.
+- **Quality Score (FIRE):** Accuracy across 240 stratified tasks (60 GPQA Diamond, 60 MMLU-Pro, 60 IFEval, 60 LiveCodeBench). The current `quality_v1_5_protocol*.json` manifests use `max_tokens=4096, temperature=0.0, top_p=1.0` for Thinking Off and `max_tokens=16384, temperature=1.0, top_p=0.95` with deterministic per-item seeds for Thinking On. Published results keep the manifest used to measure them.
 - **Solve Speed (headline):** `100 * 10 / (mean_solve_s + 10)`, where `mean_solve_s` is the mean wall-clock solve time in seconds across the 240 FIRE questions.
 - **Token Speed & Team Speed:** Measured separately at 1K, 8K, and 32K input sizes; see the [testing protocol](bench/TESTING_PROTOCOL.md) for the score definitions.
 - **Best Value (Fuego's Pick):** For every model (local and cloud), Fuego tests all supported thinking levels and picks the highest combined `0.5 * Quality + 0.5 * Speed` setting as its opinionated recommendation.
 
 ## 5. Active Roadmap
 
-1. **Complete Solve Speed + Thinking sweeps** across DeepSeek 4-Spark (Off + On) and Muse 1/2/4-Spark (Off + Low/Medium/High) using the `quality_v1_4_protocol*.json` manifests.
+1. **Complete Solve Speed + Thinking sweeps** across DeepSeek 4-Spark (Off + On) and Muse 1/2/4-Spark (Off + Low/Medium/High) using the `quality_v1_5_protocol*.json` manifests.
 2. **SparkModelBench Protocol 4 readiness** (`Enntity/sparkmodelbench`):
    - Batched context > 16K for Staggered C4 and expanded DeepSeek context (64K/128K) for 2-hop needles.
    - Streaming `tool_calls` on DeepSeek and multi-slot prefix cache for concurrent agent loops.

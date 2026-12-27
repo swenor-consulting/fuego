@@ -62,7 +62,7 @@ jobs:
       - name: Validate benchmark registries and artifact checksums
         run: |
           python3 bench/results/validate.py
-          python3 -m unittest bench/results/test_validate.py bench/results/test_eval_broad.py -v
+          python3 -m unittest bench/results/test_validate.py bench/results/test_protocol_table.py bench/results/test_eval_broad.py -v
 
       - name: Test the Spark gate's scope and verdict rules
         run: python3 -m unittest scripts/test_ci_gate.py
@@ -75,19 +75,19 @@ jobs:
           python3 -m pip install 'numpy==2.4.1' 'tokenizers==0.22.2'
           python3 -m unittest scripts.test_shard_ds1214_tp4
 
-      - name: Verify pinned quality_v1_4 harness_sha256 matches scripts/eval_broad.py
+      - name: Verify pinned quality_v1_5 harness_sha256 matches scripts/eval_broad.py
         run: |
           python3 - <<'PY'
           import hashlib, json
           from pathlib import Path
           h = hashlib.sha256(Path("scripts/eval_broad.py").read_bytes()).hexdigest()
-          manifests = sorted(Path("bench/results").glob("quality_v1_4_protocol*.json"))
+          manifests = sorted(Path("bench/results").glob("quality_v1_5_protocol*.json"))
           if not manifests:
-              raise SystemExit("No quality_v1_4_protocol manifests found")
+              raise SystemExit("No quality_v1_5_protocol manifests found")
           for p in manifests:
               obj = json.loads(p.read_text(encoding="utf-8"))
               assert obj["harness_sha256"] == h, f"{p}: harness_sha256 {obj['harness_sha256']} != {h}"
-          print(f"OK: all {len(manifests)} quality_v1_4_protocol manifests match scripts/eval_broad.py ({h[:12]})")
+          print(f"OK: all {len(manifests)} quality_v1_5_protocol manifests match scripts/eval_broad.py ({h[:12]})")
           PY
 
       - name: Check Cargo workspace TOML manifests

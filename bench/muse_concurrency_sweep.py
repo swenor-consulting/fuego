@@ -27,6 +27,7 @@ import urllib.error
 from pathlib import Path
 
 from muse_context_sweep import build_prompt_for_target, detect_model, sse_chat
+from sse_reader import HttpStatusError, expected_mode_setup, loads_strict_json, mode_setup
 
 
 def unrounded_median_total_tps(repeats) -> float:
@@ -42,21 +43,16 @@ def rank_key(tps: float, c: int) -> tuple[float, int]:
 
 
 def is_server_capacity_http_error(exc: Exception) -> bool:
-    if isinstance(exc, urllib.error.HTTPError):
-        if exc.code in (429, 507):
-            return True
-        if exc.code == 503:
-            try:
-                body = exc.read().decode("utf-8", errors="ignore").lower()
-                if any(k in body for k in ("capacity", "out of memory", "queue full", "slots exhausted", "too many requests", "kv cache full", "server overloaded")):
-                    return True
-            except Exception:
-                pass
-    return False
+    return isinstance(exc, (urllib.error.HTTPError, HttpStatusError)) and exc.code in (429, 507)
 
 
-def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c: int, pass_idx: int, rep: int, max_tokens: int, reasoning_effort: str = "none", allow_natural_stop: bool = False):
-    _ = sse_chat(url, model, [{"role": "user", "content": f"Reset conc {sz} c{c} p{pass_idx} r{rep}."}], max_tokens=2, reasoning_effort="none")
+def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c: int, pass_idx: int, rep: int, max_tokens: int, reasoning_effort: str = "none", allow_natural_stop: bool = False, topology: str | None = None):
+    expected_setup = expected_mode_setup(setup, topology)
+    if expected_setup is None:
+        raise ValueError(f"Unknown or mismatched setup/topology: {setup!r} / {topology!r}")
+    reset_res = sse_chat(url, model, [{"role": "user", "content": f"Reset conc {sz} c{c} p{pass_idx} r{rep}."}], max_tokens=2, reasoning_effort="none", allow_empty_completion=True)
+    if mode_setup(reset_res.get("mode")) != expected_setup:
+        raise RuntimeError(f"Reset at ctx={sz} c={c} p{pass_idx} r{rep}: timings.mode setup mismatch")
 
     wall_start = [0.0]
 
@@ -76,20 +72,24 @@ def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c
             barrier.wait(timeout=30)
             res = sse_chat(url, model, [{"role": "user", "content": prompt}], max_tokens=max_tokens, reasoning_effort=reasoning_effort)
             res.pop("_text", None)
+            if mode_setup(res.get("mode")) != expected_setup:
+                fatal_errors.append(f"slot {slot}: timings.mode setup mismatch")
+                return
             ct = res["completion_tokens"]
-            fr = res.get("finish_reason") or "length"
+            fr = res["finish_reason"]
+            rt_val = res["reasoning_tokens"]
             if allow_natural_stop:
                 if ct < 64 or ct > max_tokens or (ct < max_tokens and fr != "stop"):
-                    fatal_errors.append(f"slot {slot}: completion_tokens={ct} finish_reason={fr} invalid")
+                    fatal_errors.append(f"slot {slot}: completion_tokens or finish_reason invalid")
                     return
             elif ct != max_tokens:
-                fatal_errors.append(f"slot {slot}: completion_tokens={ct} != {max_tokens}")
+                fatal_errors.append(f"slot {slot}: completion_tokens does not match output budget")
                 return
             if abs(res["prompt_tokens"] - sz) > 32:
-                fatal_errors.append(f"slot {slot}: prompt_tokens={res['prompt_tokens']} outside {sz}+/-32")
+                fatal_errors.append(f"slot {slot}: prompt_tokens outside target +/-32")
                 return
             if res["cached_prefix_tokens"] not in (0, 68):
-                fatal_errors.append(f"slot {slot}: cached_prefix_tokens={res['cached_prefix_tokens']} not in {{0, 68}}")
+                fatal_errors.append(f"slot {slot}: cached_prefix_tokens not in {{0, 68}}")
                 return
             if res["ttft_ms"] <= 0 or res["decode_tps"] <= 0 or res["total_ms"] <= 0:
                 fatal_errors.append(f"slot {slot}: non-positive timing")
@@ -100,20 +100,23 @@ def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c
                 "prompt_tokens": res["prompt_tokens"],
                 "cached_prefix_tokens": res["cached_prefix_tokens"],
                 "completion_tokens": ct,
+                "reasoning_tokens": rt_val,
                 "finish_reason": fr,
                 "ttft_ms": res["ttft_ms"],
                 "decode_tps": res["decode_tps"],
                 "total_ms": res["total_ms"],
                 "ok": True,
             }
-            if "reasoning_tokens" in res:
-                slot_rec["reasoning_tokens"] = res["reasoning_tokens"]
             results[slot] = slot_rec
         except Exception as exc:
             if is_server_capacity_http_error(exc):
                 capacity_hits.append(f"slot {slot}: HTTP {getattr(exc, 'code', '?')}")
+            elif isinstance(exc, urllib.error.HTTPError):
+                fatal_errors.append(f"slot {slot}: HTTP {exc.code}")
+            elif isinstance(exc, RuntimeError):
+                fatal_errors.append(f"slot {slot}: {exc}")
             else:
-                fatal_errors.append(f"slot {slot}: {type(exc).__name__}: {exc}")
+                fatal_errors.append(f"slot {slot}: {type(exc).__name__}")
 
     threads = [threading.Thread(target=worker, args=(s,)) for s in range(c)]
     for t in threads:
@@ -140,7 +143,12 @@ def save_checkpoint(path: Path | None, ckpt: dict):
 
 def load_or_init_checkpoint(path: Path | None, expected_meta: dict) -> dict:
     if path and path.is_file():
-        ckpt = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            ckpt = loads_strict_json(path.read_text(encoding="utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Invalid checkpoint JSON: {exc}") from exc
+        if not isinstance(ckpt, dict):
+            raise RuntimeError(f"Checkpoint JSON must be an object, got {type(ckpt).__name__}")
         meta = ckpt.get("_meta")
         if meta != expected_meta:
             raise RuntimeError(f"Checkpoint metadata mismatch (refusing cross-setup/setting reuse): {meta} != {expected_meta}")
@@ -153,6 +161,7 @@ def load_or_init_checkpoint(path: Path | None, expected_meta: dict) -> dict:
 def measure_pass_resumable(
     url: str, model: str, setup: str, sz: int, cal_body: str, c: int, pass_idx: int, reps: int, max_tokens: int,
     ckpt: dict, ckpt_path: Path | None, reasoning_effort: str = "none", allow_natural_stop: bool = False,
+    topology: str | None = None,
 ):
     sz_state = ckpt["sizes"].setdefault(str(sz), {})
     c_state = sz_state.setdefault(str(c), {"passes": {}, "final": None})
@@ -169,10 +178,10 @@ def measure_pass_resumable(
 
     repeats = list(p_state["repeats"])
     for rep in range(len(repeats) + 1, reps + 1):
-        rep_rec, cap_hit = run_level_repeat(url, model, setup, sz, cal_body, c, pass_idx, rep, max_tokens, reasoning_effort=reasoning_effort, allow_natural_stop=allow_natural_stop)
+        rep_rec, cap_hit = run_level_repeat(url, model, setup, sz, cal_body, c, pass_idx, rep, max_tokens, reasoning_effort=reasoning_effort, allow_natural_stop=allow_natural_stop, topology=topology)
         if cap_hit:
             print(f"[{setup} ctx={sz} c={c:2d}] Server capacity rejection observed; confirming with second independent attempt...", flush=True)
-            _, cap_hit2 = run_level_repeat(url, model, setup, sz, cal_body, c, pass_idx + 100, 1, max_tokens, reasoning_effort=reasoning_effort, allow_natural_stop=allow_natural_stop)
+            _, cap_hit2 = run_level_repeat(url, model, setup, sz, cal_body, c, pass_idx + 100, 1, max_tokens, reasoning_effort=reasoning_effort, allow_natural_stop=allow_natural_stop, topology=topology)
             if not cap_hit2:
                 raise RuntimeError(f"Non-reproducible capacity error at ctx={sz} c={c}; aborting run")
             p_state["status"] = "capacity_exceeded"
@@ -199,7 +208,12 @@ def measure_pass_resumable(
 def load_level1_anchor_tps(speed_json_path: str, expected_setup: str, expected_model: str, expected_topo: str, expected_rev: str, sz_str: str) -> tuple[float, str]:
     raw = Path(speed_json_path).read_bytes()
     anchor_sha = hashlib.sha256(raw).hexdigest()
-    sp = json.loads(raw.decode("utf-8"))
+    try:
+        sp = loads_strict_json(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Invalid anchor speed.json: {exc}") from exc
+    if not isinstance(sp, dict):
+        raise RuntimeError(f"Anchor speed.json must be an object, got {type(sp).__name__}")
     if sp.get("model") != expected_model:
         raise RuntimeError(f"Anchor speed.json model mismatch: {sp.get('model')} != {expected_model}")
     if sp.get("topology") != expected_topo:
@@ -238,8 +252,14 @@ def main():
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
+    expected_setup = expected_mode_setup(args.setup, args.topology)
+    if expected_setup is None:
+        raise ValueError(f"Unknown or mismatched --setup/--topology: {args.setup!r} / {args.topology!r}")
+
     model = detect_model(args.url)
-    _ = sse_chat(args.url, model, [{"role": "user", "content": "Say ready in one word."}], max_tokens=8, reasoning_effort="none")
+    warm = sse_chat(args.url, model, [{"role": "user", "content": "Say ready in one word."}], max_tokens=8, reasoning_effort="none", allow_empty_completion=True)
+    if mode_setup(warm.get("mode")) != expected_setup:
+        raise RuntimeError("Warmup timings.mode setup mismatch")
 
     harness_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     helper_sha = hashlib.sha256((Path(__file__).resolve().parent / "muse_context_sweep.py").read_bytes()).hexdigest()
@@ -285,7 +305,7 @@ def main():
         l1_tps = l1_map[sz_str]
         print(f"[{args.setup} ctx={sz}] Verified Level 1 anchor unrounded median total_tps={l1_tps:.4f}", flush=True)
 
-        cal_txt = build_prompt_for_target(args.url, model, sz, f"CONC_CAL_{sz}_{int(time.time())}")
+        cal_txt = build_prompt_for_target(args.url, model, sz, f"CONC_CAL_{sz}_{int(time.time())}", expected_setup=expected_setup)
         cal_body = cal_txt.split("\n", 1)[1]
 
         tested: dict[int, tuple[dict, float]] = {1: ({"status": "ok", "source": "context_sweep_anchor"}, l1_tps)}
@@ -304,10 +324,10 @@ def main():
                 tps = unrounded_median_total_tps(entry["repeats"]) if entry.get("status") == "ok" else 0.0
                 print(f"[{args.setup} ctx={sz} c={c}] Resumed finalized level from checkpoint (status={entry['status']} tps={tps:.4f})", flush=True)
             else:
-                entry, tps = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, c, 1, args.reps, args.max_tokens, ckpt, ckpt_path, reasoning_effort=args.reasoning_effort, allow_natural_stop=args.allow_natural_stop)
+                entry, tps = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, c, 1, args.reps, args.max_tokens, ckpt, ckpt_path, reasoning_effort=args.reasoning_effort, allow_natural_stop=args.allow_natural_stop, topology=args.topology)
                 if entry["status"] == "ok" and rank_key(tps, c) <= rank_key(best_dbl_tps, best_dbl_c):
                     print(f"[{args.setup} ctx={sz} c={c}] Dip/tie ({tps:.4f} vs best {best_dbl_tps:.4f} @ c={best_dbl_c}), confirming...", flush=True)
-                    entry2, tps2 = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, c, 2, args.reps, args.max_tokens, ckpt, ckpt_path, reasoning_effort=args.reasoning_effort, allow_natural_stop=args.allow_natural_stop)
+                    entry2, tps2 = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, c, 2, args.reps, args.max_tokens, ckpt, ckpt_path, reasoning_effort=args.reasoning_effort, allow_natural_stop=args.allow_natural_stop, topology=args.topology)
                     if entry2["status"] != "ok":
                         entry, tps = entry2, 0.0
                     else:
@@ -353,7 +373,7 @@ def main():
                 print(f"[{args.setup} ctx={sz} c={cand}] Resumed refinement from checkpoint (tps={tps:.4f})", flush=True)
             else:
                 print(f"[{args.setup} ctx={sz}] Midpoint refinement at c={cand}...", flush=True)
-                entry, tps = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, cand, 1, args.reps, args.max_tokens, ckpt, ckpt_path, reasoning_effort=args.reasoning_effort, allow_natural_stop=args.allow_natural_stop)
+                entry, tps = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, cand, 1, args.reps, args.max_tokens, ckpt, ckpt_path, reasoning_effort=args.reasoning_effort, allow_natural_stop=args.allow_natural_stop, topology=args.topology)
                 c_state["final"] = entry
                 save_checkpoint(ckpt_path, ckpt)
             tested[cand] = (entry, tps)
