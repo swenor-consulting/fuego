@@ -156,11 +156,28 @@ or an independent parity result.
 video sigma grid (shift 12), pairs it with the audio grid (shift 3), and
 calls a supplied `Step` once per pass. The model receives both noise
 levels and returns `clean − noise` velocities in the order of its input.
-The sampler implements Fuego's four-/eight-pass H3 turbo recipe: Euler at
-the endpoints and a second-order exponential update between them, with
-one previous denoised estimate per stream. Audio state advances on the
-video grid in rescaled coordinates and is returned in its original
-coordinates. This is not the Diffusers Euler sampler. The CPU tests check
-both trajectories against independently calculated inputs and velocities;
-real latent parity still requires the operator's pinned turbo captures.
-The library does not provide a denoiser, encoder, decoder or film-file command.
+The sampler implements the four-/eight-pass H3 turbo recipe: Euler first,
+a second-order exponential history update thereafter, and direct assignment
+of the denoised estimate at terminal zero. Audio state advances on the video
+grid in rescaled coordinates and is returned in its original coordinates.
+This is not the Diffusers Euler sampler. The CPU tests check both trajectories
+against independently calculated inputs and velocities. The library does not
+provide a denoiser, encoder, decoder or film-file command.
+
+Run `h3-sampler-check TRACE SHA256 4|8 VIDEO_ELEMENTS AUDIO_ELEMENTS` to
+replay an operator capture on CPU. Keep the safetensors file private. The
+F32 `schedule` tensor is `[passes+1, 2]` (video then audio sigma, with
+terminal zeros). For each zero-based pass `i` and stream `video` or `audio`,
+the F32 `step.{i}.{stream}.{before,velocity,after}` vectors are flattened
+in original latent order:
+
+- `before`: model input before its BF16 cast.
+- `velocity`: FP32 `clean − noise`, unpacked, without a BF16 round-trip.
+- `after`: post-update state in next-call coordinates, or returned latents
+  at terminal zero.
+
+The checker feeds the saved velocities into the production sampler and checks
+both states at every pass, including the final output. It requires exact
+video sigmas, allows up to `5e-7` absolute error for nonterminal audio sigmas
+(reference rounding), and checks latents with `1e-5 + 2e-5 * |expected|`.
+It reports the worst fraction of that tolerance, not latent contents.
