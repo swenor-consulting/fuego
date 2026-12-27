@@ -156,7 +156,7 @@ def _extract_diag_reply(resp, *, reasoning_effort: str, expected_mode: str | Non
             raise RuntimeError(f"{ctx}: timings.{k} must be finite >= 0, got {v!r}")
         if ct >= 2 and v <= 0:
             raise RuntimeError(f"{ctx}: timings.{k} must be finite > 0 when completion_tokens >= 2, got {v!r}")
-    for k in ("avg_tok_per_round", "draft_ms_avg", "verify_ms_avg"):
+    for k in ("prefill_ms", "avg_tok_per_round", "draft_ms_avg", "verify_ms_avg"):
         v = t.get(k)
         if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
             raise RuntimeError(f"{ctx}: timings.{k} must be finite >= 0, got {v!r}")

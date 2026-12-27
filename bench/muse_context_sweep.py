@@ -11,7 +11,7 @@ import re
 import time
 import urllib.request
 
-from sse_reader import DEEP_EFFORTS, MUSE_EFFORTS, VALID_EFFORTS, allowed_efforts_for_model, loads_strict_json, sse_chat as _sse_chat
+from sse_reader import detect_model_info, sse_chat as _sse_chat
 
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
 ZERO_SHA = "0" * 40
@@ -34,27 +34,6 @@ FOLLOWUP_Q = (
     "Extend `ClusterMonitor` with a `to_markdown_table()` method that formats the latency summary "
     "and adds an alert column when p99 exceeds a configurable threshold."
 )
-
-
-def detect_model_info(url: str) -> tuple[str, int]:
-    with urllib.request.urlopen(f"{url.rstrip('/')}/v1/models", timeout=15) as r:
-        try:
-            data = loads_strict_json(r.read().decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError(f"/v1/models returned invalid JSON: {exc}") from exc
-    if not isinstance(data, dict):
-        raise RuntimeError(f"/v1/models expected JSON object, got {type(data).__name__}")
-    entries = data.get("data")
-    if not isinstance(entries, list) or not entries or not isinstance(entries[0], dict):
-        raise RuntimeError("/v1/models returned empty data")
-    entry = entries[0]
-    model = entry.get("id")
-    if not isinstance(model, str) or not model:
-        raise RuntimeError("/v1/models entry missing model id")
-    max_seq = entry.get("max_model_len")
-    if type(max_seq) is not int or max_seq <= 0:
-        raise RuntimeError(f"/v1/models entry for {model!r} missing valid max_model_len (got {max_seq!r})")
-    return model, max_seq
 
 
 def detect_model(url: str) -> str:
@@ -136,9 +115,6 @@ def main():
     args = ap.parse_args()
     if not HEX40.match(args.engine_revision) or args.engine_revision == ZERO_SHA:
         raise ValueError(f"--engine-revision must be a non-zero 40-char lowercase git SHA, got {args.engine_revision!r}")
-    allowed_eff = MUSE_EFFORTS if args.setup.startswith("muse") else (DEEP_EFFORTS if args.setup.startswith("deep") else VALID_EFFORTS)
-    if args.reasoning_effort not in allowed_eff:
-        raise ValueError(f"--reasoning-effort must be one of {sorted(allowed_eff)} for setup {args.setup!r}, got {args.reasoning_effort!r}")
     if args.reasoning_effort == "none":
         if args.max_reasoning_tokens is not None:
             raise ValueError("--max-reasoning-tokens must not be set when --reasoning-effort is 'none'")
@@ -148,11 +124,10 @@ def main():
             raise ValueError("--max-reasoning-tokens (int in 1..16384) is required when --reasoning-effort != 'none'")
         max_reasoning_tokens = args.max_reasoning_tokens
 
-    model, max_seq = detect_model_info(args.url)
-    model_eff = allowed_efforts_for_model(model)
-    if args.reasoning_effort not in model_eff:
+    model, max_seq, supported_efforts = detect_model_info(args.url)
+    if args.reasoning_effort not in supported_efforts:
         raise ValueError(
-            f"--reasoning-effort must be one of {sorted(model_eff)} for model {model!r}, got {args.reasoning_effort!r}"
+            f"--reasoning-effort must be one of {supported_efforts} for model {model!r}, got {args.reasoning_effort!r}"
         )
     # Warmup (unmeasured; may end without visible text)
     _ = sse_chat(

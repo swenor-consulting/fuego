@@ -23,7 +23,7 @@ import sys
 import time
 import urllib.request
 
-from sse_reader import VALID_EFFORTS, allowed_efforts_for_model, loads_strict_json, sse_chat
+from sse_reader import detect_model_info, sse_chat
 
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
 ZERO_SHA = "0" * 40
@@ -58,37 +58,6 @@ WORKLOADS = [
 ]
 
 
-def detect_model_info(base_url, requested_model=None, api_key=None):
-    hdrs = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-    mreq = urllib.request.Request(f"{base_url.rstrip('/')}/v1/models", headers=hdrs)
-    with urllib.request.urlopen(mreq, timeout=15) as r:
-        try:
-            mdata = loads_strict_json(r.read().decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError(f"/v1/models returned invalid JSON: {exc}") from exc
-    if not isinstance(mdata, dict):
-        raise RuntimeError(f"/v1/models expected JSON object, got {type(mdata).__name__}")
-    entries = mdata.get("data")
-    if not isinstance(entries, list) or not entries:
-        raise RuntimeError("/v1/models returned empty data")
-    entry = None
-    if requested_model:
-        for item in entries:
-            if isinstance(item, dict) and item.get("id") == requested_model:
-                entry = item
-                break
-        if entry is None:
-            raise RuntimeError(f"Model {requested_model!r} not found in /v1/models")
-    else:
-        entry = entries[0]
-    if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"]:
-        raise RuntimeError("/v1/models entry missing model id")
-    max_seq = entry.get("max_model_len")
-    if type(max_seq) is not int or max_seq <= 0:
-        raise RuntimeError(f"/v1/models entry for {entry['id']!r} missing valid max_model_len (got {max_seq!r})")
-    return entry["id"], max_seq
-
-
 def make_filler_prompt(approx_tokens):
     # Deterministic non-trivial technical prose (~120 tokens per paragraph)
     para = (
@@ -121,8 +90,6 @@ def main():
     args = ap.parse_args()
     if not HEX40.match(args.engine_revision) or args.engine_revision == ZERO_SHA:
         raise ValueError(f"--engine-revision must be a non-zero 40-char lowercase git SHA, got {args.engine_revision!r}")
-    if args.reasoning_effort not in VALID_EFFORTS:
-        raise ValueError(f"--reasoning-effort must be one of {sorted(VALID_EFFORTS)}, got {args.reasoning_effort!r}")
     import os
     api_key = args.api_key or os.environ.get("OPENAI_API_KEY")
     base_extra = {"reasoning_effort": args.reasoning_effort} if args.reasoning_effort else None
@@ -140,12 +107,11 @@ def main():
     if not workload_extra:
         workload_extra = None
 
-    # Query /v1/models for model id (when not passed) and server max_model_len
-    model, max_seq = detect_model_info(args.url, requested_model=args.model, api_key=api_key)
-    allowed_eff = allowed_efforts_for_model(model)
-    if args.reasoning_effort not in allowed_eff:
+    # Query /v1/models for model id, max_model_len, and supported_reasoning_efforts
+    model, max_seq, supported_efforts = detect_model_info(args.url, requested_model=args.model, api_key=api_key)
+    if args.reasoning_effort not in supported_efforts:
         raise ValueError(
-            f"--reasoning-effort must be one of {sorted(allowed_eff)} for model {model!r}, got {args.reasoning_effort!r}"
+            f"--reasoning-effort must be one of {supported_efforts} for model {model!r}, got {args.reasoning_effort!r}"
         )
     print(f"=== Benchmarking [{args.label}] url={args.url} model={model} max_seq={max_seq} ===", flush=True)
 

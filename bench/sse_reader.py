@@ -1,29 +1,19 @@
 #!/usr/bin/env python3
 """Strict shared SSE chat-completion reader for Fuego benchmark scripts.
 
-Accepts only streams matching:
-1. Strict UTF-8 (no errors="replace"); LF or CRLF line endings only (CR-only streams
-   and bare CR anywhere are refused); only "data:" (removing at most one leading ASCII
-   space), empty lines, and ":" comments.
-2. Every data line (except [DONE]) is one JSON object with no repeated keys at any depth,
-   finite numbers only, and no non-null "error".
-3. At most one choice per event (index 0 or absent); non-null finish_reason ("stop" or
-   "length") once; usage once in or after that event; timings at most once in or after
-   that event (no duplicates, even when equal).
-4. No content or reasoning_content after the finish_reason event; then [DONE] once with
-   nothing behind it (only SSE event-delimiter blank lines).
-5. Whole-number token counts only from usage with no fallback to timings (if both
-   usage.reasoning_tokens and completion_tokens_details.reasoning_tokens are present,
-   they must be equal).
+stream = any number of TEXT events, then exactly one LAST event, then exactly one "data: [DONE]" event, then nothing.
+event = one "data:" line (removing at most one leading ASCII space) and one empty line behind it, with ":" comment lines (each followed by one empty line) allowed before and between events.
+TEXT = one JSON object, exactly one choice (index 0 or absent), finish_reason null, the keys usage and timings are not there (null counts as there), no error.
+LAST = one JSON object, exactly one choice (index 0 or absent), finish_reason "stop" or "length", usage and timings there as JSON objects, no error.
+Other top-level keys (id, object, model, created) are ignored.
+Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere).
+Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309).
+Token counts come only as exact ints from usage with no fallback to timings (equal reasoning_tokens when both usage.reasoning_tokens and completion_tokens_details.reasoning_tokens are present), timings keeps only the 13 known fields with validated types and non-negative values, measured requests require visible content (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content and non-zero reasoning_tokens, and Thinking On requires completion_tokens + reasoning_tokens <= max_tokens + max_reasoning_tokens.
 """
 import json
 import math
 import time
 import urllib.request
-
-VALID_EFFORTS = {"none", "low", "medium", "high", "xhigh", "enabled"}
-MUSE_EFFORTS = {"none", "low", "medium", "high", "xhigh"}
-DEEP_EFFORTS = {"none", "enabled"}
 
 KNOWN_TIMINGS_INT_FIELDS = frozenset({
     "prompt_tokens",
@@ -58,15 +48,6 @@ KNOWN_TIMINGS_FIELDS = (
     "saguaro_hits",
     "saguaro_misses",
 )
-
-
-def allowed_efforts_for_model(model: str) -> set[str]:
-    low = model.lower()
-    if low.startswith("muse"):
-        return MUSE_EFFORTS
-    if low.startswith("deep"):
-        return DEEP_EFFORTS
-    return VALID_EFFORTS
 
 
 def _reject_json_constant(constant: str):
@@ -105,6 +86,48 @@ def _require_obj(val, label: str) -> dict:
     return val
 
 
+def detect_model_info(
+    base_url: str,
+    requested_model: str | None = None,
+    api_key: str | None = None,
+) -> tuple[str, int, list[str]]:
+    """Query /v1/models and return (model_id, max_model_len, supported_reasoning_efforts)."""
+    hdrs = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    mreq = urllib.request.Request(f"{base_url.rstrip('/')}/v1/models", headers=hdrs)
+    with urllib.request.urlopen(mreq, timeout=15) as r:
+        try:
+            mdata = loads_strict_json(r.read().decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"/v1/models returned invalid JSON: {exc}") from exc
+    if not isinstance(mdata, dict):
+        raise RuntimeError(f"/v1/models expected JSON object, got {type(mdata).__name__}")
+    entries = mdata.get("data")
+    if not isinstance(entries, list) or not entries:
+        raise RuntimeError("/v1/models returned empty data")
+    entry = None
+    if requested_model:
+        for item in entries:
+            if isinstance(item, dict) and item.get("id") == requested_model:
+                entry = item
+                break
+        if entry is None:
+            raise RuntimeError(f"Model {requested_model!r} not found in /v1/models")
+    else:
+        entry = entries[0]
+    if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"]:
+        raise RuntimeError("/v1/models entry missing model id")
+    model = entry["id"]
+    max_seq = entry.get("max_model_len")
+    if type(max_seq) is not int or max_seq <= 0:
+        raise RuntimeError(f"/v1/models entry for {model!r} missing valid max_model_len (got {max_seq!r})")
+    efforts = entry.get("supported_reasoning_efforts")
+    if not isinstance(efforts, list) or not efforts or not all(isinstance(e, str) and e for e in efforts):
+        raise RuntimeError(
+            f"/v1/models entry for {model!r} missing valid supported_reasoning_efforts (got {efforts!r})"
+        )
+    return model, max_seq, list(efforts)
+
+
 def read_sse_stream(
     raw_lines,
     *,
@@ -119,7 +142,8 @@ def read_sse_stream(
     t_first = t_end = None
     text_parts: list[str] = []
     usage = timings = finish_reason = None
-    saw_finish = saw_done = False
+    phase = "text"  # "text" -> "last" -> "done"
+    need_blank: str | None = None
 
     for raw in raw_lines:
         if not isinstance(raw, (bytes, bytearray)):
@@ -141,20 +165,31 @@ def read_sse_stream(
         if "\n" in line:
             raise RuntimeError(f"Embedded LF in SSE line: {line!r}")
 
-        if saw_done:
-            if line == "":
-                continue
-            raise RuntimeError(f"Unexpected SSE line after [DONE]: {line!r}")
-        if line == "" or line.startswith(":"):
+        if need_blank is not None:
+            if line != "":
+                raise RuntimeError(f"Expected empty line after SSE {need_blank} line, got {line!r}")
+            need_blank = None
             continue
+        if phase == "done":
+            raise RuntimeError(f"Unexpected SSE line after [DONE]: {line!r}")
+        if line.startswith(":"):
+            need_blank = "comment"
+            continue
+        if line == "":
+            raise RuntimeError("Unexpected empty line in SSE stream")
         if not line.startswith("data:"):
             raise RuntimeError(f"Unexpected SSE line: {line!r}")
 
         payload = line[6:] if line.startswith("data: ") else line[5:]
-        if payload == "[DONE]":
-            saw_done = True
+        need_blank = "data"
+        if phase == "last":
+            if payload != "[DONE]":
+                raise RuntimeError(f"Expected [DONE] after LAST SSE event, got {payload!r}")
+            phase = "done"
             t_end = time.perf_counter()
             continue
+        if payload == "[DONE]":
+            raise RuntimeError("Missing LAST event before [DONE] in SSE stream")
 
         try:
             obj = loads_strict_json(payload)
@@ -162,65 +197,55 @@ def read_sse_stream(
             raise RuntimeError(f"Malformed JSON in SSE data line: {exc}") from exc
         if not isinstance(obj, dict):
             raise RuntimeError(f"Expected JSON object in SSE data line, got {type(obj).__name__}")
-        if obj.get("error") is not None:
-            raise RuntimeError(f"Error object in SSE event: {obj['error']!r}")
+        if "error" in obj:
+            raise RuntimeError(f"Unexpected error key in SSE event: {obj['error']!r}")
 
-        prev_finished = saw_finish
         choices = obj.get("choices")
-        if choices is not None:
-            if not isinstance(choices, list):
-                raise RuntimeError(f"Expected JSON list for SSE choices, got {type(choices).__name__}")
-            if len(choices) > 1:
-                raise RuntimeError(f"Expected at most one choice per SSE event, got {len(choices)}")
-            for ch in choices:
-                _require_obj(ch, "SSE choices")
-                if "index" in ch and (type(ch["index"]) is not int or ch["index"] != 0):
-                    raise RuntimeError(f"Expected SSE choice index 0 or absent, got {ch['index']!r}")
-                fr = ch.get("finish_reason")
-                if fr is not None:
-                    if saw_finish:
-                        raise RuntimeError(f"Duplicate finish_reason in SSE stream: {fr!r} after {finish_reason!r}")
-                    if not isinstance(fr, str) or fr not in ("stop", "length"):
-                        raise RuntimeError(f"Invalid finish_reason in SSE stream: {fr!r}")
-                    finish_reason, saw_finish = fr, True
-                delta = ch.get("delta")
-                if delta is not None:
-                    _require_obj(delta, "SSE delta")
-                    for field in ("reasoning_content", "content"):
-                        val = delta.get(field)
-                        if val is not None:
-                            if not isinstance(val, str):
-                                raise RuntimeError(f"Expected string for SSE {field}, got {type(val).__name__}")
-                            if val:
-                                if prev_finished:
-                                    raise RuntimeError(f"Unexpected {field} after finish_reason in SSE stream")
-                                if field == "reasoning_content":
-                                    if reasoning_effort == "none":
-                                        raise RuntimeError("Unexpected reasoning_content emitted while reasoning_effort='none'")
-                                else:
-                                    if t_first is None:
-                                        t_first = time.perf_counter()
-                                    text_parts.append(val)
-                prev_finished = saw_finish
+        if not isinstance(choices, list) or len(choices) != 1:
+            raise RuntimeError(f"Expected exactly one choice in SSE event, got {choices!r}")
+        ch = _require_obj(choices[0], "SSE choices[0]")
+        if "index" in ch and (type(ch["index"]) is not int or ch["index"] != 0):
+            raise RuntimeError(f"Expected SSE choice index 0 or absent, got {ch['index']!r}")
+        if "finish_reason" not in ch:
+            raise RuntimeError("Missing finish_reason in SSE choice")
+        fr = ch["finish_reason"]
 
-        for key in ("usage", "timings"):
-            if key in obj and obj[key] is not None:
-                val = _require_obj(obj[key], f"SSE {key}")
-                if not saw_finish:
-                    raise RuntimeError(f"Unexpected {key} before finish_reason in SSE stream")
-                if (usage if key == "usage" else timings) is not None:
-                    raise RuntimeError(f"Duplicate {key} in SSE stream")
-                if key == "usage":
-                    usage = val
-                else:
-                    timings = val
+        if fr is None:
+            for key in ("usage", "timings"):
+                if key in obj:
+                    raise RuntimeError(f"Unexpected {key} key in TEXT SSE event")
+        elif isinstance(fr, str) and fr in ("stop", "length"):
+            if "usage" not in obj:
+                raise RuntimeError("Missing usage in LAST SSE event")
+            if "timings" not in obj:
+                raise RuntimeError("Missing timings in LAST SSE event")
+            usage = _require_obj(obj["usage"], "SSE usage")
+            timings = _require_obj(obj["timings"], "SSE timings")
+            finish_reason = fr
+            phase = "last"
+        else:
+            raise RuntimeError(f"Invalid finish_reason in SSE stream: {fr!r}")
 
-    if not saw_done:
+        if "delta" in ch:
+            delta = _require_obj(ch["delta"], "SSE delta")
+            for field in ("reasoning_content", "content"):
+                val = delta.get(field)
+                if val is not None:
+                    if not isinstance(val, str):
+                        raise RuntimeError(f"Expected string for SSE {field}, got {type(val).__name__}")
+                    if val:
+                        if field == "reasoning_content":
+                            if reasoning_effort == "none":
+                                raise RuntimeError("Unexpected reasoning_content emitted while reasoning_effort='none'")
+                        else:
+                            if t_first is None:
+                                t_first = time.perf_counter()
+                            text_parts.append(val)
+
+    if need_blank is not None:
+        raise RuntimeError(f"Unterminated SSE {need_blank} (missing trailing empty line)")
+    if phase != "done":
         raise RuntimeError("SSE stream ended prematurely without [DONE]")
-    if not saw_finish:
-        raise RuntimeError("Missing finish_reason in SSE stream")
-    if usage is None:
-        raise RuntimeError("Missing usage in SSE stream")
     if t_first is None and not allow_empty_completion:
         raise RuntimeError("No visible content tokens received in SSE stream")
 
@@ -262,21 +287,21 @@ def read_sse_stream(
         raise RuntimeError(f"Token total ({comp_toks} + {reasoning_toks}) exceeds {max_tokens + max_reasoning_tokens}")
 
     clean_timings: dict = {}
-    if timings is not None:
-        for k in KNOWN_TIMINGS_FIELDS:
-            if k not in timings:
-                continue
-            v = timings[k]
-            if k == "mode":
-                if not isinstance(v, str):
-                    raise RuntimeError(f"Invalid timings.mode (expected str, got {type(v).__name__})")
-            elif k in KNOWN_TIMINGS_INT_FIELDS:
-                if type(v) is not int or v < 0:
-                    raise RuntimeError(f"Invalid timings.{k} (expected non-negative int, got {v!r})")
-            else:
-                if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
-                    raise RuntimeError(f"Invalid timings.{k} (expected finite non-negative number, got {v!r})")
-            clean_timings[k] = v
+    for k in KNOWN_TIMINGS_FIELDS:
+        if k not in timings:
+            continue
+        v = timings[k]
+        if k == "mode":
+            if not isinstance(v, str):
+                raise RuntimeError(f"Invalid timings.mode (expected str, got {type(v).__name__})")
+        elif k in KNOWN_TIMINGS_INT_FIELDS:
+            if type(v) is not int or v < 0:
+                raise RuntimeError(f"Invalid timings.{k} (expected non-negative int, got {v!r})")
+        else:
+            if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
+                raise RuntimeError(f"Invalid timings.{k} (expected finite non-negative number, got {v!r})")
+        clean_timings[k] = v
+
     decode_tps = ((comp_toks - 1) / gen_s) if comp_toks > 1 else (comp_toks / max(total_ms * 1e-3, 1e-6))
     return {
         "prompt_tokens": prompt_toks,

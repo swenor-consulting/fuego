@@ -994,12 +994,12 @@ class TestArtifactClaims(unittest.TestCase):
             "finish_reason": "length", "timings": {"mode": "tp1-dflash2", "cached_prefix_tokens": 0}, "mode": "tp1-dflash2", "_text": "x",
         }
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "medium", "--max-reasoning-tokens", "4096"]), \
-             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 49152)), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 49152, ["none", "medium"])), \
              mock.patch.object(ds1214_head_to_head, "sse_chat", return_value=dict(cut_resp)):
             with self.assertRaisesRegex(RuntimeError, "must be 'stop'"):
                 ds1214_head_to_head.main()
         with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", rev, "--sizes", "1024", "--reps", "1", "--out", "/tmp/x.json", "--reasoning-effort", "medium", "--max-reasoning-tokens", "4096"]), \
-             mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("m", 49152)), \
+             mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("m", 49152, ["none", "medium"])), \
              mock.patch.object(muse_context_sweep, "build_prompt_for_target", return_value="tag\nbody"), \
              mock.patch.object(muse_context_sweep, "sse_chat", return_value=dict(cut_resp)):
             with self.assertRaisesRegex(RuntimeError, "must be 'stop'"):
@@ -1013,7 +1013,7 @@ class TestArtifactClaims(unittest.TestCase):
         }
         out_p = self.root / "h2h_ok.json"
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
-             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864)), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864, ["none"])), \
              mock.patch.object(ds1214_head_to_head, "sse_chat", side_effect=lambda *a, **k: {**ok_resp, "completion_tokens": min(a[3], 256)}):
             ds1214_head_to_head.main()
         written = json.loads(out_p.read_text(encoding="utf-8"))
@@ -1159,10 +1159,12 @@ class TestArtifactClaims(unittest.TestCase):
         self.reject("not supported by muse")
 
         rev = "a" * 40
-        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "bogus"]):
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "bogus", "--max-reasoning-tokens", "4096"]), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864, ["none", "enabled"])):
             with self.assertRaisesRegex(ValueError, "--reasoning-effort must be one of"):
                 ds1214_head_to_head.main()
-        with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "deep4-switch", "--topology", "switch", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "xhigh", "--max-reasoning-tokens", "4096"]):
+        with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "deep4-switch", "--topology", "switch", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "xhigh", "--max-reasoning-tokens", "4096"]), \
+             mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("deepseek-v4.1-flash", 36864, ["none", "enabled"])):
             with self.assertRaisesRegex(ValueError, "--reasoning-effort must be one of"):
                 muse_context_sweep.main()
 
@@ -1310,9 +1312,12 @@ class TestArtifactClaims(unittest.TestCase):
 
         # 1. sse_chat MUST raise (never substitute stream-end for TTFT) when reasoning-only SSE produces 0 visible content.
         sse_lines = [
-            b'data: {"choices":[{"delta":{"reasoning_content":"thinking..."},"finish_reason":null}]}\n',
-            b'data: {"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":20,"completion_tokens":0,"completion_tokens_details":{"reasoning_tokens":32}}}\n',
+            b'data: {"choices":[{"index":0,"delta":{"reasoning_content":"thinking..."},"finish_reason":null}]}\n',
+            b"\n",
+            b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":20,"completion_tokens":0,"completion_tokens_details":{"reasoning_tokens":32}},"timings":{"mode":"tp1-dflash2","prefill_ms":10.0,"cached_prefix_tokens":0}}\n',
+            b"\n",
             b"data: [DONE]\n",
+            b"\n",
         ]
         class _FakeResp:
             def __enter__(self): return iter(sse_lines)
@@ -1340,7 +1345,7 @@ class TestArtifactClaims(unittest.TestCase):
             }
         out_p = self.root / "h2h_think_ok.json"
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--reasoning-effort", "medium", "--max-reasoning-tokens", "4096", "--concurrency", "1", "--out", str(out_p)]), \
-             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 49152)), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 49152, ["none", "medium"])), \
              mock.patch.object(ds1214_head_to_head, "sse_chat", side_effect=fake_sse):
             ds1214_head_to_head.main()
         # Every measured call after warmup (index 1..end) must carry max_reasoning_tokens=4096 (including prefill, both prefix turns, concurrency).
@@ -1500,11 +1505,14 @@ class TestArtifactClaims(unittest.TestCase):
 
         # 5. Premature EOF without [DONE] rejected in both SSE helpers; calibration allows empty completion.
         eof_lines = [
-            b'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1},"timings":{"cached_prefix_tokens":0,"mode":"tp1-dflash2"}}\n',
+            b'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1,"completion_tokens_details":{"reasoning_tokens":0}},"timings":{"cached_prefix_tokens":0,"mode":"tp1-dflash2"}}\n',
+            b"\n",
         ]
         cal_empty_done = [
-            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1024,"completion_tokens":0,"completion_tokens_details":{"reasoning_tokens":0}},"timings":{"cached_prefix_tokens":0,"mode":"tp1-dflash2"}}\n',
+            b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1024,"completion_tokens":0,"completion_tokens_details":{"reasoning_tokens":0}},"timings":{"cached_prefix_tokens":0,"mode":"tp1-dflash2"}}\n',
+            b"\n",
             b"data: [DONE]\n",
+            b"\n",
         ]
         class _FakeResp:
             def __init__(self, lines): self._lines = lines
@@ -1662,12 +1670,20 @@ class TestArtifactClaims(unittest.TestCase):
             timings = {"mode": mode, "prefill_ms": prefill_ms}
             if cached_prefix_tokens is not None:
                 timings["cached_prefix_tokens"] = cached_prefix_tokens
+            text_rec = {"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}]}
             rec = {
-                "choices": [{"delta": {"content": "ok"}, "finish_reason": finish_reason}],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                 "usage": usage,
                 "timings": timings,
             }
-            return [f"data: {json.dumps(rec)}\n".encode("utf-8"), b"data: [DONE]\n"]
+            return [
+                f"data: {json.dumps(text_rec)}\n".encode("utf-8"),
+                b"\n",
+                f"data: {json.dumps(rec)}\n".encode("utf-8"),
+                b"\n",
+                b"data: [DONE]\n",
+                b"\n",
+            ]
 
         calls = [0]
         def missing_pc_rt_http(req, timeout=None):
@@ -1675,7 +1691,7 @@ class TestArtifactClaims(unittest.TestCase):
             rt = None if calls[0] == 12 else 0  # 1 warmup + 5 workloads + 4 prefill + turn1 + turn2
             return _FakeResp(make_sse_lines(reasoning_tokens=rt))
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
-             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864)), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864, ["none"])), \
              mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=missing_pc_rt_http):
             with self.assertRaisesRegex(RuntimeError, "Missing reasoning_tokens"):
                 ds1214_head_to_head.main()
@@ -1689,7 +1705,7 @@ class TestArtifactClaims(unittest.TestCase):
                 r["timings"].pop("cached_prefix_tokens")
             return r
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
-             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864)), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864, ["none"])), \
              mock.patch.object(ds1214_head_to_head, "sse_chat", side_effect=missing_t2_cached):
             with self.assertRaisesRegex(RuntimeError, "Prefix probe turn2 missing measured timings.cached_prefix_tokens"):
                 ds1214_head_to_head.main()
@@ -1701,7 +1717,7 @@ class TestArtifactClaims(unittest.TestCase):
             rt = None if calls[0] == 2 else 0
             return _FakeResp(make_sse_lines(reasoning_tokens=rt))
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
-             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864)), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864, ["none"])), \
              mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=missing_wl_rt_http):
             with self.assertRaisesRegex(RuntimeError, "Missing reasoning_tokens"):
                 ds1214_head_to_head.main()
@@ -1714,7 +1730,7 @@ class TestArtifactClaims(unittest.TestCase):
             rt = None if calls[0] == 3 else 0
             return _FakeResp(make_sse_lines(prompt_tokens=1024, completion_tokens=256, reasoning_tokens=rt, finish_reason="length"))
         with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", rev, "--sizes", "1024", "--reps", "1", "--out", str(self.root / "cs_r23g.json")]), \
-             mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("m", 36864)), \
+             mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("m", 36864, ["none"])), \
              mock.patch.object(muse_context_sweep, "build_prompt_for_target", return_value="tag\nbody"), \
              mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=cs_missing_rt_http):
             with self.assertRaisesRegex(RuntimeError, "Missing reasoning_tokens"):
@@ -1736,7 +1752,7 @@ class TestArtifactClaims(unittest.TestCase):
             fr = None if calls[0] == 2 else "length"
             return _FakeResp(make_sse_lines(prompt_tokens=1024, completion_tokens=256, reasoning_tokens=0, finish_reason=fr))
         with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=conc_missing_fr_http):
-            with self.assertRaisesRegex(RuntimeError, "Unexpected usage before finish_reason"):
+            with self.assertRaisesRegex(RuntimeError, "Unexpected usage key in TEXT SSE event"):
                 muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256)
 
         # 5. Validator check_context_sweep line 426 rejects missing reasoning_tokens on paired fresh trial without defaulting to 0.
@@ -1815,17 +1831,18 @@ class TestArtifactClaims(unittest.TestCase):
                 return False
 
         rev = "a" * 40
-        with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m", "max_model_len": 49152}]})):
-            self.assertEqual(ds1214_head_to_head.detect_model_info("http://127.0.0.1:18080", requested_model="m"), ("m", 49152))
-        with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m"}]})):
+        effs = ["none", "low", "medium", "high", "xhigh"]
+        with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m", "max_model_len": 49152, "supported_reasoning_efforts": effs}]})):
+            self.assertEqual(ds1214_head_to_head.detect_model_info("http://127.0.0.1:18080", requested_model="m"), ("m", 49152, effs))
+        with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m", "supported_reasoning_efforts": effs}]})):
             with self.assertRaisesRegex(RuntimeError, "max_model_len"):
                 ds1214_head_to_head.detect_model_info("http://127.0.0.1:18080", requested_model="m")
-        with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "other", "max_model_len": 36864}]})):
+        with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "other", "max_model_len": 36864, "supported_reasoning_efforts": effs}]})):
             with self.assertRaisesRegex(RuntimeError, "not found in /v1/models"):
                 ds1214_head_to_head.detect_model_info("http://127.0.0.1:18080", requested_model="m")
-        with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m", "max_model_len": 36864}]})):
-            self.assertEqual(muse_context_sweep.detect_model_info("http://127.0.0.1:18080"), ("m", 36864))
-        with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m", "max_model_len": 0}]})):
+        with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m", "max_model_len": 36864, "supported_reasoning_efforts": effs}]})):
+            self.assertEqual(muse_context_sweep.detect_model_info("http://127.0.0.1:18080"), ("m", 36864, effs))
+        with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m", "max_model_len": 0, "supported_reasoning_efforts": effs}]})):
             with self.assertRaisesRegex(RuntimeError, "max_model_len"):
                 muse_context_sweep.detect_model_info("http://127.0.0.1:18080")
 
@@ -1837,7 +1854,7 @@ class TestArtifactClaims(unittest.TestCase):
             "finish_reason": "length", "mode": "tp1-dflash2", "_text": "full answer",
         }
         with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", rev, "--sizes", "1024", "--reps", "1", "--out", str(cs_out)]), \
-             mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m", "max_model_len": 49152}]})), \
+             mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m", "max_model_len": 49152, "supported_reasoning_efforts": effs}]})), \
              mock.patch.object(muse_context_sweep, "build_prompt_for_target", return_value="tag\nbody"), \
              mock.patch.object(muse_context_sweep, "sse_chat", side_effect=lambda *a, **k: dict(cs_trial)):
             muse_context_sweep.main()
@@ -1905,7 +1922,7 @@ class TestArtifactClaims(unittest.TestCase):
             }
         h2h_out = self.root / "h2h_r23h_full.json"
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(h2h_out)]), \
-             mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m", "max_model_len": 36864}]})), \
+             mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m", "max_model_len": 36864, "supported_reasoning_efforts": ["none"]}]})), \
              mock.patch.object(ds1214_head_to_head, "sse_chat", side_effect=fake_sse_full):
             ds1214_head_to_head.main()
         # Find the multi-turn prefix probe Turn 2 call (3 messages: user, assistant, user)
@@ -1974,12 +1991,20 @@ class TestArtifactClaims(unittest.TestCase):
                 usage["completion_tokens_details"] = {"reasoning_tokens": 0}
             elif rt != "__MISSING__":
                 usage["completion_tokens_details"] = {"reasoning_tokens": rt}
+            text_rec = {"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}]}
             rec = {
-                "choices": [{"delta": {"content": "ok"}, "finish_reason": finish_reason}],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                 "usage": usage,
                 "timings": {"mode": mode, "prefill_ms": prefill_ms, "cached_prefix_tokens": cached_prefix_tokens},
             }
-            return [f"data: {json.dumps(rec)}\n".encode("utf-8"), b"data: [DONE]\n"]
+            return [
+                f"data: {json.dumps(text_rec)}\n".encode("utf-8"),
+                b"\n",
+                f"data: {json.dumps(rec)}\n".encode("utf-8"),
+                b"\n",
+                b"data: [DONE]\n",
+                b"\n",
+            ]
 
         # 1. End-to-end ds1214_head_to_head.main() stops when prefill OR baseline concurrency gets a server
         #    that omits reasoning_tokens, emits non-zero reasoning_tokens with effort='none', or emits bad SSE JSON.
@@ -2002,10 +2027,10 @@ class TestArtifactClaims(unittest.TestCase):
                         return _FakeResp(make_lines(rt="__MISSING__"))
                     if _kind == "nonzero_rt":
                         return _FakeResp(make_lines(rt=2))
-                    return _FakeResp([b"data: {broken\n", b"data: [DONE]\n"])
+                    return _FakeResp([b"data: {broken\n", b"\n", b"data: [DONE]\n", b"\n"])
                 return _FakeResp(make_lines(completion_tokens=256 if 2 <= calls[0] <= 6 else 32))
             with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
-                 mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864)), \
+                 mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864, ["none"])), \
                  mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=fake_http):
                 with self.assertRaisesRegex(RuntimeError, expected_err):
                     ds1214_head_to_head.main()
@@ -2015,7 +2040,7 @@ class TestArtifactClaims(unittest.TestCase):
         def conc_bad_json(req, timeout=None):
             calls[0] += 1
             if calls[0] == 2:
-                return _FakeResp([b"data: {broken\n", b"data: [DONE]\n"])
+                return _FakeResp([b"data: {broken\n", b"\n", b"data: [DONE]\n", b"\n"])
             return _FakeResp(make_lines(prompt_tokens=1024, completion_tokens=256, finish_reason="length"))
         with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=conc_bad_json):
             with self.assertRaisesRegex(RuntimeError, "Malformed JSON in SSE data line"):

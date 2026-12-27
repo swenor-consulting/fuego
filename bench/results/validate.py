@@ -1218,9 +1218,13 @@ def check_concurrency_sweep_meta(meta, profile_key, ctx, expected_effort="none",
             f"{ctx}.{sz_k}: level 1 must be context_sweep_anchor")
         if sz_obj["stop_reason"] in {"decline", "useful_decline", "safety_limit"}:
             req({"1", "2", "4", "8"} <= set(lvls), f"{ctx}.{sz_k}: {sz_obj['stop_reason']} sweep must cover at least 1, 2, 4, 8")
+        has_cap_level = any(isinstance(lv, dict) and lv.get("status") == "capacity_exceeded" for lv in lvls.values())
         if sz_obj["stop_reason"] == "capacity_exceeded":
-            req(any(lv.get("status") == "capacity_exceeded" for lv in lvls.values()),
+            req(has_cap_level,
                 f"{ctx}.{sz_k}: stop_reason=capacity_exceeded requires at least one confirmed capacity_exceeded level")
+        else:
+            req(not has_cap_level,
+                f"{ctx}.{sz_k}: capacity_exceeded level requires stop_reason=capacity_exceeded (got {sz_obj['stop_reason']!r})")
         for c_str, lv in lvls.items():
             req(isinstance(c_str, str) and c_str.isdigit() and int(c_str) >= 1 and str(int(c_str)) == c_str,
                 f"{ctx}.{sz_k}: invalid concurrency level key {c_str!r}")
