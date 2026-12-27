@@ -172,18 +172,23 @@ class Reference:
         torch.set_float32_matmul_precision('highest')
         self.engram = engram_layout(config) if config.get('engram_layer_ids') else {}
         if self.engram:
+            pad_id = config['engram_pad_id']
             if token_map is None:
                 from export_engram_token_map import build_token_map
-                lookup, vocab = build_token_map(checkpoint.directory / 'tokenizer.json')
+                lookup = build_token_map(checkpoint.directory / 'tokenizer.json', {
+                    'vocab_size': config['vocab_size'],
+                    'engram_compressed_vocab_size': config['engram_compressed_vocab_size'],
+                    'engram_pad_token_id': pad_id,
+                })['token_map']
             else:
                 with open(token_map, encoding='utf-8') as f:
                     lookup = json.load(f)['token_map']
                 vocab = len(set(lookup))
-            if (vocab != config['engram_compressed_vocab_size'] or len(lookup) != config['vocab_size']
-                    or min(lookup) != 0 or max(lookup) != vocab - 1):
-                raise ValueError('Engram token map does not match the checkpoint configuration')
+                if (vocab != config['engram_compressed_vocab_size'] or len(lookup) != config['vocab_size']
+                        or min(lookup) != 0 or max(lookup) != vocab - 1):
+                    raise ValueError('Engram token map does not match the checkpoint configuration')
             self.lookup = torch.tensor(lookup, dtype=torch.int64)
-            self.pad = lookup[config['engram_pad_id']]
+            self.pad = lookup[pad_id]
 
     def _weight(self, name):
         return self.ckpt.get(name).to(self.device)
