@@ -338,9 +338,14 @@ fn scaled(frames: usize) -> f64 {
     (5.0 / 3.0) * frames as f64
 }
 
-pub(crate) fn bf16(x: f32) -> u16 {
+/// Encode one FP32 value as BF16, rounding to nearest with ties to even.
+pub fn bf16(x: f32) -> u16 {
     let bits = x.to_bits();
-    ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+    if x.is_nan() {
+        ((bits >> 16) as u16) | 0x0040
+    } else {
+        ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+    }
 }
 
 #[cfg(test)]
