@@ -918,14 +918,20 @@ def retrofit(args, cfg, source):
                 stage_output(token_path, pending, updates).write_text(json.dumps(token_map | tag(source.checkpoint)))
 
             samples = {}
+            recorded = index_metadata.get(UNTAGGED, {})
             for filename in sorted(set(packed.weight_map.values())):
                 _, _, metadata = read_safetensors_header(directory / filename, include_metadata=True)
-                if CHECKPOINT in metadata:
+                embedded = CHECKPOINT in metadata
+                if embedded:
                     match_checkpoint(json.loads(metadata[CHECKPOINT]), source.checkpoint, filename)
                 elif filename not in verified:
                     raise ValueError(f"r{rank}: no source tensor witness for {filename}")
-                else:
-                    samples[filename] = table_samples.get(filename) or file_sample(directory / filename)
+                if filename in recorded or not embedded:
+                    sample = table_samples.get(filename) or file_sample(directory / filename)
+                    if filename in recorded and sample != recorded[filename]:
+                        raise ValueError(f"r{rank}: {filename} differs from its recorded file sample")
+                    if not embedded:
+                        samples[filename] = sample
             index_metadata[CHECKPOINT] = source.checkpoint
             index_metadata[UNTAGGED] = samples
             stage_output(directory / INDEX, pending, updates).write_text(json.dumps(index))

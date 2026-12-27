@@ -95,7 +95,7 @@ pub(crate) fn inspect(
 ) -> Result<Report, String> {
     let metadata = store.index_metadata().map(IndexMetadata::deserialize).transpose()
         .map_err(|e| format!("model.safetensors.index.json: {e}"))?.unwrap_or_default();
-    let mut report = Report::default();
+    let mut report = Report { missing: store.missing_checkpoint_files(engram.is_some()), identity: None };
     report.observe(metadata.fuego_checkpoint, "model.safetensors.index.json")?;
     for (name, file, embedded) in store.checkpoint_files(engram.is_some()) {
         if let Some(embedded) = embedded {
@@ -259,6 +259,11 @@ mod tests {
         write_shard(small, engram_key, &a);
         write_shard(draft, draft_key, &b);
         assert!(inspect_files().unwrap_err().contains("mtp_00.safetensors: DeepSeek checkpoint mismatch"));
+
+        fs::remove_file(root.0.join(draft)).unwrap();
+        let (checkpoint, warning) = consensus(&encode(&inspect_files().unwrap())).unwrap();
+        assert!(checkpoint.is_none(), "an index entry cannot verify a missing shard");
+        assert!(warning.is_some());
     }
 
     #[test]

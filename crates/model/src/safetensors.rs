@@ -28,6 +28,8 @@ pub struct SafetensorsStore {
     dir: PathBuf,
     files: HashMap<String, Shard>,
     index_metadata: Option<serde_json::Value>,
+    missing_backbone_shard: bool,
+    missing_engram_shard: bool,
     entries: HashMap<String, (String, u64, TensorMeta)>,
 }
 
@@ -38,20 +40,30 @@ impl SafetensorsStore {
         let (fnames, index_metadata) = if idx_path.exists() {
             let txt = std::fs::read_to_string(&idx_path).map_err(|e| e.to_string())?;
             let idx: IndexFile = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
-            let mut uniq: Vec<String> = idx.weight_map.into_values().collect();
-            uniq.sort();
-            uniq.dedup();
+            let mut uniq = std::collections::BTreeMap::new();
+            for (tensor, filename) in idx.weight_map {
+                let engram_only = tensor.contains(".engram.");
+                *uniq.entry(filename).or_insert(true) &= engram_only;
+            }
             (uniq, idx.metadata)
         } else {
-            (vec!["model.safetensors".to_string()], None)
+            ([(String::from("model.safetensors"), false)].into(), None)
         };
 
         let mut files = HashMap::new();
         let mut entries = HashMap::new();
-        for fname in fnames {
+        let mut missing_backbone_shard = false;
+        let mut missing_engram_shard = false;
+        for (fname, engram_only) in fnames {
             let fpath = dir.join(&fname);
             if !fpath.exists() {
-                // Allow partial shard directories
+                // Parity runs may use partial directories, but an absent
+                // active shard must not contribute to verified provenance.
+                if engram_only {
+                    missing_engram_shard = true;
+                } else {
+                    missing_backbone_shard = true;
+                }
                 continue;
             }
             let mut f = File::open(&fpath).map_err(|e| format!("open {:?}: {}", fpath, e))?;
@@ -77,7 +89,11 @@ impl SafetensorsStore {
             }
             files.insert(fname, Shard { file: f, checkpoint, engram_only });
         }
-        Ok(Self { dir, files, entries, index_metadata })
+        Ok(Self { dir, files, entries, index_metadata, missing_backbone_shard, missing_engram_shard })
+    }
+
+    pub(crate) fn missing_checkpoint_files(&self, engram: bool) -> bool {
+        self.missing_backbone_shard || (engram && self.missing_engram_shard)
     }
 
     pub(crate) fn index_metadata(&self) -> Option<&serde_json::Value> {

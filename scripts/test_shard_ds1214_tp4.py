@@ -441,6 +441,17 @@ class TestDs1214Pack(unittest.TestCase):
             stat = path.lstat()
             self.assertEqual((stat.st_ino, stat.st_mtime_ns, path.read_bytes()), state)
 
+        # A re-run must retain the original binding even if a changed byte
+        # is outside the retrofit's source tensor witnesses.
+        base_file = self.out / "r3/base.safetensors"
+        offset, header = pack.read_safetensors_header(base_file)
+        with base_file.open("r+b") as f:
+            f.seek(offset + header["embed.weight"]["data_offsets"][0])
+            f.write(b"\xff")
+        recorded = {p: p.read_bytes() for p in original_indices}
+        self.assert_rejected("base.safetensors differs from its recorded file sample", "--record-checkpoint")
+        self.assertEqual({p: p.read_bytes() for p in recorded}, recorded)
+
     def test_refuses_near_miss_vision_name_instead_of_silently_excluding_it(self):
         name = "vision.blocks.32.norm1.weight"
         self.wm[name] = self.wm["vision.blocks.0.norm1.weight"]
