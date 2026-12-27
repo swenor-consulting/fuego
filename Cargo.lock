@@ -355,7 +355,6 @@ version = "0.2.0"
 dependencies = [
  "fuego-bundle",
  "fuego-kernels",
- "libc",
  "serde",
  "serde_json",
  "sha2",

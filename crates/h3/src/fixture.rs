@@ -16,6 +16,8 @@ use std::{
 
 pub const MAX_ROWS: usize = 55_730;
 const MAX_HEADER_BYTES: u64 = 8192;
+// Linux UAPI (asm-generic/fcntl.h), shared by the Spark and x86_64 CI.
+const O_NONBLOCK: i32 = 0o4000;
 // One fixture header at a time: raw JSON, decoded entries and parser/hash scratch.
 pub const FIXTURE_HEADER_BUDGET: u64 = 256 * 1024;
 
@@ -92,7 +94,7 @@ impl Fixture<Cursor<Vec<u8>>> {
     pub fn open_snapshot(path: &Path, sha256: &str, max_bytes: u64) -> Result<Self, String> {
         let mut file = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(O_NONBLOCK)
             .open(path)
             .map_err(|e| e.to_string())?;
         let metadata = file.metadata().map_err(|e| e.to_string())?;
