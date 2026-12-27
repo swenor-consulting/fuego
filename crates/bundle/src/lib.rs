@@ -114,7 +114,8 @@ fn available_bytes(meminfo: &str) -> Result<u64, String> {
         .ok_or_else(|| "invalid or missing MemAvailable in /proc/meminfo".into())
 }
 
-fn digest_hex(digest: &[u8]) -> [u8; 64] {
+/// Encode one 32-byte SHA-256 digest in lowercase ASCII.
+pub fn digest_hex(digest: &[u8; 32]) -> [u8; 64] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = [0; 64];
     for (&byte, pair) in digest.iter().zip(encoded.chunks_exact_mut(2)) {
@@ -129,6 +130,23 @@ fn add(a: u64, b: u64) -> Result<u64, String> {
 }
 
 impl PreparedBundle {
+    /// Digest-check and parse a small configuration before admitting any upload.
+    pub fn config<T: DeserializeOwned>(&self, path: &str) -> Result<T, String> {
+        let f = self
+            .files
+            .get(path)
+            .filter(|f| f.config)
+            .ok_or_else(|| format!("unknown bundle configuration {path:?}"))?;
+        let mut bytes = vec![0; f.size as usize];
+        f.file
+            .read_exact_at(&mut bytes, 0)
+            .map_err(|e| format!("bundle configuration {path:?}: {e}"))?;
+        if digest_hex(Sha256::digest(&bytes).as_ref()) != f.sha256.as_bytes() {
+            return Err(format!("bundle configuration {path:?}: SHA-256 mismatch"));
+        }
+        serde_json::from_slice(&bytes).map_err(|e| format!("bundle configuration {path:?}: {e}"))
+    }
+
     /// Peak of the loaded buffers, staging and retained configuration bytes; positional reads
     /// create no file mappings. Model activations and allocator/driver headroom are caller-owned.
     pub fn reservation(&self, merges: &[MergeStep<'_>]) -> Result<Reservation, String> {
@@ -227,7 +245,7 @@ impl PreparedBundle {
             let start = Instant::now();
             let digest = hash.finalize();
             stats.hash += start.elapsed();
-            if digest_hex(&digest[..]) != f.sha256.as_bytes() {
+            if digest_hex(digest.as_ref()) != f.sha256.as_bytes() {
                 return Err(format!("{path:?}: SHA-256 mismatch"));
             }
             let meta = f.file.metadata().map_err(|e| format!("{path:?}: {e}"))?;

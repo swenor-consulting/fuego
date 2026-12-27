@@ -350,6 +350,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuego-h3"
+version = "0.2.0"
+dependencies = [
+ "fuego-bundle",
+ "fuego-kernels",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "fuego-kernels"
 version = "0.2.0"
 dependencies = [

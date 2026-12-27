@@ -1,0 +1,246 @@
+//! Read only the maintainer-selected tensors from local safetensors fixtures.
+use crate::case::check_digest;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
+
+pub const MAX_ROWS: usize = 4096;
+const MAX_HEADER_BYTES: u64 = 8192;
+// One fixture header at a time: raw JSON, decoded entries and parser/hash scratch.
+pub const FIXTURE_HEADER_BUDGET: u64 = 256 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    dtype: String,
+    shape: Vec<usize>,
+    data_offsets: [u64; 2],
+}
+
+pub struct Fixture {
+    file: File,
+    data: u64,
+    bytes: u64,
+    entries: BTreeMap<String, serde_json::Value>,
+}
+
+impl Fixture {
+    pub fn open(path: &Path, sha256: &str, label: &str) -> Result<Self, String> {
+        let file = File::open(path).map_err(|e| format!("{label}: {e}"))?;
+        Self::open_checked(file, sha256).map_err(|e| format!("{label}: {e}"))
+    }
+
+    fn open_checked(mut file: File, sha256: &str) -> Result<Self, String> {
+        let bytes = file.metadata().map_err(|e| e.to_string())?.len();
+        let mut length = [0; 8];
+        file.read_exact(&mut length).map_err(|e| e.to_string())?;
+        let length = u64::from_le_bytes(length);
+        if !(2..=MAX_HEADER_BYTES).contains(&length) || length + 8 > bytes {
+            return Err("invalid safetensors header length".into());
+        }
+        let mut header = vec![0; length as usize];
+        file.read_exact(&mut header).map_err(|e| e.to_string())?;
+        let mut hash = Sha256::new();
+        hash.update(length.to_le_bytes());
+        hash.update(&header);
+        let mut chunk = [0; 8192];
+        let mut rest = bytes - length - 8;
+        while rest != 0 {
+            let count = rest.min(chunk.len() as u64) as usize;
+            file.read_exact(&mut chunk[..count])
+                .map_err(|e| e.to_string())?;
+            hash.update(&chunk[..count]);
+            rest -= count as u64;
+        }
+        if file.read(&mut chunk[..1]).map_err(|e| e.to_string())? != 0 {
+            return Err("safetensors file size changed during hashing".into());
+        }
+        check_digest(hash, sha256, "safetensors file")?;
+        let entries = serde_json::from_slice(&header).map_err(|e| e.to_string())?;
+        Ok(Self {
+            file,
+            data: length + 8,
+            bytes,
+            entries,
+        })
+    }
+
+    fn entry(&self, name: &str) -> Result<Entry, String> {
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or_else(|| format!("missing fixture tensor {name}"))?;
+        Entry::deserialize(entry).map_err(|e| format!("fixture tensor {name}: {e}"))
+    }
+
+    pub fn rows(&self, name: &str, width: usize) -> Result<usize, String> {
+        let entry = self.entry(name)?;
+        match entry.shape.as_slice() {
+            &[rows, cols] if cols == width && (1..=MAX_ROWS).contains(&rows) => Ok(rows),
+            &[rows, cols] if cols == width => Err(format!(
+                "H3 exact attention supports 1..={MAX_ROWS} rows; got {rows}"
+            )),
+            _ => Err(format!("expected packed [rows,{width}] for {name}")),
+        }
+    }
+
+    pub fn read(&mut self, name: &str, dtype: &str, shape: &[usize]) -> Result<Vec<u8>, String> {
+        let entry = self.entry(name)?;
+        if entry.dtype != dtype || entry.shape != shape {
+            return Err(format!(
+                "expected fixture tensor {name} to be {dtype} {shape:?}"
+            ));
+        }
+        let item_bytes = match dtype {
+            "F32" => 4,
+            "BF16" => 2,
+            _ => return Err("unsupported fixture dtype".into()),
+        };
+        let len = shape
+            .iter()
+            .try_fold(item_bytes, |total: usize, &dim| total.checked_mul(dim))
+            .ok_or("fixture tensor too large")?;
+        let [start, end] = entry.data_offsets;
+        if end.checked_sub(start) != Some(len as u64) || end > self.bytes - self.data {
+            return Err(format!("fixture tensor {name} byte range is invalid"));
+        }
+        let mut data = vec![0; len];
+        self.file
+            .seek(SeekFrom::Start(self.data + start))
+            .map_err(|e| e.to_string())?;
+        self.file.read_exact(&mut data).map_err(|e| e.to_string())?;
+        Ok(data)
+    }
+}
+
+pub fn route_rows(spec: &str, rows: usize) -> Result<Vec<u8>, String> {
+    if !(1..=MAX_ROWS).contains(&rows) {
+        return Err("unsupported H3 row count".into());
+    }
+    let mut tags = Vec::with_capacity(rows);
+    for run in spec.split(',') {
+        let (count, tag) = run.split_once(':').ok_or("row runs must use count:tag")?;
+        let count = count
+            .parse::<usize>()
+            .map_err(|_| "invalid row run length")?;
+        let tag = tag.parse::<u8>().map_err(|_| "invalid row tag")?;
+        if count == 0 || count > rows - tags.len() || tag >= 6 {
+            return Err("row runs exceed input or contain an invalid tag".into());
+        }
+        tags.resize(tags.len() + count, tag);
+    }
+    if tags.len() != rows {
+        return Err("row runs do not cover the packed input".into());
+    }
+    Ok(tags)
+}
+
+pub fn rope_pairs(data: Vec<u8>) -> Result<Vec<u8>, String> {
+    let mut pairs = Vec::with_capacity(data.len() / 2);
+    for matrix in data.chunks_exact(8) {
+        let [c0, c1, neg_s0, neg_s1, s0, s1, c2, c3]: [u8; 8] = matrix.try_into().unwrap();
+        let signed_zeros = s0 == 0 && (s1 & 0x7f) == 0 && neg_s0 == 0 && (neg_s1 & 0x7f) == 0;
+        if [c0, c1] != [c2, c3] || ([neg_s0, neg_s1] != [s0, s1 ^ 0x80] && !signed_zeros) {
+            return Err("expected BF16 rotary matrix [cos,-sin;sin,cos]".into());
+        }
+        pairs.extend_from_slice(&[c0, c1, s0, s1]);
+    }
+    if data.len() % 8 != 0 {
+        return Err("truncated H3 rotary matrix".into());
+    }
+    Ok(pairs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    struct LocalFile(PathBuf);
+    impl LocalFile {
+        fn safetensors(header: &[u8]) -> (Self, String) {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "fuego-h3-fixture-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&dir).unwrap();
+            let file = Self(dir);
+            let mut raw = (header.len() as u64).to_le_bytes().to_vec();
+            raw.extend_from_slice(header);
+            raw.extend_from_slice(&[0x80, 0x3f]);
+            fs::write(file.path(), &raw).unwrap();
+            let digest = fuego_bundle::digest_hex(Sha256::digest(&raw).as_ref());
+            (file, String::from_utf8(digest.to_vec()).unwrap())
+        }
+
+        fn path(&self) -> PathBuf {
+            self.0.join("fixture.safetensors")
+        }
+    }
+    impl Drop for LocalFile {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_wrong_input_and_reference_file_digests() {
+        let (file, hash) = LocalFile::safetensors(
+            br#"{"tensor":{"dtype":"BF16","shape":[1,1],"data_offsets":[0,2]}}"#,
+        );
+        for label in ["H3 input fixture", "H3 FP32 reference", "H3 BF16 reference"] {
+            let err = Fixture::open(&file.path(), &"0".repeat(64), label)
+                .err()
+                .unwrap();
+            assert_eq!(err, format!("{label}: safetensors file: SHA-256 mismatch"));
+        }
+        let mut verified = Fixture::open(&file.path(), &hash, "H3 input fixture").unwrap();
+        assert_eq!(
+            verified.read("tensor", "BF16", &[1, 1]).unwrap(),
+            [0x80, 0x3f]
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_safetensors_header_even_with_matching_digest() {
+        let (file, hash) = LocalFile::safetensors(&vec![b' '; MAX_HEADER_BYTES as usize + 1]);
+        let err = Fixture::open(&file.path(), &hash, "H3 input fixture")
+            .err()
+            .unwrap();
+        assert!(err.contains("invalid safetensors header length"));
+    }
+
+    #[test]
+    fn row_tags_cover_each_input_row_once() {
+        assert_eq!(route_rows("2:1,1:3,2:0", 5).unwrap(), [1, 1, 3, 0, 0]);
+        for (spec, rows) in [
+            ("2:1", 3),
+            ("3:6", 3),
+            ("5:3", 4),
+            ("4097:0", 4097),
+            ("0:0,1:1", 1),
+        ] {
+            assert!(route_rows(spec, rows).is_err(), "{spec}, {rows}");
+        }
+    }
+
+    #[test]
+    fn rotary_preserves_sine_sign_and_rejects_nonsymmetric_diagonal() {
+        let c = [0x00, 0x3f];
+        let s = [0x00, 0xbf];
+        assert_eq!(rope_pairs([c, c, s, c].concat()).unwrap(), [c, s].concat());
+        assert!(rope_pairs([c, c, s, s].concat()).is_err());
+        assert!(rope_pairs(vec![0; 7]).is_err());
+    }
+}
