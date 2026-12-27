@@ -1036,6 +1036,36 @@ fn moe_uses_wnat(hidden: usize, inter_local: usize) -> bool {
     hidden % 64 == 0 && inter_local % 64 == 0 && inter_local <= 576
 }
 
+/// Cap a verification step so each query uses the same short/long attention path
+/// as a one-token step at its position.
+pub fn verify_rows_before_index_cutoff(
+    start_pos: usize, rows: usize, index_topk: usize, compress_ratios: &[usize],
+) -> usize {
+    let mut limit = rows;
+    for &ratio in compress_ratios {
+        if ratio != 0 {
+            // The first long query is the last token of compressed group K+1.
+            let first_long = index_topk * ratio + (ratio - 1);
+            if start_pos < first_long {
+                limit = limit.min(first_long - start_pos);
+            }
+        }
+    }
+    limit
+}
+
+#[cfg(test)]
+#[test]
+fn verify_rows_respect_each_index_cutoff() {
+    // At K=4, ratio 1 goes long at position 4; ratio 2 goes long at position 9.
+    let ratios = [0, 2, 1, 2];
+    for (start, requested, expected) in [(0, 4, 4), (0, 8, 4), (3, 5, 1), (4, 5, 5),
+        (4, 6, 5), (8, 2, 1), (9, 8, 8)] {
+        assert_eq!(verify_rows_before_index_cutoff(start, requested, 4, &ratios), expected);
+    }
+    assert_eq!(verify_rows_before_index_cutoff(0, 8, 4, &[0]), 8);
+}
+
 /// Match the linear cache's RoPE position, even when a tree node completes the group.
 fn compressed_group_start(pos: usize, ratio: usize) -> i32 {
     (pos / ratio * ratio) as i32
@@ -8178,6 +8208,7 @@ impl DSparkDrafter {
         conf_thresh: f32,
         tree_margin: f32,
         max_nodes: usize,
+        verify_cap: usize,
         enable_copy_ext: bool,
         full_seq: &[u32],
         ema_acc: f32,
@@ -8189,12 +8220,13 @@ impl DSparkDrafter {
         let h_dim = self.cfg.hidden_size;
         let vl = self.layout.vocab_local;
         let mr = self.cfg.dspark_markov_rank;
-        let max_n = max_nodes.clamp(2, 8);
+        let max_n = max_nodes.clamp(2, 8).min(verify_cap);
         let max_copy_t: usize = std::env::var("FUEGO_DSPARK_COPY_MAX_T")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(12)
-            .clamp(6, 16);
+            .clamp(6, 16)
+            .min(verify_cap);
 
         let mut trunk = Vec::with_capacity(bs);
         let mut alts = Vec::with_capacity(bs);
@@ -8312,14 +8344,14 @@ impl DSparkDrafter {
                     k_ver = k;
                 }
             }
-            if k_ver == 0 && !probs.is_empty() && probs[0] >= 0.25 {
+            if k_ver == 0 && max_n > 1 && !probs.is_empty() && probs[0] >= 0.25 {
                 k_ver = 1;
                 best_exp = 1.0 + surv[0];
                 best_tps = best_exp / (DRAFT_MS + VER_MS[2]);
             }
         } else {
             if conf_thresh > -1e8 {
-                for j in 1..trunk.len() {
+                for j in 1..k_ver {
                     if confs[j] < conf_thresh {
                         k_ver = j;
                         break;

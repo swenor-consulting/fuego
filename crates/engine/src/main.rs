@@ -4,7 +4,7 @@ mod server;
 
 use saguaro::{run_saguaro_worker, SaguaroClient};
 use server::{run_http_server, EngineWorker};
-use fuego_model::deepseek_v41::{DSparkDrafter, DeepSeekV41Runner};
+use fuego_model::deepseek_v41::{verify_rows_before_index_cutoff, DSparkDrafter, DeepSeekV41Runner};
 use fuego_model::dflash2::DFlash2Runner;
 use fuego_model::muse::{MuseGlimmerRunner, Nvfp4Linear};
 use fuego_model::safetensors::SafetensorsStore;
@@ -1679,6 +1679,9 @@ fn run_ds1214_tp4(
                     }
                 }
             }
+            blk.truncate(verify_rows_before_index_cutoff(
+                kv_len, blk.len(), runner.cfg.index_topk, &runner.cfg.compress_ratios,
+            ));
             let draft_slice = &blk[1..];
 
             let tv0 = Instant::now();
@@ -1824,12 +1827,15 @@ fn run_ds1214_parity(model_dir: &str, layers_csv: &str, prompt: &[u32], out_bin:
         let (t1_tok, t1_logit) = runner.greedy_head_last_token(1).expect("t1 head failed");
         let _ = runner.forward_tokens(prompt, 0).expect("re-prefill failed");
         let blk = [3654u32, 2014, 1184, 94, 36490, 94];
-        let h_t6 = runner.forward_tokens(&blk, p_len).expect("t6 failed");
-        let preds = runner.verify_block_greedy(&blk, p_len).expect("verify failed");
+        let rows = verify_rows_before_index_cutoff(
+            p_len, blk.len(), runner.cfg.index_topk, &runner.cfg.compress_ratios,
+        );
+        let h_t6 = runner.forward_tokens(&blk[..rows], p_len).expect("verify forward failed");
+        let preds = runner.verify_block_greedy(&blk[..rows], p_len).expect("verify failed");
         let hd = runner.cfg.hidden_size;
         let max_diff = h_t1[..hd].iter().zip(h_t6[..hd].iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         println!(
-            "[T1 vs T6 Causal Check @ pos={}] max_abs_diff={:.6e} | T1=({}, {:.4}) vs T6[0]=({}, {:.4})",
+            "[T1 vs T{rows} Causal Check @ pos={}] max_abs_diff={:.6e} | T1=({}, {:.4}) vs T{rows}[0]=({}, {:.4})",
             p_len, max_diff, t1_tok, t1_logit, preds[0].0, preds[0].1
         );
     }

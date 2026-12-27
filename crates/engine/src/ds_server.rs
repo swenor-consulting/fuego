@@ -17,7 +17,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use fuego_model::deepseek_v41::{DSparkDrafter, DeepSeekV41Runner, DsKvSlot};
+use fuego_model::deepseek_v41::{verify_rows_before_index_cutoff, DSparkDrafter, DeepSeekV41Runner, DsKvSlot};
 use fuego_rdma::{RdmaGroup, Topology};
 use serde::Serialize;
 use std::convert::Infallible;
@@ -1502,7 +1502,9 @@ fn run_ds1214_worker_loop(
                                     ku = ku.min(2);
                                 }
                             }
-                            ku_raw[i] = ku;
+                            ku_raw[i] = verify_rows_before_index_cutoff(
+                                poss[i], ku + 1, runner.cfg.index_topk, &runner.cfg.compress_ratios,
+                            ) - 1;
                         }
                         // Stay under T <= 16 fast f16/k32_smallt cliff for b == 4 (kills +22 ms T=17 verify jump!)
                         if b == 4 && c4_max_t >= b && c4_max_t <= 16 {
@@ -1541,8 +1543,15 @@ fn run_ds1214_worker_loop(
                             // Lockstep Per-User Fuego-SAM Copy Extension (4..6-gram suffix match, up to +3 free tokens!)
                             let sid = sids[i];
                             let seq = &slot_seqs[sid];
-                            let max_ext = (if b <= 4 { 3usize } else { 2usize }).min(rem_c4_slack);
-                            if enable_copy_ext && max_ext > 0 && ku == bs && d_vec.len() >= 3 && seq.len() >= 10 && poss[i] + d_vec.len() + max_ext + 2 < BATCH_MAX_SEQ {
+                            let max_ext = if enable_copy_ext && ku == bs && ku >= 3 && seq.len() >= 10 {
+                                let ext = (if b <= 4 { 3usize } else { 2usize }).min(rem_c4_slack);
+                                verify_rows_before_index_cutoff(
+                                    poss[i], ku + 1 + ext, runner.cfg.index_topk, &runner.cfg.compress_ratios,
+                                ) - (ku + 1)
+                            } else {
+                                0
+                            };
+                            if max_ext > 0 && poss[i] + ku + max_ext + 2 < BATCH_MAX_SEQ {
                                 let mut blk_tmp = Vec::with_capacity(d_vec.len() + 1);
                                 blk_tmp.push(ctoks[i]);
                                 blk_tmp.extend_from_slice(&d_vec);
@@ -1738,6 +1747,9 @@ fn run_ds1214_worker_loop(
                                 as *const std::ffi::c_void
                         }
                     };
+                    let verify_cap = verify_rows_before_index_cutoff(
+                        kv_len, usize::MAX, runner.cfg.index_topk, &runner.cfg.compress_ratios,
+                    );
                     if enable_tree && !is_sampled {
                         let draft = ds.draft_block_tree(
                             cur_tok,
@@ -1754,6 +1766,7 @@ fn run_ds1214_worker_loop(
                             conf_thresh,
                             tree_margin,
                             tree_max_nodes,
+                            verify_cap,
                             enable_copy_ext,
                             &full_seq,
                             ema_acc,
@@ -1891,6 +1904,7 @@ fn run_ds1214_worker_loop(
                             }
                         }
                     }
+                    let k_ver = k_ver.min(verify_cap - 1);
                     let mut blk = Vec::with_capacity(16);
                     blk.push(cur_tok);
                     blk.extend_from_slice(&draft_toks[..k_ver]);
@@ -1898,8 +1912,9 @@ fn run_ds1214_worker_loop(
                     // Gate strictly on raw conf >= 0.0 (kills dead copy tokens on low-conf prose like chat_tech!)
                     let c1_sam_max_t: usize = std::env::var("FUEGO_C1_SAM_MAX_T")
                         .ok()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(8);
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(8)
+                        .min(verify_cap);
                     let sam_ok = k_ver == draft_toks.len()
                         || (k_ver >= 3 && confs.get(k_ver - 1).copied().unwrap_or(-10.0) >= 0.0);
                     let c1_sam_min_ng: usize = std::env::var("FUEGO_C1_SAM_MIN_NG")
