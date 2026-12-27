@@ -2662,6 +2662,7 @@ pub fn run_serve_ds1214(
         max_t_alloc,
         true,
         use_engram,
+        use_dspark,
         Some(grp),
     )
     .expect("DeepSeekV41Runner load failed");

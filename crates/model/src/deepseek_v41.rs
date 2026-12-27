@@ -1305,6 +1305,7 @@ impl DeepSeekV41Runner {
         max_t: usize,
         load_embed_and_head: bool,
         load_engram_nvme: bool,
+        load_dspark: bool,
         mut rdma: Option<RdmaGroup>,
     ) -> Result<Self, String> {
         let local = (|| {
@@ -1321,7 +1322,7 @@ impl DeepSeekV41Runner {
                     return Err(format!("layers.{}.engram is enabled but its layer was not selected; load all Engram layers or use --no-engram", l.layer_id));
                 }
             }
-            let provenance = deepseek_checkpoint::inspect(&store, checkpoint.as_ref())?;
+            let provenance = deepseek_checkpoint::inspect(&store, checkpoint.as_ref(), load_dspark)?;
             Ok((cfg, store, checkpoint, provenance))
         })();
         let ((cfg, store, checkpoint, provenance), ranks) = engram_startup_stage(

@@ -114,9 +114,10 @@ rank. Keep the `pack-build-*.log` file saved next to the rank directories.
 New packs record the SHA-256 of the original checkpoint index and the Hugging
 Face commit when download metadata identifies it. Startup refuses conflicting
 checkpoint identities across ranks, including Engram and DSpark. Both
-`/health` and the model entry in `/v1/models` report `weights_checkpoint` with
-`index_sha256`, the commit if available, and the release name for recognized
-indexes. A legacy pack with incomplete identity still starts with a warning
+`/health` and the model entry in `/v1/models` report `weights_checkpoint`:
+`release` is a label derived from `index_sha256`, while `attested_commit`
+is present only when every active component records that same commit.
+A legacy pack with incomplete index identity still starts with a warning
 and reports `weights_checkpoint: null`.
 
 To record the identity of an existing pack, stop all ranks. Run the following

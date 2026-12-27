@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
@@ -14,7 +14,28 @@ struct IndexFile {
 struct Shard {
     file: File,
     checkpoint: Option<serde_json::Value>,
-    engram_only: bool,
+    components: u8,
+}
+
+const BACKBONE: u8 = 1;
+const DSPARK: u8 = 2;
+const ENGRAM: u8 = 4;
+const ENGRAM_TABLE: u8 = 8;
+
+fn component(tensor: &str) -> u8 {
+    if tensor.starts_with("mtp.") {
+        DSPARK
+    } else if tensor.contains(".engram.embed.") {
+        ENGRAM_TABLE
+    } else if tensor.contains(".engram.") {
+        ENGRAM
+    } else {
+        BACKBONE
+    }
+}
+
+fn selected_components(dspark: bool, engram: bool, table: bool) -> u8 {
+    BACKBONE | (u8::from(dspark) * DSPARK) | (u8::from(engram) * ENGRAM) | (u8::from(table) * ENGRAM_TABLE)
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -28,8 +49,7 @@ pub struct SafetensorsStore {
     dir: PathBuf,
     files: HashMap<String, Shard>,
     index_metadata: Option<serde_json::Value>,
-    missing_backbone_shard: bool,
-    missing_engram_shard: bool,
+    missing_components: u8,
     entries: HashMap<String, (String, u64, TensorMeta)>,
 }
 
@@ -40,30 +60,24 @@ impl SafetensorsStore {
         let (fnames, index_metadata) = if idx_path.exists() {
             let txt = std::fs::read_to_string(&idx_path).map_err(|e| e.to_string())?;
             let idx: IndexFile = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
-            let mut uniq = std::collections::BTreeMap::new();
+            let mut uniq = BTreeMap::new();
             for (tensor, filename) in idx.weight_map {
-                let engram_only = tensor.contains(".engram.");
-                *uniq.entry(filename).or_insert(true) &= engram_only;
+                *uniq.entry(filename).or_insert(0) |= component(&tensor);
             }
             (uniq, idx.metadata)
         } else {
-            ([(String::from("model.safetensors"), false)].into(), None)
+            ([(String::from("model.safetensors"), BACKBONE)].into(), None)
         };
 
         let mut files = HashMap::new();
         let mut entries = HashMap::new();
-        let mut missing_backbone_shard = false;
-        let mut missing_engram_shard = false;
-        for (fname, engram_only) in fnames {
+        let mut missing_components = 0;
+        for (fname, indexed_components) in fnames {
             let fpath = dir.join(&fname);
             if !fpath.exists() {
                 // Parity runs may use partial directories, but an absent
                 // active shard must not contribute to verified provenance.
-                if engram_only {
-                    missing_engram_shard = true;
-                } else {
-                    missing_backbone_shard = true;
-                }
+                missing_components |= indexed_components;
                 continue;
             }
             let mut f = File::open(&fpath).map_err(|e| format!("open {:?}: {}", fpath, e))?;
@@ -81,27 +95,29 @@ impl SafetensorsStore {
                 serde_json::from_slice(&hbuf).map_err(|e| format!("{fname}: {e}"))?;
             let checkpoint = raw.remove("__metadata__")
                 .and_then(|mut meta| meta.as_object_mut()?.remove("fuego_checkpoint"));
-            let engram_only = !raw.is_empty() && raw.keys().all(|k| k.contains(".engram."));
             let base = 8 + hlen;
+            let mut components = indexed_components;
             for (k, v) in raw {
+                components |= component(&k);
                 let meta: TensorMeta = serde_json::from_value(v).map_err(|e| format!("{fname}: {k}: {e}"))?;
                 entries.insert(k, (fname.clone(), base, meta));
             }
-            files.insert(fname, Shard { file: f, checkpoint, engram_only });
+            files.insert(fname, Shard { file: f, checkpoint, components });
         }
-        Ok(Self { dir, files, entries, index_metadata, missing_backbone_shard, missing_engram_shard })
+        Ok(Self { dir, files, entries, index_metadata, missing_components })
     }
 
-    pub(crate) fn missing_checkpoint_files(&self, engram: bool) -> bool {
-        self.missing_backbone_shard || (engram && self.missing_engram_shard)
+    pub(crate) fn missing_checkpoint_files(&self, dspark: bool, engram: bool, table: bool) -> bool {
+        self.missing_components & selected_components(dspark, engram, table) != 0
     }
 
     pub(crate) fn index_metadata(&self) -> Option<&serde_json::Value> {
         self.index_metadata.as_ref()
     }
 
-    pub(crate) fn checkpoint_files(&self, engram: bool) -> impl Iterator<Item = (&str, &File, Option<&serde_json::Value>)> {
-        self.files.iter().filter(move |(_, shard)| engram || !shard.engram_only)
+    pub(crate) fn checkpoint_files(&self, dspark: bool, engram: bool, table: bool) -> impl Iterator<Item = (&str, &File, Option<&serde_json::Value>)> {
+        let active = selected_components(dspark, engram, table);
+        self.files.iter().filter(move |(_, shard)| shard.components & active != 0)
             .map(|(name, shard)| (name.as_str(), &shard.file, shard.checkpoint.as_ref()))
     }
 
