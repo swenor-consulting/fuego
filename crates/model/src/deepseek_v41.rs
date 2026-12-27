@@ -1061,6 +1061,44 @@ fn verify_rows_respect_each_index_cutoff() {
     assert_eq!(verify_rows_before_index_cutoff(0, 8, 4, &[0]), 8);
 }
 
+const PACKED_F16_MAX_ROWS: usize = 8;
+
+/// Return whether QKV can use FP16 inputs and the compressed length if top-k runs.
+fn packed_qkv_path(
+    rows: usize, max_context_len: usize, compress_ratio: usize, is_index_source: bool, index_topk: usize,
+) -> (bool, Option<usize>) {
+    let index_len = if is_index_source && compress_ratio > 0 {
+        let len = max_context_len / compress_ratio;
+        (len > index_topk).then_some(len)
+    } else {
+        None
+    };
+    // Both index-query GEMMs read qr as BF16.
+    (rows <= PACKED_F16_MAX_ROWS && index_len.is_none(), index_len)
+}
+
+#[cfg(test)]
+#[test]
+fn packed_qkv_respects_row_and_index_cutoffs() {
+    // At K=512, ratio 1 goes long at context length 513, ratio 2 at 1026.
+    for (rows, context, ratio, source, expected) in [
+        (7, 1026, 2, true, (false, Some(513))),
+        (8, 1024, 2, true, (true, None)),
+        (8, 1025, 2, true, (true, None)),
+        (8, 1026, 2, true, (false, Some(513))),
+        (9, 1025, 2, true, (false, None)),
+        (9, 1026, 2, true, (false, Some(513))),
+        (8, 511, 1, true, (true, None)),
+        (8, 512, 1, true, (true, None)),
+        (8, 513, 1, true, (false, Some(513))),
+        (8, 1026, 2, false, (true, None)),
+        (8, 1026, 0, false, (true, None)),
+    ] {
+        assert_eq!(packed_qkv_path(rows, context, ratio, source, 512), expected,
+            "rows={rows}, context={context}, ratio={ratio}, index_source={source}");
+    }
+}
+
 impl DsScratch {
     /// Snapshot the old window before any ring writes, then append the current rows in order.
     unsafe fn stage_window_kv(
@@ -6071,7 +6109,7 @@ impl DeepSeekV41Runner {
 
         let target_ids = self.cfg.dspark_target_layer_ids.clone();
         let n_tgt = target_ids.len();
-        let use_f16_path = t <= 8;
+        let use_f16_path = t <= PACKED_F16_MAX_ROWS;
         if self.profile_enabled {
             self.prof_calls += 1;
         }
@@ -6218,12 +6256,16 @@ impl DeepSeekV41Runner {
             } else {
                 (self.cos_win.ptr as *const f32, self.sin_win.ptr as *const f32)
             };
+            let is_index_source = self.layers[idx].is_index_source;
+            let (use_f16_qkv, index_len) = packed_qkv_path(
+                t, max_pos + 1, compress_ratio, is_index_source, self.cfg.index_topk,
+            );
 
             // 1. Attention QKV + RoPE
             {
                 let layer = &self.layers[idx];
                 unsafe {
-                    if use_f16_path {
+                    if use_f16_qkv {
                         fuego_launch_ds_mhc_mix_sinkhorn_bf16(
                             self.scratch.h_stream.ptr, layer.hc_attn_fn.ptr,
                             layer.hc_attn_scale.ptr as *const f32, layer.hc_attn_base.ptr as *const f32,
@@ -6291,7 +6333,6 @@ impl DeepSeekV41Runner {
             }
 
             // 3. Update per-slot compressed KV + index_k on the 4 kv_source layers in 1 GPU pass (ZERO host syncs!)
-            let is_index_source = self.layers[idx].is_index_source;
             if is_kv_source && compress_ratio > 0 {
                 let layer = &self.layers[idx];
                 let comp = layer.compressor.as_ref().unwrap();
@@ -6405,8 +6446,7 @@ impl DeepSeekV41Runner {
             if compress_ratio == 0 {
                 has_varlen_topk = false;
             } else if is_index_source {
-                let max_cmp_len = (max_pos + 1) / compress_ratio;
-                if max_cmp_len > self.cfg.index_topk {
+                if let Some(max_cmp_len) = index_len {
                     let layer_idx_k_dev = unsafe { (self.scratch.batch_idx_k_ptrs.ptr as *const u8).add(idx * 16 * 8) as *const *const c_void };
                     let w_scale = (self.cfg.index_head_dim as f32).powf(-0.5) * (self.cfg.index_n_heads as f32).powf(-0.5);
                     {
