@@ -558,7 +558,7 @@ class TestScript(unittest.TestCase):
 
     def test_h3_mixed_changes_stay_shared(self):
         for path in ("crates/kernels/old.cu", "Cargo.lock", "Cargo.toml", "scripts/eval_broad.py",
-                     "crates/new_crate/src/lib.rs", "bench/results/v1.json"):
+                     "crates/new_crate/src/lib.rs", "bench/results/v1.json", "CONTRIBUTING.md"):
             with self.subTest(path=path):
                 self.git("reset", "-q", "--hard", "main")
                 self.change("crates/h3/block.cu")

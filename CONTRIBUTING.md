@@ -65,7 +65,7 @@ This checks live HTTP/SSE invariants and prints how many checks ran and passed, 
 
 Running `ci_spark.sh` on a pull request executes that pull request’s code as your user, including `validate.py`, tests and `build.rs`. Read the diff first and use an account without credentials.
 
-The text-model commands below do not apply when the [base gate classifies the PR as isolated](.github/review-policy.md#required-ci); use the crate proof linked by that gate at the exact head instead. To classify, run `python3 -I /path/to/trusted-base/scripts/ci_gate.py scope --base <base-commit>` from the candidate repository root, not the candidate's copy of the gate.
+The text-model commands below do not apply when the [base gate classifies the PR as isolated](.github/review-policy.md#required-ci). To classify, run `python3 -I /path/to/trusted-base/scripts/ci_gate.py scope --base <base-commit>` from the candidate repository root, not the candidate's copy of the gate. Read the proof and any instructions it references from that same base, but run the checks on the exact candidate head.
 
 First compare the decode speed of your commit with its merge base. Nothing else may use the GPU, so stop your own server. On 1 Spark this command builds both commits under `target/`, starts their servers in turn and measures them:
 
@@ -101,18 +101,21 @@ On an exclusive DGX Spark with CUDA enabled and at the exact, clean PR head:
 
 ```bash
 cargo build --locked --release -p fuego-h3 --features cuda --bin h3-block-check
-cargo test --locked --release -p fuego-h3 --features cuda \
-  synthetic_block_matches_scalar_oracle -- --ignored --nocapture
+cargo test --locked --release -p fuego-h3 --features cuda -- --ignored --nocapture --test-threads=1
 ```
 
-The synthetic test must pass both recipes against the FP64 scalar oracle.
+Run all tests in `crates/h3` marked for a Spark. The synthetic block test
+must pass both recipes against the FP64 scalar oracle.
 Follow the [H3 README](crates/h3/README.md#run-on-a-spark) for the local checker.
 Use the operator's pinned case records for both recipes at blocks 0, 25 and
-49, with 8,192 MiB and five runs each; require 6/6 parity passes. A case
-record for another block and an exchanged FP32 reference must both exit 2
-(missing fixture tensor and SHA-256 mismatch respectively). Record the
-revision, hardware, CUDA version, commands, results and refusal reasons in
-the PR without private captures or measurements. See [PR #40](https://github.com/swenor-consulting/fuego/pull/40) for the reference run.
+49, with 8,192 MiB and five runs each; require 6/6 parity passes. For the
+wrong-block refusal, use a negative case record with the correct fixture digest
+but a block number whose tensor is absent from that fixture; pass the negative
+record's digest. For the exchanged-reference refusal, keep the valid case
+record and swap in a different FP32 file. Require exit 2 for both, with a
+missing fixture tensor and a SHA-256 mismatch respectively. Record the revision,
+hardware, CUDA version, commands, results and refusal reasons in the PR without
+private captures or measurements. See [PR #40](https://github.com/swenor-consulting/fuego/pull/40) for the reference run.
 
 ## Repo Rules & Standards
 

@@ -163,7 +163,7 @@ def server_isolated(head, crate):
 
 
 def is_documentation(path):
-    return path.endswith(".md") and ("/" not in path or path.startswith("docs/"))
+    return path != "CONTRIBUTING.md" and path.endswith(".md") and ("/" not in path or path.startswith("docs/"))
 
 
 def diff_scope(base):
