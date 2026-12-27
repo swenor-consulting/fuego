@@ -113,7 +113,7 @@ def checked(result, setup, budget, *, spec, batch=False, force_length=True):
     elif setup.startswith("ds1214-"):
         right_path = suffix == "dspark" or (batch and suffix.startswith("bdspark"))
     else:
-        right_path = suffix in ("dflash2", "saguaro") or (batch and suffix == "dflash2-batch")
+        right_path = suffix in ("dflash2", "saguaro") or (batch and suffix.startswith("dflash2-batch"))
     if not right_path:
         raise GateError(f"unexpected decode mode {mode}")
     if t["cached_prefix_tokens"] != 0:
@@ -123,8 +123,14 @@ def checked(result, setup, budget, *, spec, batch=False, force_length=True):
                                   or result["completion_tokens"] != budget
                                   or t["completion_tokens"] != budget))):
         raise GateError(f"incomplete comparison: generated {result['completion_tokens']}/{budget} tokens")
-    if spec and force_length and (t["rounds"] <= 0 or t["avg_tok_per_round"] <= 1):
-        raise GateError("speculative request did not accept drafts")
+    if spec and force_length:
+        if suffix.startswith("bdspark"):
+            # DeepSeek batch counts the prefill token in output, not as a round.
+            accepted = t["completion_tokens"] - 1 > t["rounds"]
+        else:
+            accepted = t["avg_tok_per_round"] > 1
+        if t["rounds"] <= 0 or not accepted:
+            raise GateError("speculative request did not prove draft acceptance")
     return mode
 
 
@@ -158,9 +164,14 @@ def batches(url, model, cases, plain, setup):
                     futures = [pool.submit(generate, url, model, cases[i], True, barrier) for i in group]
                     replies = [f.result() for f in futures]
                 modes = [checked(r, setup, cases[i][1], spec=True, batch=True) for i, r in zip(group, replies)]
-                suffix = f"-bdspark{width}" if setup.startswith("ds1214-") else "-dflash2-batch"
-                if not any(m.endswith(suffix) for m in modes):
-                    raise GateError("no matching speculative batch mode")
+                if setup.startswith("ds1214-"):
+                    # DeepSeek reports width on the finishing step, before peers peel off.
+                    covered = any(m == f"{setup}-bdspark{width}" for m in modes)
+                else:
+                    # Muse reports each request's peak width, even if it finishes alone.
+                    covered = all(m == f"{setup}-dflash2-batch{width}" for m in modes)
+                if not covered:
+                    raise GateError(f"server did not prove speculative batch width {width}: {', '.join(modes)}")
                 if max(r["interval"][0] for r in replies) >= min(r["interval"][1] for r in replies):
                     raise GateError("decode streams did not all overlap")
                 for i, r in zip(group, replies):

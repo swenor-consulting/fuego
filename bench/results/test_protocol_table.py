@@ -3995,19 +3995,18 @@ def _p_h2h_conc_tokens_recorded(tc: unittest.TestCase, tmp: Path):
 
 def _p_stage4_mode_setup_check(tc: unittest.TestCase, tmp: Path):
     # Stage 4 checks mode_setup(timings.mode) against --setup and --topology on every reply.
-    # Valid same-setup different-way mode (tp1-specsched-batch on muse1/local) is accepted.
-    calls = [0]
+    # The strict SSE reader and stage 4 accept different batch widths within the same setup.
+    batch_modes = iter(("tp1-dflash2-batch2", "tp1-dflash2-batch4", "tp1-dflash2-batch16", "tp1-specsched-batch"))
     def ok_http(req, timeout=None):
-        calls[0] += 1
-        if calls[0] == 1:
+        if json.loads(req.data)["max_tokens"] == 2:
             return _FakeSSEResp(_sse_lines(prompt_tokens=10, completion_tokens=2, mode="tp1-specsched"))
-        return _FakeSSEResp(_sse_lines(prompt_tokens=1024, completion_tokens=256, mode="tp1-specsched-batch"))
+        return _FakeSSEResp(_sse_lines(prompt_tokens=1024, completion_tokens=256, mode=next(batch_modes)))
     with mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=ok_http):
         rep, cap = muse_concurrency_sweep.run_level_repeat(
-            "http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256, topology="local"
+            "http://127.0.0.1:18080", "m", "muse1", 1024, "body", 4, 1, 1, 256, topology="local"
         )
     tc.assertFalse(cap)
-    tc.assertEqual(len(rep["requests"]), 1)
+    tc.assertEqual(len(rep["requests"]), 4)
 
     # Wrong setup on slot reply (tp4-dflash2 when setup is muse1/local) stops.
     calls_bad = [0]

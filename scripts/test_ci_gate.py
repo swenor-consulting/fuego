@@ -380,7 +380,8 @@ class FakeServer(BaseHTTPRequestHandler):
         if width == 1 or scenario == "no-batch":
             suffix = draft if spec else "ar"
         else:
-            suffix = f"bdspark{width}" if model == self.deep_model else "dflash2-batch"
+            actual_width = 3 if scenario == "c4-width3" and width == 4 else width
+            suffix = f"bdspark{actual_width}" if model == self.deep_model else f"dflash2-batch{actual_width}"
         mismatch = ((scenario == "late-repeat" and n == 1)
                     or (scenario == "spec-only" and forced and spec and width == 1)
                     or (scenario == "c4-only" and width == 4))
@@ -389,6 +390,11 @@ class FakeServer(BaseHTTPRequestHandler):
             ct -= 1
             finish = "stop"
         text = "word " * (ct - 1) + ("other" if mismatch else "word")
+        rounds = ct // 2 if spec else ct
+        avg = 2.0 if spec else 1.0
+        if scenario == "no-batch-accepts" and suffix.startswith("bdspark"):
+            rounds = ct - 1
+            avg = ct / rounds
         common = {"id": "test", "object": "chat.completion.chunk", "model": model}
         first = common | {"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}]}
         last = common | {
@@ -401,8 +407,8 @@ class FakeServer(BaseHTTPRequestHandler):
             "timings": {
                 "mode": f"{setup}-{suffix}", "prompt_tokens": pt, "cached_prefix_tokens": 0,
                 "completion_tokens": ct, "prefill_ms": 5.0, "decode_ms": 100.0,
-                "tok_per_sec": 50.0, "rounds": ct // 2 if spec else ct,
-                "avg_tok_per_round": 2.0 if spec else 1.0, "draft_ms_avg": 1.0 if spec else 0.0,
+                "tok_per_sec": 50.0, "rounds": rounds,
+                "avg_tok_per_round": avg, "draft_ms_avg": 1.0 if spec else 0.0,
                 "verify_ms_avg": 2.0, "saguaro_hits": 0, "saguaro_misses": 0,
             },
         }
@@ -569,11 +575,26 @@ class TestScript(unittest.TestCase):
         self.assertIn("default EOS 4/5 equal (up to 64 tokens): prompt 1: first difference",
                       receipt["exact_ar_parity"])
 
-    def test_unbatched_requests_do_not_prove_batch_coverage(self):
+    def test_overlapping_muse_requests_do_not_prove_speculative_batch_width(self):
         self.change()
-        code, out, receipt = self.run_gate(*self.serve(scenario="no-batch"), "--profile", "muse1", *self.speed())
+        for scenario, width, mode in (("no-batch", 2, "tp1-dflash2"),
+                                      ("c4-width3", 4, "tp1-dflash2-batch3")):
+            with self.subTest(scenario=scenario):
+                code, out, receipt = self.run_gate(*self.serve(scenario=scenario), "--profile", "muse1", *self.speed())
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"server did not prove speculative batch width {width}: {mode}", receipt["exact_ar_parity"])
+
+    def test_deepseek_prefill_token_is_not_an_accepted_batch_draft(self):
+        self.change()
+        config = self.tmp / "config.json"
+        config.write_text(json.dumps({"text_config": {
+            "index_topk": 480, "compress_ratios": [0, 1, 2], "sliding_window": 128,
+        }}))
+        code, out, receipt = self.run_gate(*self.serve(scenario="no-batch-accepts", deep=True),
+                                           "--profile", "deep4-switch", "--model-config", str(config), *self.speed(deep=True))
         self.assertEqual(code, 1, out)
-        self.assertIn("no matching speculative batch mode", receipt["exact_ar_parity"])
+        self.assertIn("batch coverage failed: speculative request did not prove draft acceptance",
+                      receipt["exact_ar_parity"])
 
     def test_needles_runner_success_does_not_pass_quality(self):
         self.change()
