@@ -1031,7 +1031,8 @@ mod tests {
 
         // Compare routed MXFP4 expert kernels with the small-token path.
         let (ne, topk, hid, inter) = (16usize, 6usize, 512usize, 576usize);
-        let t_moe = 49usize;
+        let t_short = 49usize;
+        let t_moe = 81usize;
         let w1_raw: Vec<u16> = (0..ne * inter * hid).map(|i| f32_to_bf16(((((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xFFFF) as f32 / 32768.0) - 1.0) * 0.5)).collect();
         let w3_raw: Vec<u16> = (0..ne * inter * hid).map(|i| f32_to_bf16(((((i.wrapping_mul(22695477).wrapping_add(1) >> 16) & 0xFFFF) as f32 / 32768.0) - 1.0) * 0.5)).collect();
         let w2_raw: Vec<u16> = (0..ne * hid * inter).map(|i| f32_to_bf16(((((i.wrapping_mul(1103515245).wrapping_add(12345) >> 16) & 0xFFFF) as f32 / 32768.0) - 1.0) * 0.5)).collect();
@@ -1060,6 +1061,7 @@ mod tests {
         d_wts.copy_from_slice(unsafe { std::slice::from_raw_parts(wts_h.as_ptr() as *const u8, wts_h.len() * 4) });
         let d_o_s32 = DeviceBuf::alloc(t_moe * hid * 2);
         let d_o_b = DeviceBuf::alloc(t_moe * hid * 2);
+        let d_o_p_short = DeviceBuf::alloc(t_short * hid * 2);
         let d_o_p = DeviceBuf::alloc(t_moe * hid * 2);
         let d_prefill_slots = DeviceBuf::alloc(t_moe * topk * hid * 2);
         unsafe {
@@ -1083,22 +1085,27 @@ mod tests {
                 d_xm.ptr, d_ids.ptr as *const i32, d_wts.ptr as *const f32, d_o_b.ptr,
                 t_moe as i32, ne as i32, topk as i32, hid as i32, inter as i32, 10.0, stream,
             ), 1);
-            assert_eq!(fuego_launch_ds_mxfp4_moe_wnat_prefill_ex(
-                dw1.ptr, ds1.ptr, dw3.ptr, ds3.ptr, dw2.ptr, ds2.ptr,
-                d_xm.ptr, d_ids.ptr as *const i32, d_wts.ptr as *const f32, d_o_p.ptr, d_prefill_slots.ptr,
-                t_moe as i32, ne as i32, topk as i32, hid as i32, inter as i32, 10.0, 0, stream,
-            ), 1);
+            for (t, out) in [(t_short, &d_o_p_short), (t_moe, &d_o_p)] {
+                assert_eq!(fuego_launch_ds_mxfp4_moe_wnat_prefill_ex(
+                    dw1.ptr, ds1.ptr, dw3.ptr, ds3.ptr, dw2.ptr, ds2.ptr,
+                    d_xm.ptr, d_ids.ptr as *const i32, d_wts.ptr as *const f32, out.ptr, d_prefill_slots.ptr,
+                    t as i32, ne as i32, topk as i32, hid as i32, inter as i32, 10.0, 0, stream,
+                ), 1);
+            }
             spark_cuda_stream_sync(stream);
         }
         let mut os32 = vec![0u8; t_moe * hid * 2];
         let mut ob = vec![0u8; t_moe * hid * 2];
+        let mut op_short = vec![0u8; t_short * hid * 2];
         let mut op = vec![0u8; t_moe * hid * 2];
         d_o_s32.copy_to_slice(&mut os32);
         d_o_b.copy_to_slice(&mut ob);
+        d_o_p_short.copy_to_slice(&mut op_short);
         d_o_p.copy_to_slice(&mut op);
         let calc_cos = |a_b: &[u8], b_b: &[u8]| -> f64 {
             let (mut d, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
-            for i in 0..t_moe * hid {
+            assert_eq!(a_b.len(), b_b.len());
+            for i in 0..a_b.len() / 2 {
                 let a = bf16_to_f32(u16::from_le_bytes([a_b[2 * i], a_b[2 * i + 1]])) as f64;
                 let b = bf16_to_f32(u16::from_le_bytes([b_b[2 * i], b_b[2 * i + 1]])) as f64;
                 d += a * b; na += a * a; nb += b * b;
@@ -1106,12 +1113,15 @@ mod tests {
             d / (na.sqrt() * nb.sqrt()).max(1e-12)
         };
         let cos_b = calc_cos(&os32, &ob);
-        let cos_p = calc_cos(&os32, &op);
-        println!("[W_nat MoE T=49] k32_batch cos={:.6} | prefill cos={:.6}", cos_b, cos_p);
-        assert!(cos_b > 0.999, "k32_batch cosine too low: {}", cos_b);
-        // Prefill rounds expert inputs to FP4; K32 is the unrounded reference. This only checks
-        // for gross divergence. Whether the approximation is accurate enough needs model evaluation.
-        assert!(cos_p > 0.9, "prefill sanity cosine too low: {}", cos_p);
+        let cos_p = calc_cos(&os32[..op_short.len()], &op_short);
+        // W2 switches from FP32 to BF16 at T=81. Compare the same rows,
+        // with the same FP4 activations, across that dispatch boundary.
+        let cos_w2 = calc_cos(&op_short, &op[..op_short.len()]);
+        println!("[W_nat MoE] k32_batch cos={cos_b:.6} | prefill cos={cos_p:.6} | W2 BF16 vs FP32 cos={cos_w2:.6}");
+        assert!(cos_b > 0.999, "k32_batch cosine too low: {cos_b}");
+        // FP4 activation rounding makes this a sanity check, not parity.
+        assert!(cos_p > 0.9, "prefill sanity cosine too low: {cos_p}");
+        assert!(cos_w2 > 0.998, "prefill W2 BF16 vs FP32 cosine too low: {cos_w2}");
 
         // 7. Verify Hybrid FP8 MLA (contiguous cuBLASLt [0..128] + Blackwell ldmatrix.b8 FP8 sparse tail [128..256]) vs BF16 reference!
         let d_o_hyb = DeviceBuf::alloc(tm * 16 * 512 * 2);

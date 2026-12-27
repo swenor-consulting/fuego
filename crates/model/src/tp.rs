@@ -998,8 +998,8 @@ fn ring_rs_flat_piece(
 }
 
 /// Sequence-Parallel Prefill (`SP4`) Full-Duplex Bidirectional Ring AllGather (FP8 wire, overlapped GPU unpack):
-/// Each rank starts with its own `buf_gpu[r_off[rank]..+r_len[rank]]` BF16 filled and gathers all 4 slices
-/// into `buf_gpu` with ONLY 1 GPU sync (CPU-UMA forwarding overlaps GPU unpack with NIC wire transfer!).
+/// Each rank contributes its BF16 slice and unpacks all four slices, including its
+/// own, from the same wire representation. Forwarding overlaps with GPU unpack.
 pub fn uma_allgather_4_fp8(
     grp: &mut RdmaGroup,
     buf_gpu: *mut c_void,
@@ -1032,13 +1032,15 @@ pub fn uma_allgather_4_fp8(
         let my_n = r_len[rank];
         unsafe {
             if my_n > 0 {
-                let src = (buf_gpu as *const u8).add(r_off[rank] * 2) as *const c_void;
+                let local = buf_gpu.cast::<u8>().add(r_off[rank] * 2).cast::<c_void>();
                 let p1 = grp.peers[(rank + 1) % 4].as_ref().unwrap();
                 let p2 = grp.peers[(rank + 2) % 4].as_ref().unwrap();
                 let p3 = grp.peers[(rank + 3) % 4].as_ref().unwrap();
+                let tx = p1.tx_slot(3, wire_sz(my_n));
                 fuego_launch_ds_bf16_to_wire_fp8_bcast3(
-                    src, p1.tx_slot(3, wire_sz(my_n)), p2.tx_slot(3, wire_sz(my_n)), p3.tx_slot(3, wire_sz(my_n)), my_n as i32, stream,
+                    local, tx, p2.tx_slot(3, wire_sz(my_n)), p3.tx_slot(3, wire_sz(my_n)), my_n as i32, stream,
                 );
+                fuego_launch_ds_wire_fp8_reduce_bf16(local, tx, my_n as i32, 1, stream);
             }
             spark_cuda_stream_sync(stream);
         }
@@ -1117,20 +1119,16 @@ pub fn uma_allgather_4_fp8(
         let p_left = grp.peers[left].as_ref().unwrap();
         if s == 0 {
             unsafe {
-                if na > 0 {
-                    let src_a = (buf_gpu as *const u8).add(qa_off[send_qa] * 2) as *const c_void;
+                for (off, n, peer) in [(qa_off[send_qa], na, p_right), (qb_off[send_qb], nb, p_left)] {
+                    if n == 0 { continue; }
+                    let local = buf_gpu.cast::<u8>().add(off * 2).cast::<c_void>();
+                    let tx = peer.tx_slot(slot, wire_sz(n));
                     if fp4_wire {
-                        fuego_launch_ds_bf16_to_wire_fp4(src_a, p_right.tx_slot(slot, wire_sz(na)), na as i32, stream);
+                        fuego_launch_ds_bf16_to_wire_fp4(local, tx, n as i32, stream);
+                        fuego_launch_ds_wire_fp4_reduce_bf16(local, tx, n as i32, 1, stream);
                     } else {
-                        fuego_launch_ds_bf16_to_wire_fp8(src_a, p_right.tx_slot(slot, wire_sz(na)), na as i32, stream);
-                    }
-                }
-                if nb > 0 {
-                    let src_b = (buf_gpu as *const u8).add(qb_off[send_qb] * 2) as *const c_void;
-                    if fp4_wire {
-                        fuego_launch_ds_bf16_to_wire_fp4(src_b, p_left.tx_slot(slot, wire_sz(nb)), nb as i32, stream);
-                    } else {
-                        fuego_launch_ds_bf16_to_wire_fp8(src_b, p_left.tx_slot(slot, wire_sz(nb)), nb as i32, stream);
+                        fuego_launch_ds_bf16_to_wire_fp8(local, tx, n as i32, stream);
+                        fuego_launch_ds_wire_fp8_reduce_bf16(local, tx, n as i32, 1, stream);
                     }
                 }
                 spark_cuda_stream_sync(stream);

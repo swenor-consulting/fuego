@@ -4932,14 +4932,29 @@ impl DeepSeekV41Runner {
             }
             prof_lap!(7);
 
-            // G. Gather FFN inputs, run routed and shared experts, and reduce-scatter.
-            crate::tp::uma_allgather_4_fp8(self.rdma.as_mut().unwrap(), self.scratch.x_norm.ptr, h_off, h_len_el, stream);
+            // G. Select one route per token from the owner's BF16 rows, before
+            // the activation gather rounds them for the expert projections.
+            {
+                let layer = &self.layers[idx];
+                let route_off = r_tok_off.map(|n| n * layer.top_k * 4);
+                let route_len = r_tok_len.map(|n| n * layer.top_k * 4);
+                if t_loc > 0 {
+                    unsafe {
+                        let ids = self.scratch.moe_ids.ptr.cast::<u8>().add(route_off[rank]).cast::<i32>();
+                        let weights = self.scratch.moe_weights.ptr.cast::<u8>().add(route_off[rank]).cast::<f32>();
+                        fuego_launch_ds_bf16_linear(layer.gate_w.ptr, x_norm_loc, self.scratch.gate_scores.ptr as *mut f32, std::ptr::null_mut(), layer.n_routed_experts as i32, h_dim as i32, t_loc as i32, 1.0, stream);
+                        fuego_launch_ds_moe_gate(self.scratch.gate_scores.ptr as *const f32, layer.gate_bias.ptr as *const f32, ids, weights, t_loc as i32, layer.n_routed_experts as i32, layer.top_k as i32, 1.0, self.cfg.routed_scaling_factor, 1, stream);
+                    }
+                }
+                let rdma = self.rdma.as_mut().unwrap();
+                crate::tp::uma_allgather_4_raw(rdma, self.scratch.moe_ids.ptr, route_off, route_len, stream);
+                crate::tp::uma_allgather_4_raw(rdma, self.scratch.moe_weights.ptr, route_off, route_len, stream);
+                crate::tp::uma_allgather_4_fp8(rdma, self.scratch.x_norm.ptr, h_off, h_len_el, stream);
+            }
             prof_lap!(10);
             {
                 let layer = &self.layers[idx];
                 unsafe {
-                    fuego_launch_ds_bf16_linear(layer.gate_w.ptr, self.scratch.x_norm.ptr, self.scratch.gate_scores.ptr as *mut f32, std::ptr::null_mut(), layer.n_routed_experts as i32, h_dim as i32, t as i32, 1.0, stream);
-                    fuego_launch_ds_moe_gate(self.scratch.gate_scores.ptr as *const f32, layer.gate_bias.ptr as *const f32, self.scratch.moe_ids.ptr as *mut i32, self.scratch.moe_weights.ptr as *mut f32, t as i32, layer.n_routed_experts as i32, layer.top_k as i32, 1.0, self.cfg.routed_scaling_factor, 1, stream);
                     layer.run_moe(
                         self.scratch.x_norm.ptr, std::ptr::null(),
                         self.scratch.moe_ids.ptr as *const i32, self.scratch.moe_weights.ptr as *const f32,
