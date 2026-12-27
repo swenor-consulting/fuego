@@ -1029,6 +1029,36 @@ fn linear_window_slot(start_pos: usize, qi: usize, col: usize, win: usize, win_r
     }
 }
 
+/// Cap a verification step so each query uses the same short/long attention path
+/// as a one-token step at its position.
+pub fn verify_rows_before_index_cutoff(
+    start_pos: usize, rows: usize, index_topk: usize, compress_ratios: &[usize],
+) -> usize {
+    let mut limit = rows;
+    for &ratio in compress_ratios {
+        if ratio != 0 {
+            // The first long query completes compressed group K+1.
+            let first_long = index_topk * ratio + (ratio - 1);
+            if start_pos < first_long {
+                limit = limit.min(first_long - start_pos);
+            }
+        }
+    }
+    limit
+}
+
+#[cfg(test)]
+#[test]
+fn verify_rows_respect_each_index_cutoff() {
+    // At K=4, ratio 1 goes long at position 4; ratio 2 goes long at position 9.
+    let ratios = [0, 2, 1, 2];
+    for (start, requested, expected) in [(0, 4, 4), (0, 8, 4), (3, 5, 1), (4, 5, 5),
+        (4, 6, 5), (8, 2, 1), (9, 8, 8)] {
+        assert_eq!(verify_rows_before_index_cutoff(start, requested, 4, &ratios), expected);
+    }
+    assert_eq!(verify_rows_before_index_cutoff(0, 8, 4, &[0]), 8);
+}
+
 impl DsScratch {
     /// Snapshot the old window before any ring writes, then append the current rows in order.
     unsafe fn stage_window_kv(

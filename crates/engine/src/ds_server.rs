@@ -17,7 +17,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use fuego_model::deepseek_v41::{DSparkDrafter, DeepSeekV41Runner, DsKvSlot};
+use fuego_model::deepseek_v41::{verify_rows_before_index_cutoff, DSparkDrafter, DeepSeekV41Runner, DsKvSlot};
 use fuego_rdma::{RdmaGroup, Topology};
 use serde::Serialize;
 use std::convert::Infallible;
@@ -1593,7 +1593,9 @@ fn run_ds1214_worker_loop(
                                     ku = ku.min(2);
                                 }
                             }
-                            ku_raw[i] = ku;
+                            ku_raw[i] = verify_rows_before_index_cutoff(
+                                poss[i], ku + 1, runner.cfg.index_topk, &runner.cfg.compress_ratios,
+                            ) - 1;
                         }
                         // Stay under T <= 16 fast f16/k32_smallt cliff for b == 4 (kills +22 ms T=17 verify jump!)
                         if b == 4 && c4_max_t >= b && c4_max_t <= 16 {
@@ -1632,8 +1634,15 @@ fn run_ds1214_worker_loop(
                             // Lockstep Per-User Fuego-SAM Copy Extension (4..6-gram suffix match, up to +3 free tokens!)
                             let sid = sids[i];
                             let seq = &slot_seqs[sid];
-                            let max_ext = (if b <= 4 { 3usize } else { 2usize }).min(rem_c4_slack);
-                            if enable_copy_ext && max_ext > 0 && ku == bs && d_vec.len() >= 3 && seq.len() >= 10 && poss[i] + d_vec.len() + max_ext + 2 < BATCH_MAX_SEQ {
+                            let max_ext = if enable_copy_ext && ku == bs && d_vec.len() >= 3 && seq.len() >= 10 {
+                                let ext = (if b <= 4 { 3usize } else { 2usize }).min(rem_c4_slack);
+                                verify_rows_before_index_cutoff(
+                                    poss[i], ku + 1 + ext, runner.cfg.index_topk, &runner.cfg.compress_ratios,
+                                ) - (ku + 1)
+                            } else {
+                                0
+                            };
+                            if max_ext > 0 && poss[i] + ku + max_ext + 2 < BATCH_MAX_SEQ {
                                 let mut blk_tmp = Vec::with_capacity(d_vec.len() + 1);
                                 blk_tmp.push(ctoks[i]);
                                 blk_tmp.extend_from_slice(&d_vec);
@@ -1846,7 +1855,11 @@ fn run_ds1214_worker_loop(
                     );
                     draft_ms += td0.elapsed().as_secs_f64() * 1e3;
 
-                    let max_t = greedy_verify_limit(max_tokens, out_ids.len(), runner.max_seq, kv_len);
+                    let cutoff_limit = verify_rows_before_index_cutoff(
+                        kv_len, usize::MAX, runner.cfg.index_topk, &runner.cfg.compress_ratios,
+                    );
+                    let max_t = greedy_verify_limit(max_tokens, out_ids.len(), runner.max_seq, kv_len)
+                        .min(cutoff_limit);
                     let gain = (!is_sampled).then(|| greedy_draft_gain(&confs, &margins, max_t, conf_bias, ema_acc));
                     let k_ver = if let Some(gain) = gain {
                         gain.len - 1
@@ -1854,7 +1867,7 @@ fn run_ds1214_worker_loop(
                         (1..confs.len()).find(|&j| confs[j] < conf_thresh).unwrap_or(confs.len())
                     } else {
                         draft_toks.len()
-                    };
+                    }.min(cutoff_limit - 1);
                     let mut blk = Vec::with_capacity(MAX_VERIFY_T);
                     blk.push(cur_tok);
                     blk.extend_from_slice(&draft_toks[..k_ver]);
@@ -1863,7 +1876,7 @@ fn run_ds1214_worker_loop(
                         let suffix = if let Some(gain) = gain {
                             draft_copy.profitable_suffix(&blk, &full_seq, max_t, gain)
                         } else {
-                            draft_copy.suffix(&blk, &full_seq, usize::MAX).0
+                            draft_copy.suffix(&blk, &full_seq, cutoff_limit).0
                         };
                         blk.extend_from_slice(suffix);
                     }
