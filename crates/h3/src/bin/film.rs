@@ -148,8 +148,8 @@ fn pack_reference(
             return Err("FL2VA keyframes do not accept audio conditioning".into());
         }
         let dims = input.shape(name)?;
-        let frames = audio_frames(&dims)?;
-        let latent = read_f32(input, name, &dims)?;
+        let frames = audio_frames(dims)?;
+        let latent = read_f32(input, name, dims)?;
         let mut rows = vec![0.0; latent.len()];
         latent_rows::audio(frames, &latent, &mut rows)?;
         packed.push((Source::ReferenceAudio(index), rows));
@@ -159,8 +159,8 @@ fn pack_reference(
     };
     if let Some(name) = reference.video {
         let dims = input.shape(name)?;
-        let video = video_shape(&dims)?;
-        let latent = read_f32(input, name, &dims)?;
+        let video = video_shape(dims)?;
+        let latent = read_f32(input, name, dims)?;
         let mut rows = vec![0.0; latent.len()];
         latent_rows::video(video, &latent, &mut rows)?;
         packed.push((
@@ -258,20 +258,20 @@ fn run(args: &[OsString]) -> Result<(), String> {
         .map_err(|_| "invalid private H3 film input or SHA256 mismatch")?;
     let bundle = StepBundle::open(Path::new(root), argument(root_sha)?)?;
     let recipe = bundle.recipe();
-    let dims_v = input.shape("video_noise")?;
-    let dims_a = input.shape("audio_noise")?;
+    let video = video_shape(input.shape("video_noise")?)?;
+    let audio_frames = audio_frames(input.shape("audio_noise")?)?;
+    let dims_v = [1, 24, video.frames, video.height, video.width];
+    let dims_a = [1, 32, 2, audio_frames];
     let dims_t = input.shape("text_embedding")?;
     let dims_s = input.shape("sigmas")?;
-    let video = video_shape(&dims_v)?;
-    let audio_frames = audio_frames(&dims_a)?;
-    let [1, tokens, TEXT_DIM] = dims_t.as_slice() else {
+    let [1, tokens, TEXT_DIM] = dims_t else {
         return Err("expected text_embedding [1,L,5120]".into());
     };
     let kinds = text_kinds(argument(tags)?, *tokens)?;
-    if !matches!(dims_s.as_slice(), [5] | [9]) {
+    if !matches!(dims_s, [5] | [9]) {
         return Err("expected 4- or 8-pass H3 video sigmas".into());
     }
-    let schedule = Schedule::from_video_sigmas(&read_f32(&input, "sigmas", &dims_s)?)?;
+    let schedule = Schedule::from_video_sigmas(&read_f32(&input, "sigmas", dims_s)?)?;
     let anchors = keyframes(argument(anchors)?)?;
     let references = references(&input)?;
     if recipe == Recipe::Fl2va && anchors.len() != references.len() {
@@ -306,7 +306,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
             },
         })
         .collect();
-    let text = f32_values(input.tensor("text_embedding", "F32", &dims_t)?)
+    let text = f32_values(input.tensor("text_embedding", "F32", dims_t)?)
         .map(bf16)
         .collect::<Vec<_>>();
     if text.iter().any(|bits| bits & 0x7f80 == 0x7f80)
@@ -338,8 +338,8 @@ fn run(args: &[OsString]) -> Result<(), String> {
     write_output(
         Path::new(output),
         &Streams {
-            video: dims_v.as_slice(),
-            audio: dims_a.as_slice(),
+            video: &dims_v,
+            audio: &dims_a,
         },
         state,
     )

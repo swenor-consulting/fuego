@@ -193,8 +193,8 @@ impl<R: Read + Seek> Fixture<R> {
             .ok_or_else(|| format!("missing fixture tensor {name}"))
     }
 
-    pub fn shape(&self, name: &str) -> Result<Vec<usize>, String> {
-        Ok(self.entry(name)?.shape)
+    pub fn shape(&self, name: &str) -> Result<&[usize], String> {
+        Ok(&self.entry(name)?.shape)
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
