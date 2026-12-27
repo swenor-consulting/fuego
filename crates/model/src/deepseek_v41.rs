@@ -13,7 +13,7 @@
 //!   (576 on TP4, 288 on TP8) for zero All-to-All and tiny 10 KiB Switch 1-Hop Direct AllReduces.
 
 use crate::arch::{DeepSeekV41TextConfig, Ds1214TpLayout};
-use crate::engram::{build_engram_layout, EngramHashState, EngramNvmeTable};
+use crate::engram::{EngramCheckpoint, EngramHashState, EngramNvmeTable, ENGRAM_REPAIR};
 use crate::safetensors::SafetensorsStore;
 use fuego_kernels::*;
 use fuego_rdma::RdmaGroup;
@@ -671,6 +671,67 @@ pub struct DsEngramLayerGpu {
     pub table: Option<EngramNvmeTable>,
 }
 
+impl DsEngramLayerGpu {
+    fn load(
+        store: &SafetensorsStore,
+        cfg: &DeepSeekV41TextConfig,
+        layout: &Ds1214TpLayout,
+        layer_id: usize,
+        engram_idx: usize,
+        owns_table: bool,
+    ) -> Result<Self, String> {
+        let prefix = format!("layers.{layer_id}.engram");
+        let wkv_name = format!("{prefix}.wkv");
+        let n_total_cols = (cfg.engram_max_ngram_size - 1) * cfg.engram_n_heads;
+        let (hash_col_start, hash_col_len, wkv) =
+            if layout.tp_size > 1 && n_total_cols % layout.tp_size == 0 {
+                let len = n_total_cols / layout.tp_size;
+                let start = layout.tp_rank * len;
+                let w = DsFp8Weight::load_col_shard(
+                    store, &wkv_name, start * cfg.engram_head_dim, len * cfg.engram_head_dim,
+                );
+                (start, len, w)
+            } else {
+                (0, n_total_cols, DsFp8Weight::load_full(store, &wkv_name))
+            };
+        let wkv = wkv.map_err(|e| format!("{wkv_name}.{{weight,scale}}: {e}"))?;
+        let read = |suffix| {
+            let name = format!("{prefix}.{suffix}");
+            store.read_bytes(&name).map_err(|e| format!("{name}: {e}"))
+        };
+        let mut qw = read("q_weight")?;
+        let kw = read("k_weight")?;
+        for (q, k) in qw.chunks_exact_mut(2).zip(kw.chunks_exact(2)) {
+            let qf = bf16_to_f32(u16::from_le_bytes([q[0], q[1]]));
+            let kf = bf16_to_f32(u16::from_le_bytes([k[0], k[1]]));
+            q.copy_from_slice(&f32_to_bf16(qf * kf).to_le_bytes());
+        }
+        let table = if owns_table {
+            let cache_rows = std::env::var("FUEGO_ENGRAM_CACHE_ROWS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(4_194_304);
+            Some(EngramNvmeTable::open(
+                store,
+                &format!("{prefix}.embed.weight"),
+                &format!("{prefix}.embed.scale"),
+                cfg.engram_head_dim,
+                cache_rows,
+            ).map_err(|e| format!("{prefix}.embed.{{weight,scale}}: {e}"))?)
+        } else {
+            None
+        };
+        Ok(Self {
+            engram_idx,
+            wkv,
+            hash_col_start,
+            hash_col_len,
+            qk_w: upload_bytes(&qw),
+            table,
+        })
+    }
+}
+
 /// All GPU weights for one DS1214 Transformer / DSpark layer (sharded for `layout`).
 pub struct DsLayerWeights {
     pub layer_id: usize,
@@ -720,13 +781,13 @@ pub struct DsLayerWeights {
 }
 
 impl DsLayerWeights {
-    pub fn load(
+    fn load(
         store: &SafetensorsStore,
         cfg: &DeepSeekV41TextConfig,
         layout: &Ds1214TpLayout,
         prefix: &str, // e.g. "layers.0" or "mtp.0"
         layer_id: usize,
-        load_engram_nvme: bool,
+        engram: Option<DsEngramLayerGpu>,
     ) -> Result<Self, String> {
         let is_backbone = layer_id < cfg.num_hidden_layers;
         let compress_ratio = cfg.compress_ratios.get(layer_id).copied().unwrap_or(0);
@@ -863,60 +924,6 @@ impl DsLayerWeights {
                 wk,
                 k_norm,
             })
-        } else {
-            None
-        };
-
-        let engram = if is_backbone && load_engram_nvme && cfg.engram_layer_ids.contains(&layer_id) {
-            let engram_idx = cfg.engram_layer_ids.iter().position(|&id| id == layer_id).unwrap();
-            let wkv_name = format!("{}.engram.wkv.weight", prefix);
-            if store.has(&wkv_name) {
-                let n_total_cols = (cfg.engram_max_ngram_size - 1) * cfg.engram_n_heads; // 24
-                let (hash_col_start, hash_col_len, ewkv) = if layout.tp_size > 1 && n_total_cols % layout.tp_size == 0 {
-                    let hlen = n_total_cols / layout.tp_size;
-                    let hstart = layout.tp_rank * hlen;
-                    let w = DsFp8Weight::load_col_shard(
-                        store,
-                        &format!("{}.engram.wkv", prefix),
-                        hstart * cfg.engram_head_dim,
-                        hlen * cfg.engram_head_dim,
-                    )?;
-                    (hstart, hlen, w)
-                } else {
-                    (0, n_total_cols, DsFp8Weight::load_full(store, &format!("{}.engram.wkv", prefix))?)
-                };
-                let qw_bytes = store.read_bytes(&format!("{}.engram.q_weight", prefix))?;
-                let kw_bytes = store.read_bytes(&format!("{}.engram.k_weight", prefix))?;
-                let mut qk_bytes = vec![0u8; qw_bytes.len()];
-                for i in 0..(qw_bytes.len() / 2) {
-                    let q = bf16_to_f32(u16::from_le_bytes([qw_bytes[2 * i], qw_bytes[2 * i + 1]]));
-                    let k = bf16_to_f32(u16::from_le_bytes([kw_bytes[2 * i], kw_bytes[2 * i + 1]]));
-                    let prod = f32_to_bf16(q * k).to_le_bytes();
-                    qk_bytes[2 * i] = prod[0];
-                    qk_bytes[2 * i + 1] = prod[1];
-                }
-                let emb_w = format!("{}.engram.embed.weight", prefix);
-                let emb_s = format!("{}.engram.embed.scale", prefix);
-                let table = if store.has(&emb_w) && store.has(&emb_s) {
-                    let cache_rows: usize = std::env::var("FUEGO_ENGRAM_CACHE_ROWS")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(4_194_304); // ~1.07 GB/layer hot unified-RAM Engram cache!
-                    Some(EngramNvmeTable::open(store, &emb_w, &emb_s, cfg.engram_head_dim, cache_rows)?)
-                } else {
-                    None
-                };
-                Some(DsEngramLayerGpu {
-                    engram_idx,
-                    wkv: ewkv,
-                    hash_col_start,
-                    hash_col_len,
-                    qk_w: upload_bytes(&qk_bytes),
-                    table,
-                })
-            } else {
-                None
-            }
         } else {
             None
         };
@@ -1588,7 +1595,85 @@ pub struct DeepSeekV41Runner {
     pub ffn_warmed: [bool; 16],
 }
 
+const ENGRAM_DISABLED: u32 = 0;
+const ENGRAM_NO_TABLE: u32 = 1;
+const ENGRAM_TABLE: u32 = 2;
+const STARTUP_FAILED: u32 = u32::MAX;
+
+fn engram_host(ranks: &[u32]) -> Result<Option<usize>, String> {
+    if ranks.iter().all(|&state| state == ENGRAM_DISABLED) {
+        return Ok(None);
+    }
+    if let Some(disabled) = ranks.iter().position(|&s| s == ENGRAM_DISABLED) {
+        return Err(format!("Engram disabled or not configured on rank {disabled}, but enabled on another rank; use matching configs and flags"));
+    }
+    let mut owners = (0..ranks.len()).filter(|&r| ranks[r] == ENGRAM_TABLE);
+    if let (Some(owner), None) = (owners.next(), owners.next()) {
+        return Ok(Some(owner));
+    }
+    let owners: Vec<_> = (0..ranks.len()).filter(|&r| ranks[r] == ENGRAM_TABLE).collect();
+    Err(format!(
+        "expected layers.*.engram.embed.{{weight,scale}} on exactly one rank, found complete tables on ranks {owners:?} of 0..{}",
+        ranks.len(),
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn engram_requires_a_single_complete_table_owner() {
+    assert_eq!(engram_host(&[ENGRAM_DISABLED; 4]).unwrap(), None);
+    assert!(engram_host(&[ENGRAM_NO_TABLE; 4]).unwrap_err().contains("ranks []"));
+    for owner in 0..4 {
+        let mut ranks = [ENGRAM_NO_TABLE; 4];
+        ranks[owner] = ENGRAM_TABLE;
+        assert_eq!(engram_host(&ranks).unwrap(), Some(owner));
+        let other = (owner + 1) % 4;
+        ranks[other] = ENGRAM_TABLE;
+        let err = engram_host(&ranks).unwrap_err();
+        assert!(err.contains("exactly one rank") && err.contains(&format!("ranks [{}, {}]", owner.min(other), owner.max(other))));
+        ranks[other] = ENGRAM_DISABLED;
+        assert!(engram_host(&ranks).unwrap_err().contains(&format!("rank {other}")));
+    }
+}
+
+// Every rank reports even when local validation failed. Broadcast the first
+// error so rank 0 reports the cause and no rank enters the next collective alone.
+fn engram_startup_stage<T>(
+    rdma: Option<&mut RdmaGroup>,
+    rank: usize,
+    local: Result<T, String>,
+    state: impl FnOnce(&T) -> u32,
+) -> Result<(T, Vec<u32>), String> {
+    let report = local.as_ref().map_or(STARTUP_FAILED, state);
+    let Some(grp) = rdma else {
+        return local.map(|value| (value, vec![report]))
+            .map_err(|e| format!("DeepSeek checkpoint rank {rank}: {e}; {ENGRAM_REPAIR}"));
+    };
+    let ranks: Vec<_> = grp.allgather_topk_batch_f32(&[(report, 0.0)], 0)
+        .into_iter().map(|(state, _)| state).collect();
+    grp.exchange_reuse_credits();
+    if let Some(failed) = ranks.iter().position(|&s| s == STARTUP_FAILED) {
+        let mut diagnostic = [0u8; 1024];
+        if rank == failed {
+            let text = local.as_ref().err().expect("local startup failure").as_bytes();
+            let n = text.len().min(diagnostic.len());
+            diagnostic[..n].copy_from_slice(&text[..n]);
+        }
+        grp.broadcast_bytes(failed, &mut diagnostic, 4);
+        grp.exchange_reuse_credits();
+        let text = String::from_utf8_lossy(&diagnostic);
+        return Err(format!("DeepSeek checkpoint rank {failed}: {}; {ENGRAM_REPAIR}", text.trim_end_matches('\0')));
+    }
+    Ok((local.expect("successful startup status"), ranks))
+}
+
 impl DeepSeekV41Runner {
+    pub fn engram_loaded(&self) -> bool {
+        self.engram_host_rank.is_some()
+            && self.engram_hash.is_some()
+            && self.layers.iter().any(|layer| layer.engram.is_some())
+    }
+
     /// Load a specific list of layers (e.g. `[0]` or `[0, 2]` for single-layer parity on 1 Spark,
     /// or `(0..40).collect()` for the full backbone on 4/8 Sparks).
     pub fn load_layers(
@@ -1602,9 +1687,44 @@ impl DeepSeekV41Runner {
         load_engram_nvme: bool,
         mut rdma: Option<RdmaGroup>,
     ) -> Result<Self, String> {
-        let cfg = DeepSeekV41TextConfig::load(model_dir)?;
+        let local = (|| {
+            let cfg = DeepSeekV41TextConfig::load(model_dir)?;
+            let store = SafetensorsStore::open(model_dir)?;
+            let checkpoint = EngramCheckpoint::inspect(
+                &cfg, &store, std::path::Path::new(model_dir), load_engram_nvme,
+            )?;
+            if let Some(checkpoint) = &checkpoint {
+                if tp_size > 1 && rdma.is_none() {
+                    return Err("cannot validate Engram table ownership without connected TP ranks".into());
+                }
+                if let Some(l) = checkpoint.layers.iter().find(|l| !layer_ids.contains(&l.layer_id)) {
+                    return Err(format!("layers.{}.engram is enabled but its layer was not selected; load all Engram layers or use --no-engram", l.layer_id));
+                }
+            }
+            Ok((cfg, store, checkpoint))
+        })();
+        let ((cfg, store, checkpoint), ranks) = engram_startup_stage(
+            rdma.as_mut(), tp_rank, local, |(_, _, checkpoint)| match checkpoint {
+                None => ENGRAM_DISABLED,
+                Some(c) if c.has_table => ENGRAM_TABLE,
+                Some(_) => ENGRAM_NO_TABLE,
+            },
+        )?;
+        let engram_host_rank = engram_host(&ranks).map_err(|e| format!("DeepSeek checkpoint: {e}; {ENGRAM_REPAIR}"))?;
         let layout = Ds1214TpLayout::new(&cfg, tp_rank, tp_size);
-        let store = SafetensorsStore::open(model_dir)?;
+        let (engram_hash, mut engram_layers) = if let Some(checkpoint) = checkpoint {
+            let local = checkpoint.layers.iter().enumerate()
+                .map(|(idx, l)| {
+                    DsEngramLayerGpu::load(&store, &cfg, &layout, l.layer_id, idx, engram_host_rank == Some(tp_rank))
+                        .map(|weights| (l.layer_id, weights))
+                })
+                .collect::<Result<std::collections::HashMap<_, _>, _>>();
+            let (weights, _) = engram_startup_stage(rdma.as_mut(), tp_rank, local, |_| ENGRAM_NO_TABLE)?;
+            let hash = EngramHashState::new(checkpoint.layers, checkpoint.map.token_map, checkpoint.map.pad_id);
+            (Some(hash), weights)
+        } else {
+            (None, std::collections::HashMap::new())
+        };
 
         let mut stream: CudaStream = std::ptr::null_mut();
         assert_eq!(unsafe { spark_cuda_stream_create(&mut stream) }, 0);
@@ -1700,7 +1820,7 @@ impl DeepSeekV41Runner {
                 &layout,
                 &format!("layers.{}", lid),
                 lid,
-                load_engram_nvme,
+                engram_layers.remove(&lid),
             )?;
             let ratio = lw.compress_ratio;
             let kv_state = DsLayerKvState {
@@ -1752,23 +1872,6 @@ impl DeepSeekV41Runner {
         );
         let scratch = DsScratch::new(&cfg, &layout, max_t, max_seq);
 
-        // Optional engram token map sidecar
-        let engram_hash = {
-            let map_path = std::path::Path::new(model_dir).join("engram_token_map.json");
-            if map_path.exists() {
-                let txt = std::fs::read_to_string(&map_path).map_err(|e| e.to_string())?;
-                let parsed: crate::engram::EngramTokenMapFile =
-                    serde_json::from_str(&txt).map_err(|e| e.to_string())?;
-                Some(EngramHashState::new(
-                    build_engram_layout(&cfg),
-                    parsed.token_map,
-                    parsed.pad_id,
-                ))
-            } else {
-                None
-            }
-        };
-
         // Pre-gather full [index_n_heads, 5120] weights_proj once at load for SP4 TP4 (320 KB/layer -> kills 135 MB x_norm RDMA at 4K!)
         if tp_size == 4 {
             if let Some(ref mut grp) = rdma {
@@ -1796,24 +1899,6 @@ impl DeepSeekV41Runner {
                 }
             }
         }
-
-        let has_local_table = layers.iter().any(|l| l.engram.as_ref().and_then(|e| e.table.as_ref()).is_some());
-        let engram_host_rank = if !load_engram_nvme {
-            None
-        } else if tp_size > 1 {
-            if let Some(ref mut grp) = rdma {
-                let (hr, hv) = grp.allreduce_argmax_f32(tp_rank as u32, if has_local_table { 1.0 } else { 0.0 }, 0);
-                if hv > 0.5 { Some(hr as usize) } else { None }
-            } else if has_local_table {
-                Some(tp_rank)
-            } else {
-                None
-            }
-        } else if has_local_table {
-            Some(0)
-        } else {
-            None
-        };
 
         Ok(Self {
             cfg,
@@ -8132,7 +8217,7 @@ impl DSparkDrafter {
                 &layout,
                 &format!("mtp.{}", s),
                 cfg.num_hidden_layers + s,
-                false,
+                None,
             )?);
             kv_windows.push(DeviceBuf::alloc_zeroed(cfg.sliding_window * cfg.head_dim * 2));
         }

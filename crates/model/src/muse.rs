@@ -847,17 +847,17 @@ impl MuseGlimmerRunner {
         }
     }
 
-    fn group_peer_slots(&self, slot: usize) -> (Vec<*mut c_void>, Vec<*const c_void>) {
+    fn group_peer_slots(&self, slot: usize, bytes: usize) -> (Vec<*mut c_void>, Vec<*const c_void>) {
         let g = self.rdma_group.as_ref().unwrap();
         if g.world_size == 4 {
             // Shared Switch 1-Hop Direct / Ring 2-Hop UMA layout (slots 0/1 for attn, 2/3 for mlp)!
             let tp_slot = if slot == 0 { 0 } else { 2 };
             if crate::tp::use_switch_1hop_uma(g) {
-                let (t1, t2, t3) = g.uma_1hop_tx_slots(tp_slot);
+                let (t1, t2, t3) = g.uma_1hop_tx_slots(tp_slot, bytes);
                 let (r1, r2, r3) = g.uma_1hop_rx_slots(tp_slot);
                 return (vec![t1, t2, t3], vec![r1, r2, r3]);
             } else {
-                let (tx_l, tx_r) = g.uma_2hop_tx_slots(tp_slot);
+                let (tx_l, tx_r) = g.uma_2hop_tx_slots(tp_slot, bytes);
                 let (rx_l, rx_r, rx_opp) = g.uma_2hop_rx_slots(tp_slot);
                 return (vec![tx_l, tx_r], vec![rx_l, rx_r, rx_opp]);
             }
@@ -869,7 +869,7 @@ impl MuseGlimmerRunner {
                 continue;
             }
             if let Some(ref p) = g.peers[r] {
-                txs.push(p.tx_slot(slot));
+                txs.push(p.tx_slot(slot, bytes));
                 rxs.push(p.rx_slot(slot) as *const c_void);
             }
         }
@@ -896,7 +896,7 @@ impl MuseGlimmerRunner {
                 if self.tp_size == 2 {
                     let peer = self.rdma.as_ref().unwrap();
                     spark_launch_fused_tp_post_norm_residual(
-                        self.d_h.ptr, peer.tx_slot(1), peer.rx_slot(1), std::ptr::null(), std::ptr::null(),
+                        self.d_h.ptr, peer.tx_slot(1, t as usize * h as usize * 2), peer.rx_slot(1), std::ptr::null(), std::ptr::null(),
                         prev.post_ffn_ln.ptr, t, h, 1e-8, self.stream,
                     );
                 } else if self.is_hub_group() {
@@ -915,7 +915,7 @@ impl MuseGlimmerRunner {
                         prev.post_ffn_ln.ptr, t, h, 1e-8, self.stream,
                     );
                 } else {
-                    let (_, rxs) = self.group_peer_slots(1);
+                    let (_, rxs) = self.group_peer_slots(1, t as usize * h as usize * 2);
                     let rx1 = *rxs.get(0).unwrap_or(&std::ptr::null());
                     let rx2 = *rxs.get(1).unwrap_or(&std::ptr::null());
                     let rx3 = *rxs.get(2).unwrap_or(&std::ptr::null());
@@ -938,20 +938,20 @@ impl MuseGlimmerRunner {
             self.enqueue_layer_attn(l_idx, t, use_tree_mask, batched);
 
             if self.tp_size == 2 {
-                let tx0 = self.rdma.as_ref().unwrap().tx_slot(0);
+                let tx0 = self.rdma.as_ref().unwrap().tx_slot(0, t as usize * h as usize * 2);
                 layer.o_proj.matmul(self.d_attn_out.ptr, tx0, t, self.stream);
             } else if self.is_hub_group() {
                 if self.tp_rank == 0 {
                     layer.o_proj.matmul(self.d_attn_out.ptr, self.d_o_out.ptr, t, self.stream);
                 } else {
-                    let tx0 = self.rdma_group.as_ref().unwrap().peers[0].as_ref().unwrap().tx_slot(0);
+                    let tx0 = self.rdma_group.as_ref().unwrap().peers[0].as_ref().unwrap().tx_slot(0, t as usize * h as usize * 2);
                     layer.o_proj.matmul(self.d_attn_out.ptr, tx0, t, self.stream);
                 }
             } else if self.tp_size == 4 && t >= 33 {
                 layer.o_proj.matmul(self.d_attn_out.ptr, self.d_o_out.ptr, t, self.stream);
             } else {
                 layer.o_proj.matmul(self.d_attn_out.ptr, self.d_o_out.ptr, t, self.stream);
-                let (txs, _) = self.group_peer_slots(0);
+                let (txs, _) = self.group_peer_slots(0, t as usize * h as usize * 2);
                 let d0 = *txs.get(0).unwrap_or(&std::ptr::null_mut());
                 let d1 = *txs.get(1).unwrap_or(&std::ptr::null_mut());
                 let d2 = *txs.get(2).unwrap_or(&std::ptr::null_mut());
@@ -969,7 +969,7 @@ impl MuseGlimmerRunner {
             if self.tp_size == 2 {
                 let peer = self.rdma.as_ref().unwrap();
                 spark_launch_fused_tp_post_norm_residual(
-                    self.d_h.ptr, peer.tx_slot(0), peer.rx_slot(0), std::ptr::null(), std::ptr::null(),
+                    self.d_h.ptr, peer.tx_slot(0, t as usize * h as usize * 2), peer.rx_slot(0), std::ptr::null(), std::ptr::null(),
                     layer.post_attn_ln.ptr, t, h, 1e-8, self.stream,
                 );
             } else if self.is_hub_group() {
@@ -988,7 +988,7 @@ impl MuseGlimmerRunner {
                     layer.post_attn_ln.ptr, t, h, 1e-8, self.stream,
                 );
             } else {
-                let (_, rxs) = self.group_peer_slots(0);
+                let (_, rxs) = self.group_peer_slots(0, t as usize * h as usize * 2);
                 let rx1 = *rxs.get(0).unwrap_or(&std::ptr::null());
                 let rx2 = *rxs.get(1).unwrap_or(&std::ptr::null());
                 let rx3 = *rxs.get(2).unwrap_or(&std::ptr::null());
@@ -1003,20 +1003,20 @@ impl MuseGlimmerRunner {
             spark_launch_swiglu(self.d_mlp_g.ptr, self.d_mlp_u.ptr, self.d_mlp_act.ptr, t * inter, self.stream);
 
             if self.tp_size == 2 {
-                let tx1 = self.rdma.as_ref().unwrap().tx_slot(1);
+                let tx1 = self.rdma.as_ref().unwrap().tx_slot(1, t as usize * h as usize * 2);
                 layer.mlp_down.matmul(self.d_mlp_act.ptr, tx1, t, self.stream);
             } else if self.is_hub_group() {
                 if self.tp_rank == 0 {
                     layer.mlp_down.matmul(self.d_mlp_act.ptr, self.d_o_out.ptr, t, self.stream);
                 } else {
-                    let tx1 = self.rdma_group.as_ref().unwrap().peers[0].as_ref().unwrap().tx_slot(1);
+                    let tx1 = self.rdma_group.as_ref().unwrap().peers[0].as_ref().unwrap().tx_slot(1, t as usize * h as usize * 2);
                     layer.mlp_down.matmul(self.d_mlp_act.ptr, tx1, t, self.stream);
                 }
             } else if self.tp_size == 4 && t >= 33 {
                 layer.mlp_down.matmul(self.d_mlp_act.ptr, self.d_o_out.ptr, t, self.stream);
             } else {
                 layer.mlp_down.matmul(self.d_mlp_act.ptr, self.d_o_out.ptr, t, self.stream);
-                let (txs, _) = self.group_peer_slots(1);
+                let (txs, _) = self.group_peer_slots(1, t as usize * h as usize * 2);
                 let d0 = *txs.get(0).unwrap_or(&std::ptr::null_mut());
                 let d1 = *txs.get(1).unwrap_or(&std::ptr::null_mut());
                 let d2 = *txs.get(2).unwrap_or(&std::ptr::null_mut());
@@ -1039,7 +1039,7 @@ impl MuseGlimmerRunner {
             if self.tp_size == 2 {
                 let peer = self.rdma.as_ref().unwrap();
                 spark_launch_fused_tp_post_norm_residual(
-                    self.d_h.ptr, peer.tx_slot(1), peer.rx_slot(1), std::ptr::null(), std::ptr::null(),
+                    self.d_h.ptr, peer.tx_slot(1, t as usize * h as usize * 2), peer.rx_slot(1), std::ptr::null(), std::ptr::null(),
                     last_layer.post_ffn_ln.ptr, t, h, 1e-8, self.stream,
                 );
             } else if self.is_hub_group() {
@@ -1058,7 +1058,7 @@ impl MuseGlimmerRunner {
                     last_layer.post_ffn_ln.ptr, t, h, 1e-8, self.stream,
                 );
             } else {
-                let (_, rxs) = self.group_peer_slots(1);
+                let (_, rxs) = self.group_peer_slots(1, t as usize * h as usize * 2);
                 let rx1 = *rxs.get(0).unwrap_or(&std::ptr::null());
                 let rx2 = *rxs.get(1).unwrap_or(&std::ptr::null());
                 let rx3 = *rxs.get(2).unwrap_or(&std::ptr::null());
@@ -1156,8 +1156,8 @@ impl MuseGlimmerRunner {
                         d_o_out,
                         p1.rx_slot(slot),
                         p2.rx_slot(slot),
-                        p1.tx_slot(slot),
-                        p2.tx_slot(slot),
+                        p1.tx_slot(slot, act_bytes),
+                        p2.tx_slot(slot, act_bytes),
                         n_elem,
                         stream,
                     );
@@ -1242,7 +1242,7 @@ impl MuseGlimmerRunner {
                     if self.tp_size == 2 {
                         let peer = self.rdma.as_ref().unwrap();
                         spark_launch_fused_tp_post_norm_residual(
-                            self.d_h.ptr, peer.tx_slot(1), peer.rx_slot(1), std::ptr::null(), std::ptr::null(),
+                            self.d_h.ptr, peer.tx_slot(1, t as usize * h as usize * 2), peer.rx_slot(1), std::ptr::null(), std::ptr::null(),
                             prev.post_ffn_ln.ptr, t, h, 1e-8, self.stream,
                         );
                     } else if self.is_hub_group() {
@@ -1261,7 +1261,7 @@ impl MuseGlimmerRunner {
                             prev.post_ffn_ln.ptr, t, h, 1e-8, self.stream,
                         );
                     } else {
-                        let (_, rxs) = self.group_peer_slots(1);
+                        let (_, rxs) = self.group_peer_slots(1, t as usize * h as usize * 2);
                         let rx1 = *rxs.get(0).unwrap_or(&std::ptr::null());
                         let rx2 = *rxs.get(1).unwrap_or(&std::ptr::null());
                         let rx3 = *rxs.get(2).unwrap_or(&std::ptr::null());
@@ -1354,7 +1354,7 @@ impl MuseGlimmerRunner {
         if self.tp_size == 2 {
             let peer = self.rdma.as_mut().unwrap();
             unsafe {
-                let tx = peer.tx_slot(2) as *mut u8;
+                let tx = peer.tx_slot(2, payload) as *mut u8;
                 std::ptr::copy_nonoverlapping(my_ids.as_ptr() as *const u8, tx, count * 4);
                 std::ptr::copy_nonoverlapping(my_vals.as_ptr() as *const u8, tx.add(count * 4), count * 4);
             }
@@ -1401,7 +1401,7 @@ impl MuseGlimmerRunner {
                 for r in 1..grp.world_size {
                     let p = grp.peers[r].as_ref().unwrap();
                     unsafe {
-                        let tx = p.tx_slot(2) as *mut u8;
+                        let tx = p.tx_slot(2, payload) as *mut u8;
                         std::ptr::copy_nonoverlapping(best_ids.as_ptr() as *const u8, tx, count * 4);
                         std::ptr::copy_nonoverlapping(best_vals.as_ptr() as *const u8, tx.add(count * 4), count * 4);
                     }
@@ -1411,7 +1411,7 @@ impl MuseGlimmerRunner {
             } else {
                 let p0 = grp.peers[0].as_ref().unwrap();
                 unsafe {
-                    let tx = p0.tx_slot(2) as *mut u8;
+                    let tx = p0.tx_slot(2, payload) as *mut u8;
                     std::ptr::copy_nonoverlapping(my_ids.as_ptr() as *const u8, tx, count * 4);
                     std::ptr::copy_nonoverlapping(my_vals.as_ptr() as *const u8, tx.add(count * 4), count * 4);
                 }
@@ -1429,7 +1429,7 @@ impl MuseGlimmerRunner {
                 if r == rank { continue; }
                 let p = grp.peers[r].as_ref().unwrap();
                 unsafe {
-                    let tx = p.tx_slot(2) as *mut u8;
+                    let tx = p.tx_slot(2, payload) as *mut u8;
                     std::ptr::copy_nonoverlapping(my_ids.as_ptr() as *const u8, tx, count * 4);
                     std::ptr::copy_nonoverlapping(my_vals.as_ptr() as *const u8, tx.add(count * 4), count * 4);
                 }
@@ -1823,7 +1823,7 @@ impl MuseGlimmerRunner {
         if self.tp_size == 2 {
             let peer = self.rdma.as_mut().unwrap();
             unsafe {
-                std::ptr::copy_nonoverlapping(my_shard.as_ptr() as *const u8, peer.tx_slot(3) as *mut u8, shard_bytes);
+                std::ptr::copy_nonoverlapping(my_shard.as_ptr() as *const u8, peer.tx_slot(3, shard_bytes) as *mut u8, shard_bytes);
                 peer.exchange_slot(3, shard_bytes);
                 let mut peer_shard = vec![0.0f32; self.vocab_local];
                 std::ptr::copy_nonoverlapping(peer.rx_slot(3) as *const u8, peer_shard.as_mut_ptr() as *mut u8, shard_bytes);
@@ -1860,7 +1860,7 @@ impl MuseGlimmerRunner {
         } else {
             let p0 = grp.peers[0].as_ref().unwrap();
             unsafe {
-                std::ptr::copy_nonoverlapping(my_shard.as_ptr() as *const u8, p0.tx_slot(3) as *mut u8, shard_bytes);
+                std::ptr::copy_nonoverlapping(my_shard.as_ptr() as *const u8, p0.tx_slot(3, shard_bytes) as *mut u8, shard_bytes);
             }
             p0.write_slot(3, shard_bytes, s);
         }
@@ -1881,7 +1881,7 @@ impl MuseGlimmerRunner {
             }
             let peer = self.rdma.as_mut().unwrap();
             unsafe {
-                std::ptr::copy_nonoverlapping(raw.as_ptr(), peer.tx_slot(3) as *mut u8, bytes);
+                std::ptr::copy_nonoverlapping(raw.as_ptr(), peer.tx_slot(3, bytes) as *mut u8, bytes);
             }
             peer.exchange_slot(3, bytes);
             let mut peer_vec = vec![(0u32, f32::NEG_INFINITY); n];
