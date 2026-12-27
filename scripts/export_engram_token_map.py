@@ -10,18 +10,8 @@ import os
 from tokenizers import Regex, Tokenizer, normalizers
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model-dir", required=True)
-    ap.add_argument("--out", default=None)
-    args = ap.parse_args()
-
-    tok_path = os.path.join(args.model_dir, "tokenizer.json")
-    cfg_path = os.path.join(args.model_dir, "config.json")
-    with open(cfg_path) as f:
-        tc = json.load(f)["text_config"]
-
-    backend = Tokenizer.from_file(tok_path)
+def build_token_map(tok_path):
+    backend = Tokenizer.from_file(str(tok_path))
     vocab_len = backend.get_vocab_size(with_added_tokens=True)
 
     sentinel = "\ue000"
@@ -53,7 +43,21 @@ def main():
             key_to_new[key] = nid
         lookup[tid] = nid
 
-    comp_vocab = len(key_to_new)
+    return lookup, len(key_to_new)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model-dir", required=True)
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args()
+
+    tok_path = os.path.join(args.model_dir, "tokenizer.json")
+    cfg_path = os.path.join(args.model_dir, "config.json")
+    with open(cfg_path) as f:
+        tc = json.load(f)["text_config"]
+
+    lookup, comp_vocab = build_token_map(tok_path)
     expected = tc.get("engram_compressed_vocab_size", 0)
     if expected:
         assert comp_vocab == expected, f"compressed vocab mismatch: got {comp_vocab}, expected {expected}"
@@ -63,7 +67,7 @@ def main():
     out_path = args.out or os.path.join(args.model_dir, "engram_token_map.json")
     with open(out_path, "w") as f:
         json.dump({"compressed_vocab_size": comp_vocab, "pad_id": pad_id, "token_map": lookup}, f)
-    print(f"Wrote {out_path}: vocab_len={vocab_len}, compressed_vocab_size={comp_vocab}, pad_id={pad_id}")
+    print(f"Wrote {out_path}: vocab_len={len(lookup)}, compressed_vocab_size={comp_vocab}, pad_id={pad_id}")
 
 
 if __name__ == "__main__":
