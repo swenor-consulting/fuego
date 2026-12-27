@@ -1290,8 +1290,7 @@ fn rank_local_env(name: &[u8]) -> bool {
         name,
         b"FUEGO_ADDR" | b"FUEGO_TP4_IPS" | b"FUEGO_TP4_GID" | b"FUEGO_TP4_DEVS"
             | b"FUEGO_HUB_IP1" | b"FUEGO_HUB_IP2" | b"FUEGO_MODEL_DIR" | b"FUEGO_DRAFT_DIR"
-            | b"FUEGO_DS_DEBUG" | b"FUEGO_LOG_ERO" | b"FUEGO_SP4_PROFILE" | b"FUEGO_SP4_SUBPROF"
-            | b"FUEGO_MUSE_PROF"
+            | b"FUEGO_DS_DEBUG" | b"FUEGO_LOG_ERO" | b"FUEGO_SP4_PROFILE" | b"FUEGO_MUSE_PROF"
     )
 }
 
@@ -1353,12 +1352,12 @@ fn startup_requires_matching_set_fuego_variables_except_rank_local_settings() {
         report[ENV_OFFSET..].copy_from_slice(&digest);
         (report, names)
     };
-    let (a, names) = report(&[("FUEGO_TREE_DSPARK", "1"), ("FUEGO_DS1214_MAX_T", "5632"), ("FUEGO_MODEL_DIR", "/a")]);
-    let (b, _) = report(&[("FUEGO_MODEL_DIR", "/b"), ("FUEGO_DS1214_MAX_T", "5632"), ("FUEGO_TREE_DSPARK", "1")]);
+    let (a, names) = report(&[("FUEGO_SP4_SUBPROF", "1"), ("FUEGO_DS1214_MAX_T", "5632"), ("FUEGO_MODEL_DIR", "/a")]);
+    let (b, _) = report(&[("FUEGO_MODEL_DIR", "/b"), ("FUEGO_DS1214_MAX_T", "5632"), ("FUEGO_SP4_SUBPROF", "1")]);
     assert!(check_startup_options(&[a, b], 0, &names).is_ok());
     for candidate in [
-        report(&[("FUEGO_TREE_DSPARK", "0"), ("FUEGO_DS1214_MAX_T", "5632")]).0,
-        report(&[("FUEGO_TREE_DSPARK", "1"), ("FUEGO_DS1214_MAX_T", "5632"), ("FUEGO_DSPARK_DRAFT_LEN", "5")]).0,
+        report(&[("FUEGO_SP4_SUBPROF", "0"), ("FUEGO_DS1214_MAX_T", "5632")]).0,
+        report(&[("FUEGO_SP4_SUBPROF", "1"), ("FUEGO_DS1214_MAX_T", "5632"), ("FUEGO_DSPARK_DRAFT_LEN", "5")]).0,
     ] {
         assert_eq!(check_startup_options(&[a, candidate], 0, &names).unwrap_err(),
                    "FUEGO_ settings differ between the ranks");
