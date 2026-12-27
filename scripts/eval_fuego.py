@@ -17,14 +17,16 @@ from pathlib import Path
 _BENCH_DIR = str(Path(__file__).resolve().parents[1] / "bench")
 if _BENCH_DIR not in sys.path:
     sys.path.insert(0, _BENCH_DIR)
-from sse_reader import loads_strict_json  # noqa: E402
+from sse_reader import (  # noqa: E402
+    detect_model_info,
+    loads_strict_json,
+    strict_json_error_kind,
+    validate_usage_and_timings,
+)
 
 
 def detect_model(base_url: str) -> str:
-    req = urllib.request.Request(f"{base_url.rstrip('/')}/v1/models")
-    with urllib.request.urlopen(req, timeout=15) as r:
-        data = loads_strict_json(r.read().decode("utf-8"))
-        return data["data"][0]["id"]
+    return detect_model_info(base_url)[0]
 
 
 def post_chat(base_url: str, model: str, messages, max_tokens: int = 384, temperature: float = 0.0,
@@ -43,7 +45,19 @@ def post_chat(base_url: str, model: str, messages, max_tokens: int = 384, temper
         headers={"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=180) as r:
-        return loads_strict_json(r.read().decode("utf-8"))
+        raw = r.read()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise RuntimeError("/v1/chat/completions: invalid UTF-8") from None
+    err_kind = None
+    try:
+        data = loads_strict_json(text)
+    except json.JSONDecodeError as exc:
+        err_kind = strict_json_error_kind(exc)
+    if err_kind is not None:
+        raise RuntimeError(f"/v1/chat/completions: {err_kind}") from None
+    return data
 
 
 def extract_gsm8k_gold(ans: str) -> str:
@@ -108,91 +122,72 @@ def _is_ar_mode(mode: str) -> bool:
     return low == "autoregressive" or low == "ar" or low.endswith("-ar")
 
 
-def _extract_diag_reply(resp, *, reasoning_effort: str, expected_mode: str | None, ctx: str) -> tuple[str, dict, str]:
-    if not isinstance(resp, dict):
-        raise RuntimeError(f"{ctx}: response must be JSON object, got {type(resp).__name__}")
+def _extract_chat_reply(resp, *, max_tokens: int, reasoning_effort: str, ctx: str) -> tuple[str, str, dict]:
+    if type(resp) is not dict:
+        raise RuntimeError(f"{ctx}: response must be dict, got {type(resp).__name__}")
     choices = resp.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        raise RuntimeError(f"{ctx}: response missing choices[0]")
+    if type(choices) is not list or len(choices) != 1 or type(choices[0]) is not dict:
+        raise RuntimeError(f"{ctx}: choices must be single-item list of dict, got {type(choices).__name__}")
     msg = choices[0].get("message")
-    if not isinstance(msg, dict):
-        raise RuntimeError(f"{ctx}: response missing choices[0].message")
+    if type(msg) is not dict:
+        raise RuntimeError(f"{ctx}: choices[0].message must be dict, got {type(msg).__name__}")
     content = msg.get("content")
-    if content is not None and not isinstance(content, str):
-        raise RuntimeError(f"{ctx}: message.content must be string, got {type(content).__name__}")
+    if content is not None and type(content) is not str:
+        raise RuntimeError(f"{ctx}: message.content must be str, got {type(content).__name__}")
     if reasoning_effort == "none" and "reasoning_content" in msg:
-        raise RuntimeError(f"{ctx}: unexpected reasoning_content key while reasoning_effort='none'")
+        raise RuntimeError(f"{ctx}: unexpected reasoning_content key while reasoning_effort is none")
     rc = msg.get("reasoning_content")
-    if rc is not None and not isinstance(rc, str):
-        raise RuntimeError(f"{ctx}: message.reasoning_content must be string, got {type(rc).__name__}")
-    if reasoning_effort == "none":
-        ans = content or ""
-    else:
-        ans = content or rc or ""
+    if rc is not None and type(rc) is not str:
+        raise RuntimeError(f"{ctx}: message.reasoning_content must be str, got {type(rc).__name__}")
+    _, _, _, t = validate_usage_and_timings(
+        resp.get("usage"),
+        resp.get("timings"),
+        max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
+        allow_empty_completion=True,
+        ctx=ctx,
+    )
+    return content or "", rc or "", t
 
-    t = resp.get("timings")
-    if not isinstance(t, dict):
-        raise RuntimeError(f"{ctx}: response missing timings object")
-    mode = t.get("mode")
-    if not isinstance(mode, str) or not mode:
-        raise RuntimeError(f"{ctx}: timings.mode must be non-empty string, got {mode!r}")
+
+def _extract_diag_reply(
+    resp,
+    *,
+    max_tokens: int = 384,
+    reasoning_effort: str,
+    expected_mode: str | None,
+    ctx: str,
+) -> tuple[str, dict, str]:
+    content, rc, t = _extract_chat_reply(resp, max_tokens=max_tokens, reasoning_effort=reasoning_effort, ctx=ctx)
+    mode = t["mode"]
     if expected_mode is not None and mode != expected_mode:
-        raise RuntimeError(f"{ctx}: inconsistent timings.mode {mode!r} != {expected_mode!r}")
-    ct = t.get("completion_tokens")
-    if type(ct) is not int or ct < 0:
-        raise RuntimeError(f"{ctx}: timings.completion_tokens must be non-negative int, got {ct!r}")
-    rounds = t.get("rounds")
-    if type(rounds) is not int or rounds < 0:
-        raise RuntimeError(f"{ctx}: timings.rounds must be non-negative int, got {rounds!r}")
-    if ct >= 2 and rounds <= 0:
-        raise RuntimeError(f"{ctx}: timings.rounds must be positive int when completion_tokens >= 2, got {rounds!r}")
-    for k in ("saguaro_hits", "saguaro_misses"):
-        v = t.get(k)
-        if type(v) is not int or v < 0:
-            raise RuntimeError(f"{ctx}: timings.{k} must be non-negative int, got {v!r}")
-    for k in ("decode_ms", "tok_per_sec"):
-        v = t.get(k)
-        if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
-            raise RuntimeError(f"{ctx}: timings.{k} must be finite >= 0, got {v!r}")
-        if ct >= 2 and v <= 0:
-            raise RuntimeError(f"{ctx}: timings.{k} must be finite > 0 when completion_tokens >= 2, got {v!r}")
-    for k in ("prefill_ms", "avg_tok_per_round", "draft_ms_avg", "verify_ms_avg"):
-        v = t.get(k)
-        if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
-            raise RuntimeError(f"{ctx}: timings.{k} must be finite >= 0, got {v!r}")
+        raise RuntimeError(f"{ctx}: inconsistent timings.mode")
+    if t["completion_tokens"] >= 2:
+        if t["rounds"] <= 0:
+            raise RuntimeError(f"{ctx}: timings.rounds must be positive int when completion_tokens >= 2")
+        for k in ("decode_ms", "tok_per_sec"):
+            if t[k] <= 0:
+                raise RuntimeError(f"{ctx}: timings.{k} must be finite > 0 when completion_tokens >= 2")
+    ans = content if reasoning_effort == "none" else (content or rc)
     return ans, t, mode
 
 
-def _extract_parity_reply(resp, *, want_spec: bool, reasoning_effort: str, ctx: str) -> tuple[str, str]:
-    if not isinstance(resp, dict):
-        raise RuntimeError(f"{ctx}: response must be JSON object, got {type(resp).__name__}")
-    choices = resp.get("choices")
-    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        raise RuntimeError(f"{ctx}: response missing choices[0]")
-    msg = choices[0].get("message")
-    if not isinstance(msg, dict):
-        raise RuntimeError(f"{ctx}: response missing choices[0].message")
-    content = msg.get("content")
-    if content is not None and not isinstance(content, str):
-        raise RuntimeError(f"{ctx}: message.content must be string, got {type(content).__name__}")
-    if reasoning_effort == "none" and "reasoning_content" in msg:
-        raise RuntimeError(f"{ctx}: unexpected reasoning_content key while reasoning_effort='none'")
-    rc = msg.get("reasoning_content")
-    if rc is not None and not isinstance(rc, str):
-        raise RuntimeError(f"{ctx}: message.reasoning_content must be string, got {type(rc).__name__}")
-    t = resp.get("timings")
-    if not isinstance(t, dict):
-        raise RuntimeError(f"{ctx}: response missing timings object")
-    mode = t.get("mode")
-    if not isinstance(mode, str) or not mode:
-        raise RuntimeError(f"{ctx}: timings.mode must be non-empty string, got {mode!r}")
+def _extract_parity_reply(
+    resp,
+    *,
+    max_tokens: int = 64,
+    want_spec: bool,
+    reasoning_effort: str,
+    ctx: str,
+) -> tuple[str, str]:
+    content, _, t = _extract_chat_reply(resp, max_tokens=max_tokens, reasoning_effort=reasoning_effort, ctx=ctx)
+    mode = t["mode"]
     if want_spec:
         if _is_ar_mode(mode):
-            raise RuntimeError(f"{ctx}: speculative parity arm reported AR mode {mode!r}")
-    else:
-        if not _is_ar_mode(mode):
-            raise RuntimeError(f"{ctx}: autoregressive parity arm reported non-AR mode {mode!r}")
-    return content or "", mode
+            raise RuntimeError(f"{ctx}: speculative parity arm reported AR mode")
+    elif not _is_ar_mode(mode):
+        raise RuntimeError(f"{ctx}: autoregressive parity arm reported non-AR mode")
+    return content, mode
 
 
 def main():
@@ -247,6 +242,7 @@ def main():
                              use_spec=use_spec, reasoning_effort=args.reasoning_effort)
             ans, t, mode_name = _extract_diag_reply(
                 resp,
+                max_tokens=args.max_tokens,
                 reasoning_effort=args.reasoning_effort,
                 expected_mode=mode_name or None,
                 ctx=f"GSM8K #{i+1}",
@@ -257,7 +253,7 @@ def main():
             if ok:
                 gsm_ok += 1
             elif (i - gsm_ok) < 3:
-                print(f"  [GSM8K MISS #{i+1}] gold={gold!r} pred={pred!r} tail={ans[-120:]!r}", flush=True)
+                print(f"  [GSM8K MISS #{i+1}] gold={gold!r} pred={pred!r}", flush=True)
             total_toks += t["completion_tokens"]
             total_decode_s += t["decode_ms"] / 1000.0
             total_rounds += t["rounds"]
@@ -290,6 +286,7 @@ def main():
                              use_spec=use_spec, reasoning_effort=args.reasoning_effort)
             ans, t, mode_name = _extract_diag_reply(
                 resp,
+                max_tokens=args.max_tokens,
                 reasoning_effort=args.reasoning_effort,
                 expected_mode=mode_name or None,
                 ctx=f"HumanEval #{i+1}",
@@ -331,24 +328,24 @@ def main():
             r_sp = post_chat(args.url, model, msgs, max_tokens=args.parity_tokens, temperature=0.0,
                              use_spec=True, reasoning_effort=args.reasoning_effort)
             a_ar, ar_mode = _extract_parity_reply(
-                r_ar, want_spec=False, reasoning_effort=args.reasoning_effort, ctx=f"Parity #{pi+1} AR",
+                r_ar, max_tokens=args.parity_tokens, want_spec=False, reasoning_effort=args.reasoning_effort, ctx=f"Parity #{pi+1} AR",
             )
             a_sp, sp_mode = _extract_parity_reply(
-                r_sp, want_spec=True, reasoning_effort=args.reasoning_effort, ctx=f"Parity #{pi+1} spec",
+                r_sp, max_tokens=args.parity_tokens, want_spec=True, reasoning_effort=args.reasoning_effort, ctx=f"Parity #{pi+1} spec",
             )
             if ar_mode == sp_mode:
-                raise RuntimeError(f"Parity #{pi+1}: AR and speculative arms reported identical mode {ar_mode!r}")
+                raise RuntimeError(f"Parity #{pi+1}: AR and speculative arms reported identical timings.mode")
             if parity_ar_mode is not None and ar_mode != parity_ar_mode:
-                raise RuntimeError(f"Parity #{pi+1}: inconsistent AR mode {ar_mode!r} != {parity_ar_mode!r}")
+                raise RuntimeError(f"Parity #{pi+1}: inconsistent AR timings.mode")
             if parity_sp_mode is not None and sp_mode != parity_sp_mode:
-                raise RuntimeError(f"Parity #{pi+1}: inconsistent speculative mode {sp_mode!r} != {parity_sp_mode!r}")
+                raise RuntimeError(f"Parity #{pi+1}: inconsistent speculative timings.mode")
             parity_ar_mode = ar_mode
             parity_sp_mode = sp_mode
             parity_total += 1
             if bool(a_ar.strip()) and a_ar == a_sp:
                 parity_matched += 1
             else:
-                print(f"  [PARITY DIFF #{pi+1}] ar={a_ar[:100]!r} vs sp={a_sp[:100]!r}", flush=True)
+                print(f"  [PARITY DIFF #{pi+1}] ar_len={len(a_ar)} sp_len={len(a_sp)}", flush=True)
             print(f"[{args.label}] PARITY {pi+1}/{len(parity_qs)}: exact={bool(a_ar.strip()) and a_ar == a_sp}", flush=True)
 
     agg_tps = total_toks / total_decode_s if total_decode_s > 0 else 0.0

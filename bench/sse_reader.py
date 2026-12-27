@@ -3,18 +3,37 @@
 
 stream = any number of TEXT events, then exactly one LAST event, then exactly one "data: [DONE]" event, then nothing.
 event = one "data:" line (removing at most one leading ASCII space) and one empty line behind it, with ":" comment lines (each followed by one empty line) allowed before and between events.
-TEXT = one JSON object, exactly one choice (index 0 or absent), finish_reason null, the keys usage and timings are not there (null counts as there), no error.
-LAST = one JSON object, exactly one choice (index 0 or absent), finish_reason "stop" or "length", usage and timings there as JSON objects, no error.
-Other top-level keys (id, object, model, created) are ignored.
+Every JSON object has a closed set of keys (any missing or unknown key stops):
+TEXT = {id (non-empty str), object ("chat.completion.chunk"), model (requested model), choices ([choice])}.
+LAST = {id, object, model, choices ([choice]), usage, timings}.
+choice = {index (0), delta, finish_reason} (finish_reason is null in TEXT and "stop" or "length" in LAST).
+delta = exactly one of content or reasoning_content (str) in TEXT, and {} in LAST.
+usage = {prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details ({cached_tokens}), completion_tokens_details ({reasoning_tokens})}.
+timings = the exact 13 fields of struct Timings (validated types, non-empty mode, non-negative values).
+If our server gets a new field one day, the reader changes in the same PR.
 Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere).
 Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309).
-Token counts come only as exact ints from usage with no fallback to timings (equal reasoning_tokens when both usage.reasoning_tokens and completion_tokens_details.reasoning_tokens are present), and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens <= timings.completion_tokens <= max_tokens + max_reasoning_tokens (0 if not sent)).
-timings keeps only the 13 known fields with validated types and non-negative values, measured requests require visible content (unmeasured warm-up, reset, and calibration may end empty), and reasoning_effort "none" forbids the reasoning_content key (even empty or null) and non-zero reasoning_tokens.
+Token counts come only as exact ints from usage with no fallback to timings, and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens <= timings.completion_tokens <= max_tokens + max_reasoning_tokens (0 if not sent)).
+Measured requests require visible content (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content in delta and non-zero reasoning_tokens, and refusal errors never echo server text, keys, or values.
 """
 import json
 import math
 import time
 import urllib.request
+
+EVENT_TEXT_KEYS = frozenset({"id", "object", "model", "choices"})
+EVENT_LAST_KEYS = frozenset({"id", "object", "model", "choices", "usage", "timings"})
+CHOICE_KEYS = frozenset({"index", "delta", "finish_reason"})
+TEXT_DELTA_KEYS = frozenset({"content", "reasoning_content"})
+USAGE_KEYS = frozenset({
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "prompt_tokens_details",
+    "completion_tokens_details",
+})
+PROMPT_TOKENS_DETAILS_KEYS = frozenset({"cached_tokens"})
+COMPLETION_TOKENS_DETAILS_KEYS = frozenset({"reasoning_tokens"})
 
 KNOWN_TIMINGS_INT_FIELDS = frozenset({
     "prompt_tokens",
@@ -49,6 +68,7 @@ KNOWN_TIMINGS_FIELDS = (
     "saguaro_hits",
     "saguaro_misses",
 )
+TIMINGS_KEYS = frozenset(KNOWN_TIMINGS_FIELDS)
 
 
 def _reject_json_constant(constant: str):
@@ -81,10 +101,103 @@ def loads_strict_json(text: str):
     )
 
 
-def _require_obj(val, label: str) -> dict:
-    if not isinstance(val, dict):
-        raise RuntimeError(f"Expected JSON object for {label}, got {type(val).__name__}")
+def strict_json_error_kind(exc: json.JSONDecodeError) -> str:
+    """Return a fixed error label without echoing any server text, key, or value."""
+    msg = exc.msg if isinstance(exc.msg, str) else ""
+    if msg.startswith("Duplicate JSON key"):
+        return "duplicate JSON key"
+    if msg.startswith("Non-standard JSON constant"):
+        return "non-standard JSON constant"
+    if msg.startswith("Non-finite float"):
+        return "non-finite float"
+    return "malformed JSON"
+
+
+def _require_closed_dict(val, required: frozenset[str], label: str, ctx: str) -> dict:
+    if type(val) is not dict:
+        raise RuntimeError(f"{ctx}: {label} must be dict, got {type(val).__name__}")
+    missing = sorted(required - val.keys())
+    if missing:
+        raise RuntimeError(f"{ctx}: {label} missing required field {missing[0]}")
+    if len(val) != len(required):
+        raise RuntimeError(f"{ctx}: {label} has unknown key")
     return val
+
+
+def validate_usage_and_timings(
+    usage,
+    timings,
+    *,
+    max_tokens: int,
+    reasoning_effort: str | None = None,
+    max_reasoning_tokens: int | None = None,
+    allow_empty_completion: bool = False,
+    ctx: str = "LAST",
+) -> tuple[int, int, int, dict]:
+    """Validate closed-key usage and timings objects and cross-check every token count."""
+    u = _require_closed_dict(usage, USAGE_KEYS, "usage", ctx)
+
+    prompt_toks = u["prompt_tokens"]
+    if type(prompt_toks) is not int or prompt_toks <= 0:
+        raise RuntimeError(f"{ctx}: usage.prompt_tokens must be positive int, got {type(prompt_toks).__name__}")
+
+    comp_toks = u["completion_tokens"]
+    if type(comp_toks) is not int or (comp_toks < 0 if allow_empty_completion else comp_toks <= 0):
+        raise RuntimeError(f"{ctx}: usage.completion_tokens out of range or wrong type, got {type(comp_toks).__name__}")
+
+    total_toks = u["total_tokens"]
+    if type(total_toks) is not int or total_toks < 0:
+        raise RuntimeError(f"{ctx}: usage.total_tokens must be non-negative int, got {type(total_toks).__name__}")
+
+    ptd = _require_closed_dict(u["prompt_tokens_details"], PROMPT_TOKENS_DETAILS_KEYS, "usage.prompt_tokens_details", ctx)
+    usage_cached = ptd["cached_tokens"]
+    if type(usage_cached) is not int or usage_cached < 0:
+        raise RuntimeError(
+            f"{ctx}: usage.prompt_tokens_details.cached_tokens must be non-negative int, got {type(usage_cached).__name__}"
+        )
+
+    ctd = _require_closed_dict(
+        u["completion_tokens_details"], COMPLETION_TOKENS_DETAILS_KEYS, "usage.completion_tokens_details", ctx
+    )
+    reasoning_toks = ctd["reasoning_tokens"]
+    if type(reasoning_toks) is not int or reasoning_toks < 0:
+        raise RuntimeError(
+            f"{ctx}: usage.completion_tokens_details.reasoning_tokens must be non-negative int, got {type(reasoning_toks).__name__}"
+        )
+
+    if reasoning_effort == "none" and reasoning_toks != 0:
+        raise RuntimeError(f"{ctx}: usage.completion_tokens_details.reasoning_tokens must be 0 when reasoning_effort is none")
+
+    t = _require_closed_dict(timings, TIMINGS_KEYS, "timings", ctx)
+    for k in KNOWN_TIMINGS_FIELDS:
+        v = t[k]
+        if k == "mode":
+            if type(v) is not str or not v:
+                raise RuntimeError(f"{ctx}: timings.mode must be non-empty str, got {type(v).__name__}")
+        elif k in KNOWN_TIMINGS_INT_FIELDS:
+            if type(v) is not int or v < 0:
+                raise RuntimeError(f"{ctx}: timings.{k} must be non-negative int, got {type(v).__name__}")
+        else:
+            if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
+                raise RuntimeError(f"{ctx}: timings.{k} must be finite non-negative number, got {type(v).__name__}")
+
+    if usage_cached > prompt_toks:
+        raise RuntimeError(f"{ctx}: usage.prompt_tokens_details.cached_tokens exceeds usage.prompt_tokens")
+    if prompt_toks != t["prompt_tokens"]:
+        raise RuntimeError(f"{ctx}: usage.prompt_tokens disagrees with timings.prompt_tokens")
+    if usage_cached != t["cached_prefix_tokens"]:
+        raise RuntimeError(f"{ctx}: usage.prompt_tokens_details.cached_tokens disagrees with timings.cached_prefix_tokens")
+    if total_toks != prompt_toks + comp_toks + reasoning_toks:
+        raise RuntimeError(
+            f"{ctx}: usage.total_tokens disagrees with prompt_tokens + completion_tokens + reasoning_tokens"
+        )
+    if comp_toks + reasoning_toks > t["completion_tokens"]:
+        raise RuntimeError(f"{ctx}: usage completion_tokens + reasoning_tokens exceeds timings.completion_tokens")
+    budget = max_tokens + (0 if max_reasoning_tokens is None else max_reasoning_tokens)
+    if t["completion_tokens"] > budget:
+        raise RuntimeError(f"{ctx}: timings.completion_tokens exceeds token budget")
+
+    return prompt_toks, comp_toks, reasoning_toks, dict(t)
 
 
 def detect_model_info(
@@ -96,35 +209,45 @@ def detect_model_info(
     hdrs = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     mreq = urllib.request.Request(f"{base_url.rstrip('/')}/v1/models", headers=hdrs)
     with urllib.request.urlopen(mreq, timeout=15) as r:
-        try:
-            mdata = loads_strict_json(r.read().decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise RuntimeError(f"/v1/models returned invalid JSON: {exc}") from exc
-    if not isinstance(mdata, dict):
-        raise RuntimeError(f"/v1/models expected JSON object, got {type(mdata).__name__}")
+        raw = r.read()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise RuntimeError("/v1/models: invalid UTF-8") from None
+    err_kind = None
+    try:
+        mdata = loads_strict_json(text)
+    except json.JSONDecodeError as exc:
+        err_kind = strict_json_error_kind(exc)
+    if err_kind is not None:
+        raise RuntimeError(f"/v1/models: {err_kind}") from None
+    if type(mdata) is not dict:
+        raise RuntimeError(f"/v1/models: expected dict, got {type(mdata).__name__}")
     entries = mdata.get("data")
-    if not isinstance(entries, list) or not entries:
-        raise RuntimeError("/v1/models returned empty data")
+    if type(entries) is not list or not entries:
+        raise RuntimeError(f"/v1/models: data must be non-empty list, got {type(entries).__name__}")
     entry = None
     if requested_model:
         for item in entries:
-            if isinstance(item, dict) and item.get("id") == requested_model:
+            if type(item) is dict and item.get("id") == requested_model:
                 entry = item
                 break
         if entry is None:
-            raise RuntimeError(f"Model {requested_model!r} not found in /v1/models")
+            raise RuntimeError("/v1/models: requested model not found")
     else:
         entry = entries[0]
-    if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"]:
-        raise RuntimeError("/v1/models entry missing model id")
-    model = entry["id"]
+    if type(entry) is not dict:
+        raise RuntimeError(f"/v1/models: data entry must be dict, got {type(entry).__name__}")
+    model = entry.get("id")
+    if type(model) is not str or not model:
+        raise RuntimeError(f"/v1/models: data.id must be non-empty str, got {type(model).__name__}")
     max_seq = entry.get("max_model_len")
     if type(max_seq) is not int or max_seq <= 0:
-        raise RuntimeError(f"/v1/models entry for {model!r} missing valid max_model_len (got {max_seq!r})")
+        raise RuntimeError(f"/v1/models: data.max_model_len must be positive int, got {type(max_seq).__name__}")
     efforts = entry.get("supported_reasoning_efforts")
-    if not isinstance(efforts, list) or not efforts or not all(isinstance(e, str) and e for e in efforts):
+    if type(efforts) is not list or not efforts or not all(type(e) is str and e for e in efforts):
         raise RuntimeError(
-            f"/v1/models entry for {model!r} missing valid supported_reasoning_efforts (got {efforts!r})"
+            f"/v1/models: data.supported_reasoning_efforts must be non-empty list of non-empty str, got {type(efforts).__name__}"
         )
     return model, max_seq, list(efforts)
 
@@ -132,214 +255,169 @@ def detect_model_info(
 def read_sse_stream(
     raw_lines,
     *,
+    model: str,
     max_tokens: int,
     reasoning_effort: str | None = None,
     max_reasoning_tokens: int | None = None,
     allow_empty_completion: bool = False,
     t0: float | None = None,
 ) -> dict:
+    if type(model) is not str or not model:
+        raise ValueError("model must be a non-empty str")
     if t0 is None:
         t0 = time.perf_counter()
     t_first = t_end = None
     text_parts: list[str] = []
     usage = timings = finish_reason = None
+    last_ev_no = 0
     phase = "text"  # "text" -> "last" -> "done"
     need_blank: str | None = None
+    line_no = 0
+    ev_no = 0
 
     for raw in raw_lines:
+        line_no += 1
         if not isinstance(raw, (bytes, bytearray)):
-            raise RuntimeError(f"Expected bytes line in SSE stream, got {type(raw).__name__}")
+            raise RuntimeError(f"line {line_no}: expected bytes in SSE stream, got {type(raw).__name__}")
         try:
             text = bytes(raw).decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise RuntimeError(f"Invalid UTF-8 in SSE stream: {exc}") from exc
+        except UnicodeDecodeError:
+            raise RuntimeError(f"line {line_no}: invalid UTF-8 in SSE stream") from None
         if text.endswith("\r\n"):
             line = text[:-2]
         elif text.endswith("\n"):
             line = text[:-1]
         else:
             if "\r" in text:
-                raise RuntimeError(f"Bare CR in SSE line: {text!r}")
-            raise RuntimeError(f"Unterminated SSE line (missing LF or CRLF): {text!r}")
+                raise RuntimeError(f"line {line_no}: bare CR in SSE line")
+            raise RuntimeError(f"line {line_no}: unterminated SSE line (missing LF or CRLF)")
         if "\r" in line:
-            raise RuntimeError(f"Bare CR in SSE line: {line!r}")
+            raise RuntimeError(f"line {line_no}: bare CR in SSE line")
         if "\n" in line:
-            raise RuntimeError(f"Embedded LF in SSE line: {line!r}")
+            raise RuntimeError(f"line {line_no}: embedded LF in SSE line")
 
         if need_blank is not None:
             if line != "":
-                raise RuntimeError(f"Expected empty line after SSE {need_blank} line, got {line!r}")
+                raise RuntimeError(f"line {line_no}: expected empty line after SSE {need_blank} line")
             need_blank = None
             continue
         if phase == "done":
-            raise RuntimeError(f"Unexpected SSE line after [DONE]: {line!r}")
+            raise RuntimeError(f"line {line_no}: unexpected SSE line after [DONE]")
         if line.startswith(":"):
             need_blank = "comment"
             continue
         if line == "":
-            raise RuntimeError("Unexpected empty line in SSE stream")
+            raise RuntimeError(f"line {line_no}: unexpected empty line in SSE stream")
         if not line.startswith("data:"):
-            raise RuntimeError(f"Unexpected SSE line: {line!r}")
+            raise RuntimeError(f"line {line_no}: unexpected SSE line")
 
+        ev_no += 1
         payload = line[6:] if line.startswith("data: ") else line[5:]
         need_blank = "data"
         if phase == "last":
             if payload != "[DONE]":
-                raise RuntimeError(f"Expected [DONE] after LAST SSE event, got {payload!r}")
+                raise RuntimeError(f"event {ev_no}: expected [DONE] after LAST SSE event")
             phase = "done"
             t_end = time.perf_counter()
             continue
         if payload == "[DONE]":
-            raise RuntimeError("Missing LAST event before [DONE] in SSE stream")
+            raise RuntimeError(f"event {ev_no}: missing LAST event before [DONE]")
 
+        err_kind = None
         try:
             obj = loads_strict_json(payload)
         except json.JSONDecodeError as exc:
-            raise RuntimeError(f"Malformed JSON in SSE data line: {exc}") from exc
-        if not isinstance(obj, dict):
-            raise RuntimeError(f"Expected JSON object in SSE data line, got {type(obj).__name__}")
-        if "error" in obj:
-            raise RuntimeError(f"Unexpected error key in SSE event: {obj['error']!r}")
+            err_kind = strict_json_error_kind(exc)
+        if err_kind is not None:
+            raise RuntimeError(f"event {ev_no}: {err_kind} in SSE data line") from None
 
-        choices = obj.get("choices")
-        if not isinstance(choices, list) or len(choices) != 1:
-            raise RuntimeError(f"Expected exactly one choice in SSE event, got {choices!r}")
-        ch = _require_obj(choices[0], "SSE choices[0]")
-        if "index" in ch and (type(ch["index"]) is not int or ch["index"] != 0):
-            raise RuntimeError(f"Expected SSE choice index 0 or absent, got {ch['index']!r}")
-        if "finish_reason" not in ch:
-            raise RuntimeError("Missing finish_reason in SSE choice")
+        ev_ctx = f"event {ev_no}"
+        if type(obj) is not dict:
+            raise RuntimeError(f"{ev_ctx}: event must be dict, got {type(obj).__name__}")
+        if not obj.keys() <= EVENT_LAST_KEYS:
+            raise RuntimeError(f"{ev_ctx}: event has unknown key")
+        missing = sorted(EVENT_TEXT_KEYS - obj.keys())
+        if missing:
+            raise RuntimeError(f"{ev_ctx}: event missing required field {missing[0]}")
+
+        ev_id = obj["id"]
+        if type(ev_id) is not str or not ev_id:
+            raise RuntimeError(f"{ev_ctx}: event.id must be non-empty str, got {type(ev_id).__name__}")
+        ev_object = obj["object"]
+        if type(ev_object) is not str or ev_object != "chat.completion.chunk":
+            raise RuntimeError(f"{ev_ctx}: event.object must be 'chat.completion.chunk', got {type(ev_object).__name__}")
+        ev_model = obj["model"]
+        if type(ev_model) is not str or ev_model != model:
+            raise RuntimeError(f"{ev_ctx}: event.model mismatch, got {type(ev_model).__name__}")
+
+        choices = obj["choices"]
+        if type(choices) is not list or len(choices) != 1:
+            raise RuntimeError(f"{ev_ctx}: event.choices must be list of length 1, got {type(choices).__name__}")
+        ch = _require_closed_dict(choices[0], CHOICE_KEYS, "choice", ev_ctx)
+        idx = ch["index"]
+        if type(idx) is not int or idx != 0:
+            raise RuntimeError(f"{ev_ctx}: choice.index must be 0, got {type(idx).__name__}")
+        delta = ch["delta"]
+        if type(delta) is not dict:
+            raise RuntimeError(f"{ev_ctx}: choice.delta must be dict, got {type(delta).__name__}")
         fr = ch["finish_reason"]
 
         if fr is None:
             for key in ("usage", "timings"):
                 if key in obj:
-                    raise RuntimeError(f"Unexpected {key} key in TEXT SSE event")
-        elif isinstance(fr, str) and fr in ("stop", "length"):
-            if "usage" not in obj:
-                raise RuntimeError("Missing usage in LAST SSE event")
-            if "timings" not in obj:
-                raise RuntimeError("Missing timings in LAST SSE event")
-            usage = _require_obj(obj["usage"], "SSE usage")
-            timings = _require_obj(obj["timings"], "SSE timings")
+                    raise RuntimeError(f"{ev_ctx}: unexpected {key} in TEXT event")
+            if not delta:
+                raise RuntimeError(f"{ev_ctx}: TEXT choice.delta must not be empty")
+            if not delta.keys() <= TEXT_DELTA_KEYS:
+                raise RuntimeError(f"{ev_ctx}: TEXT choice.delta has unknown key")
+            if len(delta) != 1:
+                raise RuntimeError(f"{ev_ctx}: TEXT choice.delta must have exactly one of content or reasoning_content")
+            field = next(iter(delta))
+            if reasoning_effort == "none" and field == "reasoning_content":
+                raise RuntimeError(f"{ev_ctx}: unexpected reasoning_content in choice.delta while reasoning_effort is none")
+            val = delta[field]
+            if type(val) is not str:
+                raise RuntimeError(f"{ev_ctx}: choice.delta.{field} must be str, got {type(val).__name__}")
+            if val and field == "content":
+                if t_first is None:
+                    t_first = time.perf_counter()
+                text_parts.append(val)
+        elif type(fr) is str and fr in ("stop", "length"):
+            _require_closed_dict(obj, EVENT_LAST_KEYS, "LAST event", ev_ctx)
+            if delta:
+                raise RuntimeError(f"{ev_ctx}: LAST choice.delta must be empty")
+            usage = obj["usage"]
+            if type(usage) is not dict:
+                raise RuntimeError(f"{ev_ctx}: usage must be dict, got {type(usage).__name__}")
+            timings = obj["timings"]
+            if type(timings) is not dict:
+                raise RuntimeError(f"{ev_ctx}: timings must be dict, got {type(timings).__name__}")
             finish_reason = fr
+            last_ev_no = ev_no
             phase = "last"
         else:
-            raise RuntimeError(f"Invalid finish_reason in SSE stream: {fr!r}")
-
-        if "delta" in ch:
-            delta = _require_obj(ch["delta"], "SSE delta")
-            if reasoning_effort == "none" and "reasoning_content" in delta:
-                raise RuntimeError("Unexpected reasoning_content key in SSE delta while reasoning_effort='none'")
-            for field in ("reasoning_content", "content"):
-                val = delta.get(field)
-                if val is not None:
-                    if not isinstance(val, str):
-                        raise RuntimeError(f"Expected string for SSE {field}, got {type(val).__name__}")
-                    if val and field == "content":
-                        if t_first is None:
-                            t_first = time.perf_counter()
-                        text_parts.append(val)
+            raise RuntimeError(f"{ev_ctx}: choice.finish_reason invalid, got {type(fr).__name__}")
 
     if need_blank is not None:
-        raise RuntimeError(f"Unterminated SSE {need_blank} (missing trailing empty line)")
+        raise RuntimeError(f"line {line_no}: unterminated SSE {need_blank} (missing trailing empty line)")
     if phase != "done":
-        raise RuntimeError("SSE stream ended prematurely without [DONE]")
+        raise RuntimeError(f"event {ev_no}: SSE stream ended prematurely without [DONE]")
     if t_first is None and not allow_empty_completion:
-        raise RuntimeError("No visible content tokens received in SSE stream")
+        raise RuntimeError(f"event {last_ev_no}: no visible content tokens received in SSE stream")
+
+    prompt_toks, comp_toks, reasoning_toks, valid_timings = validate_usage_and_timings(
+        usage,
+        timings,
+        max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
+        max_reasoning_tokens=max_reasoning_tokens,
+        allow_empty_completion=allow_empty_completion,
+        ctx=f"event {last_ev_no}",
+    )
 
     ttft_ms = ((t_first - t0) * 1e3) if t_first is not None else ((t_end - t0) * 1e3)
     total_ms = (t_end - t0) * 1e3
     gen_s = max((t_end - t_first) if t_first is not None else 0.0, 1e-6)
-
-    prompt_toks = usage.get("prompt_tokens")
-    if prompt_toks is None:
-        raise RuntimeError("Missing prompt_tokens in SSE usage")
-    if type(prompt_toks) is not int or prompt_toks <= 0:
-        raise RuntimeError(f"Expected positive prompt_tokens in SSE usage, got {prompt_toks!r}")
-
-    comp_toks = usage.get("completion_tokens")
-    if comp_toks is None:
-        raise RuntimeError("Missing completion_tokens in SSE usage")
-    if type(comp_toks) is not int or (comp_toks < 0 if allow_empty_completion else comp_toks <= 0):
-        raise RuntimeError(f"Expected valid completion_tokens in SSE usage, got {comp_toks!r}")
-
-    ctd = usage.get("completion_tokens_details")
-    if ctd is not None:
-        _require_obj(ctd, "completion_tokens_details")
-    has_ctd = isinstance(ctd, dict) and "reasoning_tokens" in ctd
-    has_top = "reasoning_tokens" in usage
-    if not has_ctd and not has_top:
-        raise RuntimeError("Missing reasoning_tokens in SSE usage")
-    ctd_rt = ctd["reasoning_tokens"] if has_ctd else None
-    top_rt = usage["reasoning_tokens"] if has_top else None
-    for val in ([ctd_rt] if has_ctd else []) + ([top_rt] if has_top else []):
-        if type(val) is not int or val < 0:
-            raise RuntimeError(f"Invalid reasoning_tokens in SSE usage (expected non-negative int, got {val!r})")
-    if has_ctd and has_top and ctd_rt != top_rt:
-        raise RuntimeError(f"Conflicting reasoning_tokens in SSE usage: {top_rt} vs completion_tokens_details {ctd_rt}")
-    reasoning_toks = ctd_rt if has_ctd else top_rt
-
-    if "prompt_tokens_details" not in usage:
-        raise RuntimeError("Missing prompt_tokens_details in SSE usage")
-    ptd = _require_obj(usage["prompt_tokens_details"], "SSE usage.prompt_tokens_details")
-    if "cached_tokens" not in ptd:
-        raise RuntimeError("Missing prompt_tokens_details.cached_tokens in SSE usage")
-    usage_cached = ptd["cached_tokens"]
-    if type(usage_cached) is not int or usage_cached < 0:
-        raise RuntimeError(f"Invalid prompt_tokens_details.cached_tokens in SSE usage (expected non-negative int, got {usage_cached!r})")
-
-    if "total_tokens" not in usage:
-        raise RuntimeError("Missing total_tokens in SSE usage")
-    total_toks = usage["total_tokens"]
-    if type(total_toks) is not int or total_toks < 0:
-        raise RuntimeError(f"Invalid total_tokens in SSE usage (expected non-negative int, got {total_toks!r})")
-
-    if reasoning_effort == "none" and reasoning_toks != 0:
-        raise RuntimeError(f"Emitted reasoning_tokens={reasoning_toks} while reasoning_effort='none'")
-
-    clean_timings: dict = {}
-    for k in KNOWN_TIMINGS_FIELDS:
-        if k not in timings:
-            continue
-        v = timings[k]
-        if k == "mode":
-            if not isinstance(v, str):
-                raise RuntimeError(f"Invalid timings.mode (expected str, got {type(v).__name__})")
-        elif k in KNOWN_TIMINGS_INT_FIELDS:
-            if type(v) is not int or v < 0:
-                raise RuntimeError(f"Invalid timings.{k} (expected non-negative int, got {v!r})")
-        else:
-            if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
-                raise RuntimeError(f"Invalid timings.{k} (expected finite non-negative number, got {v!r})")
-        clean_timings[k] = v
-
-    for req_k in ("prompt_tokens", "cached_prefix_tokens", "completion_tokens"):
-        if req_k not in clean_timings:
-            raise RuntimeError(f"Missing timings.{req_k} in LAST SSE event")
-
-    if usage_cached > prompt_toks:
-        raise RuntimeError(f"SSE cached_tokens ({usage_cached}) exceeds prompt_tokens ({prompt_toks})")
-    if prompt_toks != clean_timings["prompt_tokens"]:
-        raise RuntimeError(f"SSE usage.prompt_tokens ({prompt_toks}) != timings.prompt_tokens ({clean_timings['prompt_tokens']})")
-    if usage_cached != clean_timings["cached_prefix_tokens"]:
-        raise RuntimeError(
-            f"SSE usage.prompt_tokens_details.cached_tokens ({usage_cached}) != timings.cached_prefix_tokens ({clean_timings['cached_prefix_tokens']})"
-        )
-    if total_toks != prompt_toks + comp_toks + reasoning_toks:
-        raise RuntimeError(
-            f"SSE usage.total_tokens ({total_toks}) != prompt_tokens + completion_tokens + reasoning_tokens ({prompt_toks + comp_toks + reasoning_toks})"
-        )
-    if comp_toks + reasoning_toks > clean_timings["completion_tokens"]:
-        raise RuntimeError(
-            f"SSE completion_tokens + reasoning_tokens ({comp_toks + reasoning_toks}) > timings.completion_tokens ({clean_timings['completion_tokens']})"
-        )
-    budget = max_tokens + (0 if max_reasoning_tokens is None else max_reasoning_tokens)
-    if clean_timings["completion_tokens"] > budget:
-        raise RuntimeError(
-            f"SSE timings.completion_tokens ({clean_timings['completion_tokens']}) exceeds budget ({budget})"
-        )
-
     decode_tps = ((comp_toks - 1) / gen_s) if comp_toks > 1 else (comp_toks / max(total_ms * 1e-3, 1e-6))
     return {
         "prompt_tokens": prompt_toks,
@@ -349,7 +427,7 @@ def read_sse_stream(
         "total_ms": round(total_ms, 2),
         "decode_tps": round(decode_tps, 2) if decode_tps >= 0.01 else float(f"{decode_tps:.6g}"),
         "finish_reason": finish_reason,
-        "timings": clean_timings,
+        "timings": valid_timings,
         "_text": "".join(text_parts),
     }
 
@@ -382,6 +460,7 @@ def sse_chat(
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return read_sse_stream(
             resp,
+            model=model,
             max_tokens=max_tokens,
             reasoning_effort=extra_d.get("reasoning_effort"),
             max_reasoning_tokens=extra_d.get("max_reasoning_tokens"),

@@ -170,7 +170,7 @@ def main():
                 raise RuntimeError(f"Trial {pid} missing timings.mode")
             observed_modes.add(mode_val)
             if len(observed_modes) > 1:
-                raise RuntimeError(f"Inconsistent timings.mode across sweep trials: {sorted(observed_modes)}")
+                raise RuntimeError("Inconsistent timings.mode across sweep trials")
             assistant_txt = res.pop("_text", "")
             rec = {
                 "prompt_id": pid,
@@ -213,7 +213,7 @@ def main():
                 raise RuntimeError(f"Trial {fpid} missing timings.mode")
             observed_modes.add(fmode_val)
             if len(observed_modes) > 1:
-                raise RuntimeError(f"Inconsistent timings.mode across sweep trials: {sorted(observed_modes)}")
+                raise RuntimeError("Inconsistent timings.mode across sweep trials")
             fres.pop("_text", None)
             frec = {
                 "prompt_id": fpid,

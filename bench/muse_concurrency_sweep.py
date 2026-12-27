@@ -72,16 +72,16 @@ def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c
             rt_val = res["reasoning_tokens"]
             if allow_natural_stop:
                 if ct < 64 or ct > max_tokens or (ct < max_tokens and fr != "stop"):
-                    fatal_errors.append(f"slot {slot}: completion_tokens={ct} finish_reason={fr} invalid")
+                    fatal_errors.append(f"slot {slot}: completion_tokens or finish_reason invalid")
                     return
             elif ct != max_tokens:
-                fatal_errors.append(f"slot {slot}: completion_tokens={ct} != {max_tokens}")
+                fatal_errors.append(f"slot {slot}: completion_tokens does not match output budget")
                 return
             if abs(res["prompt_tokens"] - sz) > 32:
-                fatal_errors.append(f"slot {slot}: prompt_tokens={res['prompt_tokens']} outside {sz}+/-32")
+                fatal_errors.append(f"slot {slot}: prompt_tokens outside target +/-32")
                 return
             if res["cached_prefix_tokens"] not in (0, 68):
-                fatal_errors.append(f"slot {slot}: cached_prefix_tokens={res['cached_prefix_tokens']} not in {{0, 68}}")
+                fatal_errors.append(f"slot {slot}: cached_prefix_tokens not in {{0, 68}}")
                 return
             if res["ttft_ms"] <= 0 or res["decode_tps"] <= 0 or res["total_ms"] <= 0:
                 fatal_errors.append(f"slot {slot}: non-positive timing")
@@ -103,8 +103,12 @@ def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c
         except Exception as exc:
             if is_server_capacity_http_error(exc):
                 capacity_hits.append(f"slot {slot}: HTTP {getattr(exc, 'code', '?')}")
+            elif isinstance(exc, urllib.error.HTTPError):
+                fatal_errors.append(f"slot {slot}: HTTP Error {exc.code}")
+            elif isinstance(exc, RuntimeError):
+                fatal_errors.append(f"slot {slot}: {exc}")
             else:
-                fatal_errors.append(f"slot {slot}: {type(exc).__name__}: {exc}")
+                fatal_errors.append(f"slot {slot}: {type(exc).__name__}")
 
     threads = [threading.Thread(target=worker, args=(s,)) for s in range(c)]
     for t in threads:

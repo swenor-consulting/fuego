@@ -1314,9 +1314,9 @@ class TestArtifactClaims(unittest.TestCase):
 
         # 1. sse_chat MUST raise (never substitute stream-end for TTFT) when reasoning-only SSE produces 0 visible content.
         sse_lines = [
-            b'data: {"choices":[{"index":0,"delta":{"reasoning_content":"thinking..."},"finish_reason":null}]}\n',
+            b'data: {"id":"spark-stream","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"reasoning_content":"thinking..."},"finish_reason":null}]}\n',
             b"\n",
-            b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":20,"completion_tokens":0,"total_tokens":52,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":32}},"timings":{"mode":"tp1-dflash2","prefill_ms":10.0,"prompt_tokens":20,"cached_prefix_tokens":0,"completion_tokens":32}}\n',
+            b'data: {"id":"spark-stream","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":20,"completion_tokens":0,"total_tokens":52,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":32}},"timings":{"mode":"tp1-dflash2","prefill_ms":10.0,"decode_ms":100.0,"tok_per_sec":50.0,"rounds":8,"avg_tok_per_round":4.0,"draft_ms_avg":1.0,"verify_ms_avg":2.0,"saguaro_hits":0,"saguaro_misses":0,"prompt_tokens":20,"cached_prefix_tokens":0,"completion_tokens":32}}\n',
             b"\n",
             b"data: [DONE]\n",
             b"\n",
@@ -1325,7 +1325,7 @@ class TestArtifactClaims(unittest.TestCase):
             def __enter__(self): return iter(sse_lines)
             def __exit__(self, *a): return False
         with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeResp()):
-            with self.assertRaisesRegex(RuntimeError, "No visible content tokens received"):
+            with self.assertRaisesRegex(RuntimeError, "no visible content tokens received"):
                 ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra={"reasoning_effort": "medium"})
 
         # 2. ds1214_head_to_head.main passes max_reasoning_tokens to BOTH prefix_cache turns and records completion_tokens + finish_reason.
@@ -1507,11 +1507,13 @@ class TestArtifactClaims(unittest.TestCase):
 
         # 5. Premature EOF without [DONE] rejected in both SSE helpers; calibration allows empty completion.
         eof_lines = [
-            b'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}},"timings":{"prompt_tokens":10,"cached_prefix_tokens":0,"completion_tokens":1,"mode":"tp1-dflash2"}}\n',
+            b'data: {"id":"spark-stream","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n',
+            b"\n",
+            b'data: {"id":"spark-stream","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}},"timings":{"prompt_tokens":10,"cached_prefix_tokens":0,"completion_tokens":1,"prefill_ms":5.0,"decode_ms":10.0,"tok_per_sec":100.0,"rounds":1,"avg_tok_per_round":1.0,"draft_ms_avg":1.0,"verify_ms_avg":2.0,"saguaro_hits":0,"saguaro_misses":0,"mode":"tp1-dflash2"}}\n',
             b"\n",
         ]
         cal_empty_done = [
-            b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1024,"completion_tokens":0,"total_tokens":1024,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}},"timings":{"prompt_tokens":1024,"cached_prefix_tokens":0,"completion_tokens":1,"mode":"tp1-dflash2"}}\n',
+            b'data: {"id":"spark-stream","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1024,"completion_tokens":0,"total_tokens":1024,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}},"timings":{"prompt_tokens":1024,"cached_prefix_tokens":0,"completion_tokens":1,"prefill_ms":5.0,"decode_ms":0.0,"tok_per_sec":0.0,"rounds":0,"avg_tok_per_round":0.0,"draft_ms_avg":0.0,"verify_ms_avg":0.0,"saguaro_hits":0,"saguaro_misses":0,"mode":"tp1-dflash2"}}\n',
             b"\n",
             b"data: [DONE]\n",
             b"\n",
@@ -1665,7 +1667,7 @@ class TestArtifactClaims(unittest.TestCase):
             def __enter__(self): return iter(self._lines)
             def __exit__(self, *a): return False
 
-        def make_sse_lines(prompt_tokens=100, completion_tokens=256, reasoning_tokens=0, finish_reason="stop", cached_prefix_tokens=0, prefill_ms=50.0, mode="tp1-dflash2"):
+        def make_sse_lines(prompt_tokens=100, completion_tokens=256, reasoning_tokens=0, finish_reason="stop", cached_prefix_tokens=0, prefill_ms=50.0, mode="tp1-dflash2", model="m"):
             usage = {
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
@@ -1677,13 +1679,23 @@ class TestArtifactClaims(unittest.TestCase):
             timings = {
                 "mode": mode,
                 "prefill_ms": prefill_ms,
+                "decode_ms": 250.0,
+                "tok_per_sec": 128.0,
+                "rounds": 10,
+                "avg_tok_per_round": 3.2,
+                "draft_ms_avg": 2.0,
+                "verify_ms_avg": 12.0,
+                "saguaro_hits": 0,
+                "saguaro_misses": 0,
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens + (reasoning_tokens or 0),
             }
             if cached_prefix_tokens is not None:
                 timings["cached_prefix_tokens"] = cached_prefix_tokens
-            text_rec = {"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}]}
+            base_ev = {"id": "spark-stream", "object": "chat.completion.chunk", "model": model}
+            text_rec = {**base_ev, "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}]}
             rec = {
+                **base_ev,
                 "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                 "usage": usage,
                 "timings": timings,
@@ -1706,7 +1718,7 @@ class TestArtifactClaims(unittest.TestCase):
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
              mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864, ["none"])), \
              mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=missing_pc_rt_http):
-            with self.assertRaisesRegex(RuntimeError, "Missing reasoning_tokens"):
+            with self.assertRaisesRegex(RuntimeError, r"usage missing required field completion_tokens_details"):
                 ds1214_head_to_head.main()
 
         # Missing timings.cached_prefix_tokens on prefix_cache turn2 raises via real sse_chat (no fallback to 0)
@@ -1718,7 +1730,7 @@ class TestArtifactClaims(unittest.TestCase):
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
              mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864, ["none"])), \
              mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=missing_t2_cached_http):
-            with self.assertRaisesRegex(RuntimeError, r"Missing timings\.cached_prefix_tokens in LAST SSE event"):
+            with self.assertRaisesRegex(RuntimeError, r"timings missing required field cached_prefix_tokens"):
                 ds1214_head_to_head.main()
 
         # Missing reasoning_tokens on Thinking Off workload raises via real sse_chat
@@ -1731,7 +1743,7 @@ class TestArtifactClaims(unittest.TestCase):
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
              mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864, ["none"])), \
              mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=missing_wl_rt_http):
-            with self.assertRaisesRegex(RuntimeError, "Missing reasoning_tokens"):
+            with self.assertRaisesRegex(RuntimeError, r"usage missing required field completion_tokens_details"):
                 ds1214_head_to_head.main()
 
         # 3. muse_context_sweep raises on missing reasoning_tokens even for effort='none' via real sse_chat.
@@ -1746,7 +1758,7 @@ class TestArtifactClaims(unittest.TestCase):
              mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("m", 36864, ["none"])), \
              mock.patch.object(muse_context_sweep, "build_prompt_for_target", return_value="tag\nbody"), \
              mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=cs_missing_rt_http):
-            with self.assertRaisesRegex(RuntimeError, "Missing reasoning_tokens"):
+            with self.assertRaisesRegex(RuntimeError, r"usage missing required field completion_tokens_details"):
                 muse_context_sweep.main()
 
         # 4. muse_concurrency_sweep rejects missing reasoning_tokens or finish_reason via real sse_chat.
@@ -1757,7 +1769,7 @@ class TestArtifactClaims(unittest.TestCase):
             rt = None if calls[0] == 2 else 0  # call 1 is reset, call 2 is slot 0
             return _FakeResp(make_sse_lines(prompt_tokens=1024, completion_tokens=mt, reasoning_tokens=rt, finish_reason="length"))
         with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=conc_missing_rt_http):
-            with self.assertRaisesRegex(RuntimeError, "Missing reasoning_tokens"):
+            with self.assertRaisesRegex(RuntimeError, r"usage missing required field completion_tokens_details"):
                 muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256)
 
         calls = [0]
@@ -1767,7 +1779,7 @@ class TestArtifactClaims(unittest.TestCase):
             fr = None if calls[0] == 2 else "length"
             return _FakeResp(make_sse_lines(prompt_tokens=1024, completion_tokens=mt, reasoning_tokens=0, finish_reason=fr))
         with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=conc_missing_fr_http):
-            with self.assertRaisesRegex(RuntimeError, "Unexpected usage key in TEXT SSE event"):
+            with self.assertRaisesRegex(RuntimeError, r"unexpected usage in TEXT event"):
                 muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256)
 
         # 5. Validator check_context_sweep line 426 rejects missing reasoning_tokens on paired fresh trial without defaulting to 0.
@@ -1853,7 +1865,7 @@ class TestArtifactClaims(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "max_model_len"):
                 ds1214_head_to_head.detect_model_info("http://127.0.0.1:18080", requested_model="m")
         with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "other", "max_model_len": 36864, "supported_reasoning_efforts": effs}]})):
-            with self.assertRaisesRegex(RuntimeError, "not found in /v1/models"):
+            with self.assertRaisesRegex(RuntimeError, r"/v1/models: requested model not found"):
                 ds1214_head_to_head.detect_model_info("http://127.0.0.1:18080", requested_model="m")
         with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_JsonResp({"data": [{"id": "m", "max_model_len": 36864, "supported_reasoning_efforts": effs}]})):
             self.assertEqual(muse_context_sweep.detect_model_info("http://127.0.0.1:18080"), ("m", 36864, effs))
@@ -2000,7 +2012,7 @@ class TestArtifactClaims(unittest.TestCase):
             def __enter__(self): return iter(self._lines)
             def __exit__(self, *a): return False
 
-        def make_lines(prompt_tokens=100, completion_tokens=32, rt="__ZERO__", finish_reason="stop", cached_prefix_tokens=0, prefill_ms=50.0, mode="tp1-dflash2"):
+        def make_lines(prompt_tokens=100, completion_tokens=32, rt="__ZERO__", finish_reason="stop", cached_prefix_tokens=0, prefill_ms=50.0, mode="tp1-dflash2", model="m"):
             rt_int = 0 if rt in ("__ZERO__", "__MISSING__") else rt
             usage = {
                 "prompt_tokens": prompt_tokens,
@@ -2012,12 +2024,17 @@ class TestArtifactClaims(unittest.TestCase):
                 usage["completion_tokens_details"] = {"reasoning_tokens": 0}
             elif rt != "__MISSING__":
                 usage["completion_tokens_details"] = {"reasoning_tokens": rt}
-            text_rec = {"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}]}
+            base_ev = {"id": "spark-stream", "object": "chat.completion.chunk", "model": model}
+            text_rec = {**base_ev, "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}]}
             rec = {
+                **base_ev,
                 "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                 "usage": usage,
                 "timings": {
                     "mode": mode, "prefill_ms": prefill_ms,
+                    "decode_ms": 250.0, "tok_per_sec": 128.0, "rounds": 10,
+                    "avg_tok_per_round": 3.2, "draft_ms_avg": 2.0, "verify_ms_avg": 12.0,
+                    "saguaro_hits": 0, "saguaro_misses": 0,
                     "prompt_tokens": prompt_tokens, "cached_prefix_tokens": cached_prefix_tokens,
                     "completion_tokens": completion_tokens + rt_int,
                 },
@@ -2037,12 +2054,12 @@ class TestArtifactClaims(unittest.TestCase):
         out_p = self.root / "h2h_r23i.json"
         # Call order: 1=warmup, 2..6=workloads, 7..10=prefill, 11..12=prefix probe, 13=concurrency c=1
         for target_call, mode_kind, expected_err in (
-            (7, "missing_rt", "Missing reasoning_tokens"),
-            (13, "missing_rt", "Missing reasoning_tokens"),
-            (7, "nonzero_rt", "Emitted reasoning_tokens=2 while reasoning_effort='none'"),
-            (13, "nonzero_rt", "Emitted reasoning_tokens=2 while reasoning_effort='none'"),
-            (7, "bad_json", "Malformed JSON in SSE data line"),
-            (13, "bad_json", "Malformed JSON in SSE data line"),
+            (7, "missing_rt", r"usage missing required field completion_tokens_details"),
+            (13, "missing_rt", r"usage missing required field completion_tokens_details"),
+            (7, "nonzero_rt", r"usage\.completion_tokens_details\.reasoning_tokens must be 0 when reasoning_effort is none"),
+            (13, "nonzero_rt", r"usage\.completion_tokens_details\.reasoning_tokens must be 0 when reasoning_effort is none"),
+            (7, "bad_json", r"malformed JSON in SSE data line"),
+            (13, "bad_json", r"malformed JSON in SSE data line"),
         ):
             calls = [0]
             def fake_http(req, timeout=None, _target=target_call, _kind=mode_kind):
@@ -2070,7 +2087,7 @@ class TestArtifactClaims(unittest.TestCase):
                 return _FakeResp([b"data: {broken\n", b"\n", b"data: [DONE]\n", b"\n"])
             return _FakeResp(make_lines(prompt_tokens=1024, completion_tokens=mt, finish_reason="length"))
         with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=conc_bad_json):
-            with self.assertRaisesRegex(RuntimeError, "Malformed JSON in SSE data line"):
+            with self.assertRaisesRegex(RuntimeError, r"malformed JSON in SSE data line"):
                 muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256)
 
         # 3. P2b: measured_at is REQUIRED on speed.source and quality.source for every new ready entry (variant & profile).

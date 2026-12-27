@@ -229,8 +229,17 @@ class TestSpeed(unittest.TestCase):
             ct = 0 if empty else max_tok
             lines = []
             if not empty:
-                lines.extend([b'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n', b"\n"])
+                text_ev = {
+                    "id": "spark-stream",
+                    "object": "chat.completion.chunk",
+                    "model": "muse",
+                    "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}],
+                }
+                lines.extend([f"data: {json.dumps(text_ev)}\n".encode("utf-8"), b"\n"])
             last = {
+                "id": "spark-stream",
+                "object": "chat.completion.chunk",
+                "model": "muse",
                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                 "usage": {
                     "prompt_tokens": 16, "completion_tokens": ct, "total_tokens": 16 + ct,
@@ -239,7 +248,12 @@ class TestSpeed(unittest.TestCase):
                 },
                 "timings": {
                     "mode": "tp1-dflash2", "prompt_tokens": 16, "cached_prefix_tokens": 0,
-                    "completion_tokens": ct + (1 if empty else 0), "rounds": 10 if not empty else 0,
+                    "completion_tokens": ct + (1 if empty else 0),
+                    "prefill_ms": 5.0, "decode_ms": 100.0 if not empty else 0.0,
+                    "tok_per_sec": 50.0 if not empty else 0.0,
+                    "rounds": 10 if not empty else 0, "avg_tok_per_round": 2.0 if not empty else 0.0,
+                    "draft_ms_avg": 1.0 if not empty else 0.0, "verify_ms_avg": 2.0 if not empty else 0.0,
+                    "saguaro_hits": 0, "saguaro_misses": 0,
                 },
             }
             lines.extend([f"data: {json.dumps(last)}\n".encode("utf-8"), b"\n", b"data: [DONE]\n", b"\n"])
@@ -253,7 +267,8 @@ class TestSpeed(unittest.TestCase):
             return _FakeSSEResp(make_stream(empty=(calls[0] <= 2), max_tok=body["max_tokens"]))
 
         with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
-             mock.patch.object(spark_speed, "get_json", side_effect=[{"model": "muse", "tp_size": 1}, {"data": [{"id": "muse"}]}]), \
+             mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
+             mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])), \
              mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=fake_urlopen):
             pid, sess = spark_speed.measure("http://127.0.0.1:18080", "head", "a" * 40)
         self.assertEqual(pid, os.getpid())
@@ -265,9 +280,43 @@ class TestSpeed(unittest.TestCase):
             body = json.loads(req.data.decode("utf-8"))
             return _FakeSSEResp(make_stream(empty=(calls[0] == 3), max_tok=body["max_tokens"]))
         with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
-             mock.patch.object(spark_speed, "get_json", side_effect=[{"model": "muse", "tp_size": 1}, {"data": [{"id": "muse"}]}]), \
+             mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
+             mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])), \
              mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=empty_measured_urlopen):
-            with self.assertRaisesRegex(RuntimeError, "No visible content tokens received"):
+            with self.assertRaisesRegex(RuntimeError, "no visible content tokens received"):
+                spark_speed.measure("http://127.0.0.1:18080", "head", "a" * 40)
+
+    def test_spark_speed_strict_health_and_detect_model_info(self):
+        import sse_reader  # noqa: E402
+
+        class _FakeRawResp:
+            def __init__(self, raw: bytes):
+                self._raw = raw
+            def read(self):
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        self.assertIs(spark_speed.detect_model_info, sse_reader.detect_model_info)
+        for bad_raw, pat in (
+            (b'{"model":"muse","model":"other","tp_size":1}', r"duplicate JSON key"),
+            (b'{"model":"muse","tp_size":NaN}', r"non-standard JSON constant"),
+            (b'{"model":"muse","tp_size":1e309}', r"non-finite float"),
+            (b'\xff\xfe', r"invalid UTF-8"),
+        ):
+            with mock.patch.object(spark_speed.urllib.request, "urlopen", return_value=_FakeRawResp(bad_raw)):
+                with self.assertRaisesRegex(ci_gate.GateError, pat):
+                    spark_speed.get_health("http://127.0.0.1:18080")
+        with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
+             mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
+             mock.patch.object(
+                 sse_reader.urllib.request,
+                 "urlopen",
+                 return_value=_FakeRawResp(b'{"data":[{"id":"muse","id":"dup","max_model_len":36864,"supported_reasoning_efforts":["none"]}]}'),
+             ):
+            with self.assertRaisesRegex(RuntimeError, r"/v1/models: duplicate JSON key"):
                 spark_speed.measure("http://127.0.0.1:18080", "head", "a" * 40)
 
 
