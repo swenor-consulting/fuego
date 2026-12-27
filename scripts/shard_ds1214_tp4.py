@@ -800,6 +800,11 @@ def export_small_engram(bundle, source, cfg, active_layers, token_map, checkpoin
 
 
 def repair_from_small_engram(args):
+    with (args.engram_small_from / SMALL_FILE).open("rb", buffering=0) as file:
+        install_small_engram(args, file)
+
+
+def install_small_engram(args, file):
     rank = args.repair_rank
     directory = args.out_root / f"r{rank}"
     if not (directory / "config.json").is_file():
@@ -816,11 +821,12 @@ def repair_from_small_engram(args):
 
     expected = engram_specs(cfg, layers, include_tables=False)
     payload = bundle / SMALL_FILE
-    base, header, metadata = read_safetensors_header(payload, include_metadata=True)
+    version = Source.version(file)
+    base, header, metadata = read_header(file)
     if header.keys() != expected.keys():
         raise ValueError(f"{payload}: Engram name mismatch: missing={sorted(expected.keys() - header.keys())}, "
                          f"extra={sorted(header.keys() - expected.keys())}")
-    payload_size = payload.stat().st_size - base
+    payload_size = os.fstat(file.fileno()).st_size - base
     ranges = sorted(validate_tensor(name, header[name], spec, payload_size)
                     for name, spec in expected.items())
     cursor = 0
@@ -861,13 +867,12 @@ def repair_from_small_engram(args):
     with tempfile.TemporaryDirectory(dir=directory, prefix=".fuego-pack-") as tmp:
         tmp = Path(tmp)
         updates = []
-        with payload.open("rb", buffering=0) as file:
-            version = Source.version(file)
-            if checkpoint is not None and file_digest(file) != payload_digest:
-                raise ValueError(f"{payload}: Engram transfer payload SHA-256 mismatch; export it again")
-            write_stamped_copy(file, stage_output(directory / SMALL_FILE, tmp, updates), base, header, metadata, checkpoint)
-            if Source.version(file) != version:
-                raise ValueError(f"{payload}: Engram transfer changed while packing")
+        file.seek(0)
+        if checkpoint is not None and file_digest(file) != payload_digest:
+            raise ValueError(f"{payload}: Engram transfer payload SHA-256 mismatch; export it again")
+        write_stamped_copy(file, stage_output(directory / SMALL_FILE, tmp, updates), base, header, metadata, checkpoint)
+        if Source.version(file) != version:
+            raise ValueError(f"{payload}: Engram transfer changed while packing")
         stage_output(directory / TOKEN_MAP, tmp, updates).write_text(json.dumps(token_map | tag(checkpoint)))
         if config is not None:
             stage_output(directory / "config.json", tmp, updates).write_text(json.dumps(config))

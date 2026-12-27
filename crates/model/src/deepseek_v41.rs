@@ -1306,11 +1306,15 @@ impl DeepSeekV41Runner {
         load_embed_and_head: bool,
         load_engram_nvme: bool,
         load_dspark: bool,
+        tokenizer_json: Result<Option<&[u8]>, &str>,
         mut rdma: Option<RdmaGroup>,
     ) -> Result<(Self, Option<DSparkDrafter>), String> {
         let local = (|| {
-            let cfg = DeepSeekV41TextConfig::load(model_dir)?;
+            let tokenizer_json = tokenizer_json?;
             let model_dir = std::path::Path::new(model_dir);
+            let config = model_dir.join("config.json");
+            let config_json = std::fs::read(&config).map_err(|e| format!("failed to read {}: {e}", config.display()))?;
+            let cfg = DeepSeekV41TextConfig::from_json(&config_json)?;
             let store = SafetensorsStore::open_deepseek_layers(model_dir, Some(layer_ids))?;
             let checkpoint = EngramCheckpoint::inspect(
                 &cfg, &store, model_dir, load_engram_nvme,
@@ -1323,7 +1327,8 @@ impl DeepSeekV41Runner {
                     return Err(format!("layers.{}.engram is enabled but its layer was not selected; load all Engram layers or use --no-engram", l.layer_id));
                 }
             }
-            let provenance = deepseek_checkpoint::inspect(&store, checkpoint.as_ref(), load_dspark, tp_rank, tp_size)?;
+            let mut provenance = deepseek_checkpoint::inspect(&store, checkpoint.as_ref(), load_dspark, tp_rank, tp_size)?;
+            provenance.verify_serving_json(tp_rank, &config_json, tokenizer_json);
             Ok((cfg, store, checkpoint, provenance))
         })();
         let ((cfg, store, checkpoint, provenance), ranks) = deepseek_startup_stage(

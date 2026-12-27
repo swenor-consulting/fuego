@@ -161,12 +161,9 @@ pub struct DeepSeekV41ConfigFile {
 }
 
 impl DeepSeekV41TextConfig {
-    pub fn load(model_dir: &str) -> Result<Self, String> {
-        let p = Path::new(model_dir).join("config.json");
-        let txt = std::fs::read_to_string(&p)
-            .map_err(|e| format!("failed to read {}: {}", p.display(), e))?;
+    pub(crate) fn from_json(bytes: &[u8]) -> Result<Self, String> {
         let parsed: DeepSeekV41ConfigFile =
-            serde_json::from_str(&txt).map_err(|e| format!("failed to parse DS1214 config: {}", e))?;
+            serde_json::from_slice(bytes).map_err(|e| format!("failed to parse DS1214 config.json: {e}"))?;
         Ok(parsed.text_config)
     }
 

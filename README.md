@@ -129,6 +129,7 @@ weights from the wrong rank. `/health` and the model entry in `/v1/models`
 report `weights_checkpoint` with the release, index digest and
 `attested_commit` only when all active components agree. Missing stamps
 produce a warning and `weights_checkpoint: null`.
+An Engram repair that rewrites `config.json` also leaves the release unknown.
 
 To repair an existing pack when only rank 2 has its exact source snapshot, stop
 all ranks. Repair rank 2 first so the new owner is ready before the other ranks

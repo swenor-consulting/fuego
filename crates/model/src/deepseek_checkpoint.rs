@@ -1,6 +1,7 @@
 use crate::safetensors::SafetensorsStore;
 use fuego_rdma::RdmaGroup;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const REPACK_HELP: &str = "pack it again from the original snapshot with scripts/shard_ds1214_tp4.py";
 const TAG: &str = "fuego_checkpoint";
@@ -88,6 +89,55 @@ impl Report {
             self.identity = Some(Identity { index_sha256: index_sha256.to_owned(), commit: commit.map(str::to_owned) });
         }
         Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct SourceManifest<'a> {
+    #[serde(borrow)]
+    sha256: JsonDigests<'a>,
+}
+
+#[derive(Deserialize)]
+struct JsonDigests<'a> {
+    #[serde(rename = "model.safetensors.index.json")]
+    index: &'a str,
+    #[serde(rename = "config.json")]
+    config: &'a str,
+    #[serde(rename = "tokenizer.json")]
+    tokenizer: &'a str,
+}
+
+fn json_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in &Sha256::digest(bytes)[..] {
+        write!(hex, "{byte:02x}").expect("writing to a String");
+    }
+    hex
+}
+
+impl Report {
+    fn check_json(
+        &mut self,
+        manifest: &JsonDigests<'_>,
+        config: &[u8],
+        tokenizer: Option<&[u8]>,
+    ) -> impl Iterator<Item = &'static str> {
+        let is_1214 = self.identity.as_ref().is_some_and(|id| id.index_sha256 == manifest.index);
+        let config_mismatch = is_1214 && json_digest(config) != manifest.config;
+        let tokenizer_mismatch = is_1214 && tokenizer.is_some_and(|bytes| json_digest(bytes) != manifest.tokenizer);
+        self.missing |= config_mismatch || tokenizer_mismatch;
+        [config_mismatch.then_some("config.json"), tokenizer_mismatch.then_some("tokenizer.json")]
+            .into_iter().flatten()
+    }
+
+    pub(crate) fn verify_serving_json(&mut self, rank: usize, config: &[u8], tokenizer: Option<&[u8]>) {
+        let manifest: SourceManifest<'_> = serde_json::from_str(include_str!("../deepseek_1214_manifest.json"))
+            .expect("built-in 1214 checkpoint manifest");
+        for name in self.check_json(&manifest.sha256, config, tokenizer) {
+            eprintln!("[fuego] warning: DeepSeek release unknown: rank {rank} {name} does not match the official 1214 manifest; {REPACK_HELP}");
+        }
     }
 }
 
@@ -336,6 +386,29 @@ mod tests {
         let (checkpoint, warning) = consensus(&[encode(&known), encode(&Report::default())].concat()).unwrap();
         assert!(checkpoint.is_none());
         assert!(warning.unwrap().contains("ranks [1]; pack it again from the original snapshot"));
+    }
+
+    #[test]
+    fn attestation_requires_the_matching_json_bytes_that_the_engine_uses() {
+        let index = "a".repeat(64);
+        let commit = "1".repeat(40);
+        let config = br#"{"text_config":{}}"#;
+        let tokenizer = br#"{"vocab":{"right":0}}"#;
+        let config_digest = json_digest(config);
+        let tokenizer_digest = json_digest(tokenizer);
+        let manifest = JsonDigests { index: &index, config: &config_digest, tokenizer: &tokenizer_digest };
+        for (cfg, tok, mismatched) in [
+            (config.as_slice(), tokenizer.as_slice(), None),
+            (config.as_slice(), br#"{"vocab":{"wrong":0}}"#.as_slice(), Some("tokenizer.json")),
+            (br#"{"text_config": {"engram_n_heads":1}}"#.as_slice(), tokenizer.as_slice(), Some("config.json")),
+        ] {
+            let mut rank = report(&index, Some(&commit));
+            let files: Vec<_> = rank.check_json(&manifest, cfg, Some(tok)).collect();
+            assert_eq!(files, mismatched.into_iter().collect::<Vec<_>>());
+            let (checkpoint, warning) = consensus(&encode(&rank)).unwrap();
+            assert_eq!(checkpoint.map(|c| c.attested_commit), mismatched.is_none().then(|| commit.clone()));
+            assert_eq!(warning.is_some(), mismatched.is_some());
+        }
     }
 
     #[test]

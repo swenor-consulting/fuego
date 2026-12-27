@@ -2653,6 +2653,19 @@ pub fn run_serve_ds1214(
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(5632);
+    let tokenizer = if rank == 0 {
+        (|| {
+            let bytes = std::fs::read(std::path::Path::new(model_dir).join("tokenizer.json"))
+                .map_err(|e| format!("failed to read tokenizer.json: {e}"))?;
+            let tokenizer = Tokenizer::from_bytes(&bytes).map_err(|e| format!("failed to parse tokenizer.json: {e}"))?;
+            Ok(Some((tokenizer, bytes)))
+        })()
+    } else {
+        Ok(None)
+    };
+    let tokenizer_json = tokenizer.as_ref()
+        .map(|pair| pair.as_ref().map(|(_, bytes)| bytes.as_slice()))
+        .map_err(String::as_str);
     let (mut runner, dspark) = DeepSeekV41Runner::load_layers(
         model_dir,
         &all_layers,
@@ -2663,6 +2676,7 @@ pub fn run_serve_ds1214(
         true,
         use_engram,
         use_dspark,
+        tokenizer_json,
         Some(grp),
     )
     .expect("DeepSeekV41Runner load failed");
@@ -2672,8 +2686,7 @@ pub fn run_serve_ds1214(
         return;
     }
 
-    let tok_path = format!("{}/tokenizer.json", model_dir);
-    let tokenizer = Arc::new(Tokenizer::from_file(&tok_path).expect("load DS1214 tokenizer.json"));
+    let tokenizer = Arc::new(tokenizer.expect("coordinated tokenizer load succeeded").expect("rank zero tokenizer").0);
     let engram_loaded = runner.engram_loaded();
     println!(
         "[Fuego serve-ds1214 TP4 {}] Loaded in {:.2}s! Listening on http://{} (max_seq={}, DSpark={}, Engram={})",
