@@ -150,26 +150,6 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(json.loads(output.read_text())["engines"][0]["mean_abs_delta"], 0.5)
             self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
 
-    def test_compare_cannot_overwrite_an_input(self):
-        with tempfile.TemporaryDirectory() as directory:
-            folder = Path(directory)
-            reference, engine = (folder / name for name in ("ref.json", "engine.json"))
-            for path in (reference, engine):
-                path.write_text(json.dumps(envelope()), encoding="utf-8")
-            alias = folder / "alias"
-            alias.symlink_to(folder, target_is_directory=True)
-            hardlink = folder / "hardlink.json"
-            hardlink.hardlink_to(engine)
-            command = [sys.executable, "-S", str(SCRIPTS / "ds1214_reference.py"), "compare",
-                       str(reference), str(engine), "--output"]
-            for output in (reference, alias / engine.name, hardlink):
-                with self.subTest(output=output):
-                    run = subprocess.run(command + [str(output)], capture_output=True, text=True, timeout=5)
-                    self.assertEqual(run.returncode, 2)
-                    self.assertIn("must not overwrite an input file", run.stderr)
-            for path in (reference, engine):
-                self.assertEqual(json.loads(path.read_text()), envelope())
-
     def test_compare_rejects_four_engine_files_before_opening_them(self):
         command = [sys.executable, "-S", str(SCRIPTS / "ds1214_reference.py"), "compare",
                    "ref.json", "a.json", "b.json", "c.json", "d.json"]
@@ -178,38 +158,81 @@ class CompareTests(unittest.TestCase):
         self.assertIn("one to three engine files", run.stderr)
 
 
-class ScoreInputTests(unittest.TestCase):
-    def test_score_cannot_overwrite_an_input_or_checkpoint_shard(self):
+class OutputPathTests(unittest.TestCase):
+    def test_rejects_output_collisions_before_reading_any_artifact(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
-            cfg, tokens, shard = (folder / name for name in ("config.json", "tokens.json", "input.safetensors"))
-            cfg.write_text('{"vocab_size":2}', encoding="utf-8")
-            tokens.write_text('[[1]]', encoding="utf-8")
-            shard.write_bytes(b'not loaded')
-            (folder / cli.INDEX_NAME).write_text('{"weight_map":{"not_loaded":"input.safetensors"}}')
-            hidden = folder / "tokens.pt"
-            hidden.symlink_to(tokens)
-            command = [sys.executable, "-S", str(SCRIPTS / "ds1214_reference.py"), "score",
-                       "--checkpoint", str(folder), "--config", str(cfg), "--tokens", str(tokens), "--output"]
-            for options, flag in (([str(tokens)], "--output"), ([str(shard)], "--output"),
-                                  ([str(folder / "out.json"), "--hidden-output", str(hidden), "--position", "0"],
-                                   "--hidden-output")):
-                with self.subTest(options=options):
-                    run = subprocess.run(command + options, capture_output=True, text=True, timeout=5)
-                    self.assertEqual(run.returncode, 2)
-                    self.assertIn(f"{flag} must not overwrite an input file", run.stderr)
-            self.assertEqual(tokens.read_text(), '[[1]]')
-            self.assertEqual(shard.read_bytes(), b'not loaded')
-            self.assertTrue(hidden.is_symlink())
+            checkpoint = folder / "checkpoint"
+            checkpoint.mkdir()
+            external = folder / "external"
+            external.mkdir()
+            linked_dir = checkpoint / "linked"
+            linked_dir.symlink_to(external, target_is_directory=True)
+            checkpoint_alias = folder / "checkpoint-alias"
+            checkpoint_alias.symlink_to(checkpoint, target_is_directory=True)
+            cfg, tokens, token_map, ref, a, b, c, other_output = (
+                folder / name for name in ("config", "tokens", "map", "ref", "a", "b", "c", "scores.pt"))
+            tokenizer = checkpoint / "tokenizer.json"
+            checkpoint_inputs = (checkpoint / cli.INDEX_NAME, tokenizer,
+                                 checkpoint / "model.safetensors", external / "weights.safetensors")
+            inputs = (cfg, tokens, token_map, ref, a, b, c, other_output, *checkpoint_inputs)
+            for path in inputs:
+                path.write_bytes(b"not valid input")
+            main = [sys.executable, "-B", "-S", str(SCRIPTS / "ds1214_reference.py")]
+            score = main + ["score", "--checkpoint", str(checkpoint), "--config", str(cfg),
+                            "--tokens", str(tokens), "--token-map", str(token_map)]
+            hidden = score + ["--output", str(other_output), "--position", "0"]
+            new_in_tree = (checkpoint / "new.pt", checkpoint_alias / "new.pt", external / "new.pt")
+            table = (
+                (score, "--output", (cfg, tokens, token_map), "an input file"),
+                (hidden, "--hidden-output", (cfg, tokens, token_map), "an input file"),
+                (score, "--output", checkpoint_inputs, "(the checkpoint directory|a checkpoint file)"),
+                (hidden, "--hidden-output", checkpoint_inputs, "(the checkpoint directory|a checkpoint file)"),
+                (score, "--output", new_in_tree, "the checkpoint directory"),
+                (hidden, "--hidden-output", new_in_tree, "the checkpoint directory"),
+                (hidden, "--hidden-output", (other_output,), "another output file"),
+                (main + ["compare", str(ref), str(a), str(b), str(c)], "--output",
+                 (ref, a, b, c), "an input file"),
+                ([*main[:-1], str(SCRIPTS / "ds1214_reference_pilot.py"), "--tokenizer", str(tokenizer)],
+                 "--output", (tokenizer,), "an input file"),
+            )
+            for command, flag, targets, diagnostic in table:
+                for target in targets:
+                    aliases = [target, Path("checkpoint/../" + str(target.relative_to(folder)))]
+                    if target in inputs:
+                        symbolic, hard = folder / "symbolic.pt", folder / "hard.pt"
+                        symbolic.symlink_to(target)
+                        hard.hardlink_to(target)
+                        aliases += [symbolic, hard]
+                    for output in aliases:
+                        with self.subTest(command=command, flag=flag, output=output):
+                            run = subprocess.run(command + [flag, str(output)], cwd=folder,
+                                                 capture_output=True, text=True, timeout=5)
+                            self.assertEqual(run.returncode, 2, run.stderr)
+                            self.assertRegex(run.stderr, f"{flag} must not overlap {diagnostic}")
+                            if target in inputs:
+                                self.assertEqual(target.read_bytes(), b"not valid input")
+                            else:
+                                self.assertFalse(target.exists())
+                    if target in inputs:
+                        self.assertTrue(symbolic.is_symlink())
+                        self.assertTrue(hard.samefile(target))
+                        symbolic.unlink()
+                        hard.unlink()
+            self.assertEqual(other_output.read_bytes(), b"not valid input")
 
+
+class ScoreInputTests(unittest.TestCase):
     def test_require_release_refuses_unknown_index_before_weight_io(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
-            (folder / cli.INDEX_NAME).write_text('{"weight_map":{"not_loaded":"missing.safetensors"}}')
+            checkpoint = folder / "checkpoint"
+            checkpoint.mkdir()
+            (checkpoint / cli.INDEX_NAME).write_text('{"weight_map":{"not_loaded":"missing.safetensors"}}')
             (folder / "config.json").write_text('{"vocab_size":2}')
             (folder / "tokens.json").write_text('[[1]]')
             command = [sys.executable, "-S", str(SCRIPTS / "ds1214_reference.py"), "score",
-                       "--checkpoint", str(folder), "--require-release", "1017",
+                       "--checkpoint", str(checkpoint), "--require-release", "1017",
                        "--config", str(folder / "config.json"), "--tokens", str(folder / "tokens.json"),
                        "--output", str(folder / "out.json")]
             run = subprocess.run(command, capture_output=True, text=True, timeout=5)
@@ -223,7 +246,7 @@ class ScoreInputTests(unittest.TestCase):
             config, tokens = folder / "config.json", folder / "tokens.json"
             config.write_text('{"vocab_size": 10}', encoding="utf-8")
             command = [sys.executable, "-S", str(SCRIPTS / "ds1214_reference.py"), "score",
-                       "--config", str(config), "--tokens", str(tokens), "--checkpoint", str(folder),
+                       "--config", str(config), "--tokens", str(tokens), "--checkpoint", str(folder / "checkpoint"),
                        "--output", str(folder / "scores.json")]
             for value, options, diagnostic in (
                 ([[True]], [], "integer token IDs"),

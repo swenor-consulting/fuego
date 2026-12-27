@@ -5,7 +5,7 @@ import argparse
 from pathlib import Path
 import random
 
-from ds1214_reference import save_json
+from ds1214_reference import save_json, validate_output_paths
 
 
 SEED = 1214
@@ -50,9 +50,10 @@ def main():
     parser.add_argument('--seed', type=int, default=SEED)
     parser.add_argument('--output', required=True, type=Path, help='bitcmp read-input JSON (token IDs only)')
     args = parser.parse_args()
-    from tokenizers import Tokenizer
-
     try:
+        validate_output_paths((('--output', args.output),), inputs=(args.tokenizer,))
+        from tokenizers import Tokenizer
+
         save_json(args.output, pilot_cases(Tokenizer.from_file(str(args.tokenizer)), args.seed))
     except (OSError, ValueError) as error:
         parser.error(str(error))

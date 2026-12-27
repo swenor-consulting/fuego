@@ -8,6 +8,7 @@ and comparison do not import TileLang. It uses synthetic inputs and no weights.
 import argparse
 import importlib.util
 from pathlib import Path
+import sys
 
 
 def main():
@@ -24,7 +25,13 @@ def main():
         parser.error('CUDA is required for the official TileLang kernels')
     spec = importlib.util.spec_from_file_location('ds1214_official_kernel', args.official_inference / 'kernel.py')
     official = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(official)
+    # This stdout-only helper must not create bytecode in the supplied source tree.
+    old_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(official)
+    finally:
+        sys.dont_write_bytecode = old_bytecode
 
     torch.set_default_dtype(torch.bfloat16)  # generate.py uses BF16 output buffers
     torch.set_float32_matmul_precision('highest')

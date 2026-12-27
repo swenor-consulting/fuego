@@ -123,7 +123,8 @@ class ReferenceModelTest(unittest.TestCase):
 
     def test_exact_checkpoint_text_pass(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()) as progress:
-            path = Path(tmp)
+            path = Path(tmp) / 'checkpoint'
+            path.mkdir()
             cfg, sidecar = self.fixture(path)
             ckpt = Checkpoint(path)
             model = Reference(ckpt, cfg, 'cpu', token_map=sidecar)
@@ -154,7 +155,8 @@ class ReferenceModelTest(unittest.TestCase):
             raw = Reference(ckpt, cfg, 'cpu', activation_rounding=False, token_map=sidecar).score(text, positions=[0, 6])
             self.assertGreater((raw['hidden'].float() - full['hidden'][:, [0, 2]].float()).abs().max().item(), 0.001)
 
-            config_file, tokens_file, output, hidden = (path / n for n in ('cfg.json', 'tokens.json', 'output.json', 'hidden.pt'))
+            config_file, tokens_file, output, hidden = (
+                path.parent / n for n in ('cfg.json', 'tokens.json', 'output.json', 'hidden.pt'))
             config_file.write_text(json.dumps(cfg))
             tokens_file.write_text(json.dumps({'read': {'varied 7': {'ids': text}, 'varied 1': {'ids': [2]}}}))
             cli_main(['score', '--checkpoint', str(path), '--config', str(config_file), '--tokens', str(tokens_file),

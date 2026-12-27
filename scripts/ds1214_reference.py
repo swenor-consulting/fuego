@@ -71,10 +71,6 @@ class Checkpoint:
     def has(self, name):
         return name in self._locations
 
-    def shard_paths(self):
-        for filename in {filename for filename, _ in self._locations.values()}:
-            yield self.directory / filename
-
     @contextmanager
     def layer(self):
         with ExitStack() as stack:
@@ -149,6 +145,7 @@ def validate_tokens(tokens, label, vocab_size=None):
 def private_output(path, mode="wb"):
     """Write a complete artifact at mode 0600, including when replacing a file."""
     encoding = "utf-8" if mode == "w" else None
+    # Exclusive creation cannot reuse an input or output pathname.
     with tempfile.NamedTemporaryFile(dir=path.parent, mode=mode, encoding=encoding, delete=False) as stream:
         temporary = Path(stream.name)
         try:
@@ -166,18 +163,62 @@ def save_json(path, value):
         output.write("\n")
 
 
-def paths_alias(first, second):
-    if first.resolve() == second.resolve():
-        return True
-    try:
-        return first.samefile(second)
-    except FileNotFoundError:
-        return False
+def validate_output_paths(outputs, *, inputs=(), checkpoint=None):
+    """Reject output collisions using path and inode metadata, before opening artifacts."""
+    def inode(path):
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino
 
+    def reject(flag, other):
+        raise ValueError(f"{flag} must not overlap {other}")
 
-def protect_inputs(output, inputs, flag):
-    if output is not None and any(paths_alias(output, source) for source in inputs if source is not None):
-        raise ValueError(f"{flag} must not overwrite an input file")
+    input_paths = {source.resolve() for source in inputs if source is not None}
+    input_files = {identity for source in input_paths if (identity := inode(source)) is not None}
+    checkpoint_paths = () if checkpoint is None else (Path(os.path.abspath(checkpoint)), checkpoint.resolve())
+    seen_paths, seen_files, destinations = set(), {}, {}
+    for flag, output in outputs:
+        if output is None:
+            continue
+        destination = output.parent.resolve() / output.name
+        paths = {Path(os.path.abspath(output)), destination, output.resolve()}
+        destinations[flag] = paths
+        identity = inode(output)
+        if paths & input_paths or identity in input_files:
+            reject(flag, "an input file")
+        if any(path.is_relative_to(root) for path in paths for root in checkpoint_paths):
+            reject(flag, "the checkpoint directory")
+        if paths & seen_paths or identity in seen_files:
+            reject(flag, "another output file")
+        seen_paths.update(paths)
+        if identity is not None:
+            seen_files[identity] = flag
+
+    if checkpoint is None or not seen_paths:
+        return
+
+    # Existing outputs may alias checkpoint files from outside the tree.
+    # Inspect entry metadata only; also account for symlinked subdirectories.
+    def walk_error(error):
+        if not isinstance(error, FileNotFoundError):
+            raise error
+
+    visited = set()
+    for folder, dirs, filenames in os.walk(checkpoint, followlinks=True, onerror=walk_error):
+        root = Path(folder).resolve()
+        if root in visited:
+            dirs.clear()
+            continue
+        visited.add(root)
+        for flag, paths in destinations.items():
+            if any(path.is_relative_to(root) for path in paths):
+                reject(flag, "the checkpoint directory")
+        if seen_files:
+            for filename in filenames:
+                if (identity := inode(root / filename)) in seen_files:
+                    reject(seen_files[identity], "a checkpoint file")
 
 
 def read_bitcmp(document, names, label, *, scores):
@@ -200,11 +241,8 @@ def read_bitcmp(document, names, label, *, scores):
 
 
 def score(args, *, reference_factory=None, mode=None):
-    inputs = (args.config, args.tokens, args.token_map, args.checkpoint / INDEX_NAME,
-              args.checkpoint / "tokenizer.json")
-    outputs = (("--output", args.output), ("--hidden-output", args.hidden_output))
-    for flag, output in outputs:
-        protect_inputs(output, inputs, flag)
+    validate_output_paths((("--output", args.output), ("--hidden-output", args.hidden_output)),
+                          inputs=(args.config, args.tokens, args.token_map), checkpoint=args.checkpoint)
     config = load_json(args.config, "inference config")
     if not isinstance(config, dict) or type(config.get("vocab_size")) is not int or config["vocab_size"] <= 0:
         raise ValueError("inference config: expected a positive integer vocab_size")
@@ -226,17 +264,14 @@ def score(args, *, reference_factory=None, mode=None):
             raise ValueError("--hidden-case needs an existing --read-case and hidden positions")
         hidden_sequence = names.index(args.hidden_case)
     if positions:
-        if args.hidden_output.suffix != ".pt" or paths_alias(args.hidden_output, args.output):
-            raise ValueError("--hidden-output must be a separate .pt file")
+        if args.hidden_output.suffix != ".pt":
+            raise ValueError("--hidden-output must use the .pt extension")
         shortest = min(map(len, token_lists)) if hidden_sequence is None else len(token_lists[hidden_sequence])
         if len(set(positions)) != len(positions) or min(positions) < 0 or max(positions) >= shortest:
             scope = "the hidden case" if hidden_sequence is not None else "every sequence"
             raise ValueError(f"--position must give unique 0-based indexes valid in {scope}")
 
     checkpoint = Checkpoint(args.checkpoint)
-    for flag, output in outputs:
-        if output is not None and output.exists():
-            protect_inputs(output, checkpoint.shard_paths(), flag)
     rounding = not args.no_activation_rounding
     if mode is None:
         mode = "official" if rounding else "no-activation-rounding"
@@ -432,7 +467,7 @@ def compare_scores(reference, engines):
 def compare(args):
     if len(args.engines) > 3:
         raise ValueError("compare expects one to three engine files")
-    protect_inputs(args.output, (args.reference, *args.engines), "--output")
+    validate_output_paths((("--output", args.output),), inputs=(args.reference, *args.engines))
     reference = load_json(args.reference, "reference")
     engines = [load_json(path, f"engine {i}") for i, path in enumerate(args.engines, 1)]
     result = compare_scores(reference, engines)
