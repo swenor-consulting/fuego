@@ -219,6 +219,7 @@ impl Front {
         check(unsafe { spark_cuda_sync() }, "H3 front synchronization")?;
         Ok(PackedFront {
             hidden,
+            weights: &self.weights,
             bytes: sizes.hidden,
         })
     }
@@ -226,6 +227,7 @@ impl Front {
 
 pub struct PackedFront<'a> {
     pub(super) hidden: &'a CudaWeight,
+    pub(super) weights: &'a LoadedStep<CudaWeight>,
     bytes: usize,
 }
 
@@ -248,7 +250,7 @@ impl PackedFront<'_> {
     }
 }
 
-fn device(w: &VerifiedBundle<CudaWeight>, name: &str) -> *mut c_void {
+pub(super) fn device(w: &VerifiedBundle<CudaWeight>, name: &str) -> *mut c_void {
     w.weights[name].1.as_device_ptr()
 }
 
@@ -330,11 +332,17 @@ mod tests {
             )
             .unwrap();
             let mut got = vec![0; rows * WIDTH];
-            let captured = PackedFront {
-                hidden: &out,
-                bytes: rows * WIDTH * 2,
-            };
-            captured.capture(&mut got).unwrap();
+            check(
+                unsafe {
+                    spark_cuda_memcpy_d2h(
+                        got.as_mut_ptr().cast(),
+                        out.as_device_ptr(),
+                        rows * WIDTH * 2,
+                    )
+                },
+                "H3 synthetic front projection readback",
+            )
+            .unwrap();
             for (row, x) in got.chunks_exact(WIDTH).zip([1.0f32, -2.0, 3.0]) {
                 let to_bf16 = |x: f32| {
                     let bits = x.to_bits();

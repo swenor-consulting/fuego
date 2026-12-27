@@ -179,6 +179,11 @@ preflights the joined inventory and hashes every component without CUDA.
 reverses that mapping for the raw velocities. Video requires even latent
 height and width; audio places all left-side rows before the right side.
 
+`cuda::Denoiser` uses those rows to implement `sampler::Step`. It reuses the
+prepared text and reference latents, runs all 50 blocks, and projects raw
+FP32 video and audio velocity in original latent order. The velocity is
+`x0 - noise`; do not negate it before passing it to the sampler.
+
 ## Sampler
 
 `fuego_h3::sampler` is CPU-only. It accepts the exact four- or eight-pass

@@ -280,3 +280,4 @@ extern "C" int h3_forward(const h3::AttentionPlan* plan, const h3::BlockWeights*
 }
 
 #include "front.cuh"
+#include "back.cuh"
