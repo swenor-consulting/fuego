@@ -2176,11 +2176,22 @@ __global__ void __launch_bounds__(256) tc_bf16_to_wire_fp8_bcast3_kernel(
     if (tx3) tc_store_scales_coalesced(tx3 + n_elems + blk0, s_sc, n_rem, tid);
 }
 
+// All four sources, including the local TX, use the same MXFP8 wire layout.
+__device__ __forceinline__ float tc_wire_fp8_scale(const uint8_t* wire, int n, int group) {
+    return __uint_as_float((uint32_t)wire[n + group] << 23);
+}
+
+__device__ __forceinline__ float tc_wire_fp8_value(uint8_t code, float scale) {
+    __nv_fp8_e4m3 v;
+    v.__x = code;
+    return __fmul_rn(float(v), scale);
+}
+
 __global__ void __launch_bounds__(256) tc_mhc_post_combine_tp4_fp8_kernel(
-    const __nv_bfloat16* __restrict__ sub_out, // [T, dim]
-    const uint8_t* __restrict__ rx1,           // wire FP8 [T*dim + T*dim/32]
-    const uint8_t* __restrict__ rx2,
-    const uint8_t* __restrict__ rx3,
+    const uint8_t* __restrict__ rank0,         // wire FP8 [T*dim + T*dim/32], absolute rank order
+    const uint8_t* __restrict__ rank1,
+    const uint8_t* __restrict__ rank2,
+    const uint8_t* __restrict__ rank3,
     const __nv_bfloat16* __restrict__ res_in,  // [T, 4, dim]
     const float* __restrict__ post,            // [T, 4]
     const float* __restrict__ comb,            // [T, 4, 4]
@@ -2196,22 +2207,13 @@ __global__ void __launch_bounds__(256) tc_mhc_post_combine_tp4_fp8_kernel(
     int el0 = t * dim + (vi << 3);
     int blk = el0 >> 5;
 
-    float s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    uint2 q1w = make_uint2(0, 0), q2w = make_uint2(0, 0), q3w = make_uint2(0, 0);
-    if (rx1) {
-        uint8_t u = __ldg(&rx1[total_elems + blk]);
-        s1 = (u == 0u) ? 0.0f : __uint_as_float((uint32_t)u << 23);
-        q1w = __ldg(reinterpret_cast<const uint2*>(rx1 + el0));
-    }
-    if (rx2) {
-        uint8_t u = __ldg(&rx2[total_elems + blk]);
-        s2 = (u == 0u) ? 0.0f : __uint_as_float((uint32_t)u << 23);
-        q2w = __ldg(reinterpret_cast<const uint2*>(rx2 + el0));
-    }
-    if (rx3) {
-        uint8_t u = __ldg(&rx3[total_elems + blk]);
-        s3 = (u == 0u) ? 0.0f : __uint_as_float((uint32_t)u << 23);
-        q3w = __ldg(reinterpret_cast<const uint2*>(rx3 + el0));
+    const uint8_t* ranks[] = {rank0, rank1, rank2, rank3};
+    float scales[4];
+    uint2 words[4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        scales[r] = tc_wire_fp8_scale(ranks[r], total_elems, blk);
+        words[r] = __ldg(reinterpret_cast<const uint2*>(ranks[r] + el0));
     }
 
     float po[4], cm[4][4];
@@ -2222,26 +2224,19 @@ __global__ void __launch_bounds__(256) tc_mhc_post_combine_tp4_fp8_kernel(
         for (int j = 0; j < 4; ++j)
             cm[k][j] = comb[t * 16 + k * 4 + j];
 
-    uint4 su = reinterpret_cast<const uint4*>(sub_out + (size_t)t * dim)[vi];
-    const __nv_bfloat162* sb = reinterpret_cast<const __nv_bfloat162*>(&su);
     float2 fs_arr[4];
-    auto dec2 = [](uint32_t word, int sh) -> float2 {
-        __nv_fp8_e4m3 a, b;
-        a.__x = (uint8_t)((word >> sh) & 0xFFu);
-        b.__x = (uint8_t)((word >> (sh + 8)) & 0xFFu);
-        return make_float2((float)a, (float)b);
-    };
     #pragma unroll
     for (int p = 0; p < 4; ++p) {
-        float2 s = __bfloat1622float2(sb[p]);
-        uint32_t w1 = (p < 2) ? q1w.x : q1w.y;
-        uint32_t w2 = (p < 2) ? q2w.x : q2w.y;
-        uint32_t w3 = (p < 2) ? q3w.x : q3w.y;
+        float2 partials[4];
         int sh = (p & 1) * 16;
-        if (rx1) { float2 f = dec2(w1, sh); s.x += f.x * s1; s.y += f.y * s1; }
-        if (rx2) { float2 f = dec2(w2, sh); s.x += f.x * s2; s.y += f.y * s2; }
-        if (rx3) { float2 f = dec2(w3, sh); s.x += f.x * s3; s.y += f.y * s3; }
-        fs_arr[p] = s;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            uint32_t w = (p < 2) ? words[r].x : words[r].y;
+            partials[r] = make_float2(tc_wire_fp8_value(uint8_t(w >> sh), scales[r]),
+                                      tc_wire_fp8_value(uint8_t(w >> (sh + 8)), scales[r]));
+        }
+        fs_arr[p] = make_float2(partials[0].x + partials[1].x + partials[2].x + partials[3].x,
+                                partials[0].y + partials[1].y + partials[2].y + partials[3].y);
     }
 
     uint4 r0 = reinterpret_cast<const uint4*>(res_in + (size_t)(t * 4 + 0) * dim)[vi];
@@ -3339,16 +3334,16 @@ void fuego_launch_ds_bf16_to_wire_fp8_bcast3(
 }
 
 void fuego_launch_ds_mhc_post_combine_tp4_fp8(
-    const void* sub_out, const void* rx1, const void* rx2, const void* rx3,
+    const void* rank0, const void* rank1, const void* rank2, const void* rank3,
     const void* res_in, const float* post, const float* comb, void* res_out,
     int T, int dim, cudaStream_t stream
 ) {
     int n8 = dim >> 3;
     tc_mhc_post_combine_tp4_fp8_kernel<<<dim3((n8 + 255) / 256, T), 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(sub_out),
-        reinterpret_cast<const uint8_t*>(rx1),
-        reinterpret_cast<const uint8_t*>(rx2),
-        reinterpret_cast<const uint8_t*>(rx3),
+        reinterpret_cast<const uint8_t*>(rank0),
+        reinterpret_cast<const uint8_t*>(rank1),
+        reinterpret_cast<const uint8_t*>(rank2),
+        reinterpret_cast<const uint8_t*>(rank3),
         reinterpret_cast<const __nv_bfloat16*>(res_in),
         post, comb,
         reinterpret_cast<__nv_bfloat16*>(res_out),
@@ -3908,6 +3903,30 @@ void fuego_launch_ds_sparse_mla_attn_dual_fused_16h(
 }
 
 } // extern "C"
+
+__global__ void tc_wire_fp8_sum4_bf16_kernel(
+    __nv_bfloat16* dst, const uint8_t* r0, const uint8_t* r1,
+    const uint8_t* r2, const uint8_t* r3, int n
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int g = i >> 5;
+    float a = tc_wire_fp8_value(r0[i], tc_wire_fp8_scale(r0, n, g));
+    float b = tc_wire_fp8_value(r1[i], tc_wire_fp8_scale(r1, n, g));
+    float c = tc_wire_fp8_value(r2[i], tc_wire_fp8_scale(r2, n, g));
+    float d = tc_wire_fp8_value(r3[i], tc_wire_fp8_scale(r3, n, g));
+    dst[i] = __float2bfloat16(a + b + c + d);
+}
+
+extern "C" void fuego_launch_ds_wire_fp8_sum4_bf16(
+    void* dst, const void* r0, const void* r1, const void* r2, const void* r3, int n, cudaStream_t stream
+) {
+    if (n <= 0) return;
+    tc_wire_fp8_sum4_bf16_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+        static_cast<__nv_bfloat16*>(dst), static_cast<const uint8_t*>(r0), static_cast<const uint8_t*>(r1),
+        static_cast<const uint8_t*>(r2), static_cast<const uint8_t*>(r3), n
+    );
+}
 
 // Fused 4-way FP8-wire Reduce directly into BF16 dst (for Switch 1-Hop Direct Reduce-Scatter!)
 __global__ void __launch_bounds__(128) tc_wire_fp8_reduce3_bf16_kernel(

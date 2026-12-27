@@ -3,6 +3,9 @@ name = "fuego-model"
 version.workspace = true
 edition.workspace = true
 
+[features]
+spark-tests = []
+
 [dependencies]
 fuego-kernels = { path = "../kernels" }
 fuego-rdma = { path = "../rdma" }

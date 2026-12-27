@@ -1,4 +1,5 @@
 pub mod arch;
+pub mod deepseek_parity;
 pub mod deepseek_v41;
 pub mod dflash2;
 pub mod engram;

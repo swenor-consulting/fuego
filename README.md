@@ -144,6 +144,14 @@ export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
   --http-bind 0.0.0.0:18080
 ```
 
+For rank-parity debugging, set `FUEGO_DS_RANK_PARITY=1` on all four DeepSeek
+ranks before startup. The diagnostic synchronizes the ranks to compare
+replicated hidden rows, expert IDs, and explicit attention index lists. For
+sequence-parallel prefill it checks the gathered hidden rows, not the
+different token shards each rank owns. On the first mismatch, every rank
+reports the layer, token (the row within a packed batch), and tensor, then
+stops. It reports no tensor values. Leave it off for performance measurements.
+
 ### HTTP API
 
 Both servers expose `/health`, `/v1/models`, `/tokenize`, `/v1/completions`, and `/v1/chat/completions`.

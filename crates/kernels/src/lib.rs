@@ -336,6 +336,15 @@ extern "C" {
     pub fn fuego_launch_ds_f32_to_bf16(
         src: *const f32, dst: *mut c_void, total: i32, stream: CudaStream,
     );
+    pub fn fuego_launch_ds_parity_digest(
+        src: *const c_void,
+        out: *mut u32,
+        rows: i32,
+        width: i32,
+        kind: i32,
+        step_meta: *const i32,
+        stream: CudaStream,
+    ) -> i32;
     pub fn fuego_launch_ds_indexer_topk_and_win_gpu(
         scores_bf16: *const c_void, out_topk: *mut i32, cached_cmp: *mut i32,
         start_pos: i32, t: i32, win: i32, win_kv_slots: i32, win_prefix: i32, win_topk: i32,
@@ -427,6 +436,10 @@ extern "C" {
     ) -> i32;
     pub fn fuego_launch_ds_bf16_add4_inplace(
         dst: *mut c_void, r1: *const c_void, r2: *const c_void, r3: *const c_void, n_elems: i32, stream: CudaStream,
+    );
+    pub fn fuego_launch_ds_bf16_sum4(
+        dst: *mut c_void, r0: *const c_void, r1: *const c_void, r2: *const c_void, r3: *const c_void,
+        n_elems: i32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_tree_stage_window_kv(
         kv_cur: *const c_void, window_kv: *mut c_void, t: i32, win: i32, head_dim: i32, stream: CudaStream,
@@ -617,6 +630,10 @@ extern "C" {
         my_dst: *mut c_void, rx1: *const c_void, rx2: *const c_void, rx3: *const c_void,
         n_elems: i32, stream: CudaStream,
     );
+    pub fn fuego_launch_ds_wire_fp8_sum4_bf16(
+        dst: *mut c_void, r0: *const c_void, r1: *const c_void, r2: *const c_void, r3: *const c_void,
+        n_elems: i32, stream: CudaStream,
+    );
     pub fn fuego_launch_ds_slice_cols_f32(
         src: *const f32, dst: *mut f32, rows: i32, src_cols: i32, col_off: i32, dst_cols: i32, stream: CudaStream,
     );
@@ -675,7 +692,7 @@ extern "C" {
         n_elems: i32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_mhc_post_combine_tp4_fp8(
-        sub_out: *const c_void, rx1: *const c_void, rx2: *const c_void, rx3: *const c_void,
+        rank0: *const c_void, rank1: *const c_void, rank2: *const c_void, rank3: *const c_void,
         res_in: *const c_void, post: *const f32, comb: *const f32, res_out: *mut c_void,
         t: i32, dim: i32, stream: CudaStream,
     );

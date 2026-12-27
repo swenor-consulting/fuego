@@ -7166,11 +7166,12 @@ void fuego_launch_ds_dspark_markov_fp8_top2(
 }
 
 // GPU-UMA 4-way BF16 in-place sum (for zero-copy Engram KV AllReduce on TP4 at T < 64!)
-__global__ void __launch_bounds__(256) ds_bf16_add4_inplace_kernel(
-    __nv_bfloat16* __restrict__ d0,
-    const __nv_bfloat16* __restrict__ d1,
-    const __nv_bfloat16* __restrict__ d2,
-    const __nv_bfloat16* __restrict__ d3,
+__global__ void __launch_bounds__(256) ds_bf16_sum4_kernel(
+    __nv_bfloat16* dst,
+    const __nv_bfloat16* d0,
+    const __nv_bfloat16* d1,
+    const __nv_bfloat16* d2,
+    const __nv_bfloat16* d3,
     int n_elems
 ) {
     int i = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
@@ -7179,23 +7180,28 @@ __global__ void __launch_bounds__(256) ds_bf16_add4_inplace_kernel(
         float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(d1 + i));
         float2 c = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(d2 + i));
         float2 d = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(d3 + i));
-        *reinterpret_cast<__nv_bfloat162*>(d0 + i) = __floats2bfloat162_rn(a.x + b.x + c.x + d.x, a.y + b.y + c.y + d.y);
+        *reinterpret_cast<__nv_bfloat162*>(dst + i) = __floats2bfloat162_rn(a.x + b.x + c.x + d.x, a.y + b.y + c.y + d.y);
     } else if (i < n_elems) {
-        d0[i] = __float2bfloat16(__bfloat162float(d0[i]) + __bfloat162float(d1[i]) + __bfloat162float(d2[i]) + __bfloat162float(d3[i]));
+        dst[i] = __float2bfloat16(__bfloat162float(d0[i]) + __bfloat162float(d1[i]) + __bfloat162float(d2[i]) + __bfloat162float(d3[i]));
     }
+}
+
+void fuego_launch_ds_bf16_sum4(
+    void* dst, const void* r0, const void* r1, const void* r2, const void* r3, int n_elems, cudaStream_t stream
+) {
+    if (n_elems <= 0) return;
+    int pairs = (n_elems + 1) >> 1;
+    ds_bf16_sum4_kernel<<<(pairs + 255) / 256, 256, 0, stream>>>(
+        static_cast<__nv_bfloat16*>(dst), static_cast<const __nv_bfloat16*>(r0),
+        static_cast<const __nv_bfloat16*>(r1), static_cast<const __nv_bfloat16*>(r2),
+        static_cast<const __nv_bfloat16*>(r3), n_elems
+    );
 }
 
 void fuego_launch_ds_bf16_add4_inplace(
     void* dst, const void* r1, const void* r2, const void* r3, int n_elems, cudaStream_t stream
 ) {
-    int pairs = (n_elems + 1) >> 1;
-    ds_bf16_add4_inplace_kernel<<<(pairs + 255) / 256, 256, 0, stream>>>(
-        reinterpret_cast<__nv_bfloat16*>(dst),
-        reinterpret_cast<const __nv_bfloat16*>(r1),
-        reinterpret_cast<const __nv_bfloat16*>(r2),
-        reinterpret_cast<const __nv_bfloat16*>(r3),
-        n_elems
-    );
+    fuego_launch_ds_bf16_sum4(dst, dst, r1, r2, r3, n_elems, stream);
 }
 
 // Tree-DSpark 1-kernel window_kv staging: copies kv_cur[0..T] -> window_kv[win..win+T] inside captured CUDA Graphs!
@@ -8715,6 +8721,54 @@ void fuego_launch_ds_copy_win_ring_prefix(
         reinterpret_cast<__nv_bfloat16*>(dst_kv_ext),
         start_pos, win_prefix, win_ring_slots, head_dim
     );
+}
+
+// Hash the raw bits with their column before summing modulo 2^64. Identical
+// values at different columns are distinct terms; summation can run in parallel.
+static __global__ void ds_parity_digest_kernel(
+    const void* src, uint32_t* out, int width, int kind, const int32_t* step_meta
+) {
+    if (step_meta) {
+        const int cmp = width == 2 ? step_meta[2] : (width == 1 ? step_meta[3] : 0);
+        width = step_meta[1] + cmp;
+    }
+    __shared__ unsigned long long warp_sums[4];
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid & 31;
+    const unsigned warp = tid >> 5;
+    const size_t base = static_cast<size_t>(blockIdx.x) * width;
+    unsigned long long sum = 0;
+    for (unsigned col = tid; col < static_cast<unsigned>(width); col += blockDim.x) {
+        const uint32_t bits = kind == 0
+            ? static_cast<const uint16_t*>(src)[base + col]
+            : static_cast<const uint32_t*>(src)[base + col];
+        unsigned long long key = (static_cast<unsigned long long>(col) << 32) | bits;
+        key = (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        key = (key ^ (key >> 27)) * 0x94d049bb133111ebULL;
+        sum += key ^ (key >> 31);
+    }
+    for (int delta = 16; delta > 0; delta >>= 1)
+        sum += __shfl_down_sync(0xffffffffu, sum, delta);
+    if (lane == 0) warp_sums[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        sum = lane < 4 ? warp_sums[lane] : 0;
+        for (int delta = 2; delta > 0; delta >>= 1)
+            sum += __shfl_down_sync(0xffffffffu, sum, delta);
+        if (lane == 0) {
+            const size_t off = static_cast<size_t>(blockIdx.x) * 2;
+            out[off] = static_cast<uint32_t>(sum);
+            out[off + 1] = static_cast<uint32_t>(sum >> 32);
+        }
+    }
+}
+
+int fuego_launch_ds_parity_digest(
+    const void* src, uint32_t* out, int rows, int width, int kind,
+    const int32_t* step_meta, cudaStream_t stream
+) {
+    ds_parity_digest_kernel<<<rows, 128, 0, stream>>>(src, out, width, kind, step_meta);
+    return static_cast<int>(cudaPeekAtLastError());
 }
 
 } // extern "C"
