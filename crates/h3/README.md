@@ -149,3 +149,13 @@ with `digest` to report checkpoints from blocks 0, 25 and 49, or `files` to
 also save those states. Runs with checkpoints do not report timing. The
 `none` timing is one packed pass without file transfer, not a sampled film
 or an independent parity result.
+
+## Sampler
+
+`fuego_h3::sampler` is CPU-only. It accepts the exact four- or eight-pass
+video sigma grid (shift 12), pairs it with the audio grid (shift 3), and
+calls a supplied `Step` once per pass. The model receives both noise
+levels and returns `clean − noise` velocities in the order of its input.
+The sampler keeps FP32 state and one previous denoised estimate per
+stream. It does not provide a denoiser, text encoder, latent decoder or
+film-file command.
