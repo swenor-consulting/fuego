@@ -60,13 +60,9 @@ impl TimeWeights<'_> {
                 {
                     return Err("invalid H3 Singularity time weight shapes".into());
                 }
-                let frequencies: [f32; HALF_SINUSOID] = std::array::from_fn(|i| {
-                    (-10000.0_f32.ln() * i as f32 / HALF_SINUSOID as f32).exp()
-                });
                 let mut encoded = Vec::with_capacity(times.len() * DENSE_WIDTH * 2);
                 let mut hidden = vec![0.0; HIDDEN];
-                for &t in times {
-                    let input = sinusoids(t, &frequencies);
+                for input in sinusoidal_inputs(times) {
                     for (dst, x) in hidden.iter_mut().zip(project(&input, in_weight, in_bias)) {
                         *dst = x / (1.0 + (-x).exp());
                     }
@@ -82,6 +78,12 @@ impl TimeWeights<'_> {
             }
         }
     }
+}
+
+pub(crate) fn sinusoidal_inputs(times: &[f32]) -> impl Iterator<Item = [f32; SINUSOID_WIDTH]> + '_ {
+    let frequencies =
+        std::array::from_fn(|i| (-10000.0_f32.ln() * i as f32 / HALF_SINUSOID as f32).exp());
+    times.iter().map(move |&t| sinusoids(t, &frequencies))
 }
 
 fn sinusoids(t: f32, frequencies: &[f32; HALF_SINUSOID]) -> [f32; SINUSOID_WIDTH] {

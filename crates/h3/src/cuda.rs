@@ -16,6 +16,8 @@ const ROPE_PAIRS: usize = 48;
 
 mod front;
 pub use front::{Front, FrontData, FrontRows, PackedFront};
+mod step;
+pub use step::{Denoiser, StepSpec};
 
 extern "C" {
     fn h3_workspace_bytes(rows: i32, levels: i32) -> usize;
@@ -198,15 +200,47 @@ impl Drop for AttentionPlan {
     }
 }
 
-struct DeviceSequence {
+struct StackKernel {
     attention: AttentionPlan,
     recipe: Recipe,
     levels: i32,
-    slots: [CudaWeight; 2],
     modulation: CudaWeight,
     tags: CudaWeight,
     rope: CudaWeight,
     work: CudaWeight,
+}
+
+impl StackKernel {
+    fn forward(
+        &self,
+        weights: &[CudaWeight; TENSOR_COUNT],
+        input: &CudaWeight,
+        output: &CudaWeight,
+    ) -> Result<(), String> {
+        let weights = weights.each_ref().map(CudaWeight::as_device_ptr);
+        check(
+            unsafe {
+                h3_forward(
+                    self.attention.0,
+                    weights.as_ptr(),
+                    i32::from(self.recipe == Recipe::Fl2va),
+                    self.levels,
+                    input.as_device_ptr(),
+                    self.modulation.as_device_ptr(),
+                    self.tags.as_device_ptr(),
+                    self.rope.as_device_ptr(),
+                    output.as_device_ptr(),
+                    self.work.as_device_ptr(),
+                )
+            },
+            "H3 forward (negative codes indicate GEMM failure)",
+        )
+    }
+}
+
+struct DeviceSequence {
+    stack: StackKernel,
+    slots: [CudaWeight; 2],
 }
 
 impl DeviceSequence {
@@ -218,39 +252,25 @@ impl DeviceSequence {
         work_bytes: usize,
     ) -> Result<Self, String> {
         Ok(Self {
-            attention: AttentionPlan::new(rows, AttentionKind::Bf16Values)?,
-            recipe,
-            levels: input.levels.len() as i32,
+            stack: StackKernel {
+                attention: AttentionPlan::new(rows, AttentionKind::Bf16Values)?,
+                recipe,
+                levels: input.levels.len() as i32,
+                modulation: upload(backend, input.modulation)?,
+                tags: upload(backend, input.tags)?,
+                rope: upload(backend, input.rope)?,
+                work: backend.allocate(work_bytes)?,
+            },
             slots: [
                 upload(backend, input.hidden)?,
                 backend.allocate(input.hidden.len())?,
             ],
-            modulation: upload(backend, input.modulation)?,
-            tags: upload(backend, input.tags)?,
-            rope: upload(backend, input.rope)?,
-            work: backend.allocate(work_bytes)?,
         })
     }
 
     fn forward(&self, weights: &[CudaWeight; TENSOR_COUNT], source: usize) -> Result<(), String> {
-        let weights = weights.each_ref().map(CudaWeight::as_device_ptr);
-        check(
-            unsafe {
-                h3_forward(
-                    self.attention.0,
-                    weights.as_ptr(),
-                    i32::from(self.recipe == Recipe::Fl2va),
-                    self.levels,
-                    self.slots[source].as_device_ptr(),
-                    self.modulation.as_device_ptr(),
-                    self.tags.as_device_ptr(),
-                    self.rope.as_device_ptr(),
-                    self.slots[source ^ 1].as_device_ptr(),
-                    self.work.as_device_ptr(),
-                )
-            },
-            "H3 forward (negative codes indicate GEMM failure)",
-        )
+        self.stack
+            .forward(weights, &self.slots[source], &self.slots[source ^ 1])
     }
 
     fn read_slot(&self, slot: usize, offset: usize, dst: &mut [u8]) -> Result<(), String> {
