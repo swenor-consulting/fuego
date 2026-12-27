@@ -385,6 +385,16 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_snapshot_header_diagnostic_does_not_expose_metadata() {
+        let (file, hash) = LocalFile::safetensors(br#"{"__metadata__":"synthetic-private-text"}"#);
+        let err = Fixture::open_snapshot(&file.path(), &hash, 1024)
+            .err()
+            .unwrap();
+        assert!(err.starts_with("invalid safetensors header at line "));
+        assert!(!err.contains("synthetic-private-text"));
+    }
+
+    #[test]
     fn rejects_oversized_safetensors_header_even_with_matching_digest() {
         let (file, hash) = LocalFile::safetensors(&vec![b' '; MAX_HEADER_BYTES as usize + 1]);
         let err = Fixture::open(&file.path(), &hash, "H3 input fixture")
