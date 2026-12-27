@@ -67,6 +67,57 @@ impl Inventory {
         Self { root, index }
     }
 
+    fn write_step(&self, recipe: Recipe, adapter: &str, wrong_rope_dtype: bool) -> String {
+        let dir = self.root.join("ends");
+        fs::create_dir_all(&dir).unwrap();
+        let config =
+            serde_json::to_vec(&json!({"mode":"merged","adapter_sha256":adapter})).unwrap();
+        let mut size = 0;
+        let tensors: Vec<_> = crate::ends::schema(recipe)
+            .into_iter()
+            .map(|(name, dtype, shape)| {
+                let offset = size;
+                let bytes = shape.iter().product::<usize>()
+                    * if dtype == fuego_bundle::Dtype::F32 {
+                        4
+                    } else {
+                        2
+                    };
+                size += bytes;
+                json!({"file":"weights.bin","tensor":{
+                    "name": name, "dtype": if wrong_rope_dtype && name == "rope.inv_freq" {
+                        "I32".into()
+                    } else { format!("{dtype:?}") }, "shape": shape, "offset": offset, "size":bytes
+                }})
+            })
+            .collect();
+        fs::write(dir.join("LICENSE"), b"x").unwrap();
+        fs::write(dir.join("ends.json"), &config).unwrap();
+        File::create(dir.join("weights.bin"))
+            .unwrap()
+            .set_len(size as u64)
+            .unwrap();
+        let manifest = serde_json::to_vec(&json!({
+            "version":1,"identity":{
+                "recipe":"h3","variant":recipe.variant(),"upstream_repository":self.index["upstream_repository"],
+                "upstream_revision":self.index["upstream_revision"],"license":{"name":"test","file":"LICENSE"}
+            },
+            "files":[
+                {"path":"LICENSE","size":1,"sha256":sha(b"x")},
+                {"path":"ends.json","size":config.len(),"sha256":sha(&config),"config":true},
+                {"path":"weights.bin","size":size,"sha256":"c".repeat(64)}
+            ],
+            "tensors":tensors,
+        })).unwrap();
+        fs::write(dir.join("bundle.json"), &manifest).unwrap();
+        let step = serde_json::to_vec(&json!({
+            "version":1,"stack_sha256":self.write_index(),"ends_sha256":sha(&manifest)
+        }))
+        .unwrap();
+        fs::write(self.root.join("step.json"), &step).unwrap();
+        sha(&step)
+    }
+
     fn write_index(&self) -> String {
         let bytes = serde_json::to_vec(&self.index).unwrap();
         fs::write(self.root.join("stack.json"), &bytes).unwrap();
@@ -141,6 +192,47 @@ fn dry_verification_refuses_same_size_component_tampering() {
         stack.verify().unwrap_err(),
         "H3 stack b00: \"LICENSE\": SHA-256 mismatch"
     );
+}
+
+#[test]
+fn joins_exact_ends_inventory_before_admitting_any_weight_upload() {
+    use crate::ends::StepBundle;
+    for (recipe, ends_bytes) in [
+        (Recipe::Fl2va, 1_602_308_192),
+        (Recipe::Singularity, 1_723_246_144),
+    ] {
+        let inventory = Inventory::new(recipe);
+        let adapter = inventory.index["adapter_sha256"].as_str().unwrap();
+        let pin = inventory.write_step(recipe, adapter, false);
+        let step = StepBundle::open(&inventory.root, &pin).unwrap();
+        assert_eq!(step.recipe(), recipe);
+        let stack = Stack::open(&inventory.root, &inventory.write_index()).unwrap();
+        let ends_config = fs::metadata(inventory.root.join("ends/ends.json"))
+            .unwrap()
+            .len();
+        let expected = stack.resident_bytes() + ends_bytes + ends_config + STAGING_BYTES as u64;
+        assert_eq!(step.reservation(0).unwrap().load_peak_bytes, expected);
+        let budget = MemoryBudget {
+            capacity_bytes: expected - 1,
+            available_bytes: expected - 1,
+        };
+        assert!(step.load(&mut NoUpload, budget, 0).is_err());
+        assert!(StepBundle::open(&inventory.root, &"1".repeat(64))
+            .err()
+            .unwrap()
+            .contains("SHA-256"));
+
+        let pin = inventory.write_step(recipe, &"d".repeat(64), false);
+        assert!(StepBundle::open(&inventory.root, &pin)
+            .err()
+            .unwrap()
+            .contains("merged adapter"));
+        let pin = inventory.write_step(recipe, adapter, true);
+        assert!(StepBundle::open(&inventory.root, &pin)
+            .err()
+            .unwrap()
+            .contains("rope.inv_freq"));
+    }
 }
 
 struct NoUpload;

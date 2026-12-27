@@ -119,12 +119,15 @@ impl Axis {
 
 impl Grid {
     fn new(height: usize, width: usize) -> Result<Self, String> {
-        let (lines, columns) = (height.div_ceil(2), width.div_ceil(2));
+        if height % 2 != 0 || width % 2 != 0 {
+            return Err("H3 video requires even latent height and width".into());
+        }
+        let (lines, columns) = (height / 2, width / 2);
         let patch_rows = lines.checked_mul(columns).ok_or("H3 grid is too large")?;
         if !(1..=MAX_ROWS).contains(&patch_rows) {
             return Err("invalid H3 spatial shape".into());
         }
-        let (height, width) = ((lines * 2) as f64, (columns * 2) as f64);
+        let (height, width) = (height as f64, width as f64);
         let area = (height * width).sqrt();
         Ok(Self {
             lines,

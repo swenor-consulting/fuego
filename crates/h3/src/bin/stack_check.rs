@@ -1,4 +1,4 @@
-use fuego_h3::stack::Stack;
+use fuego_h3::{ends::StepBundle, stack::Stack};
 use std::{env, path::Path, process::ExitCode};
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -7,6 +7,11 @@ fn run(args: &[String]) -> Result<(), String> {
             let stack = Stack::open(Path::new(root), digest)?;
             stack.verify()?;
             println!("{digest} {}", stack.resident_bytes());
+            Ok(())
+        }
+        [command, root, digest] if command == "verify-step" => {
+            StepBundle::open(Path::new(root), digest)?.verify()?;
+            println!("{digest}");
             Ok(())
         }
         #[cfg(feature = "cuda")]
@@ -26,6 +31,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         _ => Err(concat!(
             "usage: h3-stack-check verify STACK_ROOT STACK_SHA256\n",
+            "       h3-stack-check verify-step STEP_ROOT STEP_SHA256\n",
             "       h3-stack-check run STACK_ROOT STACK_SHA256 FIXTURE FIXTURE_SHA256 ROW_RUNS ",
             "BUDGET-MiB NEW_OUTPUT_DIR none|digest|files (requires --features cuda)"
         )
