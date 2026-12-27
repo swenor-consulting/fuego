@@ -360,8 +360,7 @@ fn run_attention(
     out
 }
 
-fn read_attention(out: &CudaWeight, offset: usize, count: usize) -> Vec<f32> {
-    let mut raw = vec![0; count * 2];
+fn copy_attention(out: &CudaWeight, offset: usize, raw: &mut [u8]) {
     check(
         unsafe {
             spark_cuda_memcpy_d2h(
@@ -373,6 +372,11 @@ fn read_attention(out: &CudaWeight, offset: usize, count: usize) -> Vec<f32> {
         "H3 attention witness download",
     )
     .unwrap();
+}
+
+fn read_attention(out: &CudaWeight, offset: usize, count: usize) -> Vec<f32> {
+    let mut raw = vec![0; count * 2];
+    copy_attention(out, offset, &mut raw);
     bf16_values(&raw).collect()
 }
 
@@ -408,45 +412,46 @@ fn attention_products() -> [(AttentionKind, f64); 2] {
 }
 
 fn check_attention_queries(rows: usize) {
-    let selected = attention_probe::queries(rows);
-    let expected = selected.map(|(query, head)| {
-        attention_probe::oracle(rows, query, head, (0..rows).map(|key| (key, key)))
-    });
+    let mut oracles = [None; attention_probe::QUERY_MARKERS];
+    for query in 0..rows {
+        oracles[attention_probe::query_marker(rows, query)].get_or_insert_with(|| {
+            attention_probe::oracle(rows, query, 0, (0..rows).map(|key| (key, key)))
+        });
+    }
 
-    let measured = attention_products().map(|(kind, limit)| {
+    const READ_ROWS: usize = 32;
+    let mut raw = vec![0; READ_ROWS.min(rows) * QKV * 2];
+    for (kind, limit) in attention_products() {
         let out = run_attention(rows, kind, attention_probe::operand);
-        std::array::from_fn::<_, 4, _>(|i| {
-            let (query, head) = selected[i];
-            let candidate = read_attention(&out, query * QKV + head * HEAD_DIM, HEAD_DIM);
-            let mut max_error: f64 = 0.0;
-            for (d, (&actual, reference)) in candidate.iter().zip(expected[i]).enumerate() {
-                let err = attention_probe::relative_error(actual, reference);
-                assert!(
-                    err <= limit,
-                    "{rows} rows, {kind:?}, query {query}, head {head}, component {d}: \
-                     FP64 relative error {err} exceeds {limit} (got {actual}, want {reference})"
-                );
-                max_error = max_error.max(err);
+        let mut max_error: f64 = 0.0;
+        for start in (0..rows).step_by(READ_ROWS) {
+            let count = READ_ROWS.min(rows - start);
+            let raw = &mut raw[..count * QKV * 2];
+            copy_attention(&out, start * QKV, raw);
+            for (local, row) in raw.chunks_exact(QKV * 2).enumerate() {
+                let query = start + local;
+                let oracle = oracles[attention_probe::query_marker(rows, query)]
+                    .as_ref()
+                    .unwrap();
+                for (head, values) in row.chunks_exact(HEAD_DIM * 2).enumerate() {
+                    for (d, (actual, &reference)) in bf16_values(values).zip(oracle).enumerate() {
+                        let reference = attention_probe::for_head(reference, head, d);
+                        let err = attention_probe::relative_error(actual, reference);
+                        assert!(
+                            err <= limit,
+                            "{rows} rows, {kind:?}, query {query}, head {head}, component {d}: \
+                             FP64 relative error {err} exceeds {limit} (got {actual}, want {reference})"
+                        );
+                        max_error = max_error.max(err);
+                    }
+                }
             }
-            eprintln!(
-                "{rows} rows, query {query}, head {head}, {kind:?} vs FP64: \
-                 max component relative error {max_error:.6}"
-            );
-            candidate
-        })
-    });
-    for ((query, head), (fp32, bf16)) in selected
-        .into_iter()
-        .zip(measured[0].iter().zip(&measured[1]))
-    {
-        let delta = difference(bf16, fp32, None).unwrap();
-        eprintln!("{rows} rows, query {query}, head {head}, BF16 vs FP32 values: {delta:?}");
-        assert!(
-            delta.passes_output(0.008, 0.99998),
-            "{rows} rows, query {query}, head {head}: tiled value products disagree: {delta:?}"
+        }
+        eprintln!(
+            "{rows} rows, all queries and {HEADS} heads, {kind:?} vs FP64: \
+             max component relative error {max_error:.6}"
         );
     }
-    eprintln!("{rows} rows: both tiled paths vs selected all-key queries PASS");
 }
 
 #[test]

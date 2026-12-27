@@ -3,18 +3,28 @@ use crate::bundle::{HEADS, HEAD_DIM};
 const QUERY_TILE: usize = 1024;
 const KEY_TILE: usize = 2048;
 const MAX_KEY_TILES: usize = 28;
+pub(crate) const QUERY_MARKERS: usize = 4 + crate::fixture::MAX_ROWS.div_ceil(QUERY_TILE);
 const KEY_GROUPS: usize = 32;
 const LAST_KEY: usize = MAX_KEY_TILES + KEY_GROUPS;
 const HEAD_START: usize = LAST_KEY + 1;
-const _: () = assert!(HEAD_START + HEADS <= HEAD_DIM);
+const _: () = assert!(HEAD_START + HEADS <= HEAD_DIM && QUERY_MARKERS <= HEAD_DIM);
 
-pub(crate) fn queries(rows: usize) -> [(usize, usize); 4] {
-    [
-        (0, 0),
-        (QUERY_TILE - 1, 41),
-        (QUERY_TILE, 42),
-        (rows - 1, HEADS - 1),
-    ]
+pub(crate) fn query_marker(rows: usize, query: usize) -> usize {
+    match query {
+        row if row == QUERY_TILE - 1 => 1,
+        QUERY_TILE => 2,
+        row if row == rows - 1 => 3,
+        _ => 4 + query / QUERY_TILE,
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn for_head(reference: f64, head: usize, d: usize) -> f64 {
+    if (HEAD_START..HEAD_START + HEADS).contains(&d) {
+        f64::from(d == HEAD_START + head)
+    } else {
+        reference
+    }
 }
 
 fn dominant_keys(rows: usize) -> [usize; 3] {
@@ -37,10 +47,12 @@ pub(crate) fn operand(part: usize, rows: usize, row: usize, head: usize, d: usiz
     }
     match (part, d) {
         (0, 0) => 1.0,
-        (0, 1..=3) => f32::from(row == queries(rows)[d].0),
+        (0, _) => f32::from(d == query_marker(rows, row)),
         // Force online rescaling and distinguish equal-size adjacent tiles.
         (1, 0) => (row / KEY_TILE) as f32 * 0.5,
         (1, 1..=3) => 256.0 * f32::from(row == dominant_keys(rows)[d - 1]),
+        // One distinct key-group signature per ordinary query tile.
+        (1, 4..) => 128.0 * f32::from(row == (d - 4) * (KEY_TILE / KEY_GROUPS)),
         (2, _) => f32::from(features(rows, row, head).contains(&d)),
         _ => 0.0,
     }
@@ -62,14 +74,12 @@ pub(crate) fn oracle(
     keys: impl Iterator<Item = (usize, usize)> + Clone,
 ) -> [f64; HEAD_DIM] {
     // Iterate (key row, value row) in case a faulty path pairs the wrong tiles.
-    // The test operands have only four possibly nonzero Q/K components.
-    let q: [f64; 4] = std::array::from_fn(|d| f64::from(operand(0, rows, query, head, d)));
+    // Q has exactly two nonzero components, both 1.
+    let marker = query_marker(rows, query);
+    let scale = (HEAD_DIM as f64).sqrt().recip();
     let score = |key| {
-        q.iter()
-            .enumerate()
-            .map(|(d, x)| x * f64::from(operand(1, rows, key, head, d)))
-            .sum::<f64>()
-            / (HEAD_DIM as f64).sqrt()
+        (f64::from(operand(1, rows, key, head, 0)) + f64::from(operand(1, rows, key, head, marker)))
+            * scale
     };
     let max = keys
         .clone()
@@ -94,7 +104,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn full_length_witness_rejects_all_tile_omissions_and_neighbor_value_substitutions() {
+    fn full_length_witness_distinguishes_query_tiles_and_rejects_key_tile_mutations() {
         for rows in [4097, crate::fixture::MAX_ROWS] {
             let keys = || (0..rows).map(|key| (key, key));
             let expected = oracle(rows, 0, 0, keys());
@@ -119,9 +129,29 @@ mod tests {
             }
             let missing_last = oracle(rows, 0, 0, keys().take(rows - 1));
             assert!(relative_error(missing_last[LAST_KEY] as f32, expected[LAST_KEY]) > 0.008);
-            for ((query, head), key) in queries(rows).into_iter().skip(1).zip(dominant_keys(rows)) {
-                let expected = oracle(rows, query, head, keys());
+            for (query, key) in [QUERY_TILE - 1, QUERY_TILE, rows - 1]
+                .into_iter()
+                .zip(dominant_keys(rows))
+            {
+                let expected = oracle(rows, query, 0, keys());
                 assert!(expected[key / KEY_TILE] > 0.99);
+            }
+
+            // No ordinary query tile can substitute for another.
+            let expected_by_tile: Vec<_> = (0..rows.div_ceil(QUERY_TILE))
+                .filter_map(|tile| {
+                    let start = tile * QUERY_TILE;
+                    let row = (start..(start + QUERY_TILE).min(rows))
+                        .find(|&row| query_marker(rows, row) >= 4)?;
+                    Some(oracle(rows, row, 0, keys()))
+                })
+                .collect();
+            for (i, a) in expected_by_tile.iter().enumerate() {
+                for b in &expected_by_tile[i + 1..] {
+                    assert!(a.iter().zip(b).any(|(&a, &b)| {
+                        relative_error(a as f32, b) > 0.008 && relative_error(b as f32, a) > 0.008
+                    }));
+                }
             }
         }
     }
