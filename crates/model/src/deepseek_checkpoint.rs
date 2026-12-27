@@ -28,11 +28,23 @@ pub struct DeepSeekCheckpoint {
     release: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct Release<'a> {
+    release: &'a str,
+    engram_token_map_sha256: Option<&'a str>,
+}
+
+fn release(index: &str) -> Option<&'static Release<'static>> {
+    use std::{collections::BTreeMap, sync::LazyLock};
+    static RELEASES: LazyLock<BTreeMap<&'static str, Release<'static>>> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../deepseek_releases.json")).expect("built-in release table")
+    });
+    RELEASES.get(index)
+}
+
 impl DeepSeekCheckpoint {
     fn from_complete(identity: Identity) -> Option<Self> {
-        let releases: serde_json::Value =
-            serde_json::from_str(include_str!("../deepseek_releases.json")).expect("built-in release table");
-        let release = releases[&identity.index_sha256]["release"].as_str().map(str::to_owned);
+        let release = release(&identity.index_sha256).map(|row| row.release.to_owned());
         Some(Self { index_sha256: identity.index_sha256, attested_commit: identity.commit?, release })
     }
 }
@@ -108,16 +120,33 @@ struct JsonDigests<'a> {
     tokenizer: &'a str,
 }
 
-fn json_digest(bytes: &[u8]) -> String {
+fn hex_digest(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut hex = String::with_capacity(64);
-    for byte in &Sha256::digest(bytes)[..] {
+    for byte in bytes {
         write!(hex, "{byte:02x}").expect("writing to a String");
     }
     hex
 }
 
+fn json_digest(bytes: &[u8]) -> String {
+    hex_digest(&Sha256::digest(bytes))
+}
+
 impl Report {
+    fn verify_engram_token_map(&mut self, rank: usize, token_map: &[i64], expected: &str) {
+        // SHA-256 of the IDs in tokenizer order as signed 64-bit little-endian
+        // integers, regardless of whitespace, metadata or key order in the sidecar.
+        let mut digest = Sha256::new();
+        for id in token_map {
+            digest.update(id.to_le_bytes());
+        }
+        if hex_digest(&digest.finalize()) != expected {
+            self.missing = true;
+            eprintln!("[fuego] warning: DeepSeek release unknown: rank {rank} engram_token_map.json does not match the known release; {REPACK_HELP}");
+        }
+    }
+
     fn check_json(
         &mut self,
         manifest: &JsonDigests<'_>,
@@ -171,6 +200,13 @@ pub(crate) fn inspect(
     }
     if let Some(engram) = engram {
         report.observe_stamp(engram.map.fuego_checkpoint.as_ref(), "engram_token_map.json", rank, tp_size)?;
+        if engram.has_table {
+            let expected = report.identity.as_ref().and_then(|id| release(&id.index_sha256))
+                .and_then(|row| row.engram_token_map_sha256);
+            if let Some(expected) = expected {
+                report.verify_engram_token_map(rank, &engram.map.token_map, expected);
+            }
+        }
     }
     Ok(report)
 }
@@ -433,6 +469,21 @@ mod tests {
             let (checkpoint, warning) = consensus(&encode(&rank)).unwrap();
             assert_eq!(checkpoint.map(|c| c.attested_commit), mismatched.is_none().then(|| commit.clone()));
             assert_eq!(warning.is_some(), mismatched.is_some());
+        }
+    }
+
+    #[test]
+    fn a_valid_range_engram_map_edit_downgrades_rank_consensus_to_unknown() {
+        let digest = "ccb1ac866b7d8de3db4992f9c5da769f92cd86385176a657eb30053355c72732";
+        let index = "a".repeat(64);
+        let commit = "1".repeat(40);
+        let non_owner = report(&index, Some(&commit));
+        for (map, attested) in [([0, 1, 1], true), ([0, 0, 1], false)] {
+            let mut owner = report(&index, Some(&commit));
+            owner.verify_engram_token_map(1, &map, digest);
+            let (checkpoint, warning) = consensus(&[encode(&non_owner), encode(&owner)].concat()).unwrap();
+            assert_eq!(checkpoint.map(|c| c.attested_commit), attested.then(|| commit.clone()));
+            assert_eq!(warning.is_some(), !attested);
         }
     }
 

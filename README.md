@@ -130,6 +130,9 @@ report `weights_checkpoint` with the release, index digest and
 `attested_commit` only when all active components agree. Missing stamps
 produce a warning and `weights_checkpoint: null`.
 An Engram repair that rewrites `config.json` also leaves the release unknown.
+On the Engram table owner, the loaded 1214 token mapping must also match the
+mapping derived from the official tokenizer, regardless of JSON formatting.
+
 Start all ranks with the same model options and `FUEGO_` settings. Start-up
 rejects mismatches, including a setting left unset on one rank but set to its
 default on another. Rank-local network/device and model paths, diagnostic-only
