@@ -38,6 +38,11 @@ class TestDs1214Pack(unittest.TestCase):
         self.src = self.root / "official"
         self.src.mkdir()
         self.out = self.root / "pack"
+        self.manifest = self.root / "manifest.json"
+        self.commit = "1" * 40
+        manifest = mock.patch.object(pack, "MANIFEST", self.manifest)
+        manifest.start()
+        self.addCleanup(manifest.stop)
         self.cfg = {
             "hidden_size": 32, "vocab_size": 8, "num_hidden_layers": 2,
             "n_routed_experts": 2, "num_nextn_predict_layers": 1, "dspark_n_routed_experts": 1,
@@ -50,6 +55,7 @@ class TestDs1214Pack(unittest.TestCase):
         self.write_config()
         vocab = {token: idx for idx, token in enumerate(("A", "a", "b", "c", "d", "e", "f", "g"))}
         Tokenizer(WordLevel(vocab=vocab, unk_token="g")).save(str(self.src / "tokenizer.json"))
+        (self.src / "tokenizer_config.json").write_text("{}")
         self.wm = {}
         self.source_file("embedding.safetensors", {"embed.weight": tensor("BF16", [8, 32])})
         self.source_file("norm.safetensors", {"norm.weight": tensor("BF16", [32], bytes([9]) * 64)})
@@ -89,6 +95,14 @@ class TestDs1214Pack(unittest.TestCase):
 
     def write_index(self):
         (self.src / INDEX).write_text(json.dumps({"weight_map": self.wm}))
+        self.write_manifest()
+
+    def write_manifest(self):
+        filenames = {INDEX, *pack.MODEL_JSON, *self.wm.values()}
+        self.manifest.write_text(json.dumps({
+            "commit": self.commit,
+            "sha256": {name: hashlib.sha256((self.src / name).read_bytes()).hexdigest() for name in filenames},
+        }))
 
     def source_file(self, name, tensors):
         path = self.src / name
@@ -210,13 +224,14 @@ class TestDs1214Pack(unittest.TestCase):
             source_base, source_header = pack.read_safetensors_header(src)
             self.assertEqual(header, source_header)
             self.assertEqual(copy.read_bytes()[base:], src.read_bytes()[source_base:])
-            self.assertEqual(json.loads(metadata[pack.CHECKPOINT]), {
-                "index_sha256": hashlib.sha256((self.src / INDEX).read_bytes()).hexdigest(),
-                "rank": 2, "tp_size": 4,
-            })
-        inodes = [path.stat().st_ino for path in table_paths]
+            self.assertEqual(json.loads(metadata[pack.CHECKPOINT])["commit"], self.commit)
+        reusable, damaged = table_paths
+        reusable_inode = reusable.stat().st_ino
+        packed = damaged.read_bytes()
+        damaged.write_bytes(packed[:-1] + bytes([packed[-1] ^ 1]))
         self.invoke(*args)
-        self.assertEqual([path.stat().st_ino for path in table_paths], inodes)
+        self.assertEqual(reusable.stat().st_ino, reusable_inode)
+        self.assertEqual(damaged.read_bytes(), packed)
         for r, (path, inode, mtime, raw, original_index) in old.items():
             with self.subTest(rank=r):
                 self.assertEqual((path.stat().st_ino, path.stat().st_mtime_ns, path.read_bytes()), (inode, mtime, raw))
@@ -361,7 +376,13 @@ class TestDs1214Pack(unittest.TestCase):
         wrong_map["token_map"][0] = wrong_map["compressed_vocab_size"]
         (bundle / pack.TOKEN_MAP).write_text(json.dumps(wrong_map))
         rejects("invalid Engram vocabulary")
+        wrong_map["token_map"][0] = 2
+        (bundle / pack.TOKEN_MAP).write_text(json.dumps(wrong_map))
+        rejects("Engram transfer map SHA-256 mismatch")
         (bundle / pack.TOKEN_MAP).write_bytes(original_map)
+        bundle_file.write_bytes(original_payload[:-1] + bytes([original_payload[-1] ^ 1]))
+        rejects("Engram transfer payload SHA-256 mismatch")
+        bundle_file.write_bytes(original_payload)
 
         with redirect_stdout(io.StringIO()):
             pack.main(argv)
@@ -382,15 +403,10 @@ class TestDs1214Pack(unittest.TestCase):
         self.assertFalse(list(rank_dir.glob("engram-table-*")))
         self.assertFalse((owner_root / "r0").exists())
 
-    def test_new_build_records_source_and_log(self):
+    def test_matching_source_stamps_every_output_and_logs_verification(self):
         index = (self.src / INDEX).read_bytes()
-        commit = "1" * 40
-        git_blob = hashlib.sha1(f"blob {len(index)}\0".encode() + index).hexdigest()
-        download_info = self.src / ".cache/huggingface/download" / f"{INDEX}.metadata"
-        download_info.parent.mkdir(parents=True)
-        download_info.write_text(f"{commit}\n{git_blob}\n0\n")
         self.invoke()
-        identity = {"index_sha256": hashlib.sha256(index).hexdigest(), "commit": commit}
+        identity = {"index_sha256": hashlib.sha256(index).hexdigest(), "commit": self.commit}
         for rank in range(4):
             rank_index = self.index(rank)
             expected = identity | {"rank": rank, "tp_size": 4}
@@ -401,17 +417,66 @@ class TestDs1214Pack(unittest.TestCase):
                 self.assertEqual(json.loads(metadata[pack.CHECKPOINT]), expected, filename)
             self.assertEqual(json.loads((directory / pack.TOKEN_MAP).read_bytes())[pack.CHECKPOINT], expected)
         log, = self.out.glob("pack-build-*.log")
-        self.assertIn("source index audit:", log.read_text())
-        self.assertIn(identity["index_sha256"], log.read_text())
+        contents = log.read_text()
+        self.assertIn("source index audit:", contents)
+        self.assertIn("verified 9 weight files", contents)
+        self.assertIn(identity["index_sha256"], contents)
 
-        # An index-only download may repair the same release without downgrading
-        # its existing commit, but an altered index cannot repair a stamped pack.
-        download_info.unlink()
-        self.invoke("--repair-engram")
-        _, _, metadata = pack.read_safetensors_header(self.out / "r1" / pack.SMALL_FILE, include_metadata=True)
-        self.assertEqual(json.loads(metadata[pack.CHECKPOINT])["commit"], commit)
-        (self.src / INDEX).write_bytes(index + b"\n")
-        self.assert_rejected("DeepSeek checkpoint mismatch", "--repair-engram")
+    def test_rejects_changed_or_missing_selected_source_without_publishing(self):
+        selected = self.src / "embedding.safetensors"
+        raw = selected.read_bytes()
+        selected.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        self.assert_rejected("embedding.safetensors: source SHA-256 does not match")
+        self.assertFalse(list(self.out.glob("r*")))
+        selected.unlink()
+        self.assert_rejected("embedding.safetensors")
+        self.assertFalse(list(self.out.glob("r*")))
+        selected.write_bytes(raw)
+        config = self.src / "tokenizer_config.json"
+        config.write_bytes(config.read_bytes() + b"\n")
+        self.assert_rejected("tokenizer_config.json: source SHA-256 does not match")
+        self.assertFalse(list(self.out.glob("r*")))
+
+    def test_allow_unverified_builds_and_transfers_without_stamps(self):
+        bundle = self.root / "unverified-transfer"
+        selected = self.src / "embedding.safetensors"
+        raw = selected.read_bytes()
+        selected.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        self.invoke("--allow-unverified")
+        self.assertNotIn(pack.CHECKPOINT, self.index(0)["metadata"])
+        for filename in set(self.index(0)["weight_map"].values()):
+            _, _, metadata = pack.read_safetensors_header(self.out / "r0" / filename, include_metadata=True)
+            self.assertNotIn(pack.CHECKPOINT, metadata)
+        self.assertNotIn(pack.CHECKPOINT, json.loads((self.out / "r0" / pack.TOKEN_MAP).read_bytes()))
+        self.invoke("--allow-unverified", "--repair-engram", "--repair-rank", "0",
+                    "--export-engram-small", str(bundle))
+        self.assertNotIn(pack.CHECKPOINT, json.loads((bundle / pack.TOKEN_MAP).read_bytes()))
+        _, _, metadata = pack.read_safetensors_header(bundle / pack.SMALL_FILE, include_metadata=True)
+        self.assertNotIn(pack.CHECKPOINT, metadata)
+        repair = ["--engram-small-from", str(bundle), "--out-root", str(self.out),
+                  "--repair-engram", "--repair-rank", "1"]
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as exc:
+            pack.main(repair)
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("Engram transfer has no checkpoint identity", stderr.getvalue())
+        with redirect_stdout(io.StringIO()):
+            pack.main([*repair, "--allow-unverified"])
+
+    def test_repair_refuses_wrong_table_without_inheriting_destination_stamp(self):
+        self.invoke()
+        destination = self.out / "r1" / pack.SMALL_FILE
+        old_small = destination.read_bytes()
+        old_index = (destination.parent / INDEX).read_bytes()
+        source_table = self.table_files[0]
+        raw = source_table.read_bytes()
+        source_table.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        self.assert_rejected(f"{source_table.name}: source SHA-256 does not match", "--repair-engram")
+        self.assertEqual(destination.read_bytes(), old_small)
+        self.invoke("--repair-engram", "--allow-unverified")
+        _, _, metadata = pack.read_safetensors_header(destination, include_metadata=True)
+        self.assertNotIn(pack.CHECKPOINT, metadata)
+        self.assertEqual((destination.parent / INDEX).read_bytes(), old_index)
 
     def test_refuses_near_miss_vision_name_instead_of_silently_excluding_it(self):
         name = "vision.blocks.32.norm1.weight"
@@ -466,12 +531,12 @@ class TestDs1214Pack(unittest.TestCase):
     def test_rejects_raw_vocabulary_mismatch(self):
         self.cfg["vocab_size"] = 12
         self.write_config()
-        self.assert_rejected("tokenizer vocabulary mismatch: got 8, expected 12")
+        self.assert_rejected("tokenizer vocabulary mismatch: got 8, expected 12", "--allow-unverified")
 
     def test_rejects_mismatched_compressed_vocabulary(self):
         self.cfg["engram_compressed_vocab_size"] = 8
         self.write_config()
-        self.assert_rejected("compressed vocabulary mismatch: got 7, expected 8")
+        self.assert_rejected("compressed vocabulary mismatch: got 7, expected 8", "--allow-unverified")
 
 
 if __name__ == "__main__":

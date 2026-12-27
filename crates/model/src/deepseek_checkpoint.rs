@@ -5,16 +5,16 @@ use serde::{Deserialize, Serialize};
 const REPACK_HELP: &str = "pack it again from the original snapshot with scripts/shard_ds1214_tp4.py";
 const TAG: &str = "fuego_checkpoint";
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Debug)]
 struct Identity {
     index_sha256: String,
-    commit: Option<String>,
+    commit: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct Stamp {
-    #[serde(flatten)]
-    identity: Identity,
+    index_sha256: String,
+    commit: Option<String>,
     rank: usize,
     tp_size: usize,
 }
@@ -22,9 +22,7 @@ pub(crate) struct Stamp {
 #[derive(Debug, Serialize)]
 pub struct DeepSeekCheckpoint {
     index_sha256: String,
-    // Unlike the index-derived release label, this requires every active component's attestation.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    attested_commit: Option<String>,
+    attested_commit: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     release: Option<String>,
 }
@@ -47,7 +45,6 @@ pub(crate) struct Report {
     identity: Option<Identity>,
     missing: bool,
     linked_tables: bool,
-    without_commit: Vec<String>,
 }
 
 impl Report {
@@ -58,39 +55,35 @@ impl Report {
         rank: usize,
         tp_size: usize,
     ) -> Result<(), String> {
-        if let Some(stamp) = stamp {
-            if (stamp.rank, stamp.tp_size) != (rank, tp_size) {
-                return Err(format!(
-                    "{component}: DeepSeek checkpoint stamped for rank {} of {}, expected rank {rank} of {tp_size}",
-                    stamp.rank, stamp.tp_size,
-                ));
-            }
-        }
-        self.observe(stamp.map(|s| &s.identity), component)
-    }
-
-    fn observe(&mut self, identity: Option<&Identity>, component: &str) -> Result<(), String> {
-        let Some(identity) = identity else {
+        let Some(stamp) = stamp else {
             self.missing = true;
             return Ok(());
         };
-        if !is_hex(&identity.index_sha256, 64) || identity.commit.as_ref().is_some_and(|c| !is_hex(c, 40)) {
+        if (stamp.rank, stamp.tp_size) != (rank, tp_size) {
+            return Err(format!(
+                "{component}: DeepSeek checkpoint stamped for rank {} of {}, expected rank {rank} of {tp_size}",
+                stamp.rank, stamp.tp_size,
+            ));
+        }
+        let Some(commit) = stamp.commit.as_deref() else {
+            self.missing = true;
+            return Ok(());
+        };
+        self.observe(&stamp.index_sha256, commit, component)
+    }
+
+    fn observe(&mut self, index_sha256: &str, commit: &str, component: &str) -> Result<(), String> {
+        if !is_hex(index_sha256, 64) || !is_hex(commit, 40) {
             return Err(format!("{component}: invalid DeepSeek checkpoint identity"));
         }
-        if identity.commit.is_none() {
-            self.without_commit.push(component.to_owned());
-        }
-        if let Some(first) = self.identity.as_mut() {
-            if first.index_sha256 != identity.index_sha256
-                || matches!((&first.commit, &identity.commit), (Some(a), Some(b)) if a != b)
-            {
-                return Err(format!("{component}: DeepSeek checkpoint mismatch: {first:?} vs {identity:?}"));
-            }
-            if first.commit.is_none() {
-                first.commit.clone_from(&identity.commit);
+        if let Some(first) = self.identity.as_ref() {
+            if first.index_sha256 != index_sha256 || first.commit != commit {
+                return Err(format!(
+                    "{component}: DeepSeek checkpoint mismatch: expected {first:?}, got index {index_sha256} commit {commit}",
+                ));
             }
         } else {
-            self.identity = Some(identity.clone());
+            self.identity = Some(Identity { index_sha256: index_sha256.to_owned(), commit: commit.to_owned() });
         }
         Ok(())
     }
@@ -133,62 +126,45 @@ pub(crate) fn inspect(
 // One fixed-width RDMA report per rank: flags, 64 hex digest bytes,
 // 40 hex commit bytes, and padding to a word boundary. Empty fields are zero.
 const WORDS: usize = 27;
-const MISSING_INDEX: u8 = 1;
-const MISSING_COMMIT: u8 = 2;
+const MISSING_STAMP: u8 = 1;
 
 type Wire = [(u32, f32); WORDS];
 
 fn encode(report: &Report) -> Wire {
     let mut bytes = [0; WORDS * 4];
     if report.missing {
-        bytes[0] |= MISSING_INDEX;
-    }
-    if !report.without_commit.is_empty() {
-        bytes[0] |= MISSING_COMMIT;
+        bytes[0] |= MISSING_STAMP;
     }
     if let Some(id) = &report.identity {
         bytes[1..65].copy_from_slice(id.index_sha256.as_bytes());
-        if let Some(commit) = &id.commit {
-            bytes[65..105].copy_from_slice(commit.as_bytes());
-        }
+        bytes[65..105].copy_from_slice(id.commit.as_bytes());
     }
     std::array::from_fn(|i| (u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()), 0.0))
 }
 
-fn decode(wire: &[(u32, f32)]) -> Result<(u8, Option<Identity>), String> {
+fn decode(wire: &[(u32, f32)]) -> [u8; WORDS * 4] {
     let mut bytes = [0; WORDS * 4];
     for (word, &(id, _)) in bytes.chunks_exact_mut(4).zip(wire) {
         word.copy_from_slice(&id.to_le_bytes());
     }
-    let field = |data: &[u8]| {
-        (data[0] != 0).then(|| String::from_utf8(data.to_vec())).transpose()
-            .map_err(|_| "invalid DeepSeek checkpoint report".to_string())
-    };
-    let identity = field(&bytes[1..65])?.map(|index_sha256| -> Result<Identity, String> {
-        Ok(Identity { index_sha256, commit: field(&bytes[65..105])? })
-    }).transpose()?;
-    Ok((bytes[0], identity))
+    bytes
 }
 
 fn consensus(wire: &[(u32, f32)]) -> Result<(Option<DeepSeekCheckpoint>, Option<String>), String> {
     let mut combined = Report::default();
     let mut missing = Vec::new();
-    let mut unattested = false;
     for (rank, rank_report) in wire.chunks_exact(WORDS).enumerate() {
-        let (flags, identity) = decode(rank_report)?;
-        if flags & MISSING_INDEX != 0 || identity.is_none() {
+        let bytes = decode(rank_report);
+        if bytes[0] & MISSING_STAMP != 0 || bytes[1] == 0 {
             missing.push(rank);
         }
-        unattested |= flags & MISSING_COMMIT != 0;
-        combined.observe(identity.as_ref(), &format!("rank {rank}"))?;
+        if bytes[1] != 0 {
+            let field = |data| std::str::from_utf8(data).map_err(|_| format!("rank {rank}: invalid DeepSeek checkpoint report"));
+            combined.observe(field(&bytes[1..65])?, field(&bytes[65..105])?, &format!("rank {rank}"))?;
+        }
     }
     if !missing.is_empty() {
         return Ok((None, Some(format!("DeepSeek release unknown: checkpoint stamps missing or incomplete on ranks {missing:?}; {REPACK_HELP}"))));
-    }
-    if unattested {
-        if let Some(identity) = combined.identity.as_mut() {
-            identity.commit = None;
-        }
     }
     Ok((combined.identity.map(Into::into), None))
 }
@@ -210,12 +186,6 @@ pub(crate) fn agree(report: &Report, rdma: Option<&mut RdmaGroup>, rank: usize) 
     if report.linked_tables {
         eprintln!("[fuego] warning: DeepSeek checkpoint rank {rank}: Engram tables are linked and not stamped; pack them as a copy to have the release attested");
     }
-    if checkpoint.is_some() && !report.without_commit.is_empty() {
-        eprintln!(
-            "[fuego] warning: DeepSeek checkpoint rank {rank}: no attested commit for {}; retain Hugging Face download metadata and {REPACK_HELP}",
-            report.without_commit.join(", "),
-        );
-    }
     Ok(checkpoint)
 }
 
@@ -223,30 +193,25 @@ pub(crate) fn agree(report: &Report, rdma: Option<&mut RdmaGroup>, rank: usize) 
 mod tests {
     use super::*;
 
-    fn report(digest: &str, commit: Option<&str>) -> Report {
+    fn report(digest: &str, commit: &str) -> Report {
         let mut report = Report::default();
-        report.observe(Some(&Identity {
-            index_sha256: digest.to_owned(), commit: commit.map(str::to_owned),
-        }), "test shard").unwrap();
+        report.observe(digest, commit, "test shard").unwrap();
         report
     }
 
     #[test]
     fn startup_consensus_refuses_mixed_ranks_even_with_legacy_rank() {
-        let original = report(&"a".repeat(64), None);
-        let other = report(&"b".repeat(64), None);
+        let original = report(&"a".repeat(64), &"1".repeat(40));
+        let other = report(&"b".repeat(64), &"1".repeat(40));
         // Every rank receives this same rank-ordered gather result.
         let gathered = [encode(&original), encode(&original), encode(&Report::default()), encode(&other)].concat();
         let err = consensus(&gathered).unwrap_err();
         assert!(err.contains("rank 3") && err.contains("checkpoint mismatch"));
-        let a = report(&"a".repeat(64), Some(&"1".repeat(40)));
-        let b = report(&"a".repeat(64), Some(&"2".repeat(40)));
-        assert!(consensus(&[encode(&a), encode(&original), encode(&b)].concat()).unwrap_err().contains("checkpoint mismatch"));
-        let checkpoint = consensus(&[encode(&a), encode(&original)].concat()).unwrap().0.unwrap();
-        assert_eq!(checkpoint.index_sha256, "a".repeat(64));
-        assert!(checkpoint.attested_commit.is_none());
-        let checkpoint = consensus(&[encode(&a), encode(&a)].concat()).unwrap().0.unwrap();
-        assert_eq!(checkpoint.attested_commit, Some("1".repeat(40)));
+        let conflicting = report(&"a".repeat(64), &"2".repeat(40));
+        assert!(consensus(&[encode(&original), encode(&Report::default()), encode(&conflicting)].concat())
+            .unwrap_err().contains("checkpoint mismatch"));
+        let checkpoint = consensus(&[encode(&original), encode(&original)].concat()).unwrap().0.unwrap();
+        assert_eq!(checkpoint.attested_commit, "1".repeat(40));
     }
 
     #[test]
@@ -302,7 +267,7 @@ mod tests {
         write_shard(draft, draft_key, &b);
         assert!(inspect_files(true).unwrap_err().contains("mtp_00.safetensors: DeepSeek checkpoint mismatch"));
         let checkpoint = consensus(&encode(&inspect_files(false).unwrap())).unwrap().0.unwrap();
-        assert_eq!(checkpoint.attested_commit, Some("1".repeat(40)));
+        assert_eq!(checkpoint.attested_commit, "1".repeat(40));
 
         let mut wrong_rank = a.clone();
         wrong_rank["rank"] = json!(1);
@@ -314,9 +279,8 @@ mod tests {
         assert!(inspect_files(true).unwrap_err().contains("stamped for rank 0 of 8, expected rank 0 of 4"));
 
         write_shard(draft, draft_key, &json!({"index_sha256": "a".repeat(64), "rank": 0, "tp_size": 4}));
-        let report = inspect_files(true).unwrap();
-        assert_eq!(report.without_commit, [draft]);
-        assert!(consensus(&encode(&report)).unwrap().0.unwrap().attested_commit.is_none());
+        assert!(consensus(&encode(&inspect_files(true).unwrap())).unwrap().0.is_none(),
+            "a stamp without a commit cannot attest a release");
 
         write_shard(draft, draft_key, &serde_json::Value::Null);
         let (checkpoint, warning) = consensus(&encode(&inspect_files(true).unwrap())).unwrap();
@@ -331,24 +295,24 @@ mod tests {
 
     #[test]
     fn legacy_checkpoint_warns_without_publishing_a_partial_identity() {
-        let known = report(&"a".repeat(64), None);
+        let known = report(&"a".repeat(64), &"1".repeat(40));
         let (checkpoint, warning) = consensus(&[encode(&known), encode(&Report::default())].concat()).unwrap();
         assert!(checkpoint.is_none());
         assert!(warning.unwrap().contains("ranks [1]; pack it again from the original snapshot"));
     }
 
     #[test]
-    fn response_distinguishes_known_and_unknown_checkpoint_without_guessing_commit() {
+    fn response_labels_the_index_independently_of_the_attested_commit() {
         for (sha, release) in [
             ("defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e", Some("DeepSeek-V4.1-Flash-1214")),
             ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", None),
         ] {
-            let (identity, warning) = consensus(&encode(&report(sha, None))).unwrap();
+            let (identity, warning) = consensus(&encode(&report(sha, &"1".repeat(40)))).unwrap();
             assert!(warning.is_none());
             let json = serde_json::to_value(identity.unwrap()).unwrap();
             assert_eq!(json["index_sha256"], sha);
             assert_eq!(json["release"].as_str(), release);
-            assert!(json.get("attested_commit").is_none());
+            assert_eq!(json["attested_commit"], "1".repeat(40));
         }
     }
 }

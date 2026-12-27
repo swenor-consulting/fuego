@@ -7,6 +7,7 @@ tables are visible only to the elected rank. --repair-engram adds Engram to exis
 without re-sharding their backbone.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack, redirect_stdout
 import hashlib
 import json
@@ -26,7 +27,8 @@ from export_engram_token_map import build_token_map
 
 INDEX = "model.safetensors.index.json"
 CHECKPOINT = "fuego_checkpoint"
-RELEASES = Path(__file__).resolve().parents[1] / "crates/model/deepseek_releases.json"
+MANIFEST = Path(__file__).resolve().parents[1] / "crates/model/deepseek_1214_manifest.json"
+MODEL_JSON = ("config.json", "tokenizer.json", "tokenizer_config.json")
 TOKEN_MAP = "engram_token_map.json"
 BASE_KEYS = ("embed.weight", "norm.weight", "head.weight")
 ENGRAM_SMALL = ("q_weight", "k_weight", "wkv.weight", "wkv.scale")
@@ -48,62 +50,53 @@ def read_json(path):
         return json.load(f)
 
 
+def read_header(file):
+    file.seek(0)
+    length = file.read(8)
+    if len(length) != 8:
+        raise ValueError(f"{file.name}: incomplete safetensors header")
+    hlen = struct.unpack("<Q", length)[0]
+    if hlen > min(100_000_000, os.fstat(file.fileno()).st_size - 8):
+        raise ValueError(f"{file.name}: invalid safetensors header length {hlen}")
+    header = json.loads(file.read(hlen))
+    metadata = header.pop("__metadata__", {})
+    return 8 + hlen, header, metadata
+
+
 def read_safetensors_header(path, *, include_metadata=False):
     # Don't read into the first tensor as a side effect of buffered header reads.
-    with open(path, "rb", buffering=0) as f:
-        length = f.read(8)
-        if len(length) != 8:
-            raise ValueError(f"{path}: incomplete safetensors header")
-        hlen = struct.unpack("<Q", length)[0]
-        if hlen > min(100_000_000, path.stat().st_size - 8):
-            raise ValueError(f"{path}: invalid safetensors header length {hlen}")
-        hdr = json.loads(f.read(hlen))
-    metadata = hdr.pop("__metadata__", {})
-    if include_metadata:
-        return 8 + hlen, hdr, metadata
-    return 8 + hlen, hdr
+    with open(path, "rb", buffering=0) as file:
+        base, header, metadata = read_header(file)
+    return (base, header, metadata) if include_metadata else (base, header)
 
 
-def source_commit(directory, index_bytes, digest):
-    index = directory / INDEX
-    if (re.fullmatch(r"[a-f0-9]{40}", directory.name) and directory.parent.name == "snapshots"
-            and directory.parent.parent.name.startswith("models--") and index.is_symlink()
-            and index.resolve().parent == directory.parent.parent.resolve() / "blobs"):
-        return directory.name
-    metadata = directory / ".cache/huggingface/download" / f"{INDEX}.metadata"
-    if metadata.is_file():
-        lines = metadata.read_text().splitlines()
-        if len(lines) >= 2 and re.fullmatch(r"[a-f0-9]{40}", lines[0]):
-            etag = lines[1]
-            if etag == digest or etag == hashlib.sha1(
-                f"blob {len(index_bytes)}\0".encode() + index_bytes
-            ).hexdigest():
-                return lines[0]
-    return None
+def file_digest(file, digest=None):
+    if digest is None:
+        digest = hashlib.sha256()
+    buf = bytearray(8 * 1024 * 1024)
+    chunk = memoryview(buf)
+    while n := file.readinto(buf):
+        digest.update(chunk[:n])
+    return digest.hexdigest()
 
 
 def match_checkpoint(first, second, component):
     if first is None or second is None:
         return
-    if (first["index_sha256"] != second["index_sha256"]
-            or (first.get("commit") and second.get("commit") and first["commit"] != second["commit"])):
+    if first["index_sha256"] != second["index_sha256"] or first.get("commit") != second.get("commit"):
         raise ValueError(f"{component}: DeepSeek checkpoint mismatch: {first} vs {second}")
 
 
 def rank_stamp(checkpoint, rank, tp_size):
     if not 0 <= rank < tp_size:
         raise ValueError(f"r{rank} is outside TP{tp_size}")
-    return checkpoint | {"rank": rank, "tp_size": tp_size}
+    return None if checkpoint is None else checkpoint | {"rank": rank, "tp_size": tp_size}
 
 
 def repair_stamp(original, checkpoint, rank, tp_size, component):
     if original is not None and (original.get("rank"), original.get("tp_size")) != (rank, tp_size):
         raise ValueError(f"{component}: checkpoint stamp does not belong to rank {rank} of {tp_size}")
     match_checkpoint(original, checkpoint, component)
-    if checkpoint is None:
-        return None
-    if original is not None and "commit" in original and "commit" not in checkpoint:
-        checkpoint = checkpoint | {"commit": original["commit"]}
     return rank_stamp(checkpoint, rank, tp_size)
 
 
@@ -116,22 +109,81 @@ class Source:
 
     def __init__(self, directory, stack):
         self.directory = directory.absolute()
-        index_bytes = (directory / INDEX).read_bytes()
-        self.weight_map = json.loads(index_bytes)["weight_map"]
-        digest = hashlib.sha256(index_bytes).hexdigest()
-        self.checkpoint = {"index_sha256": digest}
-        if release := read_json(RELEASES).get(digest):
-            self.checkpoint["release"] = release["release"]
-        if commit := source_commit(self.directory, index_bytes, digest):
-            self.checkpoint["commit"] = commit
+        self.json = {INDEX: (directory / INDEX).read_bytes()}
+        self.weight_map = json.loads(self.json[INDEX])["weight_map"]
+        self.checkpoint = None
+        self.digests = {}
         self.stack = stack
         self.headers = {}
         self.files = {}
 
+    def json_bytes(self, filename):
+        if filename not in self.json:
+            self.json[filename] = (self.directory / filename).read_bytes()
+        return self.json[filename]
+
+    @staticmethod
+    def version(file):
+        stat = os.fstat(file.fileno())
+        return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    @contextmanager
+    def input_file(self, filename):
+        if filename not in self.files:
+            file = self.stack.enter_context((self.directory / filename).open("rb", buffering=0))
+            self.files[filename] = (file, self.version(file))
+        file, version = self.files[filename]
+        if self.version(file) != version:
+            raise ValueError(f"{filename}: source changed while packing")
+        yield file
+        if self.version(file) != version:
+            raise ValueError(f"{filename}: source changed while packing")
+
+    def verify(self, tensors, json_files, allow_unverified):
+        if allow_unverified:
+            print("[shard] release unknown: --allow-unverified skips source verification", flush=True)
+            return
+        started = time.monotonic()
+        manifest = read_json(MANIFEST)
+        expected = manifest["sha256"]
+        digests = {name: hashlib.sha256(self.json_bytes(name)).hexdigest() for name in (INDEX, *json_files)}
+        for name, actual in digests.items():
+            if actual != expected.get(name):
+                raise ValueError(f"{name}: source SHA-256 does not match the official manifest; "
+                                 "use --allow-unverified to pack without a release stamp")
+        names = sorted({self.weight_map[name] for name in tensors})
+
+        def compare(entry):
+            name, file = entry
+            if name not in expected:
+                raise ValueError(f"{name}: file not in the official manifest")
+            file.seek(0)
+            if file_digest(file) != expected[name]:
+                raise ValueError(f"{name}: source SHA-256 does not match the official manifest; "
+                                 "use --allow-unverified to pack without a release stamp")
+
+        # Hold the verified descriptors for the subsequent slicer and table copy.
+        # Each worker owns a distinct file offset.
+        with ExitStack() as checks, ThreadPoolExecutor(max_workers=4) as readers:
+            entries = [(name, checks.enter_context(self.input_file(name))) for name in names]
+            for _ in readers.map(compare, entries):
+                pass
+        self.digests = {name: expected[name] for name in names}
+        self.checkpoint = {"index_sha256": digests[INDEX], "commit": manifest["commit"]}
+        print(f"[shard] verified {len(names)} weight files in {time.monotonic() - started:.1f}s: "
+              f"{self.checkpoint}", flush=True)
+
     def header(self, filename):
         if filename not in self.headers:
-            self.headers[filename] = read_safetensors_header(self.directory / filename)
-        return self.headers[filename]
+            with self.input_file(filename) as file:
+                self.headers[filename] = read_header(file)
+        base, header, _ = self.headers[filename]
+        return base, header
+
+    def copy_table(self, filename, dest, checkpoint):
+        base, header = self.header(filename)
+        with self.input_file(filename) as file:
+            write_stamped_copy(file, dest, base, header, self.headers[filename][2], checkpoint)
 
     def locate(self, name):
         filename = self.weight_map[name]
@@ -142,22 +194,21 @@ class Source:
 
     def read(self, name):
         filename, base, meta = self.locate(name)
-        if filename not in self.files:
-            self.files[filename] = self.stack.enter_context(
-                (self.directory / filename).open("rb", buffering=0)
-            )
-        f = self.files[filename]
         start, end = meta["data_offsets"]
-        f.seek(base + start)
-        raw = f.read(end - start)
+        with self.input_file(filename) as file:
+            file.seek(base + start)
+            raw = file.read(end - start)
         if len(raw) != end - start:
             raise ValueError(f"short read for {name} in {filename}")
         return meta["dtype"], meta["shape"], raw
 
 
-def write_safetensors(path, tensors, checkpoint=None):
+def write_safetensors(path, tensors, checkpoint=None, *, extra_metadata=None):
     """tensors: dict[name -> (dtype_str, shape_list, bytes_or_bytearray)]"""
-    header = {} if checkpoint is None else {"__metadata__": {CHECKPOINT: json.dumps(checkpoint)}}
+    metadata = {} if checkpoint is None else {CHECKPOINT: json.dumps(checkpoint)}
+    if extra_metadata:
+        metadata.update(extra_metadata)
+    header = {"__metadata__": metadata} if metadata else {}
     offset = 0
     ordered = sorted(tensors.items())
     for name, (dtype, shape, raw) in ordered:
@@ -177,14 +228,13 @@ def write_header(file, header):
     file.write(data)
 
 
-def stream_stamped_copy(src, dest, checkpoint):
-    base, header, metadata = read_safetensors_header(src, include_metadata=True)
-    metadata.pop(CHECKPOINT, None)
+def write_stamped_copy(source, dest, base, header, metadata, checkpoint):
+    metadata = {k: v for k, v in metadata.items() if k != CHECKPOINT}
     if checkpoint is not None:
         metadata[CHECKPOINT] = json.dumps(checkpoint)
     if metadata:
-        header["__metadata__"] = metadata
-    with src.open("rb") as source, dest.open("wb") as output:
+        header = header | {"__metadata__": metadata}
+    with dest.open("wb") as output:
         source.seek(base)
         write_header(output, header)
         shutil.copyfileobj(source, output, length=8 * 1024 * 1024)
@@ -379,7 +429,8 @@ def engram_plan(cfg, source, active_layers):
             raise ValueError(f"{prefix}: embed.weight and embed.scale must share a source file")
     for name, spec in engram_specs(cfg, active_layers, include_tables=True).items():
         filename, base, meta = source.locate(name)
-        validate_tensor(name, meta, spec, (source.directory / filename).stat().st_size - base)
+        with source.input_file(filename) as file:
+            validate_tensor(name, meta, spec, os.fstat(file.fileno()).st_size - base)
         tensors[name] = filename
 
     tables = {name for name in tensors if ".engram.embed." in name}
@@ -418,16 +469,22 @@ def check_engram_destination(path):
     return path
 
 
-def table_current(src, dest, link, checkpoint):
+def table_current(source, filename, dest, link, checkpoint):
     if link:
-        return dest.is_symlink() and dest.readlink() == src
-    if dest.is_symlink() or not dest.is_file():
+        return dest.is_symlink() and dest.readlink() == source.directory / filename
+    if checkpoint is None or dest.is_symlink() or not dest.is_file():
         return False
-    old_base, old_header, old_metadata = read_safetensors_header(dest, include_metadata=True)
-    new_base, new_header = read_safetensors_header(src)
-    return (old_metadata.get(CHECKPOINT) == json.dumps(checkpoint)
-            and old_header == new_header
-            and dest.stat().st_size - old_base == src.stat().st_size - new_base)
+    with dest.open("rb", buffering=0) as old:
+        old_base, old_header, old_metadata = read_header(old)
+        new_base, new_header = source.header(filename)
+        if old_metadata.get(CHECKPOINT) != json.dumps(checkpoint) or old_header != new_header:
+            return False
+        # The existing table must still match the official payload, not just its tag.
+        with source.input_file(filename) as official:
+            official.seek(0)
+            digest = hashlib.sha256(official.read(new_base))
+        old.seek(old_base)
+        return file_digest(old, digest) == source.digests[filename]
 
 
 def is_managed_file(filename):
@@ -521,13 +578,13 @@ def install_engram(source, plan, token_map, out_dirs, indices, old_files, owner,
             )))
             if rank == owner:
                 for original, filename in table_files.items():
-                    src, dest = source.directory / original, directory / filename
-                    if not table_current(src, dest, link, checkpoints[rank]):
+                    dest = directory / filename
+                    if not table_current(source, original, dest, link, checkpoints[rank]):
                         pending = stage_output(dest, tmp, payloads)
                         if link:
-                            pending.symlink_to(src)
+                            pending.symlink_to(source.directory / original)
                         else:
-                            stream_stamped_copy(src, pending, checkpoints[rank])
+                            source.copy_table(original, pending, checkpoints[rank])
             if rank in small:
                 pending = stage_output(directory / SMALL_FILE, tmp, payloads)
                 write_safetensors(pending, {name: extracted[name] for name in small[rank]}, checkpoints[rank])
@@ -631,7 +688,14 @@ def shard(args, cfg, source, engram):
         raise ValueError("--layers contains an out-of-range backbone layer")
     names_by_layer, omitted_vision, omitted_layers = layer_plan(cfg, source, selected, all_layers, engram)
     plan = engram_plan(cfg, source, selected & set(cfg.get("engram_layer_ids", [])))
-    token_map = build_token_map(source.directory / "tokenizer.json", cfg) if plan[0] else None
+    json_files = MODEL_JSON if not args.allow_unverified else tuple(
+        name for name in MODEL_JSON if (source.directory / name).is_file()
+    )
+    used = {*BASE_KEYS, *plan[0]}
+    for names in names_by_layer.values():
+        used.update(names)
+    source.verify(used, json_files, args.allow_unverified)
+    token_map = build_token_map(source.json_bytes("tokenizer.json"), cfg) if plan[0] else None
     t0 = time.time()
 
     out_dirs = {rank: args.out_root / f"r{rank}" for rank in range(tp)}
@@ -641,10 +705,8 @@ def shard(args, cfg, source, engram):
         directory.mkdir(parents=True, exist_ok=True)
         index_path = directory / INDEX
         old_files[rank] = managed_engram_files(read_json(index_path)["weight_map"]) if index_path.is_file() else set()
-        for filename in ("config.json", "tokenizer.json", "tokenizer_config.json"):
-            src = source.directory / filename
-            if src.is_file():
-                shutil.copy2(src, directory / filename)
+        for filename in json_files:
+            (directory / filename).write_bytes(source.json_bytes(filename))
 
     # Base tensors may live in three different official files.
     embed = source.read("embed.weight")
@@ -672,7 +734,7 @@ def shard(args, cfg, source, engram):
 
     checkpoints = {r: rank_stamp(source.checkpoint, r, tp) for r in out_dirs}
     indices = {
-        r: {"metadata": {"format": "fuego-ds1214-tp", CHECKPOINT: checkpoints[r]}, "weight_map": wm}
+        r: {"metadata": {"format": "fuego-ds1214-tp"} | tag(checkpoints[r]), "weight_map": wm}
         for r, wm in enumerate(weight_maps)
     }
     install_engram(
@@ -717,14 +779,23 @@ def repair_index(directory, rank, cfg):
     return index, old_files, old_tables, layers
 
 
+def json_digest(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
 def export_small_engram(bundle, source, cfg, active_layers, token_map, checkpoint):
     prefix_keys = {"hidden_size", "vocab_size", "hc_mult", "num_hidden_layers"}
     snapshot = {key: val for key, val in cfg.items() if key in prefix_keys or key.startswith("engram_")}
     tensors = {name: source.read(name) for name in engram_specs(cfg, active_layers, include_tables=False)}
     bundle.mkdir(parents=True, exist_ok=True)
+    transfer_map = token_map | {"repair_text_config": snapshot} | tag(checkpoint)
     with atomic_output(check_engram_destination(bundle / SMALL_FILE)) as pending:
-        write_safetensors(pending, tensors, checkpoint)
-    write_json(bundle / TOKEN_MAP, token_map | {"repair_text_config": snapshot} | tag(checkpoint))
+        metadata = {"transfer_map_sha256": json_digest(transfer_map)} if checkpoint is not None else None
+        write_safetensors(pending, tensors, checkpoint, extra_metadata=metadata)
+        if checkpoint is not None:
+            with pending.open("rb", buffering=0) as file:
+                transfer_map["transfer_payload_sha256"] = file_digest(file)
+    write_json(bundle / TOKEN_MAP, transfer_map)
     print(f"[shard] transfer {bundle / SMALL_FILE} and {bundle / TOKEN_MAP} to each non-owner")
 
 
@@ -735,6 +806,8 @@ def repair_from_small_engram(args):
         raise ValueError(f"offline repair requires an existing rank pack and config.json: {directory}")
     bundle = args.engram_small_from
     token_map = read_json(bundle / TOKEN_MAP)
+    payload_digest = token_map.pop("transfer_payload_sha256", None)
+    transfer_map_digest = json_digest(token_map) if CHECKPOINT in token_map and not args.allow_unverified else None
     cfg = token_map.pop("repair_text_config")
     config = repair_config(directory, rank, {"text_config": cfg})
     index, old_files, old_tables, layers = repair_index(directory, rank, cfg)
@@ -773,18 +846,28 @@ def repair_from_small_engram(args):
     if small_checkpoint != map_checkpoint:
         raise ValueError(f"{bundle}: Engram transfer files have different checkpoint stamps")
     pack_checkpoint = index.get("metadata", {}).get(CHECKPOINT)
-    if pack_checkpoint is not None and small_checkpoint is None:
-        raise ValueError("Engram transfer has no checkpoint identity; export it again from the original snapshot")
+    if not args.allow_unverified:
+        if small_checkpoint is None:
+            raise ValueError("Engram transfer has no checkpoint identity; export it again or use --allow-unverified")
+        if transfer_map_digest != metadata.get("transfer_map_sha256"):
+            raise ValueError(f"{bundle / TOKEN_MAP}: Engram transfer map SHA-256 mismatch; export it again")
+    metadata.pop("transfer_map_sha256", None)
     tp = args.tp or (pack_checkpoint or small_checkpoint or {}).get("tp_size", 4)
     if small_checkpoint is not None and (small_checkpoint.get("rank"), small_checkpoint.get("tp_size")) != (args.engram_rank, tp):
         raise ValueError(f"{bundle}: checkpoint stamp does not belong to the Engram owner rank {args.engram_rank} of {tp}")
-    checkpoint = repair_stamp(pack_checkpoint, small_checkpoint, rank, tp, directory)
+    checkpoint = repair_stamp(pack_checkpoint, None if args.allow_unverified else small_checkpoint, rank, tp, directory)
     index["weight_map"].update(dict.fromkeys(expected, SMALL_FILE))
     check_engram_destination(directory / SMALL_FILE)
     with tempfile.TemporaryDirectory(dir=directory, prefix=".fuego-pack-") as tmp:
         tmp = Path(tmp)
         updates = []
-        stream_stamped_copy(payload, stage_output(directory / SMALL_FILE, tmp, updates), checkpoint)
+        with payload.open("rb", buffering=0) as file:
+            version = Source.version(file)
+            if checkpoint is not None and file_digest(file) != payload_digest:
+                raise ValueError(f"{payload}: Engram transfer payload SHA-256 mismatch; export it again")
+            write_stamped_copy(file, stage_output(directory / SMALL_FILE, tmp, updates), base, header, metadata, checkpoint)
+            if Source.version(file) != version:
+                raise ValueError(f"{payload}: Engram transfer changed while packing")
         stage_output(directory / TOKEN_MAP, tmp, updates).write_text(json.dumps(token_map | tag(checkpoint)))
         if config is not None:
             stage_output(directory / "config.json", tmp, updates).write_text(json.dumps(config))
@@ -828,15 +911,11 @@ def repair_engram(args, official_config, source):
     rank_layers = []
     config_updates = {}
     retain_tables = {}
-    checkpoints = {}
     for rank, directory in out_dirs.items():
         config = repair_config(directory, rank, official_config)
         if config is not None:
             config_updates[directory / "config.json"] = config
         indices[rank], old_files[rank], old_tables, layers = repair_index(directory, rank, cfg)
-        existing = indices[rank].get("metadata", {}).get(CHECKPOINT)
-        tp = args.tp or (len(out_dirs) if args.repair_rank is None else (existing or {}).get("tp_size", 4))
-        checkpoints[rank] = repair_stamp(existing, source.checkpoint, rank, tp, directory)
         if args.repair_rank is not None and rank != args.engram_rank:
             retain_tables[rank] = old_tables
         rank_layers.append(layers)
@@ -845,7 +924,14 @@ def repair_engram(args, official_config, source):
     if args.export_engram_small is not None and rank_layers[0] != set(cfg["engram_layer_ids"]):
         raise ValueError("small Engram export requires all configured Engram layers")
     plan = engram_plan(cfg, source, rank_layers[0])
-    token_map = build_token_map(source.directory / "tokenizer.json", cfg) if plan[0] else None
+    json_files = ("config.json", "tokenizer.json") if plan[0] else ("config.json",)
+    source.verify(plan[0], json_files, args.allow_unverified)
+    checkpoints = {}
+    for rank, directory in out_dirs.items():
+        existing = indices[rank].get("metadata", {}).get(CHECKPOINT)
+        tp = args.tp or (len(out_dirs) if args.repair_rank is None else (existing or {}).get("tp_size", 4))
+        checkpoints[rank] = repair_stamp(existing, source.checkpoint, rank, tp, directory)
+    token_map = build_token_map(source.json_bytes("tokenizer.json"), cfg) if plan[0] else None
     install_engram(
         source, plan, token_map, out_dirs, indices, old_files, args.engram_rank,
         args.link_engram_tables, checkpoints, config_updates, retain_tables,
@@ -873,7 +959,7 @@ def build_pack(args, cfg, source, engram):
     with tempfile.NamedTemporaryFile(mode="w", dir=args.out_root, prefix="pack-build-",
                                      suffix=".log", delete=False) as log:
         with redirect_stdout(BuildLog(log)):
-            print(f"[shard] checkpoint {source.checkpoint}; build log {log.name}", flush=True)
+            print(f"[shard] build log {log.name}", flush=True)
             try:
                 shard(args, cfg, source, engram)
             except (OSError, ValueError, KeyError) as e:
@@ -891,6 +977,7 @@ def main(argv=None):
     ap.add_argument("--layers", default="all", help="'all' or comma-separated backbone layers (skips MTP)")
     ap.add_argument("--engram-rank", default=0, type=int, help="sole Engram table owner (default: 0)")
     ap.add_argument("--link-engram-tables", action="store_true", help="link official tables instead of copying and stamping them")
+    ap.add_argument("--allow-unverified", action="store_true", help="skip official source verification and do not stamp new files")
     ap.add_argument("--repair-engram", action="store_true", help="add Engram to existing packs without rewriting backbone shards")
     ap.add_argument("--repair-rank", type=int, help="operate on only this locally present rank")
     ap.add_argument("--export-engram-small", type=Path, help="write the two transfer files while repairing the owner")
@@ -918,10 +1005,10 @@ def main(argv=None):
         if args.engram_small_from is not None:
             repair_from_small_engram(args)
             return
-        official_config = read_json(args.src_dir / "config.json")
-        cfg = official_config["text_config"]
         with ExitStack() as stack:
             source = Source(args.src_dir, stack)
+            official_config = json.loads(source.json_bytes("config.json"))
+            cfg = official_config["text_config"]
             if args.repair_engram:
                 engram_names(cfg, source)
                 repair_engram(args, official_config, source)

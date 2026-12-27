@@ -112,16 +112,20 @@ The Engram tables (about 190 GB) are copied and stamped by default; use
 accessible, and accept an unknown release when serving with those tables.
 Keep the `pack-build-*.log` file saved next to the rank directories.
 
-New packs stamp the original checkpoint index SHA-256, the Hugging Face commit
-when known, and the rank and TP size on the rank index and packed weights.
-Startup refuses conflicting stamps or weights from the wrong rank, including
-active Engram and DSpark files. Both
-`/health` and the model entry in `/v1/models` report `weights_checkpoint`:
-`release` is a label derived from `index_sha256`, while `attested_commit`
-is present only when every active component records that same commit.
-A pack with missing stamps still starts with a warning and reports
-`weights_checkpoint: null`; rebuild it from the original snapshot to attest its
-release.
+The packer and Engram repair verify the complete contents of the official
+1214 files they use against the pinned SHA-256 manifest. A mismatch stops the
+operation before it writes stamped weights. Use `--allow-unverified` for
+other releases or to deliberately skip verification; new files then carry no
+stamp and are served as release unknown. The pack build log records how long
+verification took.
+
+Verified weights, rank indexes and Engram token maps carry the original index
+SHA-256, Hugging Face commit, rank and TP size. Startup reads the stamps
+without hashing tensors and refuses either conflicting stamps or active
+weights from the wrong rank. `/health` and the model entry in `/v1/models`
+report `weights_checkpoint` with the release, index digest and
+`attested_commit` only when all active components agree. Missing stamps
+produce a warning and `weights_checkpoint: null`.
 
 To repair an existing pack when only rank 2 has its exact source snapshot, stop
 all ranks. Repair rank 2 first so the new owner is ready before the other ranks
@@ -131,7 +135,7 @@ and extract the two transfer files:
 ```bash
 python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek \
   --out-root /models/deepseek-tp4 --repair-engram --repair-rank 2 --engram-rank 2 \
-  --export-engram-small /tmp/deepseek-engram
+  --link-engram-tables --export-engram-small /tmp/deepseek-engram
 ```
 
 Transfer only `engram-small.safetensors` and `engram_token_map.json` from that
