@@ -1322,7 +1322,7 @@ impl DeepSeekV41Runner {
                     return Err(format!("layers.{}.engram is enabled but its layer was not selected; load all Engram layers or use --no-engram", l.layer_id));
                 }
             }
-            let provenance = deepseek_checkpoint::inspect(&store, checkpoint.as_ref(), load_dspark)?;
+            let provenance = deepseek_checkpoint::inspect(&store, checkpoint.as_ref(), load_dspark, tp_rank, tp_size)?;
             Ok((cfg, store, checkpoint, provenance))
         })();
         let ((cfg, store, checkpoint, provenance), ranks) = engram_startup_stage(

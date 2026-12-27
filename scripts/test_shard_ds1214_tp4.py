@@ -157,7 +157,7 @@ class TestDs1214Pack(unittest.TestCase):
             return source_read(source, name)
 
         with mock.patch.object(pack.Source, "read", read_without_tables):
-            output = self.invoke()
+            output = self.invoke("--link-engram-tables")
         self.assertIn("4 intentionally omitted (vision-only)", output)
         for r in range(4):
             with self.subTest(rank=r):
@@ -187,7 +187,7 @@ class TestDs1214Pack(unittest.TestCase):
                     "compressed_vocab_size": 7, "pad_id": 1, "token_map": [0, 0, 1, 2, 3, 4, 5, 6],
                 })
 
-    def test_repair_keeps_backbone_and_copies_tables_only_when_requested(self):
+    def test_repair_keeps_backbone_and_copies_stamped_tables_by_default(self):
         old = {}
         for r in range(4):
             path = self.legacy_rank(r)
@@ -198,7 +198,7 @@ class TestDs1214Pack(unittest.TestCase):
         config_path.write_text(json.dumps({"text_config": config}))
         unrelated = self.out / "r1" / "engram-table-unrelated.safetensors"
         pack.write_safetensors(unrelated, {"other.weight": tensor("BF16", [1])})
-        args = ("--repair-engram", "--engram-rank", "2", "--copy-engram-tables")
+        args = ("--repair-engram", "--engram-rank", "2")
         self.invoke(*args)
         repaired = json.loads(config_path.read_text())["text_config"]
         self.assertEqual(repaired, config | {"engram_layer_ids": self.cfg["engram_layer_ids"]})
@@ -206,7 +206,14 @@ class TestDs1214Pack(unittest.TestCase):
         self.assertEqual(len(table_paths), 2)
         for copy, src in zip(table_paths, self.table_files):
             self.assertFalse(copy.is_symlink())
-            self.assertEqual(copy.read_bytes(), src.read_bytes())
+            base, header, metadata = pack.read_safetensors_header(copy, include_metadata=True)
+            source_base, source_header = pack.read_safetensors_header(src)
+            self.assertEqual(header, source_header)
+            self.assertEqual(copy.read_bytes()[base:], src.read_bytes()[source_base:])
+            self.assertEqual(json.loads(metadata[pack.CHECKPOINT]), {
+                "index_sha256": hashlib.sha256((self.src / INDEX).read_bytes()).hexdigest(),
+                "rank": 2, "tp_size": 4,
+            })
         inodes = [path.stat().st_ino for path in table_paths]
         self.invoke(*args)
         self.assertEqual([path.stat().st_ino for path in table_paths], inodes)
@@ -231,7 +238,7 @@ class TestDs1214Pack(unittest.TestCase):
     def test_failed_table_owner_change_preserves_the_existing_pack(self):
         for rank in range(4):
             self.legacy_rank(rank)
-        self.invoke("--repair-engram", "--copy-engram-tables")
+        self.invoke("--repair-engram")
         old_tables = sorted((self.out / "r0").glob("engram-table-*.safetensors"))
         collision = self.out / "r2" / old_tables[0].name
 
@@ -240,7 +247,7 @@ class TestDs1214Pack(unittest.TestCase):
 
         pack.write_safetensors(collision, {"foreign.weight": tensor("BF16", [1])})
         before = pack_bytes()
-        switch_owner = ("--repair-engram", "--engram-rank", "2", "--copy-engram-tables")
+        switch_owner = ("--repair-engram", "--engram-rank", "2")
         self.assert_rejected("refusing to overwrite non-Engram shard", *switch_owner)
         self.assertTrue(pack_bytes() == before, "failed owner change modified the pack")
         self.assert_engram_visibility(0, owner=0)
@@ -263,7 +270,7 @@ class TestDs1214Pack(unittest.TestCase):
 
     def test_demoting_an_isolated_owner_retains_its_table_copies(self):
         self.legacy_rank(0)
-        self.invoke("--repair-engram", "--repair-rank", "0", "--copy-engram-tables")
+        self.invoke("--repair-engram", "--repair-rank", "0")
         directory = self.out / "r0"
         indexed = (directory / INDEX).read_bytes()
         tables = {p: p.read_bytes() for p in directory.glob("engram-table-*.safetensors")}
@@ -361,7 +368,15 @@ class TestDs1214Pack(unittest.TestCase):
         self.assert_engram_visibility(0, owner=2)
         installed = rank_dir / backbone.name
         self.assertEqual((installed.stat().st_ino, installed.stat().st_mtime_ns, installed.read_bytes()), untouched)
-        self.assertEqual((rank_dir / pack.SMALL_FILE).read_bytes(), original_payload)
+        installed_bundle = rank_dir / pack.SMALL_FILE
+        installed_base, installed_header, metadata = pack.read_safetensors_header(installed_bundle, include_metadata=True)
+        self.assertEqual(installed_header, header)
+        self.assertEqual(installed_bundle.read_bytes()[installed_base:], original_payload[base:])
+        exported = json.loads(original_map)[pack.CHECKPOINT]
+        self.assertEqual(exported["rank"], 2)
+        installed_stamp = json.loads(metadata[pack.CHECKPOINT])
+        self.assertEqual(installed_stamp, exported | {"rank": 0})
+        self.assertEqual(json.loads((rank_dir / pack.TOKEN_MAP).read_bytes())[pack.CHECKPOINT], installed_stamp)
         self.assertEqual(json.loads((rank_dir / "config.json").read_text())["text_config"],
                          self.cfg | {"max_position_embeddings": 1024})
         self.assertFalse(list(rank_dir.glob("engram-table-*")))
@@ -377,80 +392,26 @@ class TestDs1214Pack(unittest.TestCase):
         self.invoke()
         identity = {"index_sha256": hashlib.sha256(index).hexdigest(), "commit": commit}
         for rank in range(4):
-            self.assertEqual(self.index(rank)["metadata"][pack.CHECKPOINT], identity)
+            rank_index = self.index(rank)
+            expected = identity | {"rank": rank, "tp_size": 4}
+            self.assertEqual(rank_index["metadata"][pack.CHECKPOINT], expected)
             directory = self.out / f"r{rank}"
-            files = ("base.safetensors", "mtp_00.safetensors")
-            if rank != 0:
-                files += (pack.SMALL_FILE,)
-            for filename in files:
+            for filename in set(rank_index["weight_map"].values()):
                 _, _, metadata = pack.read_safetensors_header(directory / filename, include_metadata=True)
-                self.assertEqual(json.loads(metadata[pack.CHECKPOINT]), identity, filename)
-            self.assertEqual(json.loads((directory / pack.TOKEN_MAP).read_bytes())[pack.CHECKPOINT], identity)
+                self.assertEqual(json.loads(metadata[pack.CHECKPOINT]), expected, filename)
+            self.assertEqual(json.loads((directory / pack.TOKEN_MAP).read_bytes())[pack.CHECKPOINT], expected)
         log, = self.out.glob("pack-build-*.log")
         self.assertIn("source index audit:", log.read_text())
         self.assertIn(identity["index_sha256"], log.read_text())
 
-    def test_retrofit_checks_legacy_weights_on_every_rank_before_writing(self):
-        self.invoke()
-        shard_state, original_indices = {}, {}
-        for rank in range(4):
-            directory = self.out / f"r{rank}"
-            index = self.index(rank)
-            index["metadata"] = {"format": "fuego-ds1214-tp"}
-            index_file = directory / INDEX
-            index_file.write_text(json.dumps(index))
-            original_indices[index_file] = index_file.read_bytes()
-            token_file = directory / pack.TOKEN_MAP
-            token_map = json.loads(token_file.read_bytes())
-            token_map.pop(pack.CHECKPOINT)
-            token_file.write_text(json.dumps(token_map))
-            original_indices[token_file] = token_file.read_bytes()
-            for filename in set(index["weight_map"].values()):
-                path = directory / filename
-                if not path.is_symlink():
-                    base, header = pack.read_safetensors_header(path)
-                    pack.write_safetensors(path, {
-                        n: (m["dtype"], m["shape"], self.raw((path, base, m)))
-                        for n, m in header.items()
-                    })
-                stat = path.lstat()
-                shard_state[path] = (stat.st_ino, stat.st_mtime_ns, path.read_bytes())
-
-        index_file = self.src / INDEX
-        original_index = index_file.read_bytes()
-        index_file.write_bytes(original_index + b"\n")
-        source_file = self.src / self.wm["mtp.0.ffn.experts.0.w1.weight"]
-        original_weights = source_file.read_bytes()
-        base, header = pack.read_safetensors_header(source_file)
-        start, _ = header["mtp.0.ffn.experts.0.w1.weight"]["data_offsets"]
-        with source_file.open("r+b") as f:
-            f.seek(base + start + 3 * 32 * 16)
-            f.write(b"\xff")
-        self.assert_rejected("r3: mtp.0.ffn.experts_packed.w1.weight expert 0 differs", "--record-checkpoint")
-        self.assertEqual({p: p.read_bytes() for p in original_indices}, original_indices)
-
-        source_file.write_bytes(original_weights)
-        index_file.write_bytes(original_index)
-        self.invoke("--record-checkpoint")
-        for rank in range(4):
-            index = self.index(rank)
-            self.assertEqual(index["metadata"][pack.CHECKPOINT],
-                             {"index_sha256": hashlib.sha256(original_index).hexdigest()})
-            self.assertEqual(set(index["metadata"][pack.UNTAGGED]), set(index["weight_map"].values()))
-        for path, state in shard_state.items():
-            stat = path.lstat()
-            self.assertEqual((stat.st_ino, stat.st_mtime_ns, path.read_bytes()), state)
-
-        # A re-run must retain the original binding even if a changed byte
-        # is outside the retrofit's source tensor witnesses.
-        base_file = self.out / "r3/base.safetensors"
-        offset, header = pack.read_safetensors_header(base_file)
-        with base_file.open("r+b") as f:
-            f.seek(offset + header["embed.weight"]["data_offsets"][0])
-            f.write(b"\xff")
-        recorded = {p: p.read_bytes() for p in original_indices}
-        self.assert_rejected("base.safetensors differs from its recorded file sample", "--record-checkpoint")
-        self.assertEqual({p: p.read_bytes() for p in recorded}, recorded)
+        # An index-only download may repair the same release without downgrading
+        # its existing commit, but an altered index cannot repair a stamped pack.
+        download_info.unlink()
+        self.invoke("--repair-engram")
+        _, _, metadata = pack.read_safetensors_header(self.out / "r1" / pack.SMALL_FILE, include_metadata=True)
+        self.assertEqual(json.loads(metadata[pack.CHECKPOINT])["commit"], commit)
+        (self.src / INDEX).write_bytes(index + b"\n")
+        self.assert_rejected("DeepSeek checkpoint mismatch", "--repair-engram")
 
     def test_refuses_near_miss_vision_name_instead_of_silently_excluding_it(self):
         name = "vision.blocks.32.norm1.weight"

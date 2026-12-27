@@ -107,32 +107,21 @@ python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek \
 
 Deploy `r0`–`r3` to their corresponding ranks. Every rank needs the small Engram
 weights and its token map. Only `--engram-rank` needs the two large table shards.
-They are symlinked to the official files by default; keep the snapshot accessible
-at that path on the owner, or pass `--copy-engram-tables` to copy them onto that
-rank. Keep the `pack-build-*.log` file saved next to the rank directories.
+The Engram tables (about 190 GB) are copied and stamped by default; use
+`--link-engram-tables` to save disk space on the owner, keep the source snapshot
+accessible, and accept an unknown release when serving with those tables.
+Keep the `pack-build-*.log` file saved next to the rank directories.
 
-New packs record the SHA-256 of the original checkpoint index and the Hugging
-Face commit when download metadata identifies it. Startup refuses conflicting
-checkpoint identities across ranks, including Engram and DSpark. Both
+New packs stamp the original checkpoint index SHA-256, the Hugging Face commit
+when known, and the rank and TP size on the rank index and packed weights.
+Startup refuses conflicting stamps or weights from the wrong rank, including
+active Engram and DSpark files. Both
 `/health` and the model entry in `/v1/models` report `weights_checkpoint`:
 `release` is a label derived from `index_sha256`, while `attested_commit`
 is present only when every active component records that same commit.
-A legacy pack with incomplete index identity still starts with a warning
-and reports `weights_checkpoint: null`.
-
-To record the identity of an existing pack, stop all ranks. Run the following
-on each rank with access to the **original** snapshot, using its rank number:
-
-```bash
-python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek \
-  --out-root /models/deepseek-tp4 --record-checkpoint --repair-rank 0
-```
-
-Omit `--repair-rank` if all rank directories are local. The command checks
-tensor bytes, including a routed-expert slice from each backbone and DSpark
-layer and samples of the original Engram tables. It updates only metadata
-and does not copy or rewrite weights. This checks for accidental release
-mixes; it is not a full checksum of every weight.
+A pack with missing stamps still starts with a warning and reports
+`weights_checkpoint: null`; rebuild it from the original snapshot to attest its
+release.
 
 To repair an existing pack when only rank 2 has its exact source snapshot, stop
 all ranks. Repair rank 2 first so the new owner is ready before the other ranks

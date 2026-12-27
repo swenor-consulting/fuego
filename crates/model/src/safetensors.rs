@@ -115,10 +115,15 @@ impl SafetensorsStore {
         self.index_metadata.as_ref()
     }
 
-    pub(crate) fn checkpoint_files(&self, dspark: bool, engram: bool, table: bool) -> impl Iterator<Item = (&str, &File, Option<&serde_json::Value>)> {
+    pub(crate) fn checkpoint_files(&self, dspark: bool, engram: bool, table: bool) -> impl Iterator<Item = (&str, Option<&serde_json::Value>, bool)> {
         let active = selected_components(dspark, engram, table);
         self.files.iter().filter(move |(_, shard)| shard.components & active != 0)
-            .map(|(name, shard)| (name.as_str(), &shard.file, shard.checkpoint.as_ref()))
+            .map(|(name, shard)| {
+                let linked_table = shard.checkpoint.is_none()
+                    && shard.components & ENGRAM_TABLE != 0
+                    && self.dir.join(name).is_symlink();
+                (name.as_str(), shard.checkpoint.as_ref(), linked_table)
+            })
     }
 
     pub fn has(&self, name: &str) -> bool {

@@ -120,7 +120,7 @@ pub struct EngramTokenMapFile {
     pub compressed_vocab_size: usize,
     pub pad_id: i64,
     pub token_map: Vec<i64>,
-    pub(crate) fuego_checkpoint: Option<crate::deepseek_checkpoint::Identity>,
+    pub(crate) fuego_checkpoint: Option<crate::deepseek_checkpoint::Stamp>,
 }
 
 pub(crate) const ENGRAM_REPAIR: &str =
