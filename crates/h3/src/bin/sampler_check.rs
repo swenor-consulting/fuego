@@ -1,19 +1,21 @@
 use fuego_h3::{
-    fixture::{Fixture, MAX_ROWS},
+    fixture::{Fixture, FIXTURE_HEADER_BUDGET, MAX_ROWS},
     sampler::{sample, NoiseLevels, Passes, Schedule, Step, Streams},
 };
-use std::{env, path::Path, process::ExitCode};
+use std::{env, io::Cursor, path::Path, process::ExitCode};
 
-fn floats(fixture: &mut Fixture, name: &str, shape: &[usize]) -> Result<Vec<f32>, String> {
+type Snapshot = Fixture<Cursor<Vec<u8>>>;
+
+fn floats(fixture: &Snapshot, name: &str, shape: &[usize]) -> Result<Vec<f32>, String> {
     Ok(fixture
-        .read(name, "F32", shape)?
+        .tensor(name, "F32", shape)?
         .chunks_exact(4)
         .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
         .collect())
 }
 
 fn trajectory_tensor(
-    fixture: &mut Fixture,
+    fixture: &Snapshot,
     i: usize,
     stream: &str,
     phase: &str,
@@ -23,7 +25,7 @@ fn trajectory_tensor(
 }
 
 struct Trace {
-    fixture: Fixture,
+    fixture: Snapshot,
     pass: usize,
     worst: f32,
 }
@@ -36,7 +38,7 @@ impl Trace {
         phase: &str,
         actual: &[f32],
     ) -> Result<(), String> {
-        let expected = self.fixture.read(
+        let expected = self.fixture.tensor(
             &format!("step.{pass}.{stream}.{phase}"),
             "F32",
             &[actual.len()],
@@ -74,7 +76,7 @@ impl Step for Trace {
                 self.compare(self.pass - 1, stream, "after", actual)?;
             }
             let name = format!("step.{}.{stream}.velocity", self.pass);
-            let bytes = self.fixture.read(&name, "F32", &[output.len()])?;
+            let bytes = self.fixture.tensor(&name, "F32", &[output.len()])?;
             for (dest, bytes) in output.iter_mut().zip(bytes.chunks_exact(4)) {
                 *dest = f32::from_le_bytes(bytes.try_into().unwrap());
             }
@@ -106,9 +108,15 @@ fn run(args: &[String]) -> Result<(), String> {
         elements(video_len, MAX_ROWS * 96)?,
         elements(audio_len, MAX_ROWS * 32)?,
     );
-    let mut fixture = Fixture::open(Path::new(path), digest, "private H3 sampler trace")?;
     let levels = schedule.levels();
-    let captured = floats(&mut fixture, "schedule", &[levels.len(), 2])?;
+    let payload = 4 * (levels.len() * 2 + (levels.len() - 1) * 3 * (video_len + audio_len));
+    let fixture = Snapshot::open_snapshot(
+        Path::new(path),
+        digest,
+        FIXTURE_HEADER_BUDGET + payload as u64,
+    )
+    .map_err(|e| format!("private H3 sampler trace: {e}"))?;
+    let captured = floats(&fixture, "schedule", &[levels.len(), 2])?;
     for (i, (actual, expected)) in captured.chunks_exact(2).zip(levels).enumerate() {
         // The reference maps video to audio in FP32; the live recipe maps both
         // from the unshifted sigma in FP64 before rounding once.
@@ -121,8 +129,8 @@ fn run(args: &[String]) -> Result<(), String> {
         }
     }
     let state = Streams {
-        video: trajectory_tensor(&mut fixture, 0, "video", "before", video_len)?,
-        audio: trajectory_tensor(&mut fixture, 0, "audio", "before", audio_len)?,
+        video: trajectory_tensor(&fixture, 0, "video", "before", video_len)?,
+        audio: trajectory_tensor(&fixture, 0, "audio", "before", audio_len)?,
     };
     let mut trace = Trace {
         fixture,

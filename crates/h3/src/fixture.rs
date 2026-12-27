@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{Cursor, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -22,8 +22,8 @@ struct Entry {
     data_offsets: [u64; 2],
 }
 
-pub struct Fixture {
-    file: File,
+pub struct Fixture<R = File> {
+    reader: R,
     data: u64,
     bytes: u64,
     entries: BTreeMap<String, serde_json::Value>,
@@ -31,20 +31,48 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn open(path: &Path, sha256: &str, label: &str) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| format!("{label}: {e}"))?;
-        Self::open_checked(file, sha256).map_err(|e| format!("{label}: {e}"))
+        let open = || {
+            let file = File::open(path).map_err(|e| e.to_string())?;
+            let bytes = file.metadata().map_err(|e| e.to_string())?.len();
+            Self::open_checked(file, bytes, sha256)
+        };
+        open().map_err(|e| format!("{label}: {e}"))
+    }
+}
+
+impl Fixture<Cursor<Vec<u8>>> {
+    /// Retain the verified bytes when a proof cannot assume a stable source file.
+    pub fn open_snapshot(path: &Path, sha256: &str, max_bytes: u64) -> Result<Self, String> {
+        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        let bytes = file.metadata().map_err(|e| e.to_string())?.len();
+        if bytes > max_bytes {
+            return Err("safetensors file exceeds snapshot byte limit".into());
+        }
+        let mut snapshot = vec![0; bytes as usize];
+        file.read_exact(&mut snapshot).map_err(|e| e.to_string())?;
+        if file.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+            return Err("safetensors file size changed during snapshot".into());
+        }
+        Self::open_checked(Cursor::new(snapshot), bytes, sha256)
     }
 
-    fn open_checked(mut file: File, sha256: &str) -> Result<Self, String> {
-        let bytes = file.metadata().map_err(|e| e.to_string())?.len();
+    pub fn tensor(&self, name: &str, dtype: &str, shape: &[usize]) -> Result<&[u8], String> {
+        let (offset, len) = self.range(name, dtype, shape)?;
+        let offset = offset as usize;
+        Ok(&self.reader.get_ref()[offset..offset + len])
+    }
+}
+
+impl<R: Read + Seek> Fixture<R> {
+    fn open_checked(mut reader: R, bytes: u64, sha256: &str) -> Result<Self, String> {
         let mut length = [0; 8];
-        file.read_exact(&mut length).map_err(|e| e.to_string())?;
+        reader.read_exact(&mut length).map_err(|e| e.to_string())?;
         let length = u64::from_le_bytes(length);
         if !(2..=MAX_HEADER_BYTES).contains(&length) || length + 8 > bytes {
             return Err("invalid safetensors header length".into());
         }
         let mut header = vec![0; length as usize];
-        file.read_exact(&mut header).map_err(|e| e.to_string())?;
+        reader.read_exact(&mut header).map_err(|e| e.to_string())?;
         let mut hash = Sha256::new();
         hash.update(length.to_le_bytes());
         hash.update(&header);
@@ -52,18 +80,19 @@ impl Fixture {
         let mut rest = bytes - length - 8;
         while rest != 0 {
             let count = rest.min(chunk.len() as u64) as usize;
-            file.read_exact(&mut chunk[..count])
+            reader
+                .read_exact(&mut chunk[..count])
                 .map_err(|e| e.to_string())?;
             hash.update(&chunk[..count]);
             rest -= count as u64;
         }
-        if file.read(&mut chunk[..1]).map_err(|e| e.to_string())? != 0 {
+        if reader.read(&mut chunk[..1]).map_err(|e| e.to_string())? != 0 {
             return Err("safetensors file size changed during hashing".into());
         }
         check_digest(hash, sha256, "safetensors file")?;
         let entries = serde_json::from_slice(&header).map_err(|e| e.to_string())?;
         Ok(Self {
-            file,
+            reader,
             data: length + 8,
             bytes,
             entries,
@@ -89,7 +118,7 @@ impl Fixture {
         }
     }
 
-    pub fn read(&mut self, name: &str, dtype: &str, shape: &[usize]) -> Result<Vec<u8>, String> {
+    fn range(&self, name: &str, dtype: &str, shape: &[usize]) -> Result<(u64, usize), String> {
         let entry = self.entry(name)?;
         if entry.dtype != dtype || entry.shape != shape {
             return Err(format!(
@@ -109,11 +138,18 @@ impl Fixture {
         if end.checked_sub(start) != Some(len as u64) || end > self.bytes - self.data {
             return Err(format!("fixture tensor {name} byte range is invalid"));
         }
+        Ok((self.data + start, len))
+    }
+
+    pub fn read(&mut self, name: &str, dtype: &str, shape: &[usize]) -> Result<Vec<u8>, String> {
+        let (offset, len) = self.range(name, dtype, shape)?;
         let mut data = vec![0; len];
-        self.file
-            .seek(SeekFrom::Start(self.data + start))
+        self.reader
+            .seek(SeekFrom::Start(offset))
             .map_err(|e| e.to_string())?;
-        self.file.read_exact(&mut data).map_err(|e| e.to_string())?;
+        self.reader
+            .read_exact(&mut data)
+            .map_err(|e| e.to_string())?;
         Ok(data)
     }
 }
@@ -210,6 +246,26 @@ mod tests {
             verified.read("tensor", "BF16", &[1, 1]).unwrap(),
             [0x80, 0x3f]
         );
+    }
+
+    #[test]
+    fn changes_to_the_open_file_cannot_change_snapshot_tensor_bytes() {
+        let (file, hash) = LocalFile::safetensors(
+            br#"{"tensor":{"dtype":"BF16","shape":[1,1],"data_offsets":[0,2]}}"#,
+        );
+        let path = file.path();
+        let mut raw = fs::read(&path).unwrap();
+        let limit = raw.len() as u64;
+        let fixture = Fixture::open_snapshot(&path, &hash, limit).unwrap();
+        let last = raw.len() - 1;
+        raw[last] = 0x40;
+        fs::write(&path, raw).unwrap();
+        assert_eq!(
+            fixture.tensor("tensor", "BF16", &[1, 1]).unwrap(),
+            [0x80, 0x3f]
+        );
+        assert!(Fixture::open_snapshot(&path, &hash, limit).is_err());
+        assert!(Fixture::open_snapshot(&path, &hash, limit - 1).is_err());
     }
 
     #[test]
