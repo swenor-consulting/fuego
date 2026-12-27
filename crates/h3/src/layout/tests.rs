@@ -62,8 +62,8 @@ fn fl2va_preserves_text_kinds_and_anchors_keyframes_without_advancing_target_ori
         vec![TextKind::Text, TextKind::Visual, TextKind::Text],
         Video {
             frames: 7,
-            height: 3,
-            width: 5,
+            height: 4,
+            width: 6,
         },
         2,
         Conditioning::Keyframes(&[0, 9]),
@@ -216,6 +216,17 @@ fn layout_refuses_invalid_shapes_and_accepts_the_maximum_packed_length() {
     assert!(build(1, one, 1, Conditioning::References(&[])).is_err());
     assert!(build(1, one, 1, Conditioning::Keyframes(&[7, 3])).is_err());
     assert!(build(1, one, 0, Conditioning::Keyframes(&[])).is_err());
+    for (height, width) in [(3, 2), (2, 3)] {
+        let odd = Video {
+            height,
+            width,
+            ..one
+        };
+        assert!(build(1, odd, 1, Conditioning::Keyframes(&[]))
+            .err()
+            .unwrap()
+            .contains("even latent height and width"));
+    }
     assert!(build(
         1,
         Video {

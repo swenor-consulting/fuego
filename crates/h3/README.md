@@ -175,9 +175,9 @@ BF16 text-refiner matrices with the adapter already merged, not side
 adapter tensors. `h3-stack-check verify-step STEP_ROOT STEP_SHA256`
 preflights the joined inventory and hashes every component without CUDA.
 
-`latent_rows` packs FP32 video and audio into their projection rows, with
-zero bottom/right video padding and all left-side audio rows before the
-right-side rows. It does not run the projections.
+`latent_rows` packs FP32 video and audio into their projection rows and
+reverses that mapping for the raw velocities. Video requires even latent
+height and width; audio places all left-side rows before the right side.
 
 ## Sampler
 
