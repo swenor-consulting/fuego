@@ -17,7 +17,7 @@ const ROPE_PAIRS: usize = 48;
 mod front;
 pub use front::{Front, FrontData, FrontRows, PackedFront};
 mod step;
-pub use step::{Denoiser, StepSpec};
+pub use step::{Capture, CaptureView, Denoiser, StepSpec};
 
 extern "C" {
     fn h3_workspace_bytes(rows: i32, levels: i32) -> usize;

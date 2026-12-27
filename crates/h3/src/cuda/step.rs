@@ -61,6 +61,48 @@ pub struct StepSpec<'a> {
     pub reference_rows: &'a [FrontRows<'a>],
 }
 
+#[derive(Clone, Copy)]
+pub enum Capture {
+    Front,
+    Time,
+    Block(usize),
+    VideoVelocity,
+    AudioVelocity,
+}
+
+/// A transient view of a model stage. The observer must copy any data it
+/// needs before returning; the engine reuses the underlying buffers.
+pub struct CaptureView<'a> {
+    weight: &'a CudaWeight,
+    bytes: usize,
+}
+
+impl CaptureView<'_> {
+    pub fn len(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes == 0
+    }
+
+    pub fn read(&self, offset: usize, output: &mut [u8]) -> Result<(), String> {
+        if offset > self.bytes || output.len() > self.bytes - offset {
+            return Err("H3 capture read exceeds its buffer".into());
+        }
+        let src = self
+            .weight
+            .as_device_ptr()
+            .cast::<u8>()
+            .wrapping_add(offset)
+            .cast();
+        check(
+            unsafe { spark_cuda_memcpy_d2h(output.as_mut_ptr().cast(), src, output.len()) },
+            "H3 capture readback",
+        )
+    }
+}
+
 pub struct Denoiser<'a> {
     front: Front,
     layout: Layout,
@@ -156,22 +198,26 @@ impl<'a> Denoiser<'a> {
     }
 }
 
-impl Step for Denoiser<'_> {
-    type Conditioning = ();
+impl Denoiser<'_> {
+    pub fn geometry(&self) -> (&Layout, &[u8]) {
+        (&self.layout, &self.rope)
+    }
 
-    fn predict(
+    /// Proof entry point for captures whose exact per-stream times are known.
+    /// The sampler itself always derives the live times from its noise levels.
+    pub fn predict_observed(
         &mut self,
         latents: Streams<&[f32]>,
-        _: &(),
-        noise: NoiseLevels,
+        times: Times,
         velocities: Streams<&mut [f32]>,
+        mut observe: impl FnMut(Capture, CaptureView<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
         if velocities.video.len() != latents.video.len()
             || velocities.audio.len() != latents.audio.len()
         {
             return Err("H3 velocity buffers do not match the target streams".into());
         }
-        let routing = self.layout.routing(Times::from_noise(noise)?)?;
+        let routing = self.layout.routing(times)?;
         latent_rows::video(self.video, latents.video, &mut self.packed_video)?;
         latent_rows::audio(self.audio_frames, latents.audio, &mut self.packed_audio)?;
         // The reference sampler casts target latents at model entry. It does
@@ -183,9 +229,30 @@ impl Step for Denoiser<'_> {
         let recipe = packed.weights.recipe;
         let w = &packed.weights.ends;
         let rows = self.layout.positions().len();
-        let other = backend.allocate(rows * WIDTH * 2)?;
+        let state_bytes = rows * WIDTH * 2;
+        observe(
+            Capture::Front,
+            CaptureView {
+                weight: packed.hidden,
+                bytes: state_bytes,
+            },
+        )?;
+        let other = backend.allocate(state_bytes)?;
         let work = backend.allocate(self.work_bytes)?;
         let modulation = encode_time(&mut backend, w, recipe, &routing.levels, &work)?;
+        let (dtype, dim) = recipe.modulation_input();
+        let elem = if dtype == fuego_bundle::Dtype::F32 {
+            4
+        } else {
+            2
+        };
+        observe(
+            Capture::Time,
+            CaptureView {
+                weight: &modulation,
+                bytes: routing.levels.len() * dim * elem,
+            },
+        )?;
         let stack = StackKernel {
             attention: AttentionPlan::new(rows, AttentionKind::Bf16Values)?,
             recipe,
@@ -200,6 +267,13 @@ impl Step for Denoiser<'_> {
             stack
                 .forward(weights, slots[i & 1], slots[(i & 1) ^ 1])
                 .map_err(|e| format!("H3 step b{i:02}: {e}"))?;
+            observe(
+                Capture::Block(i),
+                CaptureView {
+                    weight: slots[(i & 1) ^ 1],
+                    bytes: state_bytes,
+                },
+            )?;
         }
         let hidden = slots[packed.weights.blocks.len() % 2];
         let video = backend.allocate(self.packed_video.len() * 4)?;
@@ -228,6 +302,20 @@ impl Step for Denoiser<'_> {
             unsafe { spark_cuda_sync() },
             "H3 final layer synchronization",
         )?;
+        observe(
+            Capture::VideoVelocity,
+            CaptureView {
+                weight: &video,
+                bytes: self.packed_video.len() * 4,
+            },
+        )?;
+        observe(
+            Capture::AudioVelocity,
+            CaptureView {
+                weight: &audio,
+                bytes: self.packed_audio.len() * 4,
+            },
+        )?;
         read_f32(video.as_device_ptr(), &mut self.packed_video)?;
         read_f32(audio.as_device_ptr(), &mut self.packed_audio)?;
         // The reference casts the velocity to the input's BF16 dtype at
@@ -235,6 +323,25 @@ impl Step for Denoiser<'_> {
         latent_rows::round_model_boundary(&mut self.packed_video, &mut self.packed_audio);
         latent_rows::unpatch_video(self.video, &self.packed_video, velocities.video)?;
         latent_rows::unpack_audio(self.audio_frames, &self.packed_audio, velocities.audio)
+    }
+}
+
+impl Step for Denoiser<'_> {
+    type Conditioning = ();
+
+    fn predict(
+        &mut self,
+        latents: Streams<&[f32]>,
+        _: &(),
+        noise: NoiseLevels,
+        velocities: Streams<&mut [f32]>,
+    ) -> Result<(), String> {
+        self.predict_observed(
+            latents,
+            Times::from_noise(noise)?,
+            velocities,
+            |_, _| Ok(()),
+        )
     }
 }
 
