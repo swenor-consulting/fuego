@@ -33,26 +33,70 @@ pub(crate) fn check_digest(hash: Sha256, expected: &str, label: &str) -> Result<
     }
 }
 
+fn read_case(path: &Path) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|e| format!("H3 case: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CASE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("H3 case: {e}"))?;
+    Ok(bytes)
+}
+
+fn check_case(bytes: &[u8], sha256: &str) -> Result<(), String> {
+    if bytes.len() as u64 > MAX_CASE_BYTES {
+        return Err("H3 case exceeds 8 KiB".into());
+    }
+    if !lower_hex(sha256, 64) {
+        return Err("H3 case digest must be a full lowercase SHA-256".into());
+    }
+    let mut hash = Sha256::new();
+    hash.update(bytes);
+    check_digest(hash, sha256, "H3 case")
+}
+
+/// A maintainer-pinned record binds the two precision roles to one step.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LatentCase {
+    pub recipe: Recipe,
+    pub step_sha256: String,
+    pub bf16_sha256: String,
+    pub fp32_sha256: String,
+    pub video_sigma: f32,
+    pub audio_sigma: f32,
+}
+
+impl LatentCase {
+    pub fn open(path: &Path, sha256: &str) -> Result<Self, String> {
+        let bytes = read_case(path)?;
+        check_case(&bytes, sha256)?;
+        let case: Self =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid H3 latent case record")?;
+        for (sha, name) in [
+            (&case.step_sha256, "step_sha256"),
+            (&case.bf16_sha256, "bf16_sha256"),
+            (&case.fp32_sha256, "fp32_sha256"),
+        ] {
+            if !lower_hex(sha, 64) {
+                return Err(format!(
+                    "H3 latent case {name} must be a full lowercase SHA-256"
+                ));
+            }
+        }
+        if case.bf16_sha256 == case.fp32_sha256 {
+            return Err("H3 latent case requires distinct BF16 and FP32 captures".into());
+        }
+        Ok(case)
+    }
+}
+
 impl Case {
     pub fn open(path: &Path, sha256: &str) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| format!("H3 case: {e}"))?;
-        let mut bytes = Vec::new();
-        file.take(MAX_CASE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("H3 case: {e}"))?;
-        Self::parse(&bytes, sha256)
+        Self::parse(&read_case(path)?, sha256)
     }
 
     fn parse(bytes: &[u8], sha256: &str) -> Result<Self, String> {
-        if bytes.len() as u64 > MAX_CASE_BYTES {
-            return Err("H3 case exceeds 8 KiB".into());
-        }
-        if !lower_hex(sha256, 64) {
-            return Err("H3 case digest must be a full lowercase SHA-256".into());
-        }
-        let mut hash = Sha256::new();
-        hash.update(bytes);
-        check_digest(hash, sha256, "H3 case")?;
+        check_case(bytes, sha256)?;
         let case: Self = serde_json::from_slice(bytes).map_err(|e| format!("H3 case: {e}"))?;
         if case.block >= 50 {
             return Err("H3 case block must be in 0..50".into());

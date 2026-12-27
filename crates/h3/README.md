@@ -184,10 +184,14 @@ prepared text and reference latents and runs all 50 blocks. The heads produce
 raw FP32 `x0 - noise`; at model exit, the velocity rounds once to BF16 and
 returns in original latent order as FP32 with its sign unchanged.
 
-`h3-latent-check STEP_ROOT STEP_SHA256 ORIGINAL_BF16 SHA256 FP32 SHA256
-early|late VIDEO_SIGMA AUDIO_SIGMA BUDGET_MIB` checks one of the four pinned
-real-input geometries from TASK-37. Keep both captures private and unmodified
-while replaying. Supply the actual capture sigmas (not rounded labels).
+`h3-latent-check STEP_ROOT CASE_JSON CASE_SHA256 ORIGINAL_BF16 FP32 BUDGET_MIB`
+checks one of the four pinned real-input cases. The maintainer independently
+pins the case JSON with `recipe` (`fl2va` or `singularity`), `step_sha256`
+(for `step.json`), `bf16_sha256`, `fp32_sha256`, `video_sigma`, and
+`audio_sigma`. Supply the exact FP32 video schedule value and the actual
+FP32 audio sigma from the capture, not rounded labels. The recipe and
+video sigma select the tolerance; there is no separate phase argument.
+Keep the case record and both captures private and unmodified while replaying.
 The BF16 capture contains the target latents, BF16 text, text tags, FP64
 positions and BF16 rotary matrices. Supply **prepared** FP32 conditioning as
 `input.prepared_cond_video_0` and `_1` for FL2VA or
