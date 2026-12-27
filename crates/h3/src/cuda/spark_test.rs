@@ -1,4 +1,5 @@
 use super::*;
+use crate::attention_probe;
 use crate::block::{reference, silu, Geometry, Matrix, Weights};
 use crate::bundle::{AFFINE, FF, HEADS, HEAD_DIM, QKV};
 use std::time::Instant;
@@ -407,42 +408,29 @@ fn attention_products() -> [(AttentionKind, f64); 2] {
 }
 
 fn check_attention_queries(rows: usize) {
-    let selected = [(0, 0), (1023, 41), (1024, 42), (rows - 1, HEADS - 1)];
+    let selected = attention_probe::queries(rows);
     let expected = selected.map(|(query, head)| {
-        let q = std::array::from_fn::<_, HEAD_DIM, _>(|d| {
-            f64::from(attention_sample(0, rows, query, head, d))
-        });
-        let scores: Vec<f64> = (0..rows)
-            .map(|r| {
-                q.iter()
-                    .enumerate()
-                    .map(|(d, x)| x * f64::from(attention_sample(1, rows, r, head, d)))
-                    .sum::<f64>()
-                    / (HEAD_DIM as f64).sqrt()
-            })
-            .collect();
-        let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let mut sums = [0.0; HEAD_DIM];
-        let mut total = 0.0;
-        for (r, score) in scores.into_iter().enumerate() {
-            let weight = (score - max).exp();
-            total += weight;
-            for (d, sum) in sums.iter_mut().enumerate() {
-                *sum += weight * f64::from(attention_sample(2, rows, r, head, d));
-            }
-        }
-        sums.map(|x| (x / total) as f32)
+        attention_probe::oracle(rows, query, head, (0..rows).map(|key| (key, key)))
     });
 
     let measured = attention_products().map(|(kind, limit)| {
-        let out = run_attention(rows, kind, attention_sample);
+        let out = run_attention(rows, kind, attention_probe::operand);
         std::array::from_fn::<_, 4, _>(|i| {
             let (query, head) = selected[i];
             let candidate = read_attention(&out, query * QKV + head * HEAD_DIM, HEAD_DIM);
-            let delta = difference(&candidate, &expected[i], None).unwrap();
-            assert!(
-                delta.passes_output(limit, 0.99998),
-                "{rows} rows, {kind:?}, query {query}, head {head}: disagrees with all-key oracle: {delta:?}"
+            let mut max_error: f64 = 0.0;
+            for (d, (&actual, reference)) in candidate.iter().zip(expected[i]).enumerate() {
+                let err = attention_probe::relative_error(actual, reference);
+                assert!(
+                    err <= limit,
+                    "{rows} rows, {kind:?}, query {query}, head {head}, component {d}: \
+                     FP64 relative error {err} exceeds {limit} (got {actual}, want {reference})"
+                );
+                max_error = max_error.max(err);
+            }
+            eprintln!(
+                "{rows} rows, query {query}, head {head}, {kind:?} vs FP64: \
+                 max component relative error {max_error:.6}"
             );
             candidate
         })
