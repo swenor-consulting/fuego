@@ -5,7 +5,7 @@
 //! - OpenAI function `tools` prompt injection + `tool_calls` response parsing
 
 use crate::saguaro::SaguaroClient;
-use crate::{send_batch_ctrl, send_ctrl_target, tp_prefill_batch_chunks, tp_prefill_slot_with_dflash, TpCtrl};
+use crate::{muse_prefill_chunk, send_batch_ctrl, send_ctrl_target, tp_prefill_batch_chunks, tp_prefill_slot_with_dflash, TpCtrl};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -639,7 +639,7 @@ impl EngineWorker {
             return (lps, EOS_EOT, 0.0);
         }
         lps.push(None);
-        let chunk_sz = self.target.max_t.min(2048);
+        let chunk_sz = muse_prefill_chunk(self.target.max_t);
         let is_tp = self.target.tp_size >= 2;
         let mut off = 0usize;
         let mut first_tok = EOS_EOT;
@@ -2554,12 +2554,7 @@ struct PrefillingSeq {
 
 fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<GenerateJob>) {
     let max_slots = worker.target.n_slots.min(16);
-    // 1024-token chunks keep [1024, 6656] BF16 (13.6 MB) resident inside GB10's 24 MB L2 cache!
-    let chunk_budget: usize = std::env::var("FUEGO_MUSE_PREFILL_CHUNK")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1024)
-        .clamp(64, worker.target.max_t);
+    let chunk_budget = muse_prefill_chunk(worker.target.max_t);
     let interleave_prefill = std::env::var("FUEGO_MUSE_INTERLEAVE_PREFILL")
         .map(|v| v == "1")
         .unwrap_or(false);
