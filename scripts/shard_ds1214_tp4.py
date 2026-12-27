@@ -961,10 +961,14 @@ class BuildLog:
 
 def build_pack(args, cfg, source, engram):
     args.out_root.mkdir(parents=True, exist_ok=True)
+    occupied = f"{args.out_root}: a full build requires a new or empty output directory; use a new directory"
     if any(args.out_root.iterdir()):
-        raise ValueError(f"{args.out_root}: a full build requires a new or empty output directory")
-    with tempfile.NamedTemporaryFile(mode="w", dir=args.out_root, prefix="pack-build-",
-                                     suffix=".log", delete=False) as log:
+        raise ValueError(occupied)
+    try:
+        log_file = (args.out_root / "pack-build-full.log").open("x")
+    except FileExistsError as e:
+        raise ValueError(occupied) from e
+    with log_file as log:
         with redirect_stdout(BuildLog(log)):
             print(f"[shard] build log {log.name}", flush=True)
             try:

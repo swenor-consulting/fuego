@@ -216,6 +216,20 @@ fn use_c2c_supergraph() -> bool {
     *EN.get_or_init(|| std::env::var("FUEGO_C2C_SUPERGRAPH").map(|v| v != "0").unwrap_or(true))
 }
 
+fn use_sp4_prefill() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("FUEGO_SP4_PREFILL").map(|v| v != "0").unwrap_or(true)
+    });
+    *ENABLED
+}
+
+fn dspark_draft_len() -> usize {
+    std::env::var("FUEGO_DSPARK_DRAFT_LEN").ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .map(|v| v.clamp(1, 7))
+        .unwrap_or(5)
+}
+
 impl DsFp8Weight {
     // Reorder the original FP8 bytes for the small-token kernel; the scales are unchanged.
     fn with_wnat(mut self, stream: CudaStream) -> Self {
@@ -1258,21 +1272,24 @@ fn engram_requires_a_single_complete_table_owner() {
 
 // Every rank reports even when local validation failed. Broadcast the first
 // error so rank 0 reports the cause and no rank enters the next collective alone.
-fn deepseek_startup_stage<T>(
+fn deepseek_startup_stage<T, const N: usize>(
     rdma: Option<&mut RdmaGroup>,
     rank: usize,
     local: Result<T, String>,
-    state: impl FnOnce(&T) -> u32,
-) -> Result<(T, Vec<u32>), String> {
-    let report = local.as_ref().map_or(STARTUP_FAILED, state);
+    state: impl FnOnce(&T) -> [u32; N],
+) -> Result<(T, Vec<[u32; N]>), String> {
+    let report = local.as_ref().map_or([STARTUP_FAILED; N], state);
     let Some(grp) = rdma else {
         return local.map(|value| (value, vec![report]))
             .map_err(|e| format!("DeepSeek checkpoint rank {rank}: {e}; {ENGRAM_REPAIR}"));
     };
-    let ranks: Vec<_> = grp.allgather_topk_batch_f32(&[(report, 0.0)], 0)
-        .into_iter().map(|(state, _)| state).collect();
+    let wire = report.map(|word| (word, 0.0));
+    let gathered = grp.allgather_topk_batch_f32(&wire, 0);
+    let ranks: Vec<_> = gathered.chunks_exact(N)
+        .map(|report| std::array::from_fn(|i| report[i].0))
+        .collect();
     grp.exchange_reuse_credits();
-    if let Some(failed) = ranks.iter().position(|&s| s == STARTUP_FAILED) {
+    if let Some(failed) = ranks.iter().position(|s| s[0] == STARTUP_FAILED) {
         let mut diagnostic = [0u8; 1024];
         if rank == failed {
             let text = local.as_ref().err().expect("local startup failure").as_bytes();
@@ -1285,6 +1302,38 @@ fn deepseek_startup_stage<T>(
         return Err(format!("DeepSeek checkpoint rank {failed}: {}; {ENGRAM_REPAIR}", text.trim_end_matches('\0')));
     }
     Ok((local.expect("successful startup status"), ranks))
+}
+
+const STARTUP_OPTIONS: [&str; 14] = [
+    "DSpark", "Engram", "--max-seq", "TP size", "FUEGO_DS1214_MAX_T",
+    "FUEGO_C1_RDMA_FP8", "FUEGO_C2C_SUPERGRAPH", "FUEGO_SP4_PREFILL",
+    "FUEGO_DSPARK_DRAFT_LEN", "FUEGO_RDMA_ALGO", "FUEGO_DS_PROFILE",
+    "serving mode", "FUEGO_PREWARM_SP4", "base weights",
+];
+type StartupReport = [u32; STARTUP_OPTIONS.len() + 1];
+
+fn check_startup_options(ranks: &[StartupReport]) -> Result<(), String> {
+    for (rank, options) in ranks.iter().enumerate().skip(1) {
+        let rank_zero = &ranks[0];
+        for (i, &name) in (1..).zip(&STARTUP_OPTIONS) {
+            if options[i] != rank_zero[i] {
+                return Err(format!("DeepSeek startup rank {rank}: {name} differs from rank 0 ({} vs {})", options[i], rank_zero[i]));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_a_different_start_option_before_loading() {
+    let expected = [1; STARTUP_OPTIONS.len() + 1];
+    let mut different = expected;
+    different[1] = 0;
+    assert_eq!(
+        check_startup_options(&[expected, expected, different]).unwrap_err(),
+        "DeepSeek startup rank 2: DSpark differs from rank 0 (0 vs 1)"
+    );
 }
 
 impl DeepSeekV41Runner {
@@ -1307,9 +1356,35 @@ impl DeepSeekV41Runner {
         load_engram_nvme: bool,
         load_dspark: bool,
         tokenizer_json: Result<Option<&[u8]>, &str>,
+        serving: bool,
         mut rdma: Option<RdmaGroup>,
     ) -> Result<(Self, Option<DSparkDrafter>), String> {
+        let profile_enabled = std::env::var("FUEGO_DS_PROFILE").as_deref() == Ok("1");
         let local = (|| {
+            let startup_size = |n, option| u32::try_from(n).map_err(|_| format!("{option} is too large"));
+            if let Some(grp) = rdma.as_ref() {
+                if tp_size != grp.world_size {
+                    return Err(format!("TP size {tp_size} does not match RDMA group size {}", grp.world_size));
+                }
+            }
+            let mut report: StartupReport = [
+                ENGRAM_DISABLED,
+                u32::from(load_dspark),
+                u32::from(load_engram_nvme),
+                startup_size(max_seq, "--max-seq")?,
+                startup_size(tp_size, "TP size")?,
+                startup_size(max_t, "FUEGO_DS1214_MAX_T")?,
+                u32::from(use_c1_rdma_fp8(3)),
+                u32::from(use_c2c_supergraph()),
+                u32::from(tp_size == 4 && use_sp4_prefill()),
+                if load_dspark { dspark_draft_len() as u32 } else { 0 },
+                u32::from(tp_size == 4 && rdma.as_ref().is_some_and(|group| group.topo != fuego_rdma::Topology::DirectRing)
+                    && std::env::var("FUEGO_RDMA_ALGO").as_deref() == Ok("1hop")),
+                u32::from(profile_enabled),
+                u32::from(serving),
+                u32::from(serving && !profile_enabled && std::env::var("FUEGO_PREWARM_SP4").as_deref() != Ok("0")),
+                u32::from(load_embed_and_head),
+            ];
             let tokenizer_json = tokenizer_json?;
             let model_dir = std::path::Path::new(model_dir);
             let config = model_dir.join("config.json");
@@ -1337,17 +1412,19 @@ impl DeepSeekV41Runner {
             }
             let mut provenance = deepseek_checkpoint::inspect(&store, checkpoint.as_ref(), load_dspark, tp_rank, tp_size)?;
             provenance.verify_serving_json(tp_rank, &config_json, tokenizer_json);
-            Ok((cfg, store, checkpoint, provenance))
-        })();
-        let ((cfg, store, checkpoint, provenance), ranks) = deepseek_startup_stage(
-            rdma.as_mut(), tp_rank, local, |(_, _, checkpoint, _)| match checkpoint {
+            report[0] = match &checkpoint {
                 None => ENGRAM_DISABLED,
                 Some(c) if c.has_table => ENGRAM_TABLE,
                 Some(_) => ENGRAM_NO_TABLE,
-            },
-        )?;
+            };
+            Ok((cfg, store, checkpoint, provenance, report))
+        })();
+        let ((cfg, store, checkpoint, provenance, _), ranks) =
+            deepseek_startup_stage(rdma.as_mut(), tp_rank, local, |(_, _, _, _, report)| *report)?;
+        check_startup_options(&ranks)?;
         let weights_checkpoint = deepseek_checkpoint::agree(&provenance, rdma.as_mut(), tp_rank)?;
-        let engram_host_rank = engram_host(&ranks).map_err(|e| format!("DeepSeek checkpoint: {e}; {ENGRAM_REPAIR}"))?;
+        let engram: Vec<_> = ranks.iter().map(|report| report[0]).collect();
+        let engram_host_rank = engram_host(&engram).map_err(|e| format!("DeepSeek checkpoint: {e}; {ENGRAM_REPAIR}"))?;
         let layout = Ds1214TpLayout::new(&cfg, tp_rank, tp_size);
         let (engram_hash, mut engram_layers) = if let Some(checkpoint) = checkpoint {
             let local = checkpoint.layers.iter().enumerate()
@@ -1356,7 +1433,7 @@ impl DeepSeekV41Runner {
                         .map(|weights| (l.layer_id, weights))
                 })
                 .collect::<Result<std::collections::HashMap<_, _>, _>>();
-            let (weights, _) = deepseek_startup_stage(rdma.as_mut(), tp_rank, local, |_| ENGRAM_NO_TABLE)?;
+            let (weights, _) = deepseek_startup_stage(rdma.as_mut(), tp_rank, local, |_| [ENGRAM_NO_TABLE])?;
             let hash = EngramHashState::new(checkpoint.layers, checkpoint.map.token_map, checkpoint.map.pad_id);
             (Some(hash), weights)
         } else {
@@ -1411,7 +1488,7 @@ impl DeepSeekV41Runner {
             Ok((embed_w, final_norm, head_w, layers, dspark))
         })();
         let ((embed_w, final_norm, head_w, mut layers, dspark), _) =
-            deepseek_startup_stage(rdma.as_mut(), tp_rank, local, |_| ENGRAM_NO_TABLE)?;
+            deepseek_startup_stage(rdma.as_mut(), tp_rank, local, |_| [ENGRAM_NO_TABLE])?;
 
         let mut kv_states = Vec::with_capacity(layers.len());
         for lw in &layers {
@@ -1518,7 +1595,7 @@ impl DeepSeekV41Runner {
             engram_hash,
             engram_host_rank,
             rdma,
-            profile_enabled: std::env::var("FUEGO_DS_PROFILE").map(|v| v == "1").unwrap_or(false),
+            profile_enabled,
             prof_calls: 0,
             prof_us: [0.0; 12],
             attn_graphs: (0..16).map(|_| vec![None; layer_ids.len()]).collect(),
@@ -3585,10 +3662,7 @@ impl DeepSeekV41Runner {
         // Works for BOTH start_pos == 0 AND chunked start_pos > 0 (8K / 16K / chunks 1-4 of 32K)!
         // Split mHC, attention input projections, and gating across ranks, with FP8
         // reduce-scatter and all-gather between sublayers.
-        static USE_SP4_PF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let use_sp4 = *USE_SP4_PF.get_or_init(|| {
-            std::env::var("FUEGO_SP4_PREFILL").map(|v| v != "0").unwrap_or(true)
-        });
+        let use_sp4 = use_sp4_prefill();
         // The live sliding-window contract relies on its 300-token tail staying below this cutoff.
         const SP4_MIN_T: usize = 512;
         let sp4_pos_ok = start_pos == 0 || (start_pos % 2 == 0 && start_pos + t <= 40960);
@@ -7618,11 +7692,7 @@ impl DSparkDrafter {
         rdma: &mut Option<&mut RdmaGroup>,
         stream: CudaStream,
     ) -> usize {
-        let bs = std::env::var("FUEGO_DSPARK_DRAFT_LEN")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .map(|v| v.clamp(1, 7))
-            .unwrap_or(5);
+        let bs = dspark_draft_len();
         let h_dim = self.cfg.hidden_size;
         let head_dim = self.cfg.head_dim;
         let rope_dim = self.cfg.qk_rope_head_dim;

@@ -1513,6 +1513,7 @@ fn run_ds1214_tp4(
         use_engram,
         use_dspark,
         Ok(None),
+        false,
         Some(grp),
     )
     .expect("DeepSeekV41Runner TP4 load failed");
@@ -1783,6 +1784,7 @@ fn run_ds1214_parity(model_dir: &str, layers_csv: &str, prompt: &[u32], out_bin:
         false,
         false,
         Ok(None),
+        false,
         None,
     )
     .expect("DeepSeekV41Runner::load_layers failed");

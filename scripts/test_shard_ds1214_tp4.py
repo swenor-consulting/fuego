@@ -429,6 +429,21 @@ class TestDs1214Pack(unittest.TestCase):
         self.assert_rejected("a full build requires a new or empty output directory")
         self.assertEqual({path: path.read_bytes() for path in self.out.rglob("*") if path.is_file()}, before)
 
+    def test_second_builder_cannot_enter_after_both_observe_empty_output(self):
+        shard = pack.shard
+
+        def build(args, *rest):
+            # The second builder already observed the empty directory before
+            # this first builder acquired the exclusive build log.
+            with mock.patch.object(Path, "iterdir", return_value=iter(())):
+                self.assert_rejected("use a new directory", "--allow-unverified")
+            shard(args, *rest)
+
+        with mock.patch.object(pack, "shard", side_effect=build) as called:
+            self.invoke()
+        self.assertEqual(called.call_count, 1)
+        self.assertIn(pack.CHECKPOINT, self.index(0)["metadata"])
+
     def test_rejects_changed_or_missing_selected_source_without_publishing(self):
         selected = self.src / "embedding.safetensors"
         raw = selected.read_bytes()

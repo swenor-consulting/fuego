@@ -2677,6 +2677,7 @@ pub fn run_serve_ds1214(
         use_engram,
         use_dspark,
         tokenizer_json,
+        true,
         Some(grp),
     )
     .expect("DeepSeekV41Runner load failed");
