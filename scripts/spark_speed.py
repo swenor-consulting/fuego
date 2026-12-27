@@ -92,8 +92,11 @@ def measure(url, build, commit):
         extra={"reasoning_effort": "none", "use_spec": False}, allow_empty_completion=True,
     )
     # Warm each workload before either measured round, in the same order as measurement.
+    warmup_start = time.monotonic()
     for i, (name, prompt, max_tokens) in enumerate(WORKLOADS * (ROUNDS + 1)):
         warmup = i < len(WORKLOADS)
+        if i == len(WORKLOADS) - 1:
+            print(f"  [{build}] extra warmups: {time.monotonic() - warmup_start:.1f}s", flush=True)
         r = sse_chat(
             url, model, [{"role": "user", "content": prompt}], max_tokens,
             extra={"reasoning_effort": "none"}, allow_empty_completion=warmup,

@@ -375,19 +375,24 @@ class FakeServer(BaseHTTPRequestHandler):
         ct = body["max_tokens"]
         pt = len(body["messages"][0]["content"].split()) + 8
         setup, draft = ("ds1214-tp4-switch", "dspark") if model == self.deep_model else ("tp1", "dflash2")
-        width = 4 if n >= 13 else (2 if n >= 9 else 1)
+        forced = body["ignore_eos"]
+        width = 4 if forced and n >= 13 else (2 if forced and n >= 9 else 1)
         if width == 1 or scenario == "no-batch":
             suffix = draft if spec else "ar"
         else:
             suffix = f"bdspark{width}" if model == self.deep_model else "dflash2-batch"
         mismatch = ((scenario == "late-repeat" and n == 1)
-                    or (scenario == "spec-only" and spec and width == 1)
+                    or (scenario == "spec-only" and forced and spec and width == 1)
                     or (scenario == "c4-only" and width == 4))
+        finish = "length"
+        if scenario == "eos-only" and not forced and not spec and n == 17:
+            ct -= 1
+            finish = "stop"
         text = "word " * (ct - 1) + ("other" if mismatch else "word")
         common = {"id": "test", "object": "chat.completion.chunk", "model": model}
         first = common | {"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}]}
         last = common | {
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
             "usage": {
                 "prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct,
                 "prompt_tokens_details": {"cached_tokens": 0},
@@ -524,7 +529,7 @@ class TestScript(unittest.TestCase):
         self.assertEqual(receipt["engine_contract_suite"], "passed (15/15)")
         parity = receipt["exact_ar_parity"]
         self.assertIn("passed (C=1 contexts", parity)
-        self.assertIn("decode boundaries 2048; prefill chunk 1024", parity)
+        self.assertIn("decode boundaries 2048; prefill chunks AR 2048, spec 1024", parity)
         self.assertIn("C=2 4/4 equal (measured, not required); C=4 4/4 equal", parity)
         self.assertIn("passed (head against base, 5 workloads", receipt["decode_speed_check"])
         self.assertNotIn("max_drop_pct", receipt)
@@ -556,6 +561,13 @@ class TestScript(unittest.TestCase):
         parity = receipt["exact_ar_parity"]
         self.assertIn("C=2 4/4 equal (measured, not required)", parity)
         self.assertIn("C=4 0/4 equal (measured, not required): group 1 prompt 1: first difference at context", parity)
+
+    def test_normally_stopping_early_fails_even_with_forced_length_parity(self):
+        self.change()
+        code, out, receipt = self.run_gate(*self.serve(scenario="eos-only"), "--profile", "muse1", *self.speed())
+        self.assertEqual(code, 1, out)
+        self.assertIn("default EOS 4/5 equal (up to 64 tokens): prompt 1: first difference",
+                      receipt["exact_ar_parity"])
 
     def test_unbatched_requests_do_not_prove_batch_coverage(self):
         self.change()

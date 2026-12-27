@@ -29,6 +29,13 @@ PROMPTS = (
     "catalog, a lending desk, search, a text-based store and several tests. Explain the tradeoffs after the code. "
     "Do not abbreviate the implementation or omit the tests.",
 )
+EOS_PROMPTS = (
+    "Write a concise Python function to check if a number is prime.",
+    "Explain in three sentences how TCP congestion control works.",
+    "List the first 10 Fibonacci numbers separated by commas.",
+    "What is the capital of France and why is it historically significant?",
+    "Implement binary search in Rust.",
+)
 FILLER = "The depot received lanterns, rope and brass keys.\n"
 MUSE_WINDOW = 2048
 MARGIN = 64
@@ -84,12 +91,12 @@ def plan(url, family, model_config, muse_chunk):
     return cases, [MUSE_WINDOW]
 
 
-def generate(url, model, case, spec, barrier=None):
+def generate(url, model, case, spec, barrier=None, *, force_length=True):
     prompt, budget = case
     if barrier is not None:
         barrier.wait(timeout=10)
     result = sse_chat(url, model, [{"role": "user", "content": prompt}], budget, extra={
-        "reasoning_effort": "none", "use_spec": spec, "ignore_eos": True, "cache_salt": uuid.uuid4().hex,
+        "reasoning_effort": "none", "use_spec": spec, "ignore_eos": force_length, "cache_salt": uuid.uuid4().hex,
     }, timeout=90)
     # Anchor the SSE parser's measured duration on the same clock for every peer.
     end = time.perf_counter()
@@ -97,7 +104,7 @@ def generate(url, model, case, spec, barrier=None):
     return result
 
 
-def checked(result, setup, budget, *, spec, batch=False):
+def checked(result, setup, budget, *, spec, batch=False, force_length=True):
     t = result["timings"]
     mode = t["mode"]
     suffix = mode[len(setup) + 1:] if mode_setup(mode) == setup else "unknown"
@@ -111,11 +118,12 @@ def checked(result, setup, budget, *, spec, batch=False):
         raise GateError(f"unexpected decode mode {mode}")
     if t["cached_prefix_tokens"] != 0:
         raise GateError("a cold comparison reused cached prompt tokens")
-    if (result["finish_reason"] != "length" or result["completion_tokens"] != budget
-            or t["completion_tokens"] != budget or result["prompt_tokens"] <= 0
-            or not result["_text"].strip()):
+    if (result["prompt_tokens"] <= 0 or not result["_text"].strip()
+            or (force_length and (result["finish_reason"] != "length"
+                                  or result["completion_tokens"] != budget
+                                  or t["completion_tokens"] != budget))):
         raise GateError(f"incomplete comparison: generated {result['completion_tokens']}/{budget} tokens")
-    if spec and (t["rounds"] <= 0 or t["avg_tok_per_round"] <= 1):
+    if spec and force_length and (t["rounds"] <= 0 or t["avg_tok_per_round"] <= 1):
         raise GateError("speculative request did not accept drafts")
     return mode
 
@@ -125,6 +133,9 @@ def difference(url, ref, reply):
         raise GateError("comparison arms reported different prompt lengths")
     x, y = ref["_text"], reply["_text"]
     if x == y:
+        if ref["finish_reason"] != reply["finish_reason"] or ref["completion_tokens"] != reply["completion_tokens"]:
+            position = ref["prompt_tokens"] + min(ref["completion_tokens"], reply["completion_tokens"])
+            return f"stop or token count differs at context ~{position}"
         return None
     at = next(i for i, (a, b) in enumerate(zip_longest(x, y)) if a != b)
     # Chat does not expose generated token IDs or both candidates' logprobs.
@@ -137,7 +148,7 @@ def batches(url, model, cases, plain, setup):
     outcomes = []
     failed = False
     # Every fixture runs at both widths. Duplicate one to fill each final group.
-    for width, groups in ((2, ((0, 1), (2, 0))), (4, ((0, 1, 2, 0),))):
+    for width, groups in ((2, ((0, 1), (2, 1))), (4, ((0, 1, 2, 1),))):
         matched = checked_count = 0
         details = []
         for group_no, group in enumerate(groups, 1):
@@ -167,6 +178,23 @@ def batches(url, model, cases, plain, setup):
     return failed, outcomes
 
 
+def eos_controls(url, model, setup):
+    # Forced length suppresses the stops we need to check in ordinary greedy requests.
+    failures = []
+    for i, prompt in enumerate(EOS_PROMPTS, 1):
+        try:
+            ar, spec = [generate(url, model, (prompt, 64), draft, force_length=False)
+                        for draft in (False, True)]
+            for result, draft in ((ar, False), (spec, True)):
+                checked(result, setup, 64, spec=draft, force_length=False)
+            diff = difference(url, ar, spec)
+            if diff is not None:
+                failures.append(f"prompt {i}: {diff}")
+        except (GateError, RuntimeError, OSError) as exc:
+            failures.append(f"prompt {i}: {exc}")
+    return failures
+
+
 def run(url, model, model_config=None, muse_chunk=1024):
     start = time.monotonic()
     family = model_family(model)
@@ -194,15 +222,21 @@ def run(url, model, model_config=None, muse_chunk=1024):
         single.append(f"did not decode through and at least {MARGIN} tokens past {missing}")
     if family == "muse":
         inputs = [lo for lo, _ in coverage]
-        summary += f"; prefill chunk {muse_chunk}; draft-history prefill cutoff {MUSE_WINDOW}"
-        if not (min(inputs) <= muse_chunk < max(inputs) and max(inputs) > MUSE_WINDOW):
+        ar_chunk = MUSE_WINDOW if setup == "tp1" else muse_chunk
+        summary += f"; prefill chunks AR {ar_chunk}, spec {muse_chunk}; draft-history prefill cutoff {MUSE_WINDOW}"
+        if min(inputs) > min(ar_chunk, muse_chunk) or max(inputs) <= max(ar_chunk, muse_chunk, MUSE_WINDOW):
             single.append("did not exercise short and chunked prefill plus clipped draft history")
     summary += f"; {len(cases)} prompts, two plain requests and one draft request per prompt"
     if single:
         summary += "; " + "; ".join(single)
     batch_failed, outcomes = batches(url, model, cases, plain, setup)
     summary += "; " + "; ".join(outcomes)
-    return ("failed" if single or batch_failed else "passed"), f"{summary}; elapsed {time.monotonic() - start:.1f}s"
+    eos_failures = eos_controls(url, model, setup)
+    summary += f"; default EOS {len(EOS_PROMPTS) - len(eos_failures)}/{len(EOS_PROMPTS)} equal (up to 64 tokens)"
+    if eos_failures:
+        summary += ": " + ", ".join(eos_failures)
+    failed = single or batch_failed or eos_failures
+    return ("failed" if failed else "passed"), f"{summary}; elapsed {time.monotonic() - start:.1f}s"
 
 
 def main():
