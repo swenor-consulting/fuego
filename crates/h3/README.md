@@ -177,8 +177,9 @@ in original latent order:
   at terminal zero.
 
 The checker verifies and replays one bounded in-memory snapshot of the file.
-It feeds the saved velocities into the production sampler and checks both
-states at every pass, including the final output. It requires exact
+Each tensor must occupy its own data range. The checker feeds the saved
+velocities into the production sampler and checks both states at every
+pass, including the final output. It requires exact
 video sigmas, allows up to `5e-7` absolute error for nonterminal audio sigmas
 (reference rounding), and checks latents with `1e-5 + 2e-5 * |expected|`.
 It reports the worst fraction of that tolerance, not latent contents.

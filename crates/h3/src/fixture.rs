@@ -43,17 +43,50 @@ impl Fixture {
 impl Fixture<Cursor<Vec<u8>>> {
     /// Retain the verified bytes when a proof cannot assume a stable source file.
     pub fn open_snapshot(path: &Path, sha256: &str, max_bytes: u64) -> Result<Self, String> {
+        if !path.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err("safetensors snapshots require a regular file".into());
+        }
         let mut file = File::open(path).map_err(|e| e.to_string())?;
         let bytes = file.metadata().map_err(|e| e.to_string())?.len();
         if bytes > max_bytes {
             return Err("safetensors file exceeds snapshot byte limit".into());
         }
-        let mut snapshot = vec![0; bytes as usize];
+        let len = usize::try_from(bytes).map_err(|_| "safetensors snapshot is too large")?;
+        let mut snapshot = vec![0; len];
         file.read_exact(&mut snapshot).map_err(|e| e.to_string())?;
         if file.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
             return Err("safetensors file size changed during snapshot".into());
         }
-        Self::open_checked(Cursor::new(snapshot), bytes, sha256)
+        let fixture = Self::open_checked(Cursor::new(snapshot), bytes, sha256)?;
+        fixture.validate_snapshot_ranges()?;
+        Ok(fixture)
+    }
+
+    fn validate_snapshot_ranges(&self) -> Result<(), String> {
+        let mut ranges = Vec::with_capacity(self.entries.len());
+        for (name, value) in &self.entries {
+            if name == "__metadata__" {
+                continue;
+            }
+            let entry =
+                Entry::deserialize(value).map_err(|e| format!("fixture tensor {name}: {e}"))?;
+            ranges.push(entry.data_offsets);
+        }
+        ranges.sort_unstable();
+        let data_bytes = self.bytes - self.data;
+        let mut filled = 0;
+        for [start, end] in ranges {
+            if start != filled || end < start || end > data_bytes {
+                return Err(
+                    "snapshot tensors must cover the payload without overlaps or gaps".into(),
+                );
+            }
+            filled = end;
+        }
+        if filled != data_bytes {
+            return Err("snapshot tensors must cover the entire payload".into());
+        }
+        Ok(())
     }
 
     pub fn tensor(&self, name: &str, dtype: &str, shape: &[usize]) -> Result<&[u8], String> {
@@ -266,6 +299,17 @@ mod tests {
         );
         assert!(Fixture::open_snapshot(&path, &hash, limit).is_err());
         assert!(Fixture::open_snapshot(&path, &hash, limit - 1).is_err());
+    }
+
+    #[test]
+    fn pinned_snapshot_refuses_payload_shared_between_two_tensors() {
+        let (file, hash) = LocalFile::safetensors(
+            br#"{"after":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]},"before":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#,
+        );
+        let err = Fixture::open_snapshot(&file.path(), &hash, 1024)
+            .err()
+            .unwrap();
+        assert!(err.contains("payload without overlaps or gaps"));
     }
 
     #[test]
