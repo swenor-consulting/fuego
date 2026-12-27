@@ -1406,6 +1406,49 @@ __global__ void __launch_bounds__(256) ds_mhc_post_combine_and_pre_norm_kernel(
     }
 }
 
+// Lanes 8..23 own one matrix element each. Keep the four-term sums in row/column
+// order (not a tree reduction) so both finish layouts use the ordinary rounding.
+static __device__ __forceinline__ float ds_mhc_sinkhorn_sum4(float x, int first, int step) {
+    constexpr unsigned matrix_lanes = 0x00FFFF00u;
+    float a = __shfl_sync(matrix_lanes, x, first);
+    float b = __shfl_sync(matrix_lanes, x, first + step);
+    float c = __shfl_sync(matrix_lanes, x, first + 2 * step);
+    float d = __shfl_sync(matrix_lanes, x, first + 3 * step);
+    return a + b + c + d;
+}
+
+static __device__ __forceinline__ void ds_mhc_sinkhorn_finish(
+    float dot, float inv_rms, const float* hc_scale, const float* hc_base,
+    float* out_pre, float* out_post, float* out_comb, int sinkhorn_iters, float hc_eps
+) {
+    int lane = threadIdx.x;
+    if (lane >= 24) return;
+    float sc = hc_scale[lane < 4 ? 0 : (lane < 8 ? 1 : 2)];
+    float v = dot * inv_rms * sc + hc_base[lane];
+    if (lane < 4) {
+        out_pre[lane] = (1.0f / (1.0f + expf(-v))) + hc_eps;
+    } else if (lane < 8) {
+        out_post[lane - 4] = 2.0f / (1.0f + expf(-v));
+    } else {
+        constexpr unsigned matrix_lanes = 0x00FFFF00u;
+        int row = lane & ~3;
+        int col = 8 + (lane & 3);
+        float rmax = -1e30f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            rmax = fmaxf(rmax, __shfl_sync(matrix_lanes, v, row + k));
+        }
+        float x = expf(v - rmax);
+        x = x / ds_mhc_sinkhorn_sum4(x, row, 1) + hc_eps;
+        x /= ds_mhc_sinkhorn_sum4(x, col, 4) + hc_eps;
+        for (int it = 0; it < sinkhorn_iters - 1; ++it) {
+            x /= ds_mhc_sinkhorn_sum4(x, row, 1) + hc_eps;
+            x /= ds_mhc_sinkhorn_sum4(x, col, 4) + hc_eps;
+        }
+        out_comb[lane - 8] = x;
+    }
+}
+
 __global__ void __launch_bounds__(32) ds_mhc_sinkhorn_finish_split_kernel(
     const float* __restrict__ raw24,        // [T, 24]
     const float* __restrict__ inv_rms_hc,   // [T]
@@ -1417,39 +1460,13 @@ __global__ void __launch_bounds__(32) ds_mhc_sinkhorn_finish_split_kernel(
     int T, int sinkhorn_iters, float hc_eps
 ) {
     int t = blockIdx.x;
-    if (t >= T) return;
     int lane = threadIdx.x;
-    float inv_rms = inv_rms_hc[t];
-    float v = 0.0f;
-    if (lane < 24) {
-        float sc = (lane < 4) ? hc_scale[0] : ((lane < 8) ? hc_scale[1] : hc_scale[2]);
-        v = raw24[(size_t)t * 24 + lane] * inv_rms * sc + hc_base[lane];
-    }
-    if (lane < 4) {
-        out_pre[t * 4 + lane] = 1.0f / (1.0f + expf(-v));
-    } else if (lane < 8) {
-        out_post[t * 4 + (lane - 4)] = 2.0f / (1.0f + expf(-v));
-    }
-    __shared__ float mat[16];
-    if (lane >= 8 && lane < 24) {
-        mat[lane - 8] = expf(v);
-    }
-    __syncthreads();
-    if (lane < 16) {
-        int r = lane >> 2, c = lane & 3;
-        float x = mat[lane];
-        for (int it = 0; it < sinkhorn_iters; ++it) {
-            float rs = mat[r * 4 + 0] + mat[r * 4 + 1] + mat[r * 4 + 2] + mat[r * 4 + 3];
-            x = x / (rs + hc_eps);
-            mat[lane] = x;
-            __syncwarp();
-            float cs = mat[0 * 4 + c] + mat[1 * 4 + c] + mat[2 * 4 + c] + mat[3 * 4 + c];
-            x = x / (cs + hc_eps);
-            mat[lane] = x;
-            __syncwarp();
-        }
-        out_comb[t * 16 + lane] = x;
-    }
+    if (t >= T || lane >= 24) return;
+    ds_mhc_sinkhorn_finish(
+        raw24[(size_t)t * 24 + lane], inv_rms_hc[t], hc_scale, hc_base,
+        out_pre + (size_t)t * 4, out_post + (size_t)t * 4, out_comb + (size_t)t * 16,
+        sinkhorn_iters, hc_eps
+    );
 }
 
 __global__ void __launch_bounds__(256) ds_mhc_pack_inv_rms_and_pre_norm_kernel(
@@ -1902,57 +1919,24 @@ __global__ void __launch_bounds__(32) ds_mhc_sinkhorn_finish_kernel(
     int T, int sinkhorn_iters, float hc_eps, int hc_dim, float norm_eps, int is_sumsq
 ) {
     int t = blockIdx.x;
-    if (t >= T || threadIdx.x != 0) return;
-    float rm[25];
-    if (is_sumsq) {
-        const float* p0 = raw_mix_in + (size_t)(t * 4 + 0) * 25;
-        const float* p1 = raw_mix_in + (size_t)(t * 4 + 1) * 25;
-        const float* p2 = raw_mix_in + (size_t)(t * 4 + 2) * 25;
-        const float* p3 = raw_mix_in + (size_t)(t * 4 + 3) * 25;
-        #pragma unroll
-        for (int i = 0; i < 25; ++i) rm[i] = (p0[i] + p1[i]) + (p2[i] + p3[i]);
-    } else {
-        const float* p0 = raw_mix_in + (size_t)t * 25;
-        #pragma unroll
-        for (int i = 0; i < 25; ++i) rm[i] = p0[i];
-    }
-    float inv_rms = is_sumsq ? rsqrtf(rm[24] / (float)hc_dim + norm_eps) : rm[24];
-    float sc0 = hc_scale[0], sc1 = hc_scale[1], sc2 = hc_scale[2];
-    for (int j = 0; j < 4; ++j) {
-        float v0 = rm[j] * inv_rms * sc0 + hc_base[j];
-        out_pre[t * 4 + j] = (1.0f / (1.0f + expf(-v0))) + hc_eps;
-        float v1 = rm[4 + j] * inv_rms * sc1 + hc_base[4 + j];
-        out_post[t * 4 + j] = 2.0f / (1.0f + expf(-v1));
-    }
-    float c[4][4];
-    for (int j = 0; j < 4; ++j) {
-        float rmax = -1e30f;
-        for (int k = 0; k < 4; ++k) {
-            float v = rm[8 + j * 4 + k] * inv_rms * sc2 + hc_base[8 + j * 4 + k];
-            c[j][k] = v;
-            rmax = fmaxf(rmax, v);
-        }
-        float rsum = 0.0f;
-        for (int k = 0; k < 4; ++k) { c[j][k] = expf(c[j][k] - rmax); rsum += c[j][k]; }
-        for (int k = 0; k < 4; ++k) c[j][k] = c[j][k] / rsum + hc_eps;
-    }
-    for (int k = 0; k < 4; ++k) {
-        float csum = c[0][k] + c[1][k] + c[2][k] + c[3][k] + hc_eps;
-        for (int j = 0; j < 4; ++j) c[j][k] /= csum;
-    }
-    for (int it = 0; it < sinkhorn_iters - 1; ++it) {
-        for (int j = 0; j < 4; ++j) {
-            float rsum = c[j][0] + c[j][1] + c[j][2] + c[j][3] + hc_eps;
-            for (int k = 0; k < 4; ++k) c[j][k] /= rsum;
-        }
-        for (int k = 0; k < 4; ++k) {
-            float csum = c[0][k] + c[1][k] + c[2][k] + c[3][k] + hc_eps;
-            for (int j = 0; j < 4; ++j) c[j][k] /= csum;
+    if (t >= T) return;
+    int lane = threadIdx.x;
+    float v = 0.0f;
+    if (lane <= 24) {
+        if (is_sumsq) {
+            const float* p = raw_mix_in + (size_t)t * 4 * 25 + lane;
+            v = (p[0] + p[25]) + (p[50] + p[75]);
+            if (lane == 24) v = rsqrtf(v / (float)hc_dim + norm_eps);
+        } else {
+            v = raw_mix_in[(size_t)t * 25 + lane];
         }
     }
-    for (int j = 0; j < 4; ++j)
-        for (int k = 0; k < 4; ++k)
-            out_comb[t * 16 + j * 4 + k] = c[j][k];
+    float inv_rms = __shfl_sync(0xFFFFFFFFu, v, 24);
+    ds_mhc_sinkhorn_finish(
+        v, inv_rms, hc_scale, hc_base,
+        out_pre + (size_t)t * 4, out_post + (size_t)t * 4, out_comb + (size_t)t * 16,
+        sinkhorn_iters, hc_eps
+    );
 }
 
 // Step 3b: Fused hc_pre (4 lanes -> 1 lane) + RMSNorm (eps=1e-20), optionally writing FP16 alongside BF16!
@@ -8499,19 +8483,25 @@ __global__ void __launch_bounds__(256) ds_indexer_cand_and_topk_u16_kernel(
     uint16_t* dst = out_u16 + (size_t)qi * cmp_topk_len;
     int clen = (start_pos + qi + 1) / compress_ratio;
     if (clen > cmp_len) clen = cmp_len;
-    if (clen <= cmp_topk_len) {
-        if (cand_mode == 1 && cand_mask_u32) {
-            uint32_t* my_mask = cand_mask_u32 + (size_t)qi * cand_words;
-            for (int w = tid; w < cand_words; w += 256) my_mask[w] = 0xFFFFFFFFu;
+    bool all_positions_fit = clen <= cmp_topk_len;
+    uint32_t* my_mask = (cand_mask_u32 && cand_words > 0) ? (cand_mask_u32 + (size_t)qi * cand_words) : nullptr;
+    bool filter = (cand_mode == 2 && my_mask != nullptr);
+    int n_blks = (clen + 7) >> 3;
+    bool select_blocks = !all_positions_fit && n_blks > cand_topk_blocks;
+    if (cand_mode == 1 && my_mask && !select_blocks) {
+        for (int w = tid; w < cand_words; w += 256) {
+            int bits = min(32, n_blks - w * 32);
+            my_mask[w] = bits > 0 ? 0xFFFFFFFFu >> (32 - bits) : 0u;
         }
+    }
+    if (all_positions_fit && !filter) {
         for (int k = tid; k < cmp_topk_len; k += 256) {
             dst[k] = (k < clen) ? (uint16_t)k : 0xFFFFu;
         }
         return;
     }
 
-    const uint16_t* row_u16 = reinterpret_cast<const uint16_t*>(scores_bf16 + (size_t)qi * cmp_len);
-    uint32_t* my_mask = (cand_mask_u32 && cand_words > 0) ? (cand_mask_u32 + (size_t)qi * cand_words) : nullptr;
+    const uint16_t* row_u16 = reinterpret_cast<const uint16_t*>(scores_bf16) + (size_t)qi * cmp_len;
 
     __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_meta[4];
@@ -8526,141 +8516,147 @@ __global__ void __launch_bounds__(256) ds_indexer_cand_and_topk_u16_kernel(
     } sm;
 
     // Step 1 (Layer 20): Compute top-cand_topk_blocks blocks of 8 positions -> write 1-bit-per-block cand_mask_u32
-    if (cand_mode == 1 && my_mask) {
-        int n_blks = (clen + 7) >> 3;
+    if (cand_mode == 1 && my_mask && select_blocks) {
         for (int w = tid; w < cand_words; w += 256) my_mask[w] = 0u;
-        if (n_blks <= cand_topk_blocks) {
-            for (int b = tid; b < n_blks; b += 256) {
+        for (int b = tid; b < n_blks; b += 256) {
+            int s0 = b << 3;
+            int s1 = s0 + 8;
+            if (s1 > clen) s1 = clen;
+            uint16_t mx = 0u;
+            for (int j = s0; j < s1; ++j) {
+                uint16_t key = ds_bf16_to_sortable_u16(__ldg(&row_u16[j]));
+                if (key > mx) mx = key;
+            }
+            if (b == n_blks - 1) mx = 0xFFFFu; // Last causal block always kept (+inf)
+            sm.c1.blk_sc[b] = mx;
+        }
+        __syncthreads();
+
+        s_hist[tid] = 0;
+        __syncthreads();
+        for (int b = tid; b < n_blks; b += 256) {
+            atomicAdd(&s_hist[sm.c1.blk_sc[b] >> 8], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t acc = 0; int cut_hi = 0;
+            for (int bin = 255; bin >= 0; --bin) {
+                if (acc + s_hist[bin] >= (uint32_t)cand_topk_blocks) { cut_hi = bin; break; }
+                acc += s_hist[bin];
+            }
+            s_meta[0] = (uint32_t)cut_hi;
+            s_meta[3] = acc;
+        }
+        __syncthreads();
+
+        uint32_t cut_hi = s_meta[0];
+        s_hist[tid] = 0;
+        __syncthreads();
+        for (int b = tid; b < n_blks; b += 256) {
+            uint16_t key = sm.c1.blk_sc[b];
+            if ((uint32_t)(key >> 8) == cut_hi) atomicAdd(&s_hist[key & 0xFFu], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t acc = s_meta[3]; int cut_lo = 0;
+            for (int bin = 255; bin >= 0; --bin) {
+                if (acc + s_hist[bin] >= (uint32_t)cand_topk_blocks) { cut_lo = bin; break; }
+                acc += s_hist[bin];
+            }
+            s_meta[1] = (cut_hi << 8) | (uint32_t)cut_lo;
+            s_meta[2] = (uint32_t)cand_topk_blocks - acc;
+        }
+        __syncthreads();
+
+        uint16_t bthresh = (uint16_t)s_meta[1];
+        for (int b = tid; b < n_blks; b += 256) {
+            if (sm.c1.blk_sc[b] > bthresh) {
                 atomicOr(&my_mask[b >> 5], 1u << (b & 31));
             }
-            __syncthreads();
-        } else {
-            for (int b = tid; b < n_blks; b += 256) {
-                int s0 = b << 3;
-                int s1 = s0 + 8;
-                if (s1 > clen) s1 = clen;
-                uint16_t mx = 0u;
-                for (int j = s0; j < s1; ++j) {
-                    uint16_t key = ds_bf16_to_sortable_u16(__ldg(&row_u16[j]));
-                    if (key > mx) mx = key;
-                }
-                if (b == n_blks - 1) mx = 0xFFFFu; // Last causal block always kept (+inf)
-                sm.c1.blk_sc[b] = mx;
-            }
-            __syncthreads();
-
-            s_hist[tid] = 0;
-            __syncthreads();
-            for (int b = tid; b < n_blks; b += 256) {
-                atomicAdd(&s_hist[sm.c1.blk_sc[b] >> 8], 1u);
-            }
-            __syncthreads();
-            if (tid == 0) {
-                uint32_t acc = 0; int cut_hi = 0;
-                for (int bin = 255; bin >= 0; --bin) {
-                    if (acc + s_hist[bin] >= (uint32_t)cand_topk_blocks) { cut_hi = bin; break; }
-                    acc += s_hist[bin];
-                }
-                s_meta[0] = (uint32_t)cut_hi;
-                s_meta[3] = acc;
-            }
-            __syncthreads();
-
-            uint32_t cut_hi = s_meta[0];
-            s_hist[tid] = 0;
-            __syncthreads();
-            for (int b = tid; b < n_blks; b += 256) {
-                uint16_t key = sm.c1.blk_sc[b];
-                if ((uint32_t)(key >> 8) == cut_hi) atomicAdd(&s_hist[key & 0xFFu], 1u);
-            }
-            __syncthreads();
-            if (tid == 0) {
-                uint32_t acc = s_meta[3]; int cut_lo = 0;
-                for (int bin = 255; bin >= 0; --bin) {
-                    if (acc + s_hist[bin] >= (uint32_t)cand_topk_blocks) { cut_lo = bin; break; }
-                    acc += s_hist[bin];
-                }
-                s_meta[1] = (cut_hi << 8) | (uint32_t)cut_lo;
-                s_meta[2] = (uint32_t)cand_topk_blocks - acc;
-            }
-            __syncthreads();
-
-            uint16_t bthresh = (uint16_t)s_meta[1];
-            for (int b = tid; b < n_blks; b += 256) {
-                if (sm.c1.blk_sc[b] > bthresh) {
-                    atomicOr(&my_mask[b >> 5], 1u << (b & 31));
-                }
-            }
-            __syncthreads();
-            if (tid == 0) {
-                uint32_t ties = s_meta[2];
-                for (int b = 0; b < n_blks && ties > 0; ++b) {
-                    if (sm.c1.blk_sc[b] == bthresh) {
-                        my_mask[b >> 5] |= (1u << (b & 31));
-                        ties--;
-                    }
-                }
-            }
-            __syncthreads();
         }
-    }
-
-    // Step 2: Exact 2-Pass BF16 Radix Top-K over allowed positions (cand_mode == 2 filters by my_mask!)
-    bool filter = (cand_mode == 2 && my_mask != nullptr);
-    s_hist[tid] = 0;
-    __syncthreads();
-    for (int j = tid; j < clen; j += 256) {
-        if (filter && (((my_mask[j >> 8] >> ((j >> 3) & 31)) & 1u) == 0u)) continue;
-        uint16_t key = ds_bf16_to_sortable_u16(__ldg(&row_u16[j]));
-        atomicAdd(&s_hist[key >> 8], 1u);
-    }
-    __syncthreads();
-    if (tid == 0) {
-        uint32_t acc = 0; int cut_hi = 0;
-        for (int b = 255; b >= 0; --b) {
-            if (acc + s_hist[b] >= (uint32_t)cmp_topk_len) { cut_hi = b; break; }
-            acc += s_hist[b];
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t ties = s_meta[2];
+            for (int b = 0; b < n_blks && ties > 0; ++b) {
+                if (sm.c1.blk_sc[b] == bthresh) {
+                    my_mask[b >> 5] |= (1u << (b & 31));
+                    ties--;
+                }
+            }
         }
-        s_meta[0] = (uint32_t)cut_hi;
-        s_meta[3] = acc;
+        __syncthreads();
     }
-    __syncthreads();
 
-    uint32_t cut_hi = s_meta[0];
-    s_hist[tid] = 0;
-    __syncthreads();
-    for (int j = tid; j < clen; j += 256) {
-        if (filter && (((my_mask[j >> 8] >> ((j >> 3) & 31)) & 1u) == 0u)) continue;
-        uint16_t key = ds_bf16_to_sortable_u16(__ldg(&row_u16[j]));
-        if ((uint32_t)(key >> 8) == cut_hi) atomicAdd(&s_hist[key & 0xFFu], 1u);
-    }
-    __syncthreads();
-    if (tid == 0) {
-        uint32_t acc = s_meta[3]; int cut_lo = 0;
-        for (int b = 255; b >= 0; --b) {
-            if (acc + s_hist[b] >= (uint32_t)cmp_topk_len) { cut_lo = b; break; }
-            acc += s_hist[b];
+    // Step 2: Exact 2-pass BF16 radix top-k over allowed positions.
+    constexpr uint32_t no_cut = 256;
+    uint32_t cut_hi = no_cut;
+    if (!all_positions_fit) {
+        s_hist[tid] = 0;
+        __syncthreads();
+        for (int j = tid; j < clen; j += 256) {
+            if (filter && (((my_mask[j >> 8] >> ((j >> 3) & 31)) & 1u) == 0u)) continue;
+            uint16_t key = ds_bf16_to_sortable_u16(__ldg(&row_u16[j]));
+            atomicAdd(&s_hist[key >> 8], 1u);
         }
-        s_meta[1] = (cut_hi << 8) | (uint32_t)cut_lo;
-        s_meta[2] = (uint32_t)cmp_topk_len - acc;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t acc = 0;
+            uint32_t cut = no_cut;
+            for (int b = 255; b >= 0; --b) {
+                if (acc + s_hist[b] >= (uint32_t)cmp_topk_len) { cut = b; break; }
+                acc += s_hist[b];
+            }
+            s_meta[0] = cut;
+            s_meta[3] = acc;
+        }
+        __syncthreads();
+        cut_hi = s_meta[0];
     }
-    __syncthreads();
 
-    uint16_t thresh = (uint16_t)s_meta[1];
     int n_words = (clen + 31) >> 5;
-    for (int w = tid; w < n_words; w += 256) sm.c2.keep[w] = 0u;
-    __syncthreads();
+    if (cut_hi == no_cut) {
+        // Fewer allowed positions than requested: expand each candidate bit directly
+        // into its eight positions, truncating the final word at the causal boundary.
+        for (int w = tid; w < n_words; w += 256) {
+            uint32_t blocks = my_mask[w >> 3] >> ((w & 7) * 4);
+            uint32_t keep = 0;
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                if (blocks & (1u << b)) keep |= 0xFFu << (b * 8);
+            }
+            sm.c2.keep[w] = keep & (0xFFFFFFFFu >> (32 - min(32, clen - w * 32)));
+        }
+        __syncthreads();
+    } else {
+        s_hist[tid] = 0;
+        __syncthreads();
+        for (int j = tid; j < clen; j += 256) {
+            if (filter && (((my_mask[j >> 8] >> ((j >> 3) & 31)) & 1u) == 0u)) continue;
+            uint16_t key = ds_bf16_to_sortable_u16(__ldg(&row_u16[j]));
+            if ((uint32_t)(key >> 8) == cut_hi) atomicAdd(&s_hist[key & 0xFFu], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t acc = s_meta[3]; int cut_lo = 0;
+            for (int b = 255; b >= 0; --b) {
+                if (acc + s_hist[b] >= (uint32_t)cmp_topk_len) { cut_lo = b; break; }
+                acc += s_hist[b];
+            }
+            s_meta[1] = (cut_hi << 8) | (uint32_t)cut_lo;
+            s_meta[2] = (uint32_t)cmp_topk_len - acc;
+        }
+        for (int w = tid; w < n_words; w += 256) sm.c2.keep[w] = 0u;
+        __syncthreads();
 
-    for (int j = tid; j < clen; j += 256) {
-        if (filter && (((my_mask[j >> 8] >> ((j >> 3) & 31)) & 1u) == 0u)) continue;
-        uint16_t key = ds_bf16_to_sortable_u16(__ldg(&row_u16[j]));
-        if (key > thresh) atomicOr(&sm.c2.keep[j >> 5], 1u << (j & 31));
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-        uint32_t ties = s_meta[2];
-        if (ties > 0) {
+        uint16_t thresh = (uint16_t)s_meta[1];
+        for (int j = tid; j < clen; j += 256) {
+            if (filter && (((my_mask[j >> 8] >> ((j >> 3) & 31)) & 1u) == 0u)) continue;
+            uint16_t key = ds_bf16_to_sortable_u16(__ldg(&row_u16[j]));
+            if (key > thresh) atomicOr(&sm.c2.keep[j >> 5], 1u << (j & 31));
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t ties = s_meta[2];
             for (int j = 0; j < clen && ties > 0; ++j) {
                 if (filter && (((my_mask[j >> 8] >> ((j >> 3) & 31)) & 1u) == 0u)) continue;
                 uint16_t key = ds_bf16_to_sortable_u16(__ldg(&row_u16[j]));
@@ -8670,11 +8666,15 @@ __global__ void __launch_bounds__(256) ds_indexer_cand_and_topk_u16_kernel(
                 }
             }
         }
+    }
+
+    if (tid == 0) {
         int off = 0;
         for (int w = 0; w < n_words; ++w) {
             sm.c2.woff[w] = off;
             off += __popc(sm.c2.keep[w]);
         }
+        s_meta[3] = (uint32_t)off;
     }
     __syncthreads();
 
@@ -8684,9 +8684,10 @@ __global__ void __launch_bounds__(256) ds_indexer_cand_and_topk_u16_kernel(
         while (mask) {
             int b = __ffs(mask) - 1;
             mask &= (mask - 1u);
-            if (base_out < cmp_topk_len) dst[base_out++] = (uint16_t)((w << 5) + b);
+            dst[base_out++] = (uint16_t)((w << 5) + b);
         }
     }
+    for (int k = (int)s_meta[3] + tid; k < cmp_topk_len; k += 256) dst[k] = 0xFFFFu;
 }
 
 void fuego_launch_ds_indexer_cand_and_topk_u16(
