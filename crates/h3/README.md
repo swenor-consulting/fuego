@@ -149,3 +149,39 @@ with `digest` to report checkpoints from blocks 0, 25 and 49, or `files` to
 also save those states. Runs with checkpoints do not report timing. The
 `none` timing is one packed pass without file transfer, not a sampled film
 or an independent parity result.
+
+## Sampler
+
+`fuego_h3::sampler` is CPU-only. It accepts the exact four- or eight-pass
+video sigma grid (shift 12), pairs it with the audio grid (shift 3), and
+calls a supplied `Step` once per pass. The model receives both noise
+levels and returns `clean − noise` velocities in the order of its input.
+The sampler implements the four-/eight-pass H3 turbo recipe: Euler first,
+a second-order exponential history update thereafter, and direct assignment
+of the denoised estimate at terminal zero. Audio state advances on the video
+grid in rescaled coordinates and is returned in its original coordinates.
+This is not the Diffusers Euler sampler. The CPU tests check both trajectories
+against independently calculated inputs and velocities. The library does not
+provide a denoiser, encoder, decoder or film-file command.
+
+Run `h3-sampler-check TRACE SHA256 4|8 VIDEO_ELEMENTS AUDIO_ELEMENTS` to
+replay an operator capture on CPU. Keep the safetensors file private. The
+F32 `schedule` tensor is `[passes+1, 2]` (video then audio sigma, with
+terminal zeros). For each zero-based pass `i` and stream `video` or `audio`,
+the F32 `step.{i}.{stream}.{before,velocity_raw,velocity,after}` vectors are
+flattened in original latent order:
+
+- `before`: model input before its BF16 cast.
+- `velocity_raw`: raw FP32 `clean − noise` from the heads, unpacked.
+- `velocity`: `clean − noise` actually consumed by the sampler: round
+  `velocity_raw` to BF16 at model exit and widen to FP32 without a sign flip.
+- `after`: post-update state in next-call coordinates, or returned latents
+  at terminal zero.
+
+The checker verifies and replays one bounded in-memory snapshot of the file.
+Each tensor must occupy its own data range. The checker verifies the exit
+rounding, feeds `velocity` into the production sampler, and checks both
+states at every pass, including the final output. It requires exact
+video sigmas, allows up to `5e-7` absolute error for nonterminal audio sigmas
+(reference rounding), and checks latents with `1e-5 + 2e-5 * |expected|`.
+It reports the worst fraction of that tolerance, not latent contents.

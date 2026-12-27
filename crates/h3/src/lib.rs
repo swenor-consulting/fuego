@@ -10,4 +10,5 @@ pub mod fixture;
 pub mod metrics;
 #[cfg(test)]
 mod modulation;
+pub mod sampler;
 pub mod stack;
