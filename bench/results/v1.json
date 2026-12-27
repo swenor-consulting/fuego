@@ -24,8 +24,8 @@
     },
     "deep": {
       "model_card": {
-        "label": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
-        "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214"
+        "label": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017"
       },
       "harness": {
         "speed": "bench/ds1214_head_to_head.py",
@@ -478,7 +478,7 @@
       "topology": "switch",
       "source": {
         "kind": "eval",
-        "sha256": "3eebdbfc78674b4636c20165b00b87026750f6bd229e8bf24b7b361e0085c387",
+        "sha256": "2d5fd0ec54f79bcebcb96c35cfb422f6cd71116935351f026e8e7d42b9de98bf",
         "revision": "8c14c41285c1558466fdf0a5c516d3205dde5da1",
         "artifact": "bench/results/runs/deep4-switch/eval.json",
         "measured_at": "2026-12-25T18:20:40Z"
@@ -512,7 +512,7 @@
       "exact_match_ar": true,
       "index_v1": {
         "protocol_sha256": "9cef634b07790ac12a8881b62a735bc65f0c1585a7d1aeb4e10bf4d4503621b2",
-        "weights_revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+        "weights_revision": "08c8657f02291e11b6f6b63e0e16014f8e748518",
         "quantization": "FP8+MXFP4"
       }
     }

@@ -164,6 +164,13 @@ The DeepSeek contract harness expects Engram by default; pass `--no-engram` to t
 
 Every number published on [enfuego.dev](https://enfuego.dev) is tied to a 40-character git revision and SHA-256 checksummed benchmark artifacts under `bench/results/`.
 
+**DeepSeek benchmark erratum (2026-12-27):** The [results registry](bench/results/v1.json)
+has mislabeled the DeepSeek checkpoint as `DeepSeek-V4.1-Flash-1214` since
+2026-12-24. The published numbers were measured with
+[`DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/08c8657f02291e11b6f6b63e0e16014f8e748518),
+without the Engram tables. No measured values changed. DeepSeek remains
+`tuning` until it is benchmarked again.
+
 Before trusting a build or publishing benchmark results, run the automated test suites:
 
 ```bash
