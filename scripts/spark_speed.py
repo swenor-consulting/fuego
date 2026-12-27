@@ -18,12 +18,15 @@ import statistics
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "bench"), str(ROOT / "scripts")]
-from ci_gate import DEFAULT_MAX_DROP_PCT, GateError, check_server, get_json, git, load_profiles  # noqa: E402
+from ci_gate import DEFAULT_MAX_DROP_PCT, GateError, check_server, git, load_profiles  # noqa: E402
 from ds1214_head_to_head import WORKLOADS, sse_chat  # noqa: E402
+from sse_reader import detect_model_info, http_open, loads_strict_json, strict_json_error_kind  # noqa: E402
 
 ORDER = ("base", "head", "head", "base")
 ROUNDS = 2
@@ -43,10 +46,34 @@ def server_pid():
     return int(pids[0])
 
 
+def get_health(url):
+    try:
+        with http_open(f"{url.rstrip('/')}/health", timeout=10, ctx=f"cannot read {url}/health") as r:
+            raw = r.read()
+    except RuntimeError as e:
+        raise GateError(str(e)) from None
+    except OSError as e:
+        raise GateError(f"cannot read {url}/health: {type(e).__name__}") from None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise GateError(f"{url}/health: invalid UTF-8") from None
+    err_kind = None
+    try:
+        data = loads_strict_json(text)
+    except json.JSONDecodeError as e:
+        err_kind = strict_json_error_kind(e)
+    if err_kind is not None:
+        raise GateError(f"{url}/health: {err_kind}") from None
+    if type(data) is not dict:
+        raise GateError(f"{url}/health: expected dict, got {type(data).__name__}")
+    return data
+
+
 def measure(url, build, commit):
     pid = server_pid()
-    health = get_json(url, "/health")
-    model = get_json(url, "/v1/models")["data"][0]["id"]
+    health = get_health(url)
+    model = detect_model_info(url)[0]
     session = {
         "build": build,
         "commit": commit,
@@ -59,10 +86,16 @@ def measure(url, build, commit):
     }
     # A plain AR request drops the prefix cache. Otherwise its values, and with them the tokens per round,
     # would depend on what this server did before.
-    sse_chat(url, model, [{"role": "user", "content": "Say hello."}], 1, extra={"reasoning_effort": "none", "use_spec": False})
+    sse_chat(
+        url, model, [{"role": "user", "content": "Say hello."}], 1,
+        extra={"reasoning_effort": "none", "use_spec": False}, allow_empty_completion=True,
+    )
     # The last workload is the warmup: each measured request then follows the same request as in later rounds.
     for i, (name, prompt, max_tokens) in enumerate([WORKLOADS[-1]] + WORKLOADS * ROUNDS):
-        r = sse_chat(url, model, [{"role": "user", "content": prompt}], max_tokens, extra={"reasoning_effort": "none"})
+        r = sse_chat(
+            url, model, [{"role": "user", "content": prompt}], max_tokens,
+            extra={"reasoning_effort": "none"}, allow_empty_completion=(i == 0),
+        )
         if server_pid() != pid:
             raise GateError("the server changed during the measurement")
         if i == 0:
@@ -89,9 +122,11 @@ def save(path, sessions):
 
 def load(path):
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))["sessions"]
+        return loads_strict_json(Path(path).read_text(encoding="utf-8"))["sessions"]
+    except json.JSONDecodeError as e:
+        raise GateError(f"cannot read measurement file {path}: {strict_json_error_kind(e)}") from None
     except (OSError, ValueError, KeyError, TypeError) as e:
-        raise GateError(f"cannot read measurement file {path}: {e!r}") from None
+        raise GateError(f"cannot read measurement file {path}: {type(e).__name__}") from None
 
 
 def problem(sessions, max_drop_pct, expected=None, same_binary_ok=True):
@@ -211,7 +246,7 @@ def run(base, port, out, serve_args):
                 if server.poll() is not None or time.monotonic() > deadline:
                     raise GateError(f"the {build} server did not start, see {log}")
                 try:
-                    get_json(url, "/health")
+                    get_health(url)
                     break
                 except GateError:
                     time.sleep(1)
@@ -255,7 +290,7 @@ def main():
             save(a.out, sessions)
             return 0
         if a.cmd == "compare" and a.scope:
-            scope = json.loads(a.scope)
+            scope = loads_strict_json(a.scope)
             sessions = load(a.file)
             for s in sessions:
                 check_server(a.profile, load_profiles(), s)

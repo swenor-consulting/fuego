@@ -7,8 +7,14 @@ import math
 import os
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
+
+_BENCH_DIR = str(Path(__file__).resolve().parents[1] / "bench")
+if _BENCH_DIR not in sys.path:
+    sys.path.insert(0, _BENCH_DIR)
+from sse_reader import http_open  # noqa: E402
 
 V1_PATH = Path(__file__).resolve().parents[1] / "bench/results/v1.json"
 DEFAULT_MAX_DROP_PCT = 2.0
@@ -30,6 +36,7 @@ GATE_FILES = {
     "scripts/spark_speed.py",
     "scripts/test_ci_gate.py",
     "bench/ds1214_head_to_head.py",
+    "bench/sse_reader.py",
     "bench/test_engine_contract.py",
     "bench/results/validate.py",
     "bench/results/test_validate.py",
@@ -116,10 +123,12 @@ def check_server(profile, profiles, health):
 
 def get_json(url, path):
     try:
-        with urllib.request.urlopen(f"{url.rstrip('/')}{path}", timeout=10) as r:
+        with http_open(f"{url.rstrip('/')}{path}", timeout=10, ctx=f"cannot read {url}{path}") as r:
             return json.loads(r.read())
+    except RuntimeError as e:
+        raise GateError(str(e)) from None
     except (OSError, ValueError) as e:
-        raise GateError(f"cannot read {url}{path}: {e}") from None
+        raise GateError(f"cannot read {url}{path}: {type(e).__name__}") from None
 
 
 def preflight(url, profile, skip_regression, max_drop_pct):

@@ -26,6 +26,8 @@ Live Quality Score (FIRE) and Speed Score comparisons against frontier cloud mod
 | **4 Sparks** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP4, Switch 1-Hop) | Fastest overall Muse setup; `DeepSeek-V4.1-Flash` (FP8+MXFP4 + DSpark) also supported on 4 Sparks |
 | **8 Sparks** | Coming next | Single-switch `TP = 8` lane in development |
 
+Published DeepSeek speeds used an MXFP4 copy of the dense weights. The current engine keeps the checkpoint's FP8 attention and shared-expert projections and BF16 output head; routed experts remain MXFP4.
+
 ## Quick Start
 
 **Trusted networks only:** The server has no login or TLS, and the examples below bind its HTTP API to all interfaces (`0.0.0.0`).
@@ -92,12 +94,57 @@ export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
 
 ### 4 Sparks (DeepSeek-V4.1-Flash, Switch 1-Hop Direct)
 
+Prepare an official DeepSeek-V4.1-Flash snapshot as a TP4 pack.
+Keep the exact checkpoint revision used to build the pack: Engram tables,
+small weights, and the tokenizer used for the token map must come from that
+same checkpoint. Do not mix 1017 and 1214 tensors, even if the config and
+tokenizer match. The sharder requires Python `numpy` and `tokenizers==0.22.2`:
+
+```bash
+python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek \
+  --out-root /models/deepseek-tp4 --engram-rank 0
+```
+
+Deploy `r0`–`r3` to their corresponding ranks. Every rank needs the small Engram
+weights and its token map. Only `--engram-rank` needs the two large table shards.
+They are symlinked to the official files by default; keep the snapshot accessible
+at that path on the owner, or pass `--copy-engram-tables` to copy them onto that
+rank.
+
+To repair an existing pack when only rank 2 has its exact source snapshot, stop
+all ranks. Repair rank 2 first so the new owner is ready before the other ranks
+drop any old table references. On rank 2, repair its pack, link the tables,
+and extract the two transfer files:
+
+```bash
+python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek \
+  --out-root /models/deepseek-tp4 --repair-engram --repair-rank 2 --engram-rank 2 \
+  --export-engram-small /tmp/deepseek-engram
+```
+
+Transfer only `engram-small.safetensors` and `engram_token_map.json` from that
+directory to `/tmp/deepseek-engram` on each non-owner. On rank 0, run:
+
+```bash
+python3 scripts/shard_ds1214_tp4.py --engram-small-from /tmp/deepseek-engram \
+  --out-root /models/deepseek-tp4 --repair-engram --repair-rank 0 --engram-rank 2
+```
+
+Repeat on ranks 1 and 3 with their own `--repair-rank` and the same
+`--engram-rank 2`. The non-owners need no snapshot. Repair validates the
+transferred files before updating the index and does not rewrite any backbone shards.
+Single-rank repairs keep any former table files in place. If repair lists old
+files, remove them only after all ranks have started with the new owner.
+
+Startup fails if any rank lacks valid Engram data, or if there is not exactly
+one table owner. Pass `--no-engram` on **all** ranks to intentionally run without it.
+
 ```bash
 export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
 
 # Ranks 0..3 (pass --http-bind only on rank 0):
 ./target/release/fuego serve-ds1214 \
-  --model-dir /path/to/deepseek-v4.1-flash-tp4 \
+  --model-dir /models/deepseek-tp4/r0 \
   --rank 0 --topo switch --max-seq 36864 \
   --http-bind 0.0.0.0:18080
 ```
@@ -106,6 +153,8 @@ export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
 
 Both servers expose `/health`, `/v1/models`, `/tokenize`, `/v1/completions`, and `/v1/chat/completions`.
 DeepSeek’s `/health` includes `prefill_chunk_tokens`, the maximum number of prompt tokens processed per prefill chunk.
+DeepSeek’s `/health` and `/v1/models` report `engram: true` when Engram is loaded and `engram: false` when it is off.
+The DeepSeek contract harness expects Engram by default; pass `--no-engram` to the harness only when testing an intentionally disabled server.
 
 - `POST /tokenize` takes `prompt` text and optional `add_special_tokens` (default `true`). On DeepSeek this prepends BOS. The response includes `tokens`, `count`, and `max_model_len`.
 - `POST /v1/completions` accepts text or a nonempty array of vocabulary token IDs as `prompt`. IDs are used exactly as supplied, with no automatic BOS. Empty text, empty arrays, and invalid numeric IDs (negative, fractional, or outside the vocabulary) return HTTP 400. Arrays with nonnumeric elements are rejected during JSON deserialization with HTTP 422.
@@ -116,6 +165,13 @@ DeepSeek’s `/health` includes `prefill_chunk_tokens`, the maximum number of pr
 ## Proof and Automated Tests
 
 Every number published on [enfuego.dev](https://enfuego.dev) is tied to a 40-character git revision and SHA-256 checksummed benchmark artifacts under `bench/results/`.
+
+**[DeepSeek benchmark erratum (2026-12-27)](bench/results/runs/deep4-switch/ERRATUM.md):**
+The [results registry](bench/results/v1.json) listed `DeepSeek-V4.1-Flash-1214`
+as the model card starting on 2026-12-24. The published runs used
+`DeepSeek-V4.1-Flash-1017` without Engram tables. The corrected model card
+points to 1017; the original run artifacts and their recorded metadata are
+unchanged. DeepSeek remains `tuning` until it is benchmarked again.
 
 Before trusting a build or publishing benchmark results, run the automated test suites:
 
@@ -146,7 +202,7 @@ The live contract suite checks `/health` and `/v1/models` capabilities, thinking
 - **Zero-NCCL dual-rail 200GbE RoCEv2 (`fuego-rdma`):**
   - Direct `libibverbs` UMA RDMA with dual-rail striping, Switch 1-Hop Direct collectives (`TP = 1, 2, 4`), and zero GPU idle spin on worker ranks
 - **Speculative decoding, scheduling, and OpenAI API (`fuego-spec` + `fuego`):**
-  - Lossless DFlash-2 (Muse) and DSpark (DeepSeek) block-diffusion speculative decoding (`EXACT_MATCH_AR=true`)
+  - Lossless DFlash-2 (Muse) and DSpark (DeepSeek) block-diffusion speculative decoding (`EXACT_MATCH_AR=true`). DSpark uses linear drafts by default. `FUEGO_TREE_DSPARK=1` opts into experimental branched drafts, which can change greedy output.
   - Continuous multi-user batching, multi-turn prefix KV cache reuse, channel-isolated SSE streaming (`reasoning_content` + `completion_tokens_details.reasoning_tokens`), and native tool-call parsing
 
 ## Workspace Layout

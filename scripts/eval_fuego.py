@@ -6,18 +6,30 @@ measuring exact task accuracy, tok/s, avg tokens/round, draft/verify latency, an
 """
 import argparse
 import json
+import math
 import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
+from pathlib import Path
+
+_BENCH_DIR = str(Path(__file__).resolve().parents[1] / "bench")
+if _BENCH_DIR not in sys.path:
+    sys.path.insert(0, _BENCH_DIR)
+from sse_reader import (  # noqa: E402
+    detect_model_info,
+    http_open,
+    loads_strict_json,
+    mode_setup,
+    strict_json_error_kind,
+    validate_usage_and_timings,
+)
 
 
 def detect_model(base_url: str) -> str:
-    req = urllib.request.Request(f"{base_url.rstrip('/')}/v1/models")
-    with urllib.request.urlopen(req, timeout=15) as r:
-        data = json.loads(r.read().decode("utf-8"))
-        return data["data"][0]["id"]
+    return detect_model_info(base_url)[0]
 
 
 def post_chat(base_url: str, model: str, messages, max_tokens: int = 384, temperature: float = 0.0,
@@ -35,8 +47,20 @@ def post_chat(base_url: str, model: str, messages, max_tokens: int = 384, temper
         data=body,
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=180) as r:
-        return json.loads(r.read().decode("utf-8"))
+    with http_open(req, timeout=180, ctx="/v1/chat/completions") as r:
+        raw = r.read()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise RuntimeError("/v1/chat/completions: invalid UTF-8") from None
+    err_kind = None
+    try:
+        data = loads_strict_json(text)
+    except json.JSONDecodeError as exc:
+        err_kind = strict_json_error_kind(exc)
+    if err_kind is not None:
+        raise RuntimeError(f"/v1/chat/completions: {err_kind}") from None
+    return data
 
 
 def extract_gsm8k_gold(ans: str) -> str:
@@ -96,6 +120,86 @@ def check_humaneval(prompt: str, completion: str, test_code: str, entry_point: s
         return False
 
 
+def _is_ar_mode(mode: str) -> bool:
+    low = mode.lower()
+    return low == "autoregressive" or low == "ar" or low.endswith("-ar")
+
+
+def _extract_chat_reply(resp, *, max_tokens: int, reasoning_effort: str, ctx: str) -> tuple[str, str, dict]:
+    if type(resp) is not dict:
+        raise RuntimeError(f"{ctx}: response must be dict, got {type(resp).__name__}")
+    choices = resp.get("choices")
+    if type(choices) is not list or len(choices) != 1 or type(choices[0]) is not dict:
+        raise RuntimeError(f"{ctx}: choices must be single-item list of dict, got {type(choices).__name__}")
+    msg = choices[0].get("message")
+    if type(msg) is not dict:
+        raise RuntimeError(f"{ctx}: choices[0].message must be dict, got {type(msg).__name__}")
+    if "content" not in msg:
+        raise RuntimeError(f"{ctx}: message missing required field content")
+    content = msg["content"]
+    if type(content) is not str:
+        raise RuntimeError(f"{ctx}: message.content must be str, got {type(content).__name__}")
+    if reasoning_effort == "none" and "reasoning_content" in msg:
+        raise RuntimeError(f"{ctx}: unexpected reasoning_content key while reasoning_effort is none")
+    rc = msg.get("reasoning_content")
+    if rc is not None and type(rc) is not str:
+        raise RuntimeError(f"{ctx}: message.reasoning_content must be str, got {type(rc).__name__}")
+    _, _, _, t = validate_usage_and_timings(
+        resp.get("usage"),
+        resp.get("timings"),
+        max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
+        allow_empty_completion=True,
+        ctx=ctx,
+    )
+    return content, rc or "", t
+
+
+def _extract_diag_reply(
+    resp,
+    *,
+    max_tokens: int = 384,
+    reasoning_effort: str,
+    expected_mode: str | None,
+    ctx: str,
+) -> tuple[str, dict, str]:
+    content, rc, t = _extract_chat_reply(resp, max_tokens=max_tokens, reasoning_effort=reasoning_effort, ctx=ctx)
+    mode = t["mode"]
+    cur_setup = mode_setup(mode)
+    if cur_setup is None:
+        raise RuntimeError(f"{ctx}: timings.mode has unknown setup")
+    if expected_mode is not None:
+        exp_setup = mode_setup(expected_mode)
+        if exp_setup is None or cur_setup != exp_setup:
+            raise RuntimeError(f"{ctx}: inconsistent timings.mode")
+    if t["completion_tokens"] >= 2:
+        if t["rounds"] <= 0:
+            raise RuntimeError(f"{ctx}: timings.rounds must be positive int when completion_tokens >= 2")
+        for k in ("decode_ms", "tok_per_sec"):
+            if t[k] <= 0:
+                raise RuntimeError(f"{ctx}: timings.{k} must be finite > 0 when completion_tokens >= 2")
+    ans = content if reasoning_effort == "none" else (content or rc)
+    return ans, t, mode
+
+
+def _extract_parity_reply(
+    resp,
+    *,
+    max_tokens: int = 64,
+    want_spec: bool,
+    reasoning_effort: str,
+    ctx: str,
+) -> tuple[str, str, str]:
+    content, rc, t = _extract_chat_reply(resp, max_tokens=max_tokens, reasoning_effort=reasoning_effort, ctx=ctx)
+    mode = t["mode"]
+    if want_spec:
+        if _is_ar_mode(mode):
+            raise RuntimeError(f"{ctx}: speculative parity arm reported AR mode")
+    elif not _is_ar_mode(mode):
+        raise RuntimeError(f"{ctx}: autoregressive parity arm reported non-AR mode")
+    return content, rc, mode
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:8080")
@@ -109,10 +213,16 @@ def main():
     ap.add_argument("--use-spec", type=int, default=1)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--reasoning-effort", default="none")
+    ap.add_argument("--engine-revision", default=None)
     ap.add_argument("--label", default="run")
     ap.add_argument("--topology", default=None)
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
+    if args.engine_revision is not None:
+        if not re.fullmatch(r"[0-9a-f]{40}", args.engine_revision) or args.engine_revision == "0" * 40:
+            raise ValueError(f"--engine-revision must be a non-zero 40-char lowercase git SHA, got {args.engine_revision!r}")
+    if not math.isfinite(args.temperature) or args.temperature < 0.0:
+        raise ValueError(f"--temperature must be finite >= 0, got {args.temperature!r}")
 
     model = args.model or detect_model(args.url)
     use_spec = bool(args.use_spec)
@@ -126,9 +236,13 @@ def main():
     mode_name = ""
 
     gsm_ok = 0
+    gsm_total = 0
     if args.gsm8k > 0:
         with open(f"{args.evaldata.rstrip('/')}/gsm8k_test.jsonl") as f:
             rows = [json.loads(line) for _, line in zip(range(args.gsm8k), f)]
+        if len(rows) < args.gsm8k:
+            raise ValueError(f"gsm8k_test.jsonl has only {len(rows)} rows, requested {args.gsm8k}")
+        gsm_total = len(rows)
         for i, row in enumerate(rows):
             msgs = [
                 {"role": "system", "content": "Solve the math problem step by step concisely, then write the final numeric answer on the last line as: #### <number>"},
@@ -136,17 +250,22 @@ def main():
             ]
             resp = post_chat(args.url, model, msgs, max_tokens=args.max_tokens, temperature=args.temperature,
                              use_spec=use_spec, reasoning_effort=args.reasoning_effort)
-            msg = resp["choices"][0]["message"]
-            ans = msg.get("content") or msg.get("reasoning_content") or ""
+            ans, t, reply_mode = _extract_diag_reply(
+                resp,
+                max_tokens=args.max_tokens,
+                reasoning_effort=args.reasoning_effort,
+                expected_mode=mode_name or None,
+                ctx=f"GSM8K #{i+1}",
+            )
+            if not mode_name:
+                mode_name = reply_mode
             gold = extract_gsm8k_gold(row["answer"])
             pred = extract_gsm8k_pred(ans)
             ok = numbers_equal(pred, gold)
             if ok:
                 gsm_ok += 1
             elif (i - gsm_ok) < 3:
-                print(f"  [GSM8K MISS #{i+1}] gold={gold!r} pred={pred!r} tail={ans[-120:]!r}", flush=True)
-            t = resp["timings"]
-            mode_name = t["mode"]
+                print(f"  [GSM8K MISS #{i+1}] gold={gold!r} pred={pred!r}", flush=True)
             total_toks += t["completion_tokens"]
             total_decode_s += t["decode_ms"] / 1000.0
             total_rounds += t["rounds"]
@@ -163,9 +282,13 @@ def main():
                 )
 
     he_ok = 0
+    he_total = 0
     if args.humaneval > 0:
         with open(f"{args.evaldata.rstrip('/')}/humaneval.jsonl") as f:
             rows = [json.loads(line) for _, line in zip(range(args.humaneval), f)]
+        if len(rows) < args.humaneval:
+            raise ValueError(f"humaneval.jsonl has only {len(rows)} rows, requested {args.humaneval}")
+        he_total = len(rows)
         for i, row in enumerate(rows):
             msgs = [
                 {"role": "system", "content": "You are an expert Python programmer. Return ONLY the complete Python function inside a ```python code block with no extra explanation."},
@@ -173,13 +296,18 @@ def main():
             ]
             resp = post_chat(args.url, model, msgs, max_tokens=args.max_tokens, temperature=args.temperature,
                              use_spec=use_spec, reasoning_effort=args.reasoning_effort)
-            msg = resp["choices"][0]["message"]
-            ans = msg.get("content") or msg.get("reasoning_content") or ""
+            ans, t, reply_mode = _extract_diag_reply(
+                resp,
+                max_tokens=args.max_tokens,
+                reasoning_effort=args.reasoning_effort,
+                expected_mode=mode_name or None,
+                ctx=f"HumanEval #{i+1}",
+            )
+            if not mode_name:
+                mode_name = reply_mode
             ok = check_humaneval(row["prompt"], ans, row["test"], row["entry_point"])
             if ok:
                 he_ok += 1
-            t = resp["timings"]
-            mode_name = t["mode"]
             total_toks += t["completion_tokens"]
             total_decode_s += t["decode_ms"] / 1000.0
             total_rounds += t["rounds"]
@@ -205,20 +333,38 @@ def main():
             "Return a JSON object with keys name, port, and enabled for a web server.",
             "Solve step by step: what is 17 * 23 + 45?",
         ][: args.parity_prompts]
+        parity_setup = mode_setup(mode_name) if mode_name else None
         for pi, q in enumerate(parity_qs):
             msgs = [{"role": "user", "content": q}]
             r_ar = post_chat(args.url, model, msgs, max_tokens=args.parity_tokens, temperature=0.0,
                              use_spec=False, reasoning_effort=args.reasoning_effort)
             r_sp = post_chat(args.url, model, msgs, max_tokens=args.parity_tokens, temperature=0.0,
                              use_spec=True, reasoning_effort=args.reasoning_effort)
-            a_ar = (r_ar["choices"][0]["message"].get("content") or "")
-            a_sp = (r_sp["choices"][0]["message"].get("content") or "")
+            a_ar, rc_ar, ar_mode = _extract_parity_reply(
+                r_ar, max_tokens=args.parity_tokens, want_spec=False, reasoning_effort=args.reasoning_effort, ctx=f"Parity #{pi+1} AR",
+            )
+            a_sp, rc_sp, sp_mode = _extract_parity_reply(
+                r_sp, max_tokens=args.parity_tokens, want_spec=True, reasoning_effort=args.reasoning_effort, ctx=f"Parity #{pi+1} spec",
+            )
+            ar_setup = mode_setup(ar_mode)
+            sp_setup = mode_setup(sp_mode)
+            if ar_setup is None or sp_setup is None or ar_setup != sp_setup or (parity_setup is not None and sp_setup != parity_setup):
+                raise RuntimeError(f"Parity #{pi+1}: mismatched setup prefix across timings.mode")
+            parity_setup = sp_setup
+            if not (a_ar.strip() or rc_ar.strip()) and not (a_sp.strip() or rc_sp.strip()):
+                raise RuntimeError(
+                    f"Parity #{pi+1}: empty content and reasoning_content in both arms; nothing compared"
+                )
             parity_total += 1
-            if a_ar == a_sp:
+            matched = (a_ar == a_sp) and (rc_ar == rc_sp)
+            if matched:
                 parity_matched += 1
             else:
-                print(f"  [PARITY DIFF #{pi+1}] ar={a_ar[:100]!r} vs sp={a_sp[:100]!r}", flush=True)
-            print(f"[{args.label}] PARITY {pi+1}/{len(parity_qs)}: exact={a_ar == a_sp}", flush=True)
+                print(
+                    f"  [PARITY DIFF #{pi+1}] ar_len={len(a_ar)}+{len(rc_ar)} sp_len={len(a_sp)}+{len(rc_sp)}",
+                    flush=True,
+                )
+            print(f"[{args.label}] PARITY {pi+1}/{len(parity_qs)}: exact={matched}", flush=True)
 
     agg_tps = total_toks / total_decode_s if total_decode_s > 0 else 0.0
     agg_tpr = total_toks / total_rounds if total_rounds > 0 else 0.0
@@ -230,10 +376,12 @@ def main():
         "label": args.label,
         "model": model,
         "mode": mode_name,
+        "reasoning_effort": args.reasoning_effort,
+        "temperature": args.temperature,
         "gsm8k_correct": gsm_ok,
-        "gsm8k_total": args.gsm8k,
+        "gsm8k_total": gsm_total,
         "humaneval_pass": he_ok,
-        "humaneval_total": args.humaneval,
+        "humaneval_total": he_total,
         "total_completion_tokens": total_toks,
         "total_decode_s": round(total_decode_s, 3),
         "sustained_tok_per_sec": round(agg_tps, 2),
@@ -248,8 +396,11 @@ def main():
         summary["exact_match_ar"] = (parity_matched == parity_total)
         summary["parity_matched"] = parity_matched
         summary["parity_total"] = parity_total
+        summary["parity_tokens"] = args.parity_tokens
     if args.topology:
         summary["topology"] = args.topology
+    if args.engine_revision:
+        summary["engine_revision"] = args.engine_revision
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2)

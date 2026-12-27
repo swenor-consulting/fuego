@@ -38,7 +38,7 @@ These code paths are not part of any published setup:
 - **`crates/spec`**: Exact lossless speculative verification primitives (`UniVer` tree verification, `Saguaro` async pre-draft cache, continuous batch scheduler).
 - **`crates/model`**: Safetensors weight loaders and GPU forward-pass runners:
   - `muse.rs` + `dflash2.rs`: `Muse-Glimmer-1.5-30B-NVFP4` (52 dense layers, 3 sliding-2048 + 1 global NoPE) + 5-layer `DFlash2` drafter (`block_size=16`, CUDA-graphed `T=1`, `T=16`, and batched decode).
-  - `deepseek_v41.rs` + `engram.rs`: `DeepSeek-V4.1-Flash` (40 layers, FP8 dense + MXFP4 routed experts, compressed KV indexer, `Engram` table, 3-layer `DSpark` drafter).
+  - `deepseek_v41.rs` + `engram.rs`: `DeepSeek-V4.1-Flash` (40 layers, compressed KV indexer, `Engram` table, 3-layer `DSpark` drafter). The target keeps the checkpoint’s FP8 attention and shared-expert projections, BF16 vocabulary head, and MXFP4 routed experts. Avoiding a second rounding of dense weights reduces thinking loops. DSpark retains its separate draft-head and Markov paths.
   - Exact full-vocabulary multi-shard `top_p` nucleus sampler (`try_nucleus_from_shard_summaries` with exact shard `(max, sum_exp)` -> `Z_full` and automatic full-vocabulary fallback on flat distributions).
 - **`crates/engine`**: OpenAI-compatible HTTP/SSE servers for Muse and DeepSeek (`GET /health`, `GET /v1/models`, `POST /tokenize`, `POST /v1/chat/completions`, `POST /v1/completions`).
   - **Trusted networks only:** The server has no login or TLS. Do not expose it directly to the internet.
@@ -57,14 +57,14 @@ These code paths are not part of any published setup:
 
 ## 4. Measurement & Ranking Model
 
-- **Quality Score (FIRE):** Accuracy across 240 stratified tasks (60 GPQA Diamond, 60 MMLU-Pro, 60 IFEval, 60 LiveCodeBench). The current `quality_v1_4_protocol*.json` manifests use `max_tokens=4096, temperature=0.0, top_p=1.0` for Thinking Off and `max_tokens=16384, temperature=1.0, top_p=0.95` with deterministic per-item seeds for Thinking On. Published results keep the manifest used to measure them.
+- **Quality Score (FIRE):** Accuracy across 240 stratified tasks (60 GPQA Diamond, 60 MMLU-Pro, 60 IFEval, 60 LiveCodeBench). The current `quality_v1_5_protocol*.json` manifests use `max_tokens=4096, temperature=0.0, top_p=1.0` for Thinking Off and `max_tokens=16384, temperature=1.0, top_p=0.95` with deterministic per-item seeds for Thinking On. Published results keep the manifest used to measure them.
 - **Solve Speed (headline):** `100 * 10 / (mean_solve_s + 10)`, where `mean_solve_s` is the mean wall-clock solve time in seconds across the 240 FIRE questions.
 - **Token Speed & Team Speed:** Measured separately at 1K, 8K, and 32K input sizes; see the [testing protocol](bench/TESTING_PROTOCOL.md) for the score definitions.
 - **Best Value (Fuego's Pick):** For every model (local and cloud), Fuego tests all supported thinking levels and picks the highest combined `0.5 * Quality + 0.5 * Speed` setting as its opinionated recommendation.
 
 ## 5. Active Roadmap
 
-1. **Complete Solve Speed + Thinking sweeps** across DeepSeek 4-Spark (Off + On) and Muse 1/2/4-Spark (Off + Low/Medium/High) using the `quality_v1_4_protocol*.json` manifests.
+1. **Complete Solve Speed + Thinking sweeps** across DeepSeek 4-Spark (Off + On) and Muse 1/2/4-Spark (Off + Low/Medium/High) using the `quality_v1_5_protocol*.json` manifests.
 2. **SparkModelBench Protocol 4 readiness** (`Enntity/sparkmodelbench`):
    - Batched context > 16K for Staggered C4 and expanded DeepSeek context (64K/128K) for 2-hop needles.
    - Streaming `tool_calls` on DeepSeek and multi-slot prefix cache for concurrent agent loops.

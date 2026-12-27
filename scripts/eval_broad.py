@@ -51,7 +51,10 @@ def detect_model(base_url: str) -> str:
 
 def post_chat(base_url: str, model: str, messages, max_tokens: int = 4096,
               temperature: float = 0.0, top_p: float = 1.0, use_spec: bool = True,
-              reasoning_effort: str = "none", seed: int | None = None):
+              reasoning_effort: str = "none", seed: int | None = None,
+              timeout: float = 1800.0):
+    if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"timeout must be finite > 0, got {timeout!r}")
     payload = {
         "model": model,
         "messages": messages,
@@ -70,7 +73,7 @@ def post_chat(base_url: str, model: str, messages, max_tokens: int = 4096,
         headers={"Content-Type": "application/json"},
     )
     t0 = time.monotonic()
-    with urllib.request.urlopen(req, timeout=600) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         raw = r.read()
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     return json.loads(raw.decode("utf-8")), elapsed_ms
@@ -471,6 +474,7 @@ def main():
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-p", type=float, default=1.0)
     ap.add_argument("--reasoning-effort", default="none")
+    ap.add_argument("--request-timeout", type=float, default=1800.0, help="Per-question socket timeout in seconds for HTTP connect/read waits (default: 1800.0)")
     ap.add_argument("--topology", default=None)
     ap.add_argument("--weights-revision", default=None)
     ap.add_argument("--quantization", default=None)
@@ -478,6 +482,9 @@ def main():
     ap.add_argument("--label", default="broad")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
+
+    if not math.isfinite(args.request_timeout) or args.request_timeout <= 0:
+        raise ValueError(f"--request-timeout must be finite > 0, got {args.request_timeout!r}")
 
     protocol = None
     protocol_sha256 = None
@@ -545,7 +552,7 @@ def main():
                 {"role": "user", "content": r["problem"]},
             ]
             seed = (1000 + i) if args.temperature > 0.0 else None
-            resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["gpqa"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed)
+            resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["gpqa"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed, timeout=args.request_timeout)
             record_telemetry(resp, "gpqa", elapsed_ms)
             ans = resp["choices"][0]["message"].get("content") or ""
             gold = extract_choice(r["solution"], "ABCD")
@@ -570,7 +577,7 @@ def main():
                 {"role": "user", "content": f"{r['question']}\n\n{opts}"},
             ]
             seed = (2000 + i) if args.temperature > 0.0 else None
-            resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["mmlu_pro"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed)
+            resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["mmlu_pro"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed, timeout=args.request_timeout)
             record_telemetry(resp, "mmlu_pro", elapsed_ms)
             ans = resp["choices"][0]["message"].get("content") or ""
             gold = str(r["answer"]).strip().upper()
@@ -590,7 +597,7 @@ def main():
         for i, r in enumerate(rows):
             msgs = [{"role": "user", "content": r["prompt"]}]
             seed = (3000 + i) if args.temperature > 0.0 else None
-            resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["ifeval"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed)
+            resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["ifeval"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed, timeout=args.request_timeout)
             record_telemetry(resp, "ifeval", elapsed_ms)
             ans = resp["choices"][0]["message"].get("content") or ""
             all_ok = True
@@ -620,7 +627,7 @@ def main():
                 user_msg = r["question_content"]
             msgs = [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}]
             seed = (4000 + i) if args.temperature > 0.0 else None
-            resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["livecodebench"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed)
+            resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["livecodebench"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed, timeout=args.request_timeout)
             record_telemetry(resp, "livecodebench", elapsed_ms)
             ans = resp["choices"][0]["message"].get("content") or ""
             code = extract_python_block(ans)

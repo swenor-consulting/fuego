@@ -10,19 +10,13 @@ use std::ffi::c_void;
 
 use fuego_kernels::{
     fuego_launch_ds_bf16_add4_inplace, fuego_launch_ds_bf16_add_inplace,
-    fuego_launch_ds_bf16_to_wire_fp4, fuego_launch_ds_bf16_to_wire_fp4_colslice,
+    fuego_launch_ds_bf16_to_wire_fp4,
     fuego_launch_ds_bf16_to_wire_fp8, fuego_launch_ds_bf16_to_wire_fp8_bcast3,
-    fuego_launch_ds_bf16_to_wire_fp8_colslice,
     fuego_launch_ds_wire_fp4_reduce1_and_repack_fp4,
-    fuego_launch_ds_wire_fp4_reduce1_and_repack_fp4_colslice,
     fuego_launch_ds_wire_fp4_reduce_bf16,
-    fuego_launch_ds_wire_fp4_reduce_bf16_colslice,
     fuego_launch_ds_wire_fp8_reduce1_and_repack_fp8,
-    fuego_launch_ds_wire_fp8_reduce1_and_repack_fp8_colslice,
     fuego_launch_ds_wire_fp8_reduce3_bf16,
     fuego_launch_ds_wire_fp8_reduce4_and_bcast_fp8, fuego_launch_ds_wire_fp8_reduce_bf16,
-    fuego_launch_ds_wire_fp8_reduce_bf16_colslice,
-    fuego_launch_ds_wire_fp8_reduce3_bf16_colslice,
     fuego_launch_l2_prefetch, spark_cuda_host_register, spark_cuda_memcpy_d2d_async,
     spark_cuda_stream_sync, spark_launch_broadcast3_bf16, CudaStream,
 };
@@ -85,11 +79,12 @@ pub unsafe fn uma_stage_2hop_async(
     n_elems: i32,
     stream: CudaStream,
 ) {
+    let bytes = (n_elems as usize).saturating_mul(2);
     if use_switch_1hop_uma(grp) {
-        let (tx1, tx2, tx3) = grp.uma_1hop_tx_slots(slot);
+        let (tx1, tx2, tx3) = grp.uma_1hop_tx_slots(slot, bytes);
         spark_launch_broadcast3_bf16(src_gpu, tx1, tx2, tx3, n_elems, stream);
     } else {
-        let (tx_l, tx_r) = grp.uma_2hop_tx_slots(slot);
+        let (tx_l, tx_r) = grp.uma_2hop_tx_slots(slot, bytes);
         spark_launch_broadcast3_bf16(src_gpu, tx_l, tx_r, std::ptr::null_mut(), n_elems, stream);
     }
 }
@@ -128,11 +123,13 @@ pub unsafe fn uma_stage_2hop_fp8_async(
     n_elems: i32,
     stream: CudaStream,
 ) {
+    let n = n_elems as usize;
+    let bytes = n.saturating_add(n >> 5);
     if use_switch_1hop_uma(grp) {
-        let (tx1, tx2, tx3) = grp.uma_1hop_tx_slots(slot);
+        let (tx1, tx2, tx3) = grp.uma_1hop_tx_slots(slot, bytes);
         fuego_launch_ds_bf16_to_wire_fp8_bcast3(src_gpu, tx1, tx2, tx3, n_elems, stream);
     } else {
-        let (tx_l, tx_r) = grp.uma_2hop_tx_slots(slot);
+        let (tx_l, tx_r) = grp.uma_2hop_tx_slots(slot, bytes);
         fuego_launch_ds_bf16_to_wire_fp8_bcast3(src_gpu, tx_l, tx_r, std::ptr::null_mut(), n_elems, stream);
     }
 }
@@ -144,7 +141,7 @@ pub fn uma_exchange_4_fp8(
     slot: usize,
     n_elems: usize,
 ) -> (*const c_void, *const c_void, *const c_void) {
-    let wire_bytes = n_elems + (n_elems >> 5);
+    let wire_bytes = n_elems.saturating_add(n_elems >> 5);
     uma_exchange_4(grp, slot, wire_bytes)
 }
 
@@ -160,7 +157,7 @@ pub fn uma_allreduce_4_exchange_fp8_pf(
     pf_weights: &[(*const c_void, usize)],
 ) -> (*const c_void, *const c_void, *const c_void) {
     unsafe {
-        uma_stage_2hop_fp8_async(grp, src_gpu, slot, n_elems as i32, stream);
+        uma_stage_2hop_fp8_async(grp, src_gpu, slot, i32::try_from(n_elems).expect("FP8 exchange element count"), stream);
         spark_cuda_stream_sync(stream);
         launch_l2_prefetch_4(pf_weights, pf_stream);
     }
@@ -199,7 +196,7 @@ pub fn uma_allreduce_4_exchange_pf(
     pf_weights: &[(*const c_void, usize)],
 ) -> (*const c_void, *const c_void, *const c_void) {
     unsafe {
-        uma_stage_2hop_async(grp, src_gpu, slot, n_elems as i32, stream);
+        uma_stage_2hop_async(grp, src_gpu, slot, i32::try_from(n_elems).expect("BF16 exchange element count"), stream);
         spark_cuda_stream_sync(stream);
         launch_l2_prefetch_4(pf_weights, pf_stream);
     }
@@ -231,15 +228,15 @@ pub fn uma_allreduce_4_exchange_fp8(
     stream: CudaStream,
 ) -> (*const c_void, *const c_void, *const c_void) {
     debug_assert_eq!(n_elems % 32, 0);
-    let wire_bytes = n_elems + (n_elems >> 5);
+    let wire_bytes = n_elems.saturating_add(n_elems >> 5);
     // Use 2-Hop Bidirectional Ring for medium/large concurrency tensors (>= 24*5120) on Switch to prevent 3-to-1 incast!
     let do_1hop = use_switch_1hop_uma(grp) && n_elems < 24 * 5120;
     unsafe {
         if do_1hop {
-            let (tx1, tx2, tx3) = grp.uma_1hop_tx_slots(slot);
+            let (tx1, tx2, tx3) = grp.uma_1hop_tx_slots(slot, wire_bytes);
             fuego_launch_ds_bf16_to_wire_fp8_bcast3(src_gpu, tx1, tx2, tx3, n_elems as i32, stream);
         } else {
-            let (tx_l, tx_r) = grp.uma_2hop_tx_slots(slot);
+            let (tx_l, tx_r) = grp.uma_2hop_tx_slots(slot, wire_bytes);
             fuego_launch_ds_bf16_to_wire_fp8_bcast3(
                 src_gpu,
                 tx_l,
@@ -334,7 +331,7 @@ fn uma_allreduce_4_ring_bw_inplace_ex(
                         if q_len[p] > 0 {
                             let peer = grp.peers[p].as_ref().unwrap();
                             let src = (buf_gpu as *const u8).add(q_off[p] * 2) as *const c_void;
-                            fuego_launch_ds_bf16_to_wire_fp8(src, peer.tx_slot(0), q_len[p] as i32, stream);
+                            fuego_launch_ds_bf16_to_wire_fp8(src, peer.tx_slot(0, wire_sz(q_len[p])), q_len[p] as i32, stream);
                         }
                     }
                     spark_cuda_stream_sync(stream);
@@ -367,9 +364,9 @@ fn uma_allreduce_4_ring_bw_inplace_ex(
                             peer1.rx_slot(0),
                             peer2.rx_slot(0),
                             peer3.rx_slot(0),
-                            peer1.tx_slot(1),
-                            peer2.tx_slot(1),
-                            peer3.tx_slot(1),
+                            peer1.tx_slot(1, wire_sz(my_n)),
+                            peer2.tx_slot(1, wire_sz(my_n)),
+                            peer3.tx_slot(1, wire_sz(my_n)),
                             my_n as i32,
                             stream,
                         );
@@ -430,11 +427,11 @@ fn uma_allreduce_4_ring_bw_inplace_ex(
                 unsafe {
                     if na > 0 {
                         let src_a = (buf_gpu as *const u8).add(qa_off[send_qa] * 2) as *const c_void;
-                        fuego_launch_ds_bf16_to_wire_fp8(src_a, p_right.tx_slot(s), na as i32, stream);
+                        fuego_launch_ds_bf16_to_wire_fp8(src_a, p_right.tx_slot(s, wire_sz(na)), na as i32, stream);
                     }
                     if nb > 0 {
                         let src_b = (buf_gpu as *const u8).add(qb_off[send_qb] * 2) as *const c_void;
-                        fuego_launch_ds_bf16_to_wire_fp8(src_b, p_left.tx_slot(s), nb as i32, stream);
+                        fuego_launch_ds_bf16_to_wire_fp8(src_b, p_left.tx_slot(s, wire_sz(nb)), nb as i32, stream);
                     }
                     spark_cuda_stream_sync(stream);
                 }
@@ -475,11 +472,11 @@ fn uma_allreduce_4_ring_bw_inplace_ex(
                     unsafe {
                         if na > 0 {
                             let src_a = (buf_gpu as *const u8).add(qa_off[send_qa] * 2) as *const c_void;
-                            fuego_launch_ds_bf16_to_wire_fp8(src_a, p_right.tx_slot(slot), na as i32, stream);
+                            fuego_launch_ds_bf16_to_wire_fp8(src_a, p_right.tx_slot(slot, wire_sz(na)), na as i32, stream);
                         }
                         if nb > 0 {
                             let src_b = (buf_gpu as *const u8).add(qb_off[send_qb] * 2) as *const c_void;
-                            fuego_launch_ds_bf16_to_wire_fp8(src_b, p_left.tx_slot(slot), nb as i32, stream);
+                            fuego_launch_ds_bf16_to_wire_fp8(src_b, p_left.tx_slot(slot, wire_sz(nb)), nb as i32, stream);
                         }
                         spark_cuda_stream_sync(stream);
                     }
@@ -548,7 +545,7 @@ fn uma_allreduce_4_ring_bw_inplace_ex(
                     if q_len[p] > 0 {
                         let peer = grp.peers[p].as_ref().unwrap();
                         let src = (buf_gpu as *const u8).add(q_off[p] * 2) as *const c_void;
-                        spark_cuda_memcpy_d2d_async(peer.tx_slot(0), src, q_len[p] * 2, stream);
+                        spark_cuda_memcpy_d2d_async(peer.tx_slot(0, q_len[p] * 2), src, q_len[p] * 2, stream);
                     }
                 }
                 spark_cuda_stream_sync(stream);
@@ -584,9 +581,9 @@ fn uma_allreduce_4_ring_bw_inplace_ex(
                         my_n as i32,
                         stream,
                     );
-                    spark_cuda_memcpy_d2d_async(peer1.tx_slot(1), my_dst, my_n * 2, stream);
-                    spark_cuda_memcpy_d2d_async(peer2.tx_slot(1), my_dst, my_n * 2, stream);
-                    spark_cuda_memcpy_d2d_async(peer3.tx_slot(1), my_dst, my_n * 2, stream);
+                    spark_cuda_memcpy_d2d_async(peer1.tx_slot(1, my_n * 2), my_dst, my_n * 2, stream);
+                    spark_cuda_memcpy_d2d_async(peer2.tx_slot(1, my_n * 2), my_dst, my_n * 2, stream);
+                    spark_cuda_memcpy_d2d_async(peer3.tx_slot(1, my_n * 2), my_dst, my_n * 2, stream);
                     spark_cuda_stream_sync(stream);
                 }
             }
@@ -658,11 +655,11 @@ fn uma_allreduce_4_ring_bw_inplace_ex(
             unsafe {
                 if send_bytes_a > 0 {
                     let src_a = (buf_gpu as *const u8).add(qa_off[send_qa] * 2) as *const c_void;
-                    spark_cuda_memcpy_d2d_async(p_right.tx_slot(s), src_a, send_bytes_a, stream);
+                    spark_cuda_memcpy_d2d_async(p_right.tx_slot(s, send_bytes_a), src_a, send_bytes_a, stream);
                 }
                 if send_bytes_b > 0 {
                     let src_b = (buf_gpu as *const u8).add(qb_off[send_qb] * 2) as *const c_void;
-                    spark_cuda_memcpy_d2d_async(p_left.tx_slot(s), src_b, send_bytes_b, stream);
+                    spark_cuda_memcpy_d2d_async(p_left.tx_slot(s, send_bytes_b), src_b, send_bytes_b, stream);
                 }
                 spark_cuda_stream_sync(stream);
             }
@@ -710,11 +707,11 @@ fn uma_allreduce_4_ring_bw_inplace_ex(
             unsafe {
                 if send_bytes_a > 0 {
                     let src_a = (buf_gpu as *const u8).add(qa_off[send_qa] * 2) as *const c_void;
-                    spark_cuda_memcpy_d2d_async(p_right.tx_slot(slot), src_a, send_bytes_a, stream);
+                    spark_cuda_memcpy_d2d_async(p_right.tx_slot(slot, send_bytes_a), src_a, send_bytes_a, stream);
                 }
                 if send_bytes_b > 0 {
                     let src_b = (buf_gpu as *const u8).add(qb_off[send_qb] * 2) as *const c_void;
-                    spark_cuda_memcpy_d2d_async(p_left.tx_slot(slot), src_b, send_bytes_b, stream);
+                    spark_cuda_memcpy_d2d_async(p_left.tx_slot(slot, send_bytes_b), src_b, send_bytes_b, stream);
                 }
                 spark_cuda_stream_sync(stream);
             }
@@ -746,6 +743,33 @@ fn uma_allreduce_4_ring_bw_inplace_ex(
     }
 }
 
+/// Tile the two original halves independently, preserving the reduction order
+/// for every wire block. All ranks traverse the same pieces, including empty
+/// lanes on a tail piece.
+fn ring_rs_pieces(
+    offsets: [usize; 4],
+    lengths: [usize; 4],
+    unit: usize,
+    wire_unit_bytes: usize,
+    slot_cap: usize,
+) -> impl Iterator<Item = [([usize; 4], [usize; 4]); 2]> {
+    let a = lengths.map(|n| n / (2 * unit) * unit);
+    let b = std::array::from_fn(|r| lengths[r] - a[r]);
+    let b_off = std::array::from_fn(|r| offsets[r] + a[r]);
+    let max_half = *b.iter().max().unwrap(); // B gets the alignment remainder.
+    let step = (slot_cap / wire_unit_bytes) * unit;
+    assert!(step > 0, "RDMA slot cannot hold one reduce-scatter wire unit ({wire_unit_bytes} bytes)");
+    (0..max_half).step_by(step).map(move |start| {
+        let slice = |off: [usize; 4], len: [usize; 4]| {
+            (
+                std::array::from_fn(|r| off[r] + start.min(len[r])),
+                len.map(|n| n.saturating_sub(start).min(step)),
+            )
+        };
+        [slice(offsets, a), slice(b_off, b)]
+    })
+}
+
 /// Sequence-Parallel Prefill (`SP4`) Full-Duplex Bidirectional Ring Reduce-Scatter (FP8 wire):
 /// Reduces `buf_gpu` (`[T, dim]` BF16, partitioned across 4 ranks by `r_off[r]..r_off[r]+r_len[r]` in elements,
 /// each multiple of 32) so rank `grp.rank` ends with the exact 4-rank sum in `buf_gpu[r_off[rank]..+r_len[rank]]`!
@@ -770,7 +794,7 @@ pub fn uma_reducescatter_4_fp8(
     let allow_1hop_rs = *SWITCH_1HOP_RS.get_or_init(|| {
         std::env::var("FUEGO_SWITCH_1HOP_RS").map(|v| v != "0").unwrap_or(true)
     });
-    let slot_cap = grp.peers[(rank + 1) % 4].as_ref().map(|p| p.max_payload).unwrap_or(0);
+    let slot_cap = grp.slot_capacity();
     if allow_1hop_rs && use_switch_1hop_uma(grp) && max_wire <= slot_cap {
         static RDMA_PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let prof = *RDMA_PROF.get_or_init(|| std::env::var("FUEGO_SP4_SUBPROF").map(|v| v == "1").unwrap_or(false)) && rank == 0 && max_wire >= 4 * 1024 * 1024;
@@ -782,7 +806,7 @@ pub fn uma_reducescatter_4_fp8(
             if n_el1 > 0 {
                 let src = (buf_gpu as *const u8).add(r_off[dst1] * 2) as *const c_void;
                 let p_dst = grp.peers[dst1].as_ref().unwrap();
-                fuego_launch_ds_bf16_to_wire_fp8(src, p_dst.tx_slot(0), n_el1 as i32, stream);
+                fuego_launch_ds_bf16_to_wire_fp8(src, p_dst.tx_slot(0, wire_sz(n_el1)), n_el1 as i32, stream);
             }
             spark_cuda_stream_sync(stream);
             for d in 2..=3usize {
@@ -791,7 +815,7 @@ pub fn uma_reducescatter_4_fp8(
                 if n_el > 0 {
                     let src = (buf_gpu as *const u8).add(r_off[dst_r] * 2) as *const c_void;
                     let p_dst = grp.peers[dst_r].as_ref().unwrap();
-                    fuego_launch_ds_bf16_to_wire_fp8(src, p_dst.tx_slot(d - 1), n_el as i32, stream);
+                    fuego_launch_ds_bf16_to_wire_fp8(src, p_dst.tx_slot(d - 1, wire_sz(n_el)), n_el as i32, stream);
                 }
             }
         }
@@ -866,8 +890,6 @@ pub fn uma_reducescatter_4_fp8(
         return;
     }
 
-    let left = (rank + 3) % 4;
-    let right = (rank + 1) % 4;
     static USE_PREFILL_FP4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let fp4_wire = *USE_PREFILL_FP4.get_or_init(|| {
         std::env::var("FUEGO_RDMA_PREFILL_FP4").map(|v| v == "1").unwrap_or(false)
@@ -876,19 +898,26 @@ pub fn uma_reducescatter_4_fp8(
         if fp4_wire { (n >> 1) + (n >> 5) } else { n + (n >> 5) }
     };
 
-    // Split each rank's slice into Half A (clockwise -> right) and Half B (counter-clockwise -> left)!
-    let mut qa_off = [0usize; 4];
-    let mut qa_len = [0usize; 4];
-    let mut qb_off = [0usize; 4];
-    let mut qb_len = [0usize; 4];
-    for q in 0..4 {
-        let ha = (r_len[q] / 2) & !31usize;
-        qa_off[q] = r_off[q];
-        qa_len[q] = ha;
-        qb_off[q] = r_off[q] + ha;
-        qb_len[q] = r_len[q] - ha;
+    for (piece, [a, b]) in ring_rs_pieces(r_off, r_len, 32, wire_sz_rs(32), slot_cap).enumerate() {
+        if piece > 0 {
+            uma_wait_for_slot_reuse(grp, stream);
+        }
+        ring_rs_flat_piece(grp, buf_gpu, a, b, fp4_wire, wire_sz_rs, stream);
     }
+}
 
+fn ring_rs_flat_piece(
+    grp: &mut RdmaGroup,
+    buf_gpu: *mut c_void,
+    (qa_off, qa_len): ([usize; 4], [usize; 4]),
+    (qb_off, qb_len): ([usize; 4], [usize; 4]),
+    fp4_wire: bool,
+    wire_sz_rs: impl Fn(usize) -> usize,
+    stream: CudaStream,
+) {
+    let rank = grp.rank;
+    let left = (rank + 3) % 4;
+    let right = (rank + 1) % 4;
     for s in 0..3 {
         let send_qa = (rank + 3 - s) % 4;
         let recv_qa = (rank + 6 - s) % 4;
@@ -907,17 +936,17 @@ pub fn uma_reducescatter_4_fp8(
                 if na > 0 {
                     let src_a = (buf_gpu as *const u8).add(qa_off[send_qa] * 2) as *const c_void;
                     if fp4_wire {
-                        fuego_launch_ds_bf16_to_wire_fp4(src_a, p_right.tx_slot(0), na as i32, stream);
+                        fuego_launch_ds_bf16_to_wire_fp4(src_a, p_right.tx_slot(0, wire_sz_rs(na)), na as i32, stream);
                     } else {
-                        fuego_launch_ds_bf16_to_wire_fp8(src_a, p_right.tx_slot(0), na as i32, stream);
+                        fuego_launch_ds_bf16_to_wire_fp8(src_a, p_right.tx_slot(0, wire_sz_rs(na)), na as i32, stream);
                     }
                 }
                 if nb > 0 {
                     let src_b = (buf_gpu as *const u8).add(qb_off[send_qb] * 2) as *const c_void;
                     if fp4_wire {
-                        fuego_launch_ds_bf16_to_wire_fp4(src_b, p_left.tx_slot(0), nb as i32, stream);
+                        fuego_launch_ds_bf16_to_wire_fp4(src_b, p_left.tx_slot(0, wire_sz_rs(nb)), nb as i32, stream);
                     } else {
-                        fuego_launch_ds_bf16_to_wire_fp8(src_b, p_left.tx_slot(0), nb as i32, stream);
+                        fuego_launch_ds_bf16_to_wire_fp8(src_b, p_left.tx_slot(0, wire_sz_rs(nb)), nb as i32, stream);
                     }
                 }
             }
@@ -933,17 +962,17 @@ pub fn uma_reducescatter_4_fp8(
                 if rna > 0 {
                     let loc_a = (buf_gpu as *const u8).add(qa_off[recv_qa] * 2) as *const c_void;
                     if fp4_wire {
-                        fuego_launch_ds_wire_fp4_reduce1_and_repack_fp4(loc_a, p_left.rx_slot(s), p_right.tx_slot(s + 1), rna as i32, stream);
+                        fuego_launch_ds_wire_fp4_reduce1_and_repack_fp4(loc_a, p_left.rx_slot(s), p_right.tx_slot(s + 1, wire_sz_rs(rna)), rna as i32, stream);
                     } else {
-                        fuego_launch_ds_wire_fp8_reduce1_and_repack_fp8(loc_a, p_left.rx_slot(s), p_right.tx_slot(s + 1), rna as i32, stream);
+                        fuego_launch_ds_wire_fp8_reduce1_and_repack_fp8(loc_a, p_left.rx_slot(s), p_right.tx_slot(s + 1, wire_sz_rs(rna)), rna as i32, stream);
                     }
                 }
                 if rnb > 0 {
                     let loc_b = (buf_gpu as *const u8).add(qb_off[recv_qb] * 2) as *const c_void;
                     if fp4_wire {
-                        fuego_launch_ds_wire_fp4_reduce1_and_repack_fp4(loc_b, p_right.rx_slot(s), p_left.tx_slot(s + 1), rnb as i32, stream);
+                        fuego_launch_ds_wire_fp4_reduce1_and_repack_fp4(loc_b, p_right.rx_slot(s), p_left.tx_slot(s + 1, wire_sz_rs(rnb)), rnb as i32, stream);
                     } else {
-                        fuego_launch_ds_wire_fp8_reduce1_and_repack_fp8(loc_b, p_right.rx_slot(s), p_left.tx_slot(s + 1), rnb as i32, stream);
+                        fuego_launch_ds_wire_fp8_reduce1_and_repack_fp8(loc_b, p_right.rx_slot(s), p_left.tx_slot(s + 1, wire_sz_rs(rnb)), rnb as i32, stream);
                     }
                 }
             } else {
@@ -968,203 +997,9 @@ pub fn uma_reducescatter_4_fp8(
     }
 }
 
-/// Column-Sliced Sequence-Parallel (`SP4`) Full-Duplex Bidirectional Ring Reduce-Scatter (FP8 wire):
-/// Reduces columns `[col0 .. col0 + slice_cols)` of `buf_gpu` (`[T, stride_cols]` BF16) on `rdma_stream`,
-/// overlapping 100% with the next column slice of `MoE W2` executing on `compute_stream`!
-#[allow(clippy::too_many_arguments)]
-pub fn uma_reducescatter_4_fp8_colslice(
-    grp: &mut RdmaGroup,
-    buf_gpu: *mut c_void,
-    r_tok_off: [usize; 4],
-    r_tok_len: [usize; 4],
-    stride_cols: usize,
-    col0: usize,
-    slice_cols: usize,
-    stream: CudaStream,
-) {
-    debug_assert_eq!(grp.world_size, 4);
-    debug_assert_eq!(slice_cols % 32, 0);
-    let rank = grp.rank;
-    let left = (rank + 3) % 4;
-    let right = (rank + 1) % 4;
-    static USE_PREFILL_FP4_CS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let fp4_wire = *USE_PREFILL_FP4_CS.get_or_init(|| {
-        std::env::var("FUEGO_RDMA_PREFILL_FP4").map(|v| v == "1").unwrap_or(false)
-    });
-    let wire_sz = |n_rows: usize| -> usize {
-        let ne = n_rows * slice_cols;
-        if fp4_wire { (ne >> 1) + (ne >> 5) } else { ne + (ne >> 5) }
-    };
-
-    uma_wait_for_slot_reuse(grp, stream);
-
-    // CRS812 Switch 1-Hop Direct Pipelined Colslice Reduce-Scatter (zero ring hops, zero intermediate repack!):
-    let max_wire = r_tok_len.iter().map(|&nr| wire_sz(nr)).max().unwrap_or(0);
-    static SWITCH_1HOP_CS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let allow_1hop_cs = *SWITCH_1HOP_CS.get_or_init(|| {
-        std::env::var("FUEGO_SWITCH_1HOP_RS").map(|v| v != "0").unwrap_or(true)
-    });
-    let slot_cap = grp.peers[(rank + 1) % 4].as_ref().map(|p| p.max_payload).unwrap_or(0);
-    if allow_1hop_cs && !fp4_wire && use_switch_1hop_uma(grp) && max_wire <= slot_cap {
-        unsafe {
-            for d in 1..=3usize {
-                let dst_r = (rank + d) % 4;
-                let nr = r_tok_len[dst_r];
-                if nr > 0 {
-                    let src = (buf_gpu as *const u8).add(r_tok_off[dst_r] * stride_cols * 2) as *const c_void;
-                    let p_dst = grp.peers[dst_r].as_ref().unwrap();
-                    fuego_launch_ds_bf16_to_wire_fp8_colslice(
-                        src, p_dst.tx_slot(d - 1), nr as i32, stride_cols as i32, col0 as i32, slice_cols as i32, stream,
-                    );
-                }
-            }
-            spark_cuda_stream_sync(stream);
-        }
-        static SWITCH_CS_CHUNK_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let chunk_b = *SWITCH_CS_CHUNK_BYTES.get_or_init(|| {
-            std::env::var("FUEGO_SWITCH_CHUNK_KB").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1024).max(64) * 1024
-        });
-        let mut rx_ptrs = [std::ptr::null::<c_void>(); 3];
-        for d in 1..=3usize {
-            let dst_r = (rank + d) % 4;
-            let src_r = (rank + 4 - d) % 4;
-            let send_b = wire_sz(r_tok_len[dst_r]);
-            let recv_b = wire_sz(r_tok_len[rank]);
-            let sl = d - 1;
-            let mut off = 0usize;
-            let mut prev_wait: Option<(usize, u64)> = None;
-            while off < max_wire {
-                let s_n = send_b.saturating_sub(off).min(chunk_b);
-                let r_n = recv_b.saturating_sub(off).min(chunk_b);
-                let seq = grp.seq;
-                grp.seq += 1;
-                if s_n > 0 {
-                    grp.peers[dst_r].as_ref().unwrap().write_slot_sub(sl, off, s_n, seq);
-                }
-                if let Some((pr, pseq)) = prev_wait.take() {
-                    grp.peers[src_r].as_ref().unwrap().wait_slot(sl, pr, pseq);
-                }
-                if r_n > 0 {
-                    prev_wait = Some((r_n, seq));
-                }
-                off += chunk_b;
-            }
-            if let Some((pr, pseq)) = prev_wait {
-                grp.peers[src_r].as_ref().unwrap().wait_slot(sl, pr, pseq);
-            }
-            if recv_b > 0 {
-                rx_ptrs[d - 1] = grp.peers[src_r].as_ref().unwrap().rx_slot(sl);
-            }
-            if d < 3 {
-                grp.exchange_reuse_credits();
-            }
-        }
-        let my_nr = r_tok_len[rank];
-        if my_nr > 0 {
-            unsafe {
-                let my_dst = (buf_gpu as *mut u8).add(r_tok_off[rank] * stride_cols * 2) as *mut c_void;
-                fuego_launch_ds_wire_fp8_reduce3_bf16_colslice(
-                    my_dst, rx_ptrs[0], rx_ptrs[1], rx_ptrs[2],
-                    my_nr as i32, stride_cols as i32, col0 as i32, slice_cols as i32, stream,
-                );
-            }
-        }
-        return;
-    }
-
-    let mut qa_row = [0usize; 4];
-    let mut qa_cnt = [0usize; 4];
-    let mut qb_row = [0usize; 4];
-    let mut qb_cnt = [0usize; 4];
-    for q in 0..4 {
-        let ha = r_tok_len[q] / 2;
-        qa_row[q] = r_tok_off[q];
-        qa_cnt[q] = ha;
-        qb_row[q] = r_tok_off[q] + ha;
-        qb_cnt[q] = r_tok_len[q] - ha;
-    }
-
-    for s in 0..3 {
-        let send_qa = (rank + 3 - s) % 4;
-        let recv_qa = (rank + 6 - s) % 4;
-        let send_qb = (rank + 1 + s) % 4;
-        let recv_qb = (rank + 2 + s) % 4;
-        let na = qa_cnt[send_qa];
-        let rna = qa_cnt[recv_qa];
-        let nb = qb_cnt[send_qb];
-        let rnb = qb_cnt[recv_qb];
-        let seq = grp.seq;
-        grp.seq += 1;
-        let p_right = grp.peers[right].as_ref().unwrap();
-        let p_left = grp.peers[left].as_ref().unwrap();
-        unsafe {
-            if s == 0 {
-                if na > 0 {
-                    let src_a = (buf_gpu as *const u8).add(qa_row[send_qa] * stride_cols * 2) as *const c_void;
-                    if fp4_wire {
-                        fuego_launch_ds_bf16_to_wire_fp4_colslice(src_a, p_right.tx_slot(0), na as i32, stride_cols as i32, col0 as i32, slice_cols as i32, stream);
-                    } else {
-                        fuego_launch_ds_bf16_to_wire_fp8_colslice(src_a, p_right.tx_slot(0), na as i32, stride_cols as i32, col0 as i32, slice_cols as i32, stream);
-                    }
-                }
-                if nb > 0 {
-                    let src_b = (buf_gpu as *const u8).add(qb_row[send_qb] * stride_cols * 2) as *const c_void;
-                    if fp4_wire {
-                        fuego_launch_ds_bf16_to_wire_fp4_colslice(src_b, p_left.tx_slot(0), nb as i32, stride_cols as i32, col0 as i32, slice_cols as i32, stream);
-                    } else {
-                        fuego_launch_ds_bf16_to_wire_fp8_colslice(src_b, p_left.tx_slot(0), nb as i32, stride_cols as i32, col0 as i32, slice_cols as i32, stream);
-                    }
-                }
-            }
-            spark_cuda_stream_sync(stream);
-        }
-        if na > 0 { p_right.write_slot(s, wire_sz(na), seq); }
-        if nb > 0 { p_left.write_slot(s, wire_sz(nb), seq); }
-        if rna > 0 { p_left.wait_slot(s, wire_sz(rna), seq); }
-        if rnb > 0 { p_right.wait_slot(s, wire_sz(rnb), seq); }
-        unsafe {
-            if s < 2 {
-                if rna > 0 {
-                    let loc_a = (buf_gpu as *const u8).add(qa_row[recv_qa] * stride_cols * 2) as *const c_void;
-                    if fp4_wire {
-                        fuego_launch_ds_wire_fp4_reduce1_and_repack_fp4_colslice(loc_a, p_left.rx_slot(s), p_right.tx_slot(s + 1), rna as i32, stride_cols as i32, col0 as i32, slice_cols as i32, stream);
-                    } else {
-                        fuego_launch_ds_wire_fp8_reduce1_and_repack_fp8_colslice(loc_a, p_left.rx_slot(s), p_right.tx_slot(s + 1), rna as i32, stride_cols as i32, col0 as i32, slice_cols as i32, stream);
-                    }
-                }
-                if rnb > 0 {
-                    let loc_b = (buf_gpu as *const u8).add(qb_row[recv_qb] * stride_cols * 2) as *const c_void;
-                    if fp4_wire {
-                        fuego_launch_ds_wire_fp4_reduce1_and_repack_fp4_colslice(loc_b, p_right.rx_slot(s), p_left.tx_slot(s + 1), rnb as i32, stride_cols as i32, col0 as i32, slice_cols as i32, stream);
-                    } else {
-                        fuego_launch_ds_wire_fp8_reduce1_and_repack_fp8_colslice(loc_b, p_right.rx_slot(s), p_left.tx_slot(s + 1), rnb as i32, stride_cols as i32, col0 as i32, slice_cols as i32, stream);
-                    }
-                }
-            } else {
-                if rna > 0 {
-                    let dst_a = (buf_gpu as *mut u8).add(qa_row[recv_qa] * stride_cols * 2) as *mut c_void;
-                    if fp4_wire {
-                        fuego_launch_ds_wire_fp4_reduce_bf16_colslice(dst_a, p_left.rx_slot(s), rna as i32, stride_cols as i32, col0 as i32, slice_cols as i32, 0, stream);
-                    } else {
-                        fuego_launch_ds_wire_fp8_reduce_bf16_colslice(dst_a, p_left.rx_slot(s), rna as i32, stride_cols as i32, col0 as i32, slice_cols as i32, 0, stream);
-                    }
-                }
-                if rnb > 0 {
-                    let dst_b = (buf_gpu as *mut u8).add(qb_row[recv_qb] * stride_cols * 2) as *mut c_void;
-                    if fp4_wire {
-                        fuego_launch_ds_wire_fp4_reduce_bf16_colslice(dst_b, p_right.rx_slot(s), rnb as i32, stride_cols as i32, col0 as i32, slice_cols as i32, 0, stream);
-                    } else {
-                        fuego_launch_ds_wire_fp8_reduce_bf16_colslice(dst_b, p_right.rx_slot(s), rnb as i32, stride_cols as i32, col0 as i32, slice_cols as i32, 0, stream);
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Sequence-Parallel Prefill (`SP4`) Full-Duplex Bidirectional Ring AllGather (FP8 wire, overlapped GPU unpack):
-/// Each rank starts with its own `buf_gpu[r_off[rank]..+r_len[rank]]` BF16 filled and gathers all 4 slices
-/// into `buf_gpu` with ONLY 1 GPU sync (CPU-UMA forwarding overlaps GPU unpack with NIC wire transfer!).
+/// Each rank contributes its BF16 slice and unpacks all four slices, including its
+/// own, from the same wire representation. Forwarding overlaps with GPU unpack.
 pub fn uma_allgather_4_fp8(
     grp: &mut RdmaGroup,
     buf_gpu: *mut c_void,
@@ -1192,18 +1027,20 @@ pub fn uma_allgather_4_fp8(
     let allow_1hop_ag = *SWITCH_1HOP_AG_FP8.get_or_init(|| {
         std::env::var("FUEGO_SWITCH_1HOP_AG").map(|v| v != "0").unwrap_or(true)
     });
-    let slot_cap = grp.peers[(rank + 1) % 4].as_ref().map(|p| p.max_payload).unwrap_or(0);
+    let slot_cap = grp.slot_capacity();
     if allow_1hop_ag && !fp4_wire && use_switch_1hop_uma(grp) && max_wire <= slot_cap {
         let my_n = r_len[rank];
         unsafe {
             if my_n > 0 {
-                let src = (buf_gpu as *const u8).add(r_off[rank] * 2) as *const c_void;
+                let local = buf_gpu.cast::<u8>().add(r_off[rank] * 2).cast::<c_void>();
                 let p1 = grp.peers[(rank + 1) % 4].as_ref().unwrap();
                 let p2 = grp.peers[(rank + 2) % 4].as_ref().unwrap();
                 let p3 = grp.peers[(rank + 3) % 4].as_ref().unwrap();
+                let tx = p1.tx_slot(3, wire_sz(my_n));
                 fuego_launch_ds_bf16_to_wire_fp8_bcast3(
-                    src, p1.tx_slot(3), p2.tx_slot(3), p3.tx_slot(3), my_n as i32, stream,
+                    local, tx, p2.tx_slot(3, wire_sz(my_n)), p3.tx_slot(3, wire_sz(my_n)), my_n as i32, stream,
                 );
+                fuego_launch_ds_wire_fp8_reduce_bf16(local, tx, my_n as i32, 1, stream);
             }
             spark_cuda_stream_sync(stream);
         }
@@ -1282,20 +1119,16 @@ pub fn uma_allgather_4_fp8(
         let p_left = grp.peers[left].as_ref().unwrap();
         if s == 0 {
             unsafe {
-                if na > 0 {
-                    let src_a = (buf_gpu as *const u8).add(qa_off[send_qa] * 2) as *const c_void;
+                for (off, n, peer) in [(qa_off[send_qa], na, p_right), (qb_off[send_qb], nb, p_left)] {
+                    if n == 0 { continue; }
+                    let local = buf_gpu.cast::<u8>().add(off * 2).cast::<c_void>();
+                    let tx = peer.tx_slot(slot, wire_sz(n));
                     if fp4_wire {
-                        fuego_launch_ds_bf16_to_wire_fp4(src_a, p_right.tx_slot(slot), na as i32, stream);
+                        fuego_launch_ds_bf16_to_wire_fp4(local, tx, n as i32, stream);
+                        fuego_launch_ds_wire_fp4_reduce_bf16(local, tx, n as i32, 1, stream);
                     } else {
-                        fuego_launch_ds_bf16_to_wire_fp8(src_a, p_right.tx_slot(slot), na as i32, stream);
-                    }
-                }
-                if nb > 0 {
-                    let src_b = (buf_gpu as *const u8).add(qb_off[send_qb] * 2) as *const c_void;
-                    if fp4_wire {
-                        fuego_launch_ds_bf16_to_wire_fp4(src_b, p_left.tx_slot(slot), nb as i32, stream);
-                    } else {
-                        fuego_launch_ds_bf16_to_wire_fp8(src_b, p_left.tx_slot(slot), nb as i32, stream);
+                        fuego_launch_ds_bf16_to_wire_fp8(local, tx, n as i32, stream);
+                        fuego_launch_ds_wire_fp8_reduce_bf16(local, tx, n as i32, 1, stream);
                     }
                 }
                 spark_cuda_stream_sync(stream);
@@ -1350,7 +1183,7 @@ pub fn uma_allgather_4_raw(
     let allow_1hop_ag = *SWITCH_1HOP_AG.get_or_init(|| {
         std::env::var("FUEGO_SWITCH_1HOP_AG").map(|v| v != "0").unwrap_or(true)
     });
-    let slot_cap = grp.peers[(rank + 1) % 4].as_ref().map(|p| p.max_payload).unwrap_or(0);
+    let slot_cap = grp.slot_capacity();
     if allow_1hop_ag && use_switch_1hop_uma(grp) && max_b <= slot_cap {
         static AG_PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let prof = *AG_PROF.get_or_init(|| std::env::var("FUEGO_SP4_SUBPROF").map(|v| v == "1").unwrap_or(false)) && rank == 0 && max_b >= 2 * 1024 * 1024;
@@ -1364,14 +1197,14 @@ pub fn uma_allgather_4_raw(
             if my_b > 0 {
                 let src = (buf_gpu as *const u8).add(r_off_bytes[rank]) as *const c_void;
                 let dst1 = (rank + 1) % 4;
-                spark_cuda_memcpy_d2d_async(grp.peers[dst1].as_ref().unwrap().tx_slot(3), src, my_b, stream);
+                spark_cuda_memcpy_d2d_async(grp.peers[dst1].as_ref().unwrap().tx_slot(3, my_b), src, my_b, stream);
             }
             spark_cuda_stream_sync(stream);
             if my_b > 0 {
                 let src = (buf_gpu as *const u8).add(r_off_bytes[rank]) as *const c_void;
                 for d in 2..=3usize {
                     let dst_r = (rank + d) % 4;
-                    spark_cuda_memcpy_d2d_async(grp.peers[dst_r].as_ref().unwrap().tx_slot(3), src, my_b, stream);
+                    spark_cuda_memcpy_d2d_async(grp.peers[dst_r].as_ref().unwrap().tx_slot(3, my_b), src, my_b, stream);
                 }
             }
         }
@@ -1463,10 +1296,10 @@ pub fn uma_allgather_4_raw(
         if s == 0 {
             unsafe {
                 if na > 0 {
-                    spark_cuda_memcpy_d2d_async(p_right.tx_slot(slot), (buf_gpu as *const u8).add(qa_off[send_qa]) as *const c_void, na, stream);
+                    spark_cuda_memcpy_d2d_async(p_right.tx_slot(slot, na), (buf_gpu as *const u8).add(qa_off[send_qa]) as *const c_void, na, stream);
                 }
                 if nb > 0 {
-                    spark_cuda_memcpy_d2d_async(p_left.tx_slot(slot), (buf_gpu as *const u8).add(qb_off[send_qb]) as *const c_void, nb, stream);
+                    spark_cuda_memcpy_d2d_async(p_left.tx_slot(slot, nb), (buf_gpu as *const u8).add(qb_off[send_qb]) as *const c_void, nb, stream);
                 }
                 spark_cuda_stream_sync(stream);
             }
@@ -1492,6 +1325,46 @@ pub fn uma_allgather_4_raw(
     for (dst_off, rx_ptr, n_b) in deferred_copy.drain(..) {
         unsafe {
             spark_cuda_memcpy_d2d_async((buf_gpu as *mut u8).add(dst_off) as *mut c_void, rx_ptr, n_b, stream);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ring_rs_pieces;
+
+    #[test]
+    fn engram_ring_pieces_cover_uneven_ranks_without_exceeding_slot_capacity() {
+        const SLOT: usize = 8 * 1024 * 1024;
+        const WIDTH: usize = 25_600;
+        for (tokens, fp8_pieces, fp4_pieces) in [
+            (1268, 1, 1), (1272, 1, 1), (2540, 2, 1),
+            (2544, 2, 1), (3000, 2, 1), (5632, 3, 2),
+        ] {
+            let base = (tokens / 4) & !1;
+            let lengths = [base, base, base, tokens - 3 * base].map(|n| n * WIDTH);
+            let offsets = [0, base, base * 2, base * 3].map(|n| n * WIDTH);
+            for (wire_bytes, expected_pieces) in [(33, fp8_pieces), (17, fp4_pieces)] {
+                let split = lengths.map(|n| n / 64 * 32);
+                let mut next = [offsets, std::array::from_fn(|r| offsets[r] + split[r])];
+                let mut count = 0;
+                for piece in ring_rs_pieces(offsets, lengths, 32, wire_bytes, SLOT) {
+                    count += 1;
+                    for (dir, (off, len)) in piece.into_iter().enumerate() {
+                        for r in 0..4 {
+                            assert_eq!(off[r], next[dir][r]);
+                            assert_eq!(len[r] % 32, 0);
+                            assert!(len[r] / 32 * wire_bytes <= SLOT);
+                            next[dir][r] += len[r];
+                        }
+                    }
+                }
+                assert_eq!(count, expected_pieces, "{tokens} tokens, {wire_bytes} bytes/block");
+                for r in 0..4 {
+                    assert_eq!(next[0][r], offsets[r] + split[r]);
+                    assert_eq!(next[1][r], offsets[r] + lengths[r]);
+                }
+            }
         }
     }
 }

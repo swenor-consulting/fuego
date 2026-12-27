@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Tests for scripts/ci_gate.py and the ci_spark.sh run around it. No GPU, no cargo, no network."""
+import http.client
+import io
 import json
 import os
 import shutil
@@ -8,6 +10,8 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -214,6 +218,125 @@ class TestSpeed(unittest.TestCase):
                 else:
                     self.assertRaises(ci_gate.GateError, spark_speed.server_pid)
 
+    def test_measure_allows_empty_reset_and_warmup(self):
+        import sse_reader  # noqa: E402
+
+        class _FakeSSEResp:
+            def __init__(self, lines):
+                self._lines = lines
+            def __enter__(self):
+                return iter(self._lines)
+            def __exit__(self, *a):
+                return False
+
+        def make_stream(empty: bool, max_tok: int):
+            ct = 0 if empty else max_tok
+            lines = []
+            if not empty:
+                text_ev = {
+                    "id": "spark-stream",
+                    "object": "chat.completion.chunk",
+                    "model": "muse",
+                    "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}],
+                }
+                lines.extend([f"data: {json.dumps(text_ev)}\n".encode("utf-8"), b"\n"])
+            last = {
+                "id": "spark-stream",
+                "object": "chat.completion.chunk",
+                "model": "muse",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": 16, "completion_tokens": ct, "total_tokens": 16 + ct,
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                    "completion_tokens_details": {"reasoning_tokens": 0},
+                },
+                "timings": {
+                    "mode": "tp1-dflash2", "prompt_tokens": 16, "cached_prefix_tokens": 0,
+                    "completion_tokens": ct + (1 if empty else 0),
+                    "prefill_ms": 5.0, "decode_ms": 100.0 if not empty else 0.0,
+                    "tok_per_sec": 50.0 if not empty else 0.0,
+                    "rounds": 10 if not empty else 0, "avg_tok_per_round": 2.0 if not empty else 0.0,
+                    "draft_ms_avg": 1.0 if not empty else 0.0, "verify_ms_avg": 2.0 if not empty else 0.0,
+                    "saguaro_hits": 0, "saguaro_misses": 0,
+                },
+            }
+            lines.extend([f"data: {json.dumps(last)}\n".encode("utf-8"), b"\n", b"data: [DONE]\n", b"\n"])
+            return lines
+
+        calls = [0]
+        def fake_urlopen(req, timeout=None):
+            calls[0] += 1
+            body = json.loads(req.data.decode("utf-8"))
+            # Call 1 = 1-token AR reset (empty ok), call 2 = unmeasured warmup (empty ok), calls 3.. = measured
+            return _FakeSSEResp(make_stream(empty=(calls[0] <= 2), max_tok=body["max_tokens"]))
+
+        with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
+             mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
+             mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])), \
+             mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=fake_urlopen):
+            pid, sess = spark_speed.measure("http://127.0.0.1:18080", "head", "a" * 40)
+        self.assertEqual(pid, os.getpid())
+        self.assertEqual(len(sess["samples"]), len(spark_speed.WORKLOADS) * spark_speed.ROUNDS)
+        # A measured workload returning empty completion must still fail.
+        calls[0] = 0
+        def empty_measured_urlopen(req, timeout=None):
+            calls[0] += 1
+            body = json.loads(req.data.decode("utf-8"))
+            return _FakeSSEResp(make_stream(empty=(calls[0] == 3), max_tok=body["max_tokens"]))
+        with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
+             mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
+             mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])), \
+             mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=empty_measured_urlopen):
+            with self.assertRaisesRegex(RuntimeError, "no visible content tokens received"):
+                spark_speed.measure("http://127.0.0.1:18080", "head", "a" * 40)
+
+    def test_spark_speed_strict_health_and_detect_model_info(self):
+        import sse_reader  # noqa: E402
+
+        class _FakeRawResp:
+            def __init__(self, raw: bytes):
+                self._raw = raw
+            def read(self):
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        self.assertIs(spark_speed.detect_model_info, sse_reader.detect_model_info)
+        for bad_raw, pat in (
+            (b'{"model":"muse","model":"other","tp_size":1}', r"duplicate JSON key"),
+            (b'{"model":"muse","tp_size":NaN}', r"non-standard JSON constant"),
+            (b'{"model":"muse","tp_size":1e309}', r"non-finite float"),
+            (b'\xff\xfe', r"invalid UTF-8"),
+        ):
+            with mock.patch.object(spark_speed.urllib.request, "urlopen", return_value=_FakeRawResp(bad_raw)):
+                with self.assertRaisesRegex(ci_gate.GateError, pat):
+                    spark_speed.get_health("http://127.0.0.1:18080")
+        with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
+             mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
+             mock.patch.object(
+                 sse_reader.urllib.request,
+                 "urlopen",
+                 return_value=_FakeRawResp(b'{"data":[{"id":"muse","id":"dup","max_model_len":36864,"supported_reasoning_efforts":["none"]}]}'),
+             ):
+            with self.assertRaisesRegex(RuntimeError, r"/v1/models: duplicate JSON key"):
+                spark_speed.measure("http://127.0.0.1:18080", "head", "a" * 40)
+        canary = "GATE_HTTP_REASON_CANARY_9012"
+        http_err = urllib.error.HTTPError("http://127.0.0.1:18080/health", 503, canary, {}, io.BytesIO(canary.encode("utf-8")))
+        for err, pat in (
+            (http_err, r"HTTP 503"),
+            (http.client.BadStatusLine(canary), r"HTTP protocol error"),
+        ):
+            for fn in (
+                lambda: spark_speed.get_health("http://127.0.0.1:18080"),
+                lambda: ci_gate.get_json("http://127.0.0.1:18080", "/health"),
+            ):
+                with mock.patch.object(urllib.request, "urlopen", side_effect=err):
+                    with self.assertRaisesRegex(ci_gate.GateError, pat) as cm:
+                        fn()
+                    self.assertNotIn(canary, str(cm.exception))
+
 
 class FakeServer(BaseHTTPRequestHandler):
     def reply(self, body):
@@ -254,7 +377,7 @@ class TestScript(unittest.TestCase):
         nvcc = "/usr/local/cuda/bin/nvcc"
         self.assertEqual(script.count(nvcc), 1)
         self.write("scripts/ci_spark.sh", script.replace(nvcc, str(self.bin / "nvcc")))
-        for name in ("scripts/ci_gate.py", "scripts/spark_speed.py", "bench/ds1214_head_to_head.py", "bench/results/v1.json"):
+        for name in ("scripts/ci_gate.py", "scripts/spark_speed.py", "bench/ds1214_head_to_head.py", "bench/sse_reader.py", "bench/results/v1.json"):
             self.write(name, (ROOT / name).read_text(encoding="utf-8"))
         self.write("bench/results/validate.py", "")
         for test in ("bench/results/test_validate.py", "scripts/test_ci_gate.py"):
