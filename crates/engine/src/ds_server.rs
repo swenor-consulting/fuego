@@ -766,7 +766,8 @@ fn run_ds1214_worker_loop(
         .and_then(|s| s.parse().ok())
         .unwrap_or(-1e9);
     let enable_copy_ext = std::env::var("FUEGO_DSPARK_COPY").map(|v| v != "0").unwrap_or(true);
-    let enable_tree = std::env::var("FUEGO_TREE_DSPARK").map(|v| v != "0").unwrap_or(true);
+    // Greedy output must match plain decode. Keep branches opt-in until TASK-42 resolves their divergence.
+    let enable_tree = std::env::var("FUEGO_TREE_DSPARK").as_deref() == Ok("1");
     let tree_margin: f32 = std::env::var("FUEGO_TREE_MARGIN")
         .ok()
         .and_then(|s| s.parse().ok())
