@@ -14,6 +14,9 @@ use std::{ffi::c_void, path::Path, ptr};
 
 const ROPE_PAIRS: usize = 48;
 
+mod front;
+pub use front::{Front, FrontData, FrontRows, PackedFront};
+
 extern "C" {
     fn h3_workspace_bytes(rows: i32, levels: i32) -> usize;
     fn fuego_cublaslt_workspace_bytes() -> usize;
