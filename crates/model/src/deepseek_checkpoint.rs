@@ -378,6 +378,31 @@ mod tests {
         assert!(consensus(&encode(&report)).unwrap().0.is_some());
         let selected = SafetensorsStore::open_deepseek_layers(&root.0, Some(&[0, 3])).unwrap();
         assert!(inspect(&selected, None, false, 0, 4).unwrap_err().contains("layer_03.safetensors: DeepSeek checkpoint mismatch"));
+
+        // Two authentic shards from one rank can have identical stamps but different roles.
+        write_shard("layer_00.safetensors", unused, &a);
+        write_shard("layer_03.safetensors", wanted, &a);
+        let exchanged = SafetensorsStore::open_deepseek_layers(&root.0, Some(&[0, 3])).unwrap();
+        let err = exchanged.validate_deepseek_index(false, false).unwrap_err();
+        assert!(err.contains("layer_00.safetensors") && err.contains(wanted) && err.contains(unused));
+
+        write_shard("layer_00.safetensors", wanted, &a);
+        write_shard("layer_03.safetensors", unused, &a);
+        let missing = "layers.0.ffn_norm.weight";
+        fs::write(root.0.join("model.safetensors.index.json"), json!({
+            "metadata": {"fuego_checkpoint": a},
+            "weight_map": {wanted: "layer_00.safetensors", missing: "layer_00.safetensors", unused: "layer_03.safetensors"},
+        }).to_string()).unwrap();
+        let incomplete = SafetensorsStore::open_deepseek_layers(&root.0, Some(&[0, 3])).unwrap();
+        let err = incomplete.validate_deepseek_index(false, false).unwrap_err();
+        assert!(err.contains("layer_00.safetensors") && err.contains(missing) && err.contains("foreign: None"));
+
+        let path = root.0.join("layer_03.safetensors");
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(file.metadata().unwrap().len() + 1).unwrap();
+        let trailing = SafetensorsStore::open_deepseek_layers(&root.0, Some(&[3])).unwrap();
+        assert_eq!(trailing.validate_deepseek_index(false, false).unwrap_err(),
+                   "layer_03.safetensors: file length disagrees with safetensors payload extent");
     }
 
     #[test]

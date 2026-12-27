@@ -1316,6 +1316,14 @@ impl DeepSeekV41Runner {
             let config_json = std::fs::read(&config).map_err(|e| format!("failed to read {}: {e}", config.display()))?;
             let cfg = DeepSeekV41TextConfig::from_json(&config_json)?;
             let store = SafetensorsStore::open_deepseek_layers(model_dir, Some(layer_ids))?;
+            store.validate_deepseek_index(load_dspark, load_engram_nvme && !cfg.engram_layer_ids.is_empty())?;
+            if rdma.is_some() && load_embed_and_head {
+                for name in ["embed.weight", "norm.weight", "head.weight"] {
+                    if !store.has(name) {
+                        return Err(format!("base weights: missing required tensor {name}"));
+                    }
+                }
+            }
             let checkpoint = EngramCheckpoint::inspect(
                 &cfg, &store, model_dir, load_engram_nvme,
             )?;

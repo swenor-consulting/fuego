@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
@@ -12,10 +12,17 @@ struct IndexFile {
     metadata: Option<serde_json::Value>,
 }
 
+#[derive(Default)]
+struct IndexedShard {
+    tensors: HashSet<String>,
+    components: u8,
+}
+
 struct Shard {
     file: Arc<File>,
     checkpoint: Option<serde_json::Value>,
     components: u8,
+    index_mismatch: Option<String>,
 }
 
 const BACKBONE: u8 = 1;
@@ -69,27 +76,32 @@ impl SafetensorsStore {
 
     pub(crate) fn open_deepseek_layers(dir: &Path, layer_ids: Option<&[usize]>) -> Result<Self, String> {
         let idx_path = dir.join("model.safetensors.index.json");
-        let (fnames, index_metadata) = if idx_path.exists() {
+        let indexed = idx_path.exists();
+        let (fnames, index_metadata) = if indexed {
             let txt = std::fs::read_to_string(&idx_path).map_err(|e| e.to_string())?;
             let idx: IndexFile = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
-            let mut uniq = BTreeMap::new();
+            let mut files: BTreeMap<_, IndexedShard> = BTreeMap::new();
             for (tensor, filename) in idx.weight_map {
-                *uniq.entry(filename).or_insert(0) |= component(&tensor, layer_ids);
+                let shard = files.entry(filename).or_default();
+                shard.components |= component(&tensor, layer_ids);
+                if layer_ids.is_some() {
+                    shard.tensors.insert(tensor);
+                }
             }
-            (uniq, idx.metadata)
+            (files, idx.metadata)
         } else {
-            ([(String::from("model.safetensors"), 0)].into(), None)
+            ([(String::from("model.safetensors"), IndexedShard::default())].into(), None)
         };
 
         let mut files = HashMap::new();
         let mut entries = HashMap::new();
         let mut missing_components = 0;
-        for (fname, indexed_components) in fnames {
+        for (fname, expected) in fnames {
             let fpath = dir.join(&fname);
             if !fpath.exists() {
                 // Parity runs may use partial directories, but an absent
                 // active shard must not contribute to verified provenance.
-                missing_components |= indexed_components;
+                missing_components |= expected.components;
                 continue;
             }
             let mut f = File::open(&fpath).map_err(|e| format!("open {:?}: {}", fpath, e))?;
@@ -107,8 +119,20 @@ impl SafetensorsStore {
                 serde_json::from_slice(&hbuf).map_err(|e| format!("{fname}: {e}"))?;
             let checkpoint = raw.remove("__metadata__")
                 .and_then(|mut meta| meta.as_object_mut()?.remove("fuego_checkpoint"));
+            let index_mismatch = if indexed && layer_ids.is_some() {
+                let missing = expected.tensors.iter().filter(|name| !raw.contains_key(*name)).min();
+                let foreign = raw.keys().filter(|name| !expected.tensors.contains(*name)).min();
+                if missing.is_some() || foreign.is_some() {
+                    Some(format!("{fname}: tensor names disagree with model.safetensors.index.json (missing: {missing:?}; foreign: {foreign:?})"))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let base = 8 + hlen;
-            let mut components = indexed_components;
+            let mut components = expected.components;
+            let mut payload_end = 0;
             for (k, v) in raw {
                 components |= component(&k, layer_ids);
                 let meta: TensorMeta = serde_json::from_value(v).map_err(|e| format!("{fname}: {k}: {e}"))?;
@@ -116,11 +140,28 @@ impl SafetensorsStore {
                 if start > end || end as u64 > file_len - base {
                     return Err(format!("{fname}: {k}: invalid or truncated tensor payload"));
                 }
+                payload_end = payload_end.max(end as u64);
                 entries.insert(k, (fname.clone(), base, meta));
             }
-            files.insert(fname, Shard { file: Arc::new(f), checkpoint, components });
+            let index_mismatch = index_mismatch.or_else(|| {
+                (indexed && layer_ids.is_some() && payload_end != file_len - base)
+                    .then(|| format!("{fname}: file length disagrees with safetensors payload extent"))
+            });
+            files.insert(fname, Shard { file: Arc::new(f), checkpoint, components, index_mismatch });
         }
         Ok(Self { dir: dir.to_path_buf(), files, entries, index_metadata, missing_components })
+    }
+
+    pub(crate) fn validate_deepseek_index(&self, dspark: bool, engram: bool) -> Result<(), String> {
+        let active = selected_components(dspark, engram, engram);
+        let mismatch = self.files.values()
+            .filter(|shard| shard.components & active != 0)
+            .filter_map(|shard| shard.index_mismatch.as_ref())
+            .min();
+        match mismatch {
+            Some(err) => Err(err.clone()),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn missing_checkpoint_files(&self, dspark: bool, engram: bool, table: bool) -> bool {
