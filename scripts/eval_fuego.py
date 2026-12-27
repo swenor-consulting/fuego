@@ -351,21 +351,19 @@ def main():
             if ar_setup is None or sp_setup is None or ar_setup != sp_setup or (parity_setup is not None and sp_setup != parity_setup):
                 raise RuntimeError(f"Parity #{pi+1}: mismatched setup prefix across timings.mode")
             parity_setup = sp_setup
+            if not (a_ar.strip() or rc_ar.strip()) and not (a_sp.strip() or rc_sp.strip()):
+                raise RuntimeError(
+                    f"Parity #{pi+1}: empty content and reasoning_content in both arms; nothing compared"
+                )
             parity_total += 1
-            if args.reasoning_effort == "none":
-                matched = bool(a_ar.strip()) and a_ar == a_sp
-            else:
-                matched = bool(a_ar.strip() or rc_ar.strip()) and a_ar == a_sp and rc_ar == rc_sp
+            matched = (a_ar == a_sp) and (rc_ar == rc_sp)
             if matched:
                 parity_matched += 1
             else:
-                if args.reasoning_effort == "none":
-                    print(f"  [PARITY DIFF #{pi+1}] ar_len={len(a_ar)} sp_len={len(a_sp)}", flush=True)
-                else:
-                    print(
-                        f"  [PARITY DIFF #{pi+1}] ar_len={len(a_ar)}+{len(rc_ar)} sp_len={len(a_sp)}+{len(rc_sp)}",
-                        flush=True,
-                    )
+                print(
+                    f"  [PARITY DIFF #{pi+1}] ar_len={len(a_ar)}+{len(rc_ar)} sp_len={len(a_sp)}+{len(rc_sp)}",
+                    flush=True,
+                )
             print(f"[{args.label}] PARITY {pi+1}/{len(parity_qs)}: exact={matched}", flush=True)
 
     agg_tps = total_toks / total_decode_s if total_decode_s > 0 else 0.0

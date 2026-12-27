@@ -3020,7 +3020,7 @@ def _p_eval_fuego_parity_empty_or_mismatch(tc: unittest.TestCase, tmp: Path):
     calls = []
     def fake_post(url, model, msgs, max_tokens=512, temperature=0.0, use_spec=True, reasoning_effort="none"):
         calls.append((temperature, use_spec))
-        content = "" if len(calls) <= 2 else ("a" if not use_spec else "b")
+        content = ("a" if not use_spec else "b") if len(calls) <= 2 else ("" if not use_spec else "b")
         ct = 0 if not content else 1
         return {
             "choices": [{"message": {"content": content}}],
@@ -3056,12 +3056,13 @@ def _p_eval_fuego_parity_empty_or_mismatch(tc: unittest.TestCase, tmp: Path):
         eval_fuego.main()
     tc.assertTrue(json.loads(out_mix.read_text(encoding="utf-8"))["exact_match_ar"])
 
-    # Thinking-on parity compares both content and reasoning_content: reasoning-only identical replies match,
-    # while mismatched reasoning_content or all-empty replies fail parity.
+    # Thinking-on parity compares both content and reasoning_content:
+    # - thinking text equal and content empty -> match
+    # - thinking text different (content empty or equal) -> mismatch
     for tag, ar_msg, sp_msg, ct, rt, want_match in (
         ("reasoning_only_match", {"content": "", "reasoning_content": "step 1"}, {"content": "", "reasoning_content": "step 1"}, 0, 12, True),
-        ("reasoning_diff", {"content": "ok", "reasoning_content": "step 1"}, {"content": "ok", "reasoning_content": "step 2"}, 2, 12, False),
-        ("both_empty", {"content": "", "reasoning_content": ""}, {"content": "", "reasoning_content": ""}, 0, 0, False),
+        ("reasoning_only_diff", {"content": "", "reasoning_content": "step 1"}, {"content": "", "reasoning_content": "step 2"}, 0, 12, False),
+        ("reasoning_diff_with_content", {"content": "ok", "reasoning_content": "step 1"}, {"content": "ok", "reasoning_content": "step 2"}, 2, 12, False),
     ):
         def think_parity(url, model, msgs, max_tokens=512, temperature=0.0, use_spec=True, reasoning_effort="low", _a=ar_msg, _s=sp_msg, _ct=ct, _rt=rt):
             return {
@@ -3074,6 +3075,23 @@ def _p_eval_fuego_parity_empty_or_mismatch(tc: unittest.TestCase, tmp: Path):
              mock.patch.object(eval_fuego, "post_chat", side_effect=think_parity):
             eval_fuego.main()
         tc.assertEqual(json.loads(out_th.read_text(encoding="utf-8"))["exact_match_ar"], want_match, tag)
+
+    # Both parts empty on both arms (nothing compared) must stop with a clear message, neither equal nor different.
+    for tag, effort, msg_obj in (
+        ("both_empty_low", "low", {"content": "", "reasoning_content": ""}),
+        ("both_empty_none", "none", {"content": ""}),
+    ):
+        def empty_pair_parity(url, model, msgs, max_tokens=512, temperature=0.0, use_spec=True, reasoning_effort=effort, _m=msg_obj):
+            return {
+                "choices": [{"message": dict(_m)}],
+                "usage": _full_usage(prompt_tokens=20, completion_tokens=0, rt=0, cached_tokens=0),
+                "timings": _full_timings(prompt_tokens=20, cached_prefix_tokens=0, completion_tokens=0, mode="tp4-dflash2" if use_spec else "tp4-ar"),
+            }
+        with tc.subTest(empty_pair=tag):
+            with mock.patch.object(sys, "argv", ["eval_fuego.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--reasoning-effort", effort, "--gsm8k", "0", "--humaneval", "0", "--parity-prompts", "1"]), \
+                 mock.patch.object(eval_fuego, "post_chat", side_effect=empty_pair_parity):
+                with tc.assertRaisesRegex(RuntimeError, r"empty content and reasoning_content in both arms; nothing compared"):
+                    eval_fuego.main()
 
     # Parity refuses identical AR mode on both arms, spec mode on AR arm, or mismatched setup prefixes.
     for ar_mode, sp_mode, pat in (
@@ -4209,7 +4227,7 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     # Row 2
     ("`eval_fuego.py` rejects negative or non-finite `--temperature`", _p_eval_fuego_bad_temp),
     ('`eval_fuego.py` validates every diagnostic reply before scoring (shared `usage`/`timings` check with `bench/sse_reader.py`, required string `message.content` key where empty string stays a wrong answer, consistent `mode_setup(timings.mode)`, no `reasoning_content` key (even empty or null) when `reasoning_effort == "none"`, and positive `rounds`/`decode_ms`/`tok_per_sec` when `completion_tokens >= 2`)', _p_eval_fuego_diag_validation),
-    ('`eval_fuego.py` writes `temperature` and `parity_tokens`, runs parity at `temperature = 0.0` (`use_spec=False` vs `True`), verifies each arm reports the requested way (AR vs non-AR) with the same `mode_setup` across both arms and diagnostic replies, and sets `exact_match_ar = false` on empty or mismatched outputs', _p_eval_fuego_parity_empty_or_mismatch),
+    ('`eval_fuego.py` writes `temperature` and `parity_tokens`, runs parity at `temperature = 0.0` (`use_spec=False` vs `True`), verifies each arm reports the requested way (AR vs non-AR) with the same `mode_setup` across both arms and diagnostic replies, compares both `content` and `reasoning_content`, stops when a pair is empty in both parts, and sets `exact_match_ar = false` on mismatched outputs', _p_eval_fuego_parity_empty_or_mismatch),
     ("`eval_fuego.py` stops if `gsm8k_test.jsonl` or `humaneval.jsonl` has fewer rows than requested", _p_eval_fuego_short_dataset),
     # Row 3
     ("`eval_broad.py --protocol` stops on `harness_sha256` mismatch against the manifest", _p_eval_broad_harness_sha),
