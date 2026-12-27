@@ -130,6 +130,11 @@ report `weights_checkpoint` with the release, index digest and
 `attested_commit` only when all active components agree. Missing stamps
 produce a warning and `weights_checkpoint: null`.
 An Engram repair that rewrites `config.json` also leaves the release unknown.
+Start all ranks with the same model options and `FUEGO_` settings. Start-up
+rejects mismatches, including a setting left unset on one rank but set to its
+default on another. Rank-local network/device and model paths, diagnostic-only
+switches, and Engram memory settings may differ. Mismatch logs list setting
+names without printing values.
 
 To repair an existing pack when only rank 2 has its exact source snapshot, stop
 all ranks. Repair rank 2 first so the new owner is ready before the other ranks

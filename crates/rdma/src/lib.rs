@@ -295,12 +295,6 @@ impl RdmaGroup {
         self.peers.iter().flatten().map(|p| p.max_payload).min().expect("RDMA group has no peers")
     }
 
-    /// Effective host BF16 allreduce path for a four-rank group.
-    pub fn use_bidir_2hop_bf16(&self) -> bool {
-        self.world_size == 4 && (self.topo == Topology::DirectRing
-            || std::env::var("FUEGO_RDMA_ALGO").as_deref() != Ok("1hop"))
-    }
-
     /// Execute in-place BF16 AllReduce across all ranks using topology-aware algorithm selection:
     /// - Switch 1-Hop Direct: simultaneous fan-out to all `world_size - 1` peers + local sum.
     /// - Switch Recursive Doubling (world_size == 4, >45 KB): 2-stage exchange (`rank^1`, then `rank^2`).
@@ -309,7 +303,10 @@ impl RdmaGroup {
     /// - Hub/Star (world_size == 3 daisy-chain): leaves push to hub (rank 0), hub reduces & fans out.
     pub fn allreduce_bf16(&mut self, buf: &mut [u16], slot: usize) {
         let bytes = buf.len() * 2;
-        if self.use_bidir_2hop_bf16() {
+        let force_1hop = std::env::var("FUEGO_RDMA_ALGO").ok().as_deref() == Some("1hop");
+        let use_bidir_2hop = self.world_size == 4 && (self.topo == Topology::DirectRing || !force_1hop);
+
+        if use_bidir_2hop {
             let left = (self.rank + 3) % 4;
             let right = (self.rank + 1) % 4;
             if self.peers[left].is_some() && self.peers[right].is_some() {

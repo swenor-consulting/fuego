@@ -6,7 +6,7 @@
 //! directly inside the next GPU kernel (zero D2H, zero H2D, zero CPU BF16 loops), using the
 //! bidirectional 2-hop exchange that eliminates 3-to-1 switch incast on both Switch and Ring.
 
-use std::{ffi::c_void, sync::LazyLock};
+use std::ffi::c_void;
 
 use fuego_kernels::{
     fuego_launch_ds_bf16_add4_inplace, fuego_launch_ds_bf16_add_inplace,
@@ -22,54 +22,15 @@ use fuego_kernels::{
 };
 use fuego_rdma::{RdmaGroup, Topology};
 
-fn uma_switch_1hop_enabled(algorithm: Option<&str>) -> bool {
-    algorithm != Some("2hop")
-}
-
-#[cfg(test)]
-#[test]
-fn explicit_two_hop_changes_the_uma_switch_transport() {
-    assert!(uma_switch_1hop_enabled(None));
-    assert!(uma_switch_1hop_enabled(Some("1hop")));
-    assert!(!uma_switch_1hop_enabled(Some("2hop")));
-}
-
 /// Whether `grp` should use Switch 1-Hop Direct UMA (all 3 peers in 1 hop, zero Hop-2 latency!)
 /// instead of 2-Hop Bidirectional Ring. Override with `FUEGO_RDMA_ALGO=2hop` to benchmark both.
 #[inline]
 pub fn use_switch_1hop_uma(grp: &RdmaGroup) -> bool {
-    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
-        uma_switch_1hop_enabled(std::env::var("FUEGO_RDMA_ALGO").ok().as_deref())
+    static FORCE_2HOP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let f2 = *FORCE_2HOP.get_or_init(|| {
+        std::env::var("FUEGO_RDMA_ALGO").ok().as_deref() == Some("2hop")
     });
-    *ENABLED && grp.world_size == 4 && grp.topo == Topology::Switch
-        && grp.peers[(grp.rank + 2) % 4].is_some()
-}
-
-pub(crate) fn use_prefill_fp8_wire() -> bool {
-    static ENABLED: LazyLock<bool> = LazyLock::new(|| std::env::var("FUEGO_RDMA_PREFILL_FP8").as_deref() != Ok("0"));
-    *ENABLED
-}
-
-pub(crate) fn use_prefill_fp4_wire() -> bool {
-    static ENABLED: LazyLock<bool> = LazyLock::new(|| std::env::var("FUEGO_RDMA_PREFILL_FP4").as_deref() == Ok("1"));
-    *ENABLED
-}
-
-pub(crate) fn use_switch_1hop_rs(grp: &RdmaGroup) -> bool {
-    static ENABLED: LazyLock<bool> = LazyLock::new(|| std::env::var("FUEGO_SWITCH_1HOP_RS").as_deref() != Ok("0"));
-    *ENABLED && use_switch_1hop_uma(grp)
-}
-
-pub(crate) fn use_switch_1hop_ag(grp: &RdmaGroup) -> bool {
-    static ENABLED: LazyLock<bool> = LazyLock::new(|| std::env::var("FUEGO_SWITCH_1HOP_AG").as_deref() != Ok("0"));
-    *ENABLED && use_switch_1hop_uma(grp)
-}
-
-pub(crate) fn switch_chunk_kb(default: usize) -> usize {
-    static OVERRIDE: LazyLock<Option<usize>> = LazyLock::new(|| {
-        std::env::var("FUEGO_SWITCH_CHUNK_KB").ok().and_then(|s| s.parse().ok())
-    });
-    OVERRIDE.unwrap_or(default).max(64)
+    !f2 && grp.world_size == 4 && grp.topo == Topology::Switch && grp.peers[(grp.rank + 2) % 4].is_some()
 }
 
 /// Register all peer RDMA TX and RX buffers in `grp` as zero-copy GPU UMA memory,
@@ -328,8 +289,11 @@ fn uma_allreduce_4_ring_bw_inplace_ex(
     let rank = grp.rank;
     let left = (rank + 3) % 4;
     let right = (rank + 1) % 4;
+    static USE_FP8_WIRE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let fp8_wire = allow_fp8_wire
-        && use_prefill_fp8_wire()
+        && *USE_FP8_WIRE.get_or_init(|| {
+            std::env::var("FUEGO_RDMA_PREFILL_FP8").map(|v| v != "0").unwrap_or(true)
+        })
         && total_elems >= 32 * 1024
         && (total_elems % 32) == 0;
 
@@ -826,8 +790,12 @@ pub fn uma_reducescatter_4_fp8(
     // 1 GPU sync instead of 3, ZERO intermediate repack kernels (-67% GPU pack traffic!),
     // and 3 strictly barrier-synchronized permutation phases (mathematically zero 2-to-1 switch incast!).
     let max_wire = r_len.iter().map(|&n| wire_sz(n)).max().unwrap_or(0);
+    static SWITCH_1HOP_RS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let allow_1hop_rs = *SWITCH_1HOP_RS.get_or_init(|| {
+        std::env::var("FUEGO_SWITCH_1HOP_RS").map(|v| v != "0").unwrap_or(true)
+    });
     let slot_cap = grp.slot_capacity();
-    if use_switch_1hop_rs(grp) && max_wire <= slot_cap {
+    if allow_1hop_rs && use_switch_1hop_uma(grp) && max_wire <= slot_cap {
         static RDMA_PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let prof = *RDMA_PROF.get_or_init(|| std::env::var("FUEGO_SP4_SUBPROF").map(|v| v == "1").unwrap_or(false)) && rank == 0 && max_wire >= 4 * 1024 * 1024;
         let tp0 = if prof { Some(std::time::Instant::now()) } else { None };
@@ -852,7 +820,10 @@ pub fn uma_reducescatter_4_fp8(
             }
         }
         let tp1 = if prof { Some(std::time::Instant::now()) } else { None };
-        let chunk_b = switch_chunk_kb(8192) * 1024;
+        static SWITCH_CHUNK_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let chunk_b = *SWITCH_CHUNK_BYTES.get_or_init(|| {
+            std::env::var("FUEGO_SWITCH_CHUNK_KB").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(8192).max(64) * 1024
+        });
         let mut rx_ptrs = [std::ptr::null::<c_void>(); 3];
         for d in 1..=3usize {
             if d == 2 {
@@ -919,7 +890,10 @@ pub fn uma_reducescatter_4_fp8(
         return;
     }
 
-    let fp4_wire = use_prefill_fp4_wire();
+    static USE_PREFILL_FP4: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let fp4_wire = *USE_PREFILL_FP4.get_or_init(|| {
+        std::env::var("FUEGO_RDMA_PREFILL_FP4").map(|v| v == "1").unwrap_or(false)
+    });
     let wire_sz_rs = |n: usize| -> usize {
         if fp4_wire { (n >> 1) + (n >> 5) } else { n + (n >> 5) }
     };
@@ -1038,7 +1012,10 @@ pub fn uma_allgather_4_fp8(
     uma_wait_for_slot_reuse(grp, stream);
     let left = (rank + 3) % 4;
     let right = (rank + 1) % 4;
-    let fp4_wire = use_prefill_fp4_wire();
+    static USE_PREFILL_FP4_AG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let fp4_wire = *USE_PREFILL_FP4_AG.get_or_init(|| {
+        std::env::var("FUEGO_RDMA_PREFILL_FP4").map(|v| v == "1").unwrap_or(false)
+    });
     let wire_sz = |n: usize| -> usize {
         if fp4_wire { (n >> 1) + (n >> 5) } else { n + (n >> 5) }
     };
@@ -1046,8 +1023,12 @@ pub fn uma_allgather_4_fp8(
     // CRS812 Switch 1-Hop Phased Non-Incast Direct AllGather (FP8 wire, 2 us phase barrier!):
     // Single 1-pass pack into all 3 TX slots + 1 GPU sync + 3 barrier-synced 1-hop phases with overlapped GPU unpack!
     let max_wire = r_len.iter().map(|&n| wire_sz(n)).max().unwrap_or(0);
+    static SWITCH_1HOP_AG_FP8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let allow_1hop_ag = *SWITCH_1HOP_AG_FP8.get_or_init(|| {
+        std::env::var("FUEGO_SWITCH_1HOP_AG").map(|v| v != "0").unwrap_or(true)
+    });
     let slot_cap = grp.slot_capacity();
-    if !fp4_wire && use_switch_1hop_ag(grp) && max_wire <= slot_cap {
+    if allow_1hop_ag && !fp4_wire && use_switch_1hop_uma(grp) && max_wire <= slot_cap {
         let my_n = r_len[rank];
         unsafe {
             if my_n > 0 {
@@ -1063,7 +1044,10 @@ pub fn uma_allgather_4_fp8(
             }
             spark_cuda_stream_sync(stream);
         }
-        let chunk_b = switch_chunk_kb(1024) * 1024;
+        static SWITCH_CHUNK_AG_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let chunk_b = *SWITCH_CHUNK_AG_BYTES.get_or_init(|| {
+            std::env::var("FUEGO_SWITCH_CHUNK_KB").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1024).max(64) * 1024
+        });
         let send_b = wire_sz(my_n);
         for d in 1..=3usize {
             let dst_r = (rank + d) % 4;
@@ -1195,12 +1179,19 @@ pub fn uma_allgather_4_raw(
     let rank = grp.rank;
     uma_wait_for_slot_reuse(grp, stream);
     let max_b = r_len_bytes.iter().copied().max().unwrap_or(0);
+    static SWITCH_1HOP_AG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let allow_1hop_ag = *SWITCH_1HOP_AG.get_or_init(|| {
+        std::env::var("FUEGO_SWITCH_1HOP_AG").map(|v| v != "0").unwrap_or(true)
+    });
     let slot_cap = grp.slot_capacity();
-    if use_switch_1hop_ag(grp) && max_b <= slot_cap {
+    if allow_1hop_ag && use_switch_1hop_uma(grp) && max_b <= slot_cap {
         static AG_PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let prof = *AG_PROF.get_or_init(|| std::env::var("FUEGO_SP4_SUBPROF").map(|v| v == "1").unwrap_or(false)) && rank == 0 && max_b >= 2 * 1024 * 1024;
         let tp0 = if prof { Some(std::time::Instant::now()) } else { None };
-        let chunk_b = switch_chunk_kb(8192) * 1024;
+        static SWITCH_CHUNK_RAW_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let chunk_b = *SWITCH_CHUNK_RAW_BYTES.get_or_init(|| {
+            std::env::var("FUEGO_SWITCH_CHUNK_KB").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(8192).max(64) * 1024
+        });
         let my_b = r_len_bytes[rank];
         unsafe {
             if my_b > 0 {

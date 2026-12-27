@@ -216,20 +216,6 @@ fn use_c2c_supergraph() -> bool {
     *EN.get_or_init(|| std::env::var("FUEGO_C2C_SUPERGRAPH").map(|v| v != "0").unwrap_or(true))
 }
 
-fn use_sp4_prefill() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var("FUEGO_SP4_PREFILL").map(|v| v != "0").unwrap_or(true)
-    });
-    *ENABLED
-}
-
-fn dspark_draft_len() -> usize {
-    std::env::var("FUEGO_DSPARK_DRAFT_LEN").ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .map(|v| v.clamp(1, 7))
-        .unwrap_or(5)
-}
-
 impl DsFp8Weight {
     // Reorder the original FP8 bytes for the small-token kernel; the scales are unchanged.
     fn with_wnat(mut self, stream: CudaStream) -> Self {
@@ -1304,22 +1290,54 @@ fn deepseek_startup_stage<T, const N: usize>(
     Ok((local.expect("successful startup status"), ranks))
 }
 
-const STARTUP_OPTIONS: [&str; 21] = [
-    "DSpark", "Engram", "--max-seq", "TP size", "FUEGO_DS1214_MAX_T",
-    "FUEGO_C1_RDMA_FP8", "FUEGO_C2C_SUPERGRAPH", "FUEGO_SP4_PREFILL",
-    "FUEGO_DSPARK_DRAFT_LEN", "FUEGO_RDMA_ALGO (host BF16)", "FUEGO_RDMA_ALGO (UMA)",
-    "FUEGO_RDMA_PREFILL_FP8", "FUEGO_RDMA_PREFILL_FP4", "FUEGO_SWITCH_1HOP_RS", "FUEGO_SWITCH_1HOP_AG",
-    "FUEGO_SWITCH_CHUNK_KB (RS/raw AG)", "FUEGO_SWITCH_CHUNK_KB (FP8 AG)",
-    "FUEGO_DS_PROFILE", "serving mode", "FUEGO_PREWARM_SP4", "base weights",
+const STARTUP_OPTIONS: [&str; 7] = [
+    "DSpark", "Engram", "--max-seq", "TP size", "max token capacity", "serving mode", "base weights",
 ];
-type StartupReport = [u32; STARTUP_OPTIONS.len() + 1];
+const ENV_WORDS: usize = 32 / size_of::<u32>();
+const ENV_OFFSET: usize = 1 + STARTUP_OPTIONS.len();
+type StartupReport = [u32; ENV_OFFSET + ENV_WORDS];
 
-fn check_startup_options(ranks: &[StartupReport]) -> Result<(), String> {
+fn rank_local_env(name: &[u8]) -> bool {
+    name.starts_with(b"FUEGO_ENGRAM_") || matches!(
+        name,
+        b"FUEGO_ADDR" | b"FUEGO_TP4_IPS" | b"FUEGO_TP4_GID" | b"FUEGO_TP4_DEVS"
+            | b"FUEGO_HUB_IP1" | b"FUEGO_HUB_IP2" | b"FUEGO_MODEL_DIR" | b"FUEGO_DRAFT_DIR"
+            | b"FUEGO_DS_DEBUG" | b"FUEGO_LOG_ERO" | b"FUEGO_SP4_PROFILE" | b"FUEGO_SP4_SUBPROF"
+            | b"FUEGO_MUSE_PROF"
+    )
+}
+
+fn startup_env(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> ([u32; ENV_WORDS], Vec<std::ffi::OsString>) {
+    use sha2::{Digest, Sha256};
+    let mut vars: Vec<_> = vars.into_iter().filter(|(name, _)| {
+        let name = name.as_encoded_bytes();
+        name.starts_with(b"FUEGO_") && !rank_local_env(name)
+    }).collect();
+    vars.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    let mut digest = Sha256::new();
+    for (name, value) in &vars {
+        for field in [name.as_encoded_bytes(), value.as_encoded_bytes()] {
+            digest.update((field.len() as u64).to_le_bytes());
+            digest.update(field);
+        }
+    }
+    let bytes = digest.finalize();
+    let words = std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
+    (words, vars.into_iter().map(|(name, _)| name).collect())
+}
+
+fn check_startup_options(ranks: &[StartupReport], rank: usize, env_names: &[std::ffi::OsString]) -> Result<(), String> {
+    if ranks.iter().skip(1).any(|options| options[ENV_OFFSET..] != ranks[0][ENV_OFFSET..]) {
+        // Keep values out of logs: a FUEGO_ setting can contain private data.
+        eprintln!("[fuego] rank {rank}: compared FUEGO_ setting names: {env_names:?}");
+        return Err("FUEGO_ settings differ between the ranks".into());
+    }
     for (rank, options) in ranks.iter().enumerate().skip(1) {
-        let rank_zero = &ranks[0];
         for (i, &name) in (1..).zip(&STARTUP_OPTIONS) {
-            if options[i] != rank_zero[i] {
-                return Err(format!("DeepSeek startup rank {rank}: {name} differs from rank 0 ({} vs {})", options[i], rank_zero[i]));
+            if options[i] != ranks[0][i] {
+                return Err(format!("DeepSeek startup rank {rank}: {name} differs from rank 0 ({} vs {})", options[i], ranks[0][i]));
             }
         }
     }
@@ -1329,13 +1347,34 @@ fn check_startup_options(ranks: &[StartupReport]) -> Result<(), String> {
 #[cfg(test)]
 #[test]
 fn rejects_a_different_start_option_before_loading() {
-    let expected = [1; STARTUP_OPTIONS.len() + 1];
+    let expected = [1; ENV_OFFSET + ENV_WORDS];
     let mut different = expected;
     different[1] = 0;
     assert_eq!(
-        check_startup_options(&[expected, expected, different]).unwrap_err(),
+        check_startup_options(&[expected, expected, different], 0, &[]).unwrap_err(),
         "DeepSeek startup rank 2: DSpark differs from rank 0 (0 vs 1)"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn startup_requires_matching_set_fuego_variables_except_rank_local_settings() {
+    let report = |settings: &[(&str, &str)]| {
+        let (digest, names) = startup_env(settings.iter().map(|&(k, v)| (k.into(), v.into())));
+        let mut report = [0; ENV_OFFSET + ENV_WORDS];
+        report[ENV_OFFSET..].copy_from_slice(&digest);
+        (report, names)
+    };
+    let (a, names) = report(&[("FUEGO_TREE_DSPARK", "1"), ("FUEGO_DS1214_MAX_T", "5632"), ("FUEGO_MODEL_DIR", "/a")]);
+    let (b, _) = report(&[("FUEGO_MODEL_DIR", "/b"), ("FUEGO_DS1214_MAX_T", "5632"), ("FUEGO_TREE_DSPARK", "1")]);
+    assert!(check_startup_options(&[a, b], 0, &names).is_ok());
+    for candidate in [
+        report(&[("FUEGO_TREE_DSPARK", "0"), ("FUEGO_DS1214_MAX_T", "5632")]).0,
+        report(&[("FUEGO_TREE_DSPARK", "1"), ("FUEGO_DS1214_MAX_T", "5632"), ("FUEGO_DSPARK_DRAFT_LEN", "5")]).0,
+    ] {
+        assert_eq!(check_startup_options(&[a, candidate], 0, &names).unwrap_err(),
+                   "FUEGO_ settings differ between the ranks");
+    }
 }
 
 impl DeepSeekV41Runner {
@@ -1361,44 +1400,29 @@ impl DeepSeekV41Runner {
         serving: bool,
         mut rdma: Option<RdmaGroup>,
     ) -> Result<(Self, Option<DSparkDrafter>), String> {
-        let profile_enabled = std::env::var("FUEGO_DS_PROFILE").as_deref() == Ok("1");
+        let (environment, env_names) = if rdma.is_some() {
+            startup_env(std::env::vars_os())
+        } else {
+            ([0; ENV_WORDS], Vec::new())
+        };
         let local = (|| {
-            use crate::tp;
             let startup_size = |n, option| u32::try_from(n).map_err(|_| format!("{option} is too large"));
             if let Some(grp) = rdma.as_ref() {
                 if tp_size != grp.world_size {
                     return Err(format!("TP size {tp_size} does not match RDMA group size {}", grp.world_size));
                 }
             }
-            let tp4 = tp_size == 4 && rdma.is_some();
-            let sp4 = tp4 && use_sp4_prefill();
-            let fp4 = sp4 && tp::use_prefill_fp4_wire();
-            let switch_rs = sp4 && rdma.as_ref().is_some_and(tp::use_switch_1hop_rs);
-            let switch_ag = sp4 && rdma.as_ref().is_some_and(tp::use_switch_1hop_ag);
-            let mut report: StartupReport = [
-                ENGRAM_DISABLED,
+            let mut report = [0; ENV_OFFSET + ENV_WORDS];
+            report[1..ENV_OFFSET].copy_from_slice(&[
                 u32::from(load_dspark),
                 u32::from(load_engram_nvme),
                 startup_size(max_seq, "--max-seq")?,
                 startup_size(tp_size, "TP size")?,
-                startup_size(max_t, "FUEGO_DS1214_MAX_T")?,
-                u32::from(use_c1_rdma_fp8(3)),
-                u32::from(use_c2c_supergraph()),
-                u32::from(sp4),
-                if load_dspark { dspark_draft_len() as u32 } else { 0 },
-                u32::from(rdma.as_ref().is_some_and(RdmaGroup::use_bidir_2hop_bf16)),
-                u32::from(rdma.as_ref().is_some_and(tp::use_switch_1hop_uma)),
-                u32::from(tp4 && tp::use_prefill_fp8_wire()),
-                u32::from(fp4),
-                u32::from(switch_rs),
-                u32::from(switch_ag),
-                if switch_rs || switch_ag { startup_size(tp::switch_chunk_kb(8192), "FUEGO_SWITCH_CHUNK_KB")? } else { 0 },
-                if switch_ag && !fp4 { startup_size(tp::switch_chunk_kb(1024), "FUEGO_SWITCH_CHUNK_KB")? } else { 0 },
-                u32::from(profile_enabled),
+                startup_size(max_t, "max token capacity")?,
                 u32::from(serving),
-                u32::from(serving && !profile_enabled && std::env::var("FUEGO_PREWARM_SP4").as_deref() != Ok("0")),
                 u32::from(load_embed_and_head),
-            ];
+            ]);
+            report[ENV_OFFSET..].copy_from_slice(&environment);
             let tokenizer_json = tokenizer_json?;
             let model_dir = std::path::Path::new(model_dir);
             let config = model_dir.join("config.json");
@@ -1435,7 +1459,7 @@ impl DeepSeekV41Runner {
         })();
         let ((cfg, store, checkpoint, provenance, _), ranks) =
             deepseek_startup_stage(rdma.as_mut(), tp_rank, local, |(_, _, _, _, report)| *report)?;
-        check_startup_options(&ranks)?;
+        check_startup_options(&ranks, tp_rank, &env_names)?;
         let weights_checkpoint = deepseek_checkpoint::agree(&provenance, rdma.as_mut(), tp_rank)?;
         let engram: Vec<_> = ranks.iter().map(|report| report[0]).collect();
         let engram_host_rank = engram_host(&engram).map_err(|e| format!("DeepSeek checkpoint: {e}; {ENGRAM_REPAIR}"))?;
@@ -1609,7 +1633,7 @@ impl DeepSeekV41Runner {
             engram_hash,
             engram_host_rank,
             rdma,
-            profile_enabled,
+            profile_enabled: std::env::var("FUEGO_DS_PROFILE").map(|v| v == "1").unwrap_or(false),
             prof_calls: 0,
             prof_us: [0.0; 12],
             attn_graphs: (0..16).map(|_| vec![None; layer_ids.len()]).collect(),
@@ -3676,7 +3700,10 @@ impl DeepSeekV41Runner {
         // Works for BOTH start_pos == 0 AND chunked start_pos > 0 (8K / 16K / chunks 1-4 of 32K)!
         // Split mHC, attention input projections, and gating across ranks, with FP8
         // reduce-scatter and all-gather between sublayers.
-        let use_sp4 = use_sp4_prefill();
+        static USE_SP4_PF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_sp4 = *USE_SP4_PF.get_or_init(|| {
+            std::env::var("FUEGO_SP4_PREFILL").map(|v| v != "0").unwrap_or(true)
+        });
         // The live sliding-window contract relies on its 300-token tail staying below this cutoff.
         const SP4_MIN_T: usize = 512;
         let sp4_pos_ok = start_pos == 0 || (start_pos % 2 == 0 && start_pos + t <= 40960);
@@ -7706,7 +7733,11 @@ impl DSparkDrafter {
         rdma: &mut Option<&mut RdmaGroup>,
         stream: CudaStream,
     ) -> usize {
-        let bs = dspark_draft_len();
+        let bs = std::env::var("FUEGO_DSPARK_DRAFT_LEN")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|v| v.clamp(1, 7))
+            .unwrap_or(5);
         let h_dim = self.cfg.hidden_size;
         let head_dim = self.cfg.head_dim;
         let rope_dim = self.cfg.qk_rope_head_dim;
