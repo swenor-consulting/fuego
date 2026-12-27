@@ -156,6 +156,11 @@ or an independent parity result.
 video sigma grid (shift 12), pairs it with the audio grid (shift 3), and
 calls a supplied `Step` once per pass. The model receives both noise
 levels and returns `clean − noise` velocities in the order of its input.
-The sampler keeps FP32 state and one previous denoised estimate per
-stream. It does not provide a denoiser, text encoder, latent decoder or
-film-file command.
+The sampler implements Fuego's four-/eight-pass H3 turbo recipe: Euler at
+the endpoints and a second-order exponential update between them, with
+one previous denoised estimate per stream. Audio state advances on the
+video grid in rescaled coordinates and is returned in its original
+coordinates. This is not the Diffusers Euler sampler. The CPU tests check
+both trajectories against independently calculated inputs and velocities;
+real latent parity still requires the operator's pinned turbo captures.
+The library does not provide a denoiser, encoder, decoder or film-file command.
