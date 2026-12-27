@@ -133,6 +133,7 @@ class TestValidateGuards(unittest.TestCase):
                                 "ttft_ms": 500.0,
                                 "decode_tps": 90.0,
                                 "total_ms": 2700.0,
+                                "finish_reason": "stop",
                             }
                             for i in range(3)
                         ]
@@ -147,6 +148,7 @@ class TestValidateGuards(unittest.TestCase):
                                 "delivery": "buffered",
                                 "token_source": "provider",
                                 "total_ms": 2700.0,
+                                "finish_reason": "stop",
                             }
                             for i in range(3)
                         ]
@@ -558,7 +560,7 @@ class TestArtifactClaims(unittest.TestCase):
         ev["parity_total"] = 1
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_p1.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("variants.muse1-medium: eval artifact must record parity_matched=5, parity_total=5")
+        self.reject("variants.muse1-medium.stage1: artifact mismatch parity_matched")
 
         # Suite with 59 items instead of 60
         sp, q, _, ev = self._build_v15_pair("medium", "q_59")
@@ -701,7 +703,7 @@ class TestArtifactClaims(unittest.TestCase):
         ev["stage1"]["sha256"] = hashlib.sha256(st1_raw).hexdigest()
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_bad_stage1_rev.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("stage1 artifact engine_revision must match source.revision")
+        self.reject("variants.muse1-medium.stage1: artifact mismatch engine_revision")
 
         sp, q, _, ev = self._build_v15_pair("medium", "q_bad_stage1_eff")
         st1_p = self.root / ev["stage1"]["artifact"]
@@ -804,9 +806,9 @@ class TestArtifactClaims(unittest.TestCase):
         # Missing top-level engine_revision on new ready speed.json (P1.3)
         check_variant_speed_mutation("sp_no_engrev", lambda sp, q, art: art.pop("engine_revision"), r"missing required keys \['engine_revision'\]")
         # Top-level speed reasoning_effort mismatch (e.g. none workloads paired with medium context_sweep)
-        check_variant_speed_mutation("sp_top_eff", lambda sp, q, art: art.__setitem__("reasoning_effort", "none"), "variants.muse1-medium.speed: artifact reasoning_effort mismatch")
+        check_variant_speed_mutation("sp_top_eff", lambda sp, q, art: art.__setitem__("reasoning_effort", "none"), "variants.muse1-medium.speed: artifact mismatch reasoning_effort")
         # context_sweep reasoning_effort mismatch
-        check_variant_speed_mutation("sp_cs_eff", lambda sp, q, art: art["context_sweep"].__setitem__("reasoning_effort", "none"), "variants.muse1-medium.speed: context_sweep reasoning_effort mismatch")
+        check_variant_speed_mutation("sp_cs_eff", lambda sp, q, art: art["context_sweep"].__setitem__("reasoning_effort", "none"), "variants.muse1-medium.speed: artifact mismatch reasoning_effort")
         # Missing context_sweep
         check_variant_speed_mutation("sp_nocs", lambda sp, q, art: art.pop("context_sweep"), r"missing required keys \['context_sweep'\]")
         # Empty context_sweep: {}
@@ -838,7 +840,7 @@ class TestArtifactClaims(unittest.TestCase):
         # Thinking sweep missing/mismatched max_reasoning_tokens, exceeding 256+max_reasoning_tokens, or below 80 visible tokens
         check_variant_speed_mutation("sp_nomrt", lambda sp, q, art: art.pop("max_reasoning_tokens"), "artifact requires max_reasoning_tokens")
         check_variant_speed_mutation("sp_cs_nomrt", lambda sp, q, art: art["context_sweep"].pop("max_reasoning_tokens"), "context_sweep requires max_reasoning_tokens")
-        check_variant_speed_mutation("sp_cs_diffmrt", lambda sp, q, art: art["context_sweep"].__setitem__("max_reasoning_tokens", 2048), "context_sweep max_reasoning_tokens .* != speed artifact")
+        check_variant_speed_mutation("sp_cs_diffmrt", lambda sp, q, art: art["context_sweep"].__setitem__("max_reasoning_tokens", 2048), "variants.muse1-medium.speed.context_sweep: artifact mismatch max_reasoning_tokens")
         def bad_sweep_rsn_limit(sp, q, art):
             tr = art["context_sweep"]["sizes"]["1024"]["fresh"][0]
             tr["reasoning_tokens"] = 4353 - tr["completion_tokens"]
@@ -957,7 +959,7 @@ class TestArtifactClaims(unittest.TestCase):
         self._rewrite_section(sp_p2, sp_art2, "bench/results/runs/muse1/speed_prof_eff.json")
         self.data["speed"]["muse1"] = sp_p2
         self.data["quality"]["muse1"] = q_p2
-        self.reject("ready profile muse1.speed: artifact reasoning_effort mismatch")
+        self.reject("speed.muse1: artifact mismatch reasoning_effort")
 
     def test_speed_scripts_require_explicit_max_reasoning_tokens_and_reject_cut_thinking(self):
         from unittest import mock
@@ -1398,7 +1400,7 @@ class TestArtifactClaims(unittest.TestCase):
         ev["stage1"]["sha256"] = hashlib.sha256(st1_raw).hexdigest()
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_r23e_st1_mode.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("stage1 artifact mode mismatch")
+        self.reject("stage1: artifact mismatch mode")
 
         # 2. Stage 1 artifact count disagreeing with eval.json is rejected.
         sp, q, _, ev = self._build_v15_pair("medium", "r23e_st1_cnt", include_diagnostics=True)
@@ -1410,7 +1412,7 @@ class TestArtifactClaims(unittest.TestCase):
         ev["stage1"]["sha256"] = hashlib.sha256(st1_raw).hexdigest()
         self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_r23e_st1_cnt.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("stage1 artifact gsm8k_correct disagrees")
+        self.reject("stage1: artifact mismatch gsm8k_correct")
 
         # 3. Two variants of the same setup and revision sharing one stage1.json artifact PASS.
         sp_low, q_low, _, ev_low = self._build_v15_pair("low", "r23e_shared_low", include_diagnostics=True)
@@ -1438,7 +1440,7 @@ class TestArtifactClaims(unittest.TestCase):
             "revision": self.data["speed"]["muse1"]["source"]["revision"],
             "measured_at": "2026-12-26T12:00:00Z",
         }
-        self.reject("artifact reasoning_effort mismatch")
+        self.reject("concurrency_sweep.muse1: artifact mismatch reasoning_effort")
 
         # Matching model/topology/effort/revision passes Stage 4 anchor validation.
         cs_art["reasoning_effort"] = "none"
@@ -1465,7 +1467,7 @@ class TestArtifactClaims(unittest.TestCase):
         sp_art["context_sweep"]["mode"] = "tp1-ar"
         self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_pa_mode.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("context_sweep missing or mismatched mode")
+        self.reject("variants.muse1-medium.speed: artifact mismatch mode")
 
         # 2. Extra keys in timings or context_sweep size dict rejected; symlink stage1 rejected.
         sp, q, sp_art, _ = self._build_v15_pair("medium", "pa_tmkey", include_diagnostics=True)
@@ -1920,7 +1922,7 @@ class TestArtifactClaims(unittest.TestCase):
         sp_art["context_sweep"]["max_seq"] = 65536
         self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_r23h_diffms.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("context_sweep max_seq .* != speed artifact")
+        self.reject("variants.muse1-medium.speed.context_sweep: artifact mismatch max_seq")
 
         # Exact boundary check with 32-token server reserve: +32 passes, +31 fails on both Thinking On and Thinking Off.
         for eff, budget in (("medium", 256 + 4096), ("none", 256)):

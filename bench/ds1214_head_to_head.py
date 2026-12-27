@@ -175,11 +175,11 @@ def main():
         if pf_cached not in allowed_cold_cached:
             allowed_desc = "0 or 68" if model.startswith("muse") else "0"
             raise RuntimeError(
-                f"Prefill ~{target_len} timings.cached_prefix_tokens must be {allowed_desc} (got {pf_cached!r})"
+                f"Prefill ~{target_len} timings.cached_prefix_tokens must be {allowed_desc}"
             )
         if pf_cached >= ptok:
             raise RuntimeError(
-                f"Prefill ~{target_len} cached_prefix_tokens ({pf_cached}) must be less than prompt_tokens ({ptok})"
+                f"Prefill ~{target_len} cached_prefix_tokens must be less than prompt_tokens"
             )
         pf_ms = (res.get("timings") or {}).get("prefill_ms")
         if type(pf_ms) not in (int, float) or not math.isfinite(pf_ms) or pf_ms <= 0:

@@ -143,8 +143,10 @@ def _extract_chat_reply(resp, *, max_tokens: int, reasoning_effort: str, ctx: st
     msg = choices[0].get("message")
     if type(msg) is not dict:
         raise RuntimeError(f"{ctx}: choices[0].message must be dict, got {type(msg).__name__}")
-    content = msg.get("content")
-    if content is not None and type(content) is not str:
+    if "content" not in msg:
+        raise RuntimeError(f"{ctx}: message missing required field content")
+    content = msg["content"]
+    if type(content) is not str:
         raise RuntimeError(f"{ctx}: message.content must be str, got {type(content).__name__}")
     if reasoning_effort == "none" and "reasoning_content" in msg:
         raise RuntimeError(f"{ctx}: unexpected reasoning_content key while reasoning_effort is none")
@@ -159,7 +161,7 @@ def _extract_chat_reply(resp, *, max_tokens: int, reasoning_effort: str, ctx: st
         allow_empty_completion=True,
         ctx=ctx,
     )
-    return content or "", rc or "", t
+    return content, rc or "", t
 
 
 def _extract_diag_reply(

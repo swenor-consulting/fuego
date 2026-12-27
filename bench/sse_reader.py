@@ -9,11 +9,11 @@ LAST = {id, object, model, choices ([choice]), usage, timings}.
 choice = {index (0), delta, finish_reason} (finish_reason is null in TEXT and "stop" or "length" in LAST).
 delta = exactly one of content or reasoning_content (str) in TEXT, and {} in LAST.
 usage = {prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details ({cached_tokens}), completion_tokens_details ({reasoning_tokens})}.
-timings = the exact 13 fields of struct Timings (validated types, mode matching [a-z0-9-]{1,40}, non-negative values).
+timings = the exact 13 fields of struct Timings (validated types, mode matching [a-z0-9-]{1,40} with family ds1214-... or tp<N>-..., non-negative values).
 If our server gets a new field one day, the reader changes in the same PR.
 Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere).
 Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309).
-Token counts come only as exact ints from usage with no fallback to timings, and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens <= timings.completion_tokens <= max_tokens + max_reasoning_tokens (0 if not sent)).
+Token counts come only as exact ints from usage with no fallback to timings, and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens == timings.completion_tokens for ds1214-... and <= timings.completion_tokens for tp<N>-... (any other timings.mode stops), with timings.completion_tokens <= max_tokens + max_reasoning_tokens (0 if not sent)).
 Measured requests require visible content (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content in delta and non-zero reasoning_tokens, and refusal errors never echo server text, keys, or values.
 """
 import json
@@ -24,6 +24,19 @@ import urllib.error
 import urllib.request
 
 TIMINGS_MODE_RE = re.compile(r"^[a-z0-9-]{1,40}\Z")
+TIMINGS_MODE_DEEP_RE = re.compile(r"^ds1214-[a-z0-9-]+\Z")
+TIMINGS_MODE_MUSE_RE = re.compile(r"^tp[1-9][0-9]*-[a-z0-9-]+\Z")
+
+
+def timings_mode_family(mode: object) -> str | None:
+    """Return 'deep' for ds1214-... modes, 'muse' for tp<N>-... modes, else None."""
+    if type(mode) is not str or not TIMINGS_MODE_RE.match(mode):
+        return None
+    if TIMINGS_MODE_DEEP_RE.match(mode):
+        return "deep"
+    if TIMINGS_MODE_MUSE_RE.match(mode):
+        return "muse"
+    return None
 
 
 class HttpStatusError(RuntimeError):
@@ -203,7 +216,15 @@ def validate_usage_and_timings(
         raise RuntimeError(
             f"{ctx}: usage.total_tokens disagrees with prompt_tokens + completion_tokens + reasoning_tokens"
         )
-    if comp_toks + reasoning_toks > t["completion_tokens"]:
+    family = timings_mode_family(t["mode"])
+    if family is None:
+        raise RuntimeError(f"{ctx}: timings.mode has unknown family")
+    if family == "deep":
+        if comp_toks + reasoning_toks != t["completion_tokens"]:
+            raise RuntimeError(
+                f"{ctx}: usage completion_tokens + reasoning_tokens disagrees with timings.completion_tokens"
+            )
+    elif comp_toks + reasoning_toks > t["completion_tokens"]:
         raise RuntimeError(f"{ctx}: usage completion_tokens + reasoning_tokens exceeds timings.completion_tokens")
     budget = max_tokens + (0 if max_reasoning_tokens is None else max_reasoning_tokens)
     if t["completion_tokens"] > budget:

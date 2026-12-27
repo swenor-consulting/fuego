@@ -3,7 +3,7 @@
 
 Measures identical single-user streaming requests (max_tokens=256, temperature=0.0, reasoning_effort="none")
 at 1024, 8192, and 32768 input tokens (including chat template), separating fresh cold prompts from
-prefix-cached follow-ups with 3 repetitions per size.
+follow-ups (where the request can use the prefix cache; hits are measured, not demanded) with 3 repetitions per size.
 """
 import argparse
 import json

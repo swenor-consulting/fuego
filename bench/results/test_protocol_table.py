@@ -694,6 +694,7 @@ class FixtureEnv:
                             "ttft_ms": 200.0,
                             "total_ms": 2200.0,
                             "decode_tps": round(1000.0 * 119 / 2000.0, 2),
+                            "finish_reason": "end_turn",
                         }
                         for i in range(3)
                     ]
@@ -710,6 +711,7 @@ class FixtureEnv:
                             "ttft_ms": 200.0,
                             "total_ms": 2200.0,
                             "decode_tps": round(1000.0 * 119 / 2000.0, 2),
+                            "finish_reason": "end_turn",
                         }
                         for i in range(3)
                     ]
@@ -726,6 +728,7 @@ class FixtureEnv:
                             "ttft_ms": 200.0,
                             "total_ms": 2200.0,
                             "decode_tps": round(1000.0 * 119 / 2000.0, 2),
+                            "finish_reason": "end_turn",
                         }
                         for i in range(3)
                     ]
@@ -742,6 +745,7 @@ class FixtureEnv:
                             "ttft_ms": 200.0,
                             "total_ms": 2200.0,
                             "decode_tps": round(1000.0 * 119 / 2000.0, 2),
+                            "finish_reason": "end_turn",
                         }
                         for i in range(3)
                     ]
@@ -788,6 +792,7 @@ class FixtureEnv:
                             "token_source": "provider",
                             "delivery": "buffered",
                             "total_ms": 2200.0,
+                            "finish_reason": "stop",
                         }
                         for i in range(3)
                     ]
@@ -802,6 +807,7 @@ class FixtureEnv:
                             "token_source": "provider",
                             "delivery": "buffered",
                             "total_ms": 2200.0,
+                            "finish_reason": "stop",
                         }
                         for i in range(3)
                     ]
@@ -1105,13 +1111,14 @@ def _mut_max_seq_cs_nonpositive(f: FixtureEnv):
     f.sync_all()
 
 def _mut_max_seq_mismatch_cs(f: FixtureEnv):
-    f.speed_none_art["context_sweep"]["max_seq"] = 40000
+    f.speed_med_art["context_sweep"]["max_seq"] = 40000
     f.sync_all()
 
 def _mut_max_seq_none_below_reserve(f: FixtureEnv):
     # Largest prompt in muse1-none is 32768 + 256 + 32 = 33056; + 256 + 32 = 33344; 33343 fails
     f.speed_none_art["max_seq"] = 33343
     f.speed_none_art["context_sweep"]["max_seq"] = 33343
+    f.stage4_art["max_seq"] = 33343
     f.sync_all()
 
 def _mut_max_seq_think_below_reserve(f: FixtureEnv):
@@ -2329,25 +2336,25 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
             ("eval.json engine_revision mismatch", _mut_eval_art_rev_mismatch, r"artifact mismatch engine_revision"),
             ("speed.json engine_revision mismatch", _mut_speed_art_rev_mismatch, r"artifact mismatch engine_revision"),
             ("context_sweep engine_revision mismatch", _mut_cs_art_rev_mismatch, r"artifact mismatch engine_revision"),
-            ("stage1.json engine_revision mismatch", _mut_stage1_rev_mismatch, r"stage1 artifact engine_revision must match"),
-            ("concurrency_sweep.json engine_revision mismatch", _mut_stage4_rev_mismatch, r"artifact setup/revision mismatch"),
+            ("stage1.json engine_revision mismatch", _mut_stage1_rev_mismatch, r"stage1: artifact mismatch engine_revision"),
+            ("concurrency_sweep.json engine_revision mismatch", _mut_stage4_rev_mismatch, r"concurrency_sweep\.muse1: artifact mismatch engine_revision"),
         ],
     ),
     (
         "exact `model` and `topology` across Stages 1–4, and exact `mode` on Stage 1, Stage 2, and Stage 3 workloads and `context_sweep`",
         [
-            ("stage1.json wrong model", _mut_stage1_wrong_model, r"stage1 artifact model mismatch"),
-            ("stage1.json wrong topology", _mut_stage1_wrong_topology, r"stage1 artifact topology mismatch"),
-            ("stage1.json wrong mode", _mut_stage1_wrong_mode, r"stage1 artifact mode mismatch"),
+            ("stage1.json wrong model", _mut_stage1_wrong_model, r"stage1: artifact mismatch model"),
+            ("stage1.json wrong topology", _mut_stage1_wrong_topology, r"stage1: artifact mismatch topology"),
+            ("stage1.json wrong mode", _mut_stage1_wrong_mode, r"stage1: artifact mismatch mode"),
             ("eval.json wrong model", _mut_eval_model_mismatch, r"artifact mismatch model"),
             ("eval.json wrong topology", _mut_eval_topology_mismatch, r"artifact mismatch topology"),
             ("eval.json wrong mode", _mut_eval_mode_mismatch, r"artifact mismatch mode"),
             ("speed.json wrong model", _mut_speed_model_mismatch, r"artifact mismatch model"),
             ("speed.json wrong topology", _mut_speed_topology_mismatch, r"artifact mismatch topology"),
             ("speed.json workload wrong mode", _mut_speed_mode_mismatch, r"artifact mismatch mode"),
-            ("context_sweep wrong mode", _mut_cs_mode_mismatch, r"context_sweep missing or mismatched mode"),
-            ("concurrency_sweep.json wrong model", _mut_stage4_model_mismatch, r"artifact model mismatch"),
-            ("concurrency_sweep.json wrong topology", _mut_stage4_topology_mismatch, r"artifact topology mismatch"),
+            ("context_sweep wrong mode", _mut_cs_mode_mismatch, r"speed\.muse1: artifact mismatch mode"),
+            ("concurrency_sweep.json wrong model", _mut_stage4_model_mismatch, r"concurrency_sweep\.muse1: artifact mismatch model"),
+            ("concurrency_sweep.json wrong topology", _mut_stage4_topology_mismatch, r"concurrency_sweep\.muse1: artifact mismatch topology"),
         ],
     ),
     (
@@ -2385,7 +2392,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         [
             ("speed.json max_seq <= 0", _mut_max_seq_speed_nonpositive, r"speed\.max_seq: must be positive int"),
             ("context_sweep max_seq <= 0", _mut_max_seq_cs_nonpositive, r"context_sweep\.max_seq: must be positive int"),
-            ("context_sweep max_seq != speed", _mut_max_seq_mismatch_cs, r"context_sweep max_seq .* != speed artifact"),
+            ("context_sweep max_seq != speed", _mut_max_seq_mismatch_cs, r"speed\.context_sweep: artifact mismatch max_seq"),
             ("effort=none max_seq below +32 reserve", _mut_max_seq_none_below_reserve, r"must be >= largest prompt .* \+ reserve \(32\)"),
             ("Thinking On max_seq below +32 reserve", _mut_max_seq_think_below_reserve, r"must be >= largest prompt .* \+ reserve \(32\)"),
         ],
@@ -2402,10 +2409,10 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
     (
         "`stage1.json` matching `model`, `topology`, `mode`, and `engine_revision`",
         [
-            ("wrong model", _mut_stage1_wrong_model, r"stage1 artifact model mismatch"),
-            ("wrong topology", _mut_stage1_wrong_topology, r"stage1 artifact topology mismatch"),
-            ("wrong mode", _mut_stage1_wrong_mode, r"stage1 artifact mode mismatch"),
-            ("wrong engine_revision", _mut_stage1_rev_mismatch, r"stage1 artifact engine_revision must match"),
+            ("wrong model", _mut_stage1_wrong_model, r"stage1: artifact mismatch model"),
+            ("wrong topology", _mut_stage1_wrong_topology, r"stage1: artifact mismatch topology"),
+            ("wrong mode", _mut_stage1_wrong_mode, r"stage1: artifact mismatch mode"),
+            ("wrong engine_revision", _mut_stage1_rev_mismatch, r"stage1: artifact mismatch engine_revision"),
         ],
     ),
     (
@@ -2414,18 +2421,18 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
             ("reasoning_effort != none", _mut_stage1_wrong_effort, r"stage1 artifact reasoning_effort must be 'none'"),
             ("temperature != 0", _mut_stage1_wrong_temp, r"stage1 artifact requires temperature=0"),
             ("parity_tokens != 64", _mut_stage1_wrong_parity_tokens, r"stage1 artifact requires parity_tokens=64"),
-            ("parity_matched != 5", _mut_stage1_wrong_parity_matched, r"stage1 artifact must record 5/5 exact_match_ar=true"),
-            ("parity_total != 5", _mut_stage1_wrong_parity_total, r"stage1 artifact must record 5/5 exact_match_ar=true"),
-            ("exact_match_ar == false", _mut_stage1_exact_match_false, r"stage1 artifact must record 5/5 exact_match_ar=true"),
+            ("parity_matched != 5", _mut_stage1_wrong_parity_matched, r"stage1: artifact mismatch parity_matched"),
+            ("parity_total != 5", _mut_stage1_wrong_parity_total, r"stage1: artifact mismatch parity_total"),
+            ("exact_match_ar == false", _mut_stage1_exact_match_false, r"stage1: artifact mismatch exact_match_ar"),
         ],
     ),
     (
         "`gsm8k_total == 40` and `humaneval_total == 20` with matching counts across `stage1.json`, `eval.json`, `v1.json`, and ready entries sharing `(profile, engine_revision)`",
         [
-            ("stage1 gsm8k_total != 40", _mut_stage1_gsm8k_total, r"stage1 artifact must record gsm8k_total=40"),
-            ("stage1 humaneval_total != 20", _mut_stage1_humaneval_total, r"stage1 artifact must record gsm8k_total=40 and humaneval_total=20"),
-            ("stage1 gsm8k_correct != eval.json", _mut_stage1_gsm8k_disagrees_eval, r"stage1 artifact gsm8k_correct disagrees with eval\.json"),
-            ("stage1 humaneval_pass != eval.json", _mut_stage1_humaneval_disagrees_eval, r"stage1 artifact humaneval_pass disagrees with eval\.json"),
+            ("stage1 gsm8k_total != 40", _mut_stage1_gsm8k_total, r"stage1: artifact mismatch gsm8k_total"),
+            ("stage1 humaneval_total != 20", _mut_stage1_humaneval_total, r"stage1: artifact mismatch humaneval_total"),
+            ("stage1 gsm8k_correct != eval.json", _mut_stage1_gsm8k_disagrees_eval, r"stage1: artifact mismatch gsm8k_correct"),
+            ("stage1 humaneval_pass != eval.json", _mut_stage1_humaneval_disagrees_eval, r"stage1: artifact mismatch humaneval_pass"),
             ("v1.json gsm8k != eval.json", _mut_v1_gsm8k_disagrees_eval, r"artifact mismatch scores"),
             ("variant conflicts with profile sharing (profile, rev)", _mut_variant_stage1_conflicts_profile, r"Stage 1 scores .* conflict with existing ready run"),
         ],
@@ -2453,8 +2460,8 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
     (
         "matching `reasoning_effort` in `eval.json`",
         [
-            ("variant eval.json effort mismatch", _mut_eval_effort_mismatch_variant, r"eval artifact reasoning_effort mismatch"),
-            ("profile eval.json effort mismatch", _mut_eval_effort_mismatch_profile, r"eval artifact reasoning_effort mismatch"),
+            ("variant eval.json effort mismatch", _mut_eval_effort_mismatch_variant, r"quality: artifact mismatch reasoning_effort"),
+            ("profile eval.json effort mismatch", _mut_eval_effort_mismatch_profile, r"quality\.muse1: artifact mismatch reasoning_effort"),
         ],
     ),
     (
@@ -2528,10 +2535,10 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
     (
         "`reasoning_effort` and `max_reasoning_tokens` (`1..16384` Thinking On, forbidden for `none`, matching `context_sweep`)",
         [
-            ("speed reasoning_effort mismatch", _mut_speed_effort_mismatch, r"speed: artifact reasoning_effort mismatch"),
+            ("speed reasoning_effort mismatch", _mut_speed_effort_mismatch, r"speed: artifact mismatch reasoning_effort"),
             ("speed max_reasoning_tokens set for none", _mut_speed_mrt_on_none, r"must not set max_reasoning_tokens when effort='none'"),
             ("speed max_reasoning_tokens out of 1..16384", _mut_speed_mrt_out_of_range, r"requires max_reasoning_tokens in 1\.\.16384"),
-            ("context_sweep max_reasoning_tokens != speed", _mut_cs_mrt_mismatch_speed, r"context_sweep max_reasoning_tokens .* != speed artifact"),
+            ("context_sweep max_reasoning_tokens != speed", _mut_cs_mrt_mismatch_speed, r"speed\.context_sweep: artifact mismatch max_reasoning_tokens"),
             ("context_sweep max_reasoning_tokens set for none", _mut_cs_mrt_on_none, r"context_sweep must not set max_reasoning_tokens"),
         ],
     ),
@@ -2547,10 +2554,11 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        "workload `timings` reconciliation (`prompt_tokens`, `completion_tokens`, `cached_prefix_tokens`), `decode_tps` formula, and `avg_decode_tps`",
+        "workload `timings` reconciliation (`prompt_tokens`, `completion_tokens` exact `== completion_tokens + reasoning_tokens` for `ds1214-...` and `<=` for `tp<N>-...`, `cached_prefix_tokens`), `decode_tps` formula, and `avg_decode_tps`",
         [
             ("timings.prompt_tokens disagrees", _mut_wl_timings_pt_mismatch, r"timings\.prompt_tokens missing or disagrees"),
             ("timings.completion_tokens < completion+reasoning", _mut_wl_timings_ct_mismatch, r"timings\.completion_tokens .* disagrees"),
+            ("DeepSeek timings.completion_tokens > completion+reasoning", lambda f: (f.deep_speed_art["workloads"]["code_python"]["timings"].__setitem__("completion_tokens", 258), f.sync_all()), r"timings\.completion_tokens \(258\) must equal completion_tokens \+ reasoning_tokens \(256\)"),
             ("timings.completion_tokens > cap (none)", _mut_wl_timings_ct_exceeds_cap_none, r"timings\.completion_tokens .* disagrees"),
             ("timings.completion_tokens > cap (thinking)", _mut_wl_timings_ct_exceeds_cap_think, r"timings\.completion_tokens .* disagrees"),
             ("timings.cached_prefix_tokens invalid", _mut_wl_timings_cached_bad, r"invalid timings\.cached_prefix_tokens"),
@@ -2651,12 +2659,12 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
             ("artifact SHA-256 mismatch", _mut_stage4_sha_mismatch, r"concurrency_sweep\.muse1: sha256 mismatch"),
             ("symlink artifact", _mut_stage4_symlink, r"must not traverse symlink"),
             ("artifact missing version", _mut_stage4_missing_version, r"missing required keys \['version'\]"),
-            ("artifact version != 1", _mut_stage4_bad_version, r"version: must be 1, got 2"),
+            ("artifact version != 1", _mut_stage4_bad_version, r"concurrency_sweep\.muse1: artifact mismatch version"),
             ("meta.revision != speed revision", _mut_stage4_meta_rev_mismatch, r"revision must match speed revision"),
-            ("artifact setup mismatch", _mut_stage4_setup_mismatch, r"artifact setup/revision mismatch"),
-            ("artifact model mismatch", _mut_stage4_model_mismatch, r"artifact model mismatch"),
-            ("artifact topology mismatch", _mut_stage4_topology_mismatch, r"artifact topology mismatch"),
-            ("artifact reasoning_effort != none", _mut_stage4_effort_mismatch, r"artifact reasoning_effort mismatch"),
+            ("artifact setup mismatch", _mut_stage4_setup_mismatch, r"concurrency_sweep\.muse1: artifact mismatch setup"),
+            ("artifact model mismatch", _mut_stage4_model_mismatch, r"concurrency_sweep\.muse1: artifact mismatch model"),
+            ("artifact topology mismatch", _mut_stage4_topology_mismatch, r"concurrency_sweep\.muse1: artifact mismatch topology"),
+            ("artifact reasoning_effort != none", _mut_stage4_effort_mismatch, r"concurrency_sweep\.muse1: artifact mismatch reasoning_effort"),
             ("artifact output_budget != 256", _mut_stage4_budget_mismatch, r"output_budget: must be 256"),
             ("max_concurrent_slots <= 0", _mut_stage4_slots_nonpos, r"missing positive max_concurrent_slots"),
         ],
@@ -2666,7 +2674,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         [
             ("invalid size 2048", _mut_stage4_invalid_size, r"invalid size 2048"),
             ("level 1 not context_sweep_anchor", _mut_stage4_bad_level1, r"level 1 must be context_sweep_anchor"),
-            ("tuning profile anchor output_budget mismatch", _mut_stage4_tuning_anchor_budget_mismatch, r"sweep metadata disagrees with Stage 3 context_sweep anchor"),
+            ("tuning profile anchor output_budget mismatch", _mut_stage4_tuning_anchor_budget_mismatch, r"concurrency_sweep\.muse1\.anchor: artifact mismatch output_budget"),
             ("tuning profile anchor fresh prompt_tokens oob", _mut_stage4_tuning_anchor_fresh_pt, r"concurrency_sweep\.muse1\.1024\.anchor\.fresh\[0\]: fresh prompt_tokens 900 outside 1024\+/-32"),
             ("tuning DeepSeek anchor fresh cached == 68", _mut_stage4_tuning_anchor_fresh_deep_cached_68, r"concurrency_sweep\.deep4-switch\.1024\.anchor\.fresh\[0\]: fresh cached_prefix_tokens must be 0"),
             ("tuning profile anchor fresh decode_tps mismatch", _mut_stage4_tuning_anchor_fresh_tps, r"concurrency_sweep\.muse1\.1024\.anchor\.fresh\[0\]: decode_tps .* disagrees with elapsed time"),
@@ -2756,8 +2764,8 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         "non-empty string `model_version` matching `eval.json` and `speed.json`, unique `(provider, model_id, model_version, reasoning_effort)`, and unique `is_default: true` per `(provider, model_id)`",
         [
             ("non-string model_version", _mut_cloud_bad_model_version_type, r"model_version must be non-empty string"),
-            ("eval model_version mismatch", _mut_cloud_eval_model_version_mismatch, r"eval model_version mismatch"),
-            ("speed model_version mismatch", _mut_cloud_speed_model_version_mismatch, r"speed model_version mismatch"),
+            ("eval model_version mismatch", _mut_cloud_eval_model_version_mismatch, r"cloud\.test-cloud-none\.eval: artifact mismatch model_version"),
+            ("speed model_version mismatch", _mut_cloud_speed_model_version_mismatch, r"cloud\.test-cloud-none\.speed: artifact mismatch model_version"),
             ("duplicate (provider, model_id, version, effort)", _mut_cloud_dup_ident, r"duplicate \(provider, model_id, version, effort\)"),
             ("duplicate is_default=true", _mut_cloud_dup_default, r"duplicate is_default=true"),
         ],
@@ -2770,12 +2778,19 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        "closed-key typed schema (`check_artifact_schema`) on cloud `eval.json` and `speed.json`",
+        "closed-key typed schema (`check_artifact_schema`, including closed 4-suite `scores` and required `finish_reason` with SHA-256-pinned legacy exception for `claude-haiku-5-5-none`) and shared top-level registry-to-artifact field equality (`check_shared_fields`, excluding `measured_at`, which is validated as UTC ISO-8601 on each file because 28/29 published cloud `eval.json` files and `claude-haiku-5-5-none` `speed.json` carry per-stage timestamps) on cloud `eval.json` and `speed.json`",
         [
             ("unknown key in cloud eval.json", lambda f: (f.cloud_eval_art.__setitem__("extra", 1), f.sync_all()), r"cloud\.test-cloud-none\.eval: unexpected keys \['extra'\]"),
             ("missing required key in cloud eval.json", lambda f: (f.cloud_eval_art.pop("token_usage"), f.sync_all()), r"cloud\.test-cloud-none\.eval: missing required keys \['token_usage'\]"),
+            ("extra suite in cloud eval scores", lambda f: (f.cloud_eval_art["scores"].__setitem__("gsm8k", [40, 40]), f.sync_all()), r"cloud\.test-cloud-none\.eval\.scores: unexpected keys \['gsm8k'\]"),
             ("unknown key in cloud speed.json", lambda f: (f.cloud_speed_art.__setitem__("extra", 1), f.sync_all()), r"cloud\.test-cloud-none\.speed: unexpected keys \['extra'\]"),
             ("missing required key in cloud speed.json", lambda f: (f.cloud_speed_art.pop("measured_at"), f.sync_all()), r"cloud\.test-cloud-none\.speed: missing required keys \['measured_at'\]"),
+            ("missing finish_reason on new cloud speed trial", lambda f: (f.cloud_speed_art["sizes"]["1024"]["fresh"][0].pop("finish_reason"), f.sync_all()), r"cloud\.test-cloud-none\.speed\.sizes\.1024\.fresh\[0\]: missing required keys \['finish_reason'\]"),
+            ("cloud speed access_path mismatch", lambda f: (f.cloud_speed_art.__setitem__("access_path", "api"), f.sync_all()), r"cloud\.test-cloud-none\.speed: artifact mismatch access_path"),
+            ("cloud speed tools_enabled mismatch", lambda f: (f.cloud_speed_art.__setitem__("tools_enabled", True), f.sync_all()), r"cloud\.test-cloud-none\.speed: artifact mismatch tools_enabled"),
+            ("cloud speed web_search_enabled mismatch", lambda f: (f.cloud_speed_art.__setitem__("web_search_enabled", True), f.sync_all()), r"cloud\.test-cloud-none\.speed: artifact mismatch web_search_enabled"),
+            ("cloud eval invalid measured_at", lambda f: (f.cloud_eval_art.__setitem__("measured_at", "not-a-date"), f.sync_all()), r"cloud\.test-cloud-none\.eval: invalid measured_at"),
+            ("cloud speed invalid measured_at", lambda f: (f.cloud_speed_art.__setitem__("measured_at", "2026-02-31T00:00:00Z"), f.sync_all()), r"cloud\.test-cloud-none\.speed: invalid measured_at"),
         ],
     ),
     (
@@ -2798,7 +2813,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         [
             ("symlink cloud speed.json", _mut_cloud_speed_symlink, r"must not traverse symlink"),
             ("speed_sha256 mismatch", _mut_cloud_speed_sha_mismatch, r"speed_sha256 mismatch"),
-            ("output_budget != 256", _mut_cloud_speed_bad_budget, r"speed metadata mismatch"),
+            ("output_budget != 256", _mut_cloud_speed_bad_budget, r"speed output_budget must be 256"),
             ("Anthropic missing required 32768", _mut_cloud_speed_anthropic_missing_size, r"ready Anthropic speed requires sizes 1024, 8192, and 32768"),
             ("OpenAI missing required 32768", _mut_cloud_speed_openai_missing_size, r"ready OpenAI speed requires exactly sizes 8192 and 32768"),
             ("OpenAI extra third size 1024", _mut_cloud_speed_openai_extra_1024, r"ready OpenAI speed requires exactly sizes 8192 and 32768"),
@@ -2852,12 +2867,15 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        'one closed-key typed schema check (`check_artifact_schema`, refusing missing required keys, unknown keys, and wrong types before any other field access) across every new `"ready"` local artifact, Stage 4 `concurrency_sweep` artifact, and cloud `eval.json`/`speed.json` artifact (int, finite number, bool, short text `<= 128` chars, or named container, with legacy published pairs grandfathered)',
+        'one closed-key typed schema check (`check_artifact_schema`, refusing missing required keys, unknown keys, and wrong types before any other field access, with closed `scores` — 4 FIRE suites on cloud, plus `gsm8k` and `humaneval` on local — and SHA-256-pinned legacy exceptions) and one shared top-level field equality check (`check_shared_fields`) across every new `"ready"` local artifact, Stage 4 `concurrency_sweep` artifact, and cloud `eval.json`/`speed.json` artifact (int, finite number, bool, short text `<= 128` chars, `[int, int]` score pair, or named container, with legacy published pairs grandfathered)',
         [
             ("unknown key in eval.json", _mut_schema_unknown_key_eval, r"quality\.muse1: unexpected keys \['raw_prompts'\]"),
             ("unknown key in speed.json", _mut_schema_unknown_key_speed, r"speed\.muse1: unexpected keys \['preview'\]"),
             ("unknown key in stage1.json", _mut_schema_unknown_key_stage1, r"\.stage1: unexpected keys \['extra'\]"),
             ("unknown key in concurrency_sweep.json", _mut_schema_unknown_key_stage4, r"unexpected keys \['extra'\]"),
+            ("missing scores.gsm8k in local eval.json", lambda f: (f.eval_none_art["scores"].pop("gsm8k"), f.sync_all()), r"quality\.muse1\.scores: missing required keys \['gsm8k'\]"),
+            ("missing scores.humaneval in local eval.json", lambda f: (f.eval_none_art["scores"].pop("humaneval"), f.sync_all()), r"quality\.muse1\.scores: missing required keys \['humaneval'\]"),
+            ("stage4 max_seq disagrees with anchor context_sweep", lambda f: (f.stage4_art.__setitem__("max_seq", 49152), f.sync_all()), r"concurrency_sweep\.muse1\.anchor: artifact mismatch max_seq"),
             ("object under number field", _mut_schema_obj_under_number, r"avg_tok_per_round: expected finite number, got dict"),
             ("object under int field", _mut_schema_obj_under_int, r"slot: expected int, got dict"),
             ("bool under number field", _mut_schema_bool_under_number, r"avg_acc: expected finite number, got bool"),
@@ -2937,6 +2955,8 @@ def _p_eval_fuego_diag_validation(tc: unittest.TestCase, tmp: Path):
     two_u = _full_usage(prompt_tokens=20, completion_tokens=2, rt=0, cached_tokens=0)
     cases = [
         ("mixed diagnostic modes", [{"choices": [{"message": {"content": "#### 2"}}], "usage": good_u, "timings": {**good_t, "mode": "tp2-dflash2"}}, {"choices": [{"message": {"content": "#### 4"}}], "usage": good_u, "timings": good_t}], r"inconsistent timings\.mode"),
+        ("missing content key", [{"choices": [{"message": {}}], "usage": good_u, "timings": good_t}], r"message missing required field content"),
+        ("null content value", [{"choices": [{"message": {"content": None}}], "usage": good_u, "timings": good_t}], r"message\.content must be str, got NoneType"),
         ("reasoning-only with none", [{"choices": [{"message": {"content": "", "reasoning_content": "#### 2"}}], "usage": good_u, "timings": good_t}], r"unexpected reasoning_content key while reasoning_effort is none"),
         ("empty reasoning_content key with none", [{"choices": [{"message": {"content": "#### 2", "reasoning_content": ""}}], "usage": good_u, "timings": good_t}], r"unexpected reasoning_content key while reasoning_effort is none"),
         ("null reasoning_content key with none", [{"choices": [{"message": {"content": "#### 2", "reasoning_content": None}}], "usage": good_u, "timings": good_t}], r"unexpected reasoning_content key while reasoning_effort is none"),
@@ -2989,7 +3009,7 @@ def _p_eval_fuego_parity_empty_or_mismatch(tc: unittest.TestCase, tmp: Path):
 
     # Parity refuses identical AR mode on both arms, spec mode on AR arm, or mismatched setup prefixes.
     for ar_mode, sp_mode, pat in (
-        ("always-ar", "always-ar", r"speculative parity arm reported AR mode"),
+        ("tp1-ar", "tp1-ar", r"speculative parity arm reported AR mode"),
         ("tp1-dflash2", "tp1-dflash2", r"autoregressive parity arm reported non-AR mode"),
         ("tp1-ar", "tp4-dflash2", r"mismatched setup prefix across timings\.mode"),
         ("ds1214-tp4-switch-ar", "ds1214-tp4-ring-dspark", r"mismatched setup prefix across timings\.mode"),
@@ -3313,6 +3333,17 @@ def _p_sse_reader_contract(tc: unittest.TestCase, tmp: Path):
         b"\n",
         *done_term,
     ]
+    muse_think_stream = [
+        *_ev({"id": "spark-stream", "object": "chat.completion.chunk", "model": "muse-glimmer-1.5-30b-nvfp4", "choices": [{"index": 0, "delta": {"reasoning_content": "step"}, "finish_reason": None}]}),
+        *_ev({"id": "spark-stream", "object": "chat.completion.chunk", "model": "muse-glimmer-1.5-30b-nvfp4", "choices": [{"index": 0, "delta": {"content": "answer"}, "finish_reason": None}]}),
+        *_ev({
+            "id": "spark-stream", "object": "chat.completion.chunk", "model": "muse-glimmer-1.5-30b-nvfp4",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 32, "total_tokens": 161, "prompt_tokens_details": {"cached_tokens": 68}, "completion_tokens_details": {"reasoning_tokens": 9}},
+            "timings": {"prompt_tokens": 120, "cached_prefix_tokens": 68, "completion_tokens": 43, "prefill_ms": 30.0, "decode_ms": 300.0, "tok_per_sec": 143.3, "rounds": 15, "avg_tok_per_round": 2.87, "draft_ms_avg": 2.5, "verify_ms_avg": 11.0, "saguaro_hits": 4, "saguaro_misses": 1, "mode": "tp1-dflash2"},
+        }),
+        *done_term,
+    ]
     ds_server_stream = [
         *_ev({"id": "chatcmpl-fuego-ds-1700000000000", "object": "chat.completion.chunk", "model": "deepseek-v4.1-flash", "choices": [{"index": 0, "delta": {"reasoning_content": "step"}, "finish_reason": None}]}),
         *_ev({"id": "chatcmpl-fuego-ds-1700000000000", "object": "chat.completion.chunk", "model": "deepseek-v4.1-flash", "choices": [{"index": 0, "delta": {"content": "answer"}, "finish_reason": None}]}),
@@ -3320,14 +3351,16 @@ def _p_sse_reader_contract(tc: unittest.TestCase, tmp: Path):
             "id": "chatcmpl-fuego-ds-1700000000000", "object": "chat.completion.chunk", "model": "deepseek-v4.1-flash",
             "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 120, "completion_tokens": 32, "total_tokens": 161, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 9}},
-            "timings": {"prompt_tokens": 120, "cached_prefix_tokens": 0, "completion_tokens": 43, "prefill_ms": 30.0, "decode_ms": 300.0, "tok_per_sec": 173.3, "rounds": 15, "avg_tok_per_round": 3.47, "draft_ms_avg": 2.5, "verify_ms_avg": 11.0, "saguaro_hits": 0, "saguaro_misses": 0, "mode": "ds1214-tp4-switch-dspark"},
+            "timings": {"prompt_tokens": 120, "cached_prefix_tokens": 0, "completion_tokens": 41, "prefill_ms": 30.0, "decode_ms": 300.0, "tok_per_sec": 173.3, "rounds": 15, "avg_tok_per_round": 3.47, "draft_ms_avg": 2.5, "verify_ms_avg": 11.0, "saguaro_hits": 0, "saguaro_misses": 0, "mode": "ds1214-tp4-switch-dspark"},
         }),
         *done_term,
     ]
     m_res = sse_reader.read_sse_stream(muse_server_stream, model="muse-glimmer-1.5-30b-nvfp4", max_tokens=256, reasoning_effort="none")
     tc.assertEqual((m_res["prompt_tokens"], m_res["completion_tokens"], m_res["reasoning_tokens"], m_res["finish_reason"], m_res["_text"]), (100, 32, 0, "stop", "Hello"))
+    mt_res = sse_reader.read_sse_stream(muse_think_stream, model="muse-glimmer-1.5-30b-nvfp4", max_tokens=256, reasoning_effort="medium", max_reasoning_tokens=512)
+    tc.assertEqual((mt_res["prompt_tokens"], mt_res["completion_tokens"], mt_res["reasoning_tokens"], mt_res["timings"]["completion_tokens"], mt_res["_text"]), (120, 32, 9, 43, "answer"))
     d_res = sse_reader.read_sse_stream(ds_server_stream, model="deepseek-v4.1-flash", max_tokens=256, reasoning_effort="enabled", max_reasoning_tokens=512)
-    tc.assertEqual((d_res["prompt_tokens"], d_res["completion_tokens"], d_res["reasoning_tokens"], d_res["finish_reason"], d_res["_text"]), (120, 32, 9, "stop", "answer"))
+    tc.assertEqual((d_res["prompt_tokens"], d_res["completion_tokens"], d_res["reasoning_tokens"], d_res["timings"]["completion_tokens"], d_res["finish_reason"], d_res["_text"]), (120, 32, 9, 41, "stop", "answer"))
     empty_ok = sse_reader.read_sse_stream(
         [*_ev({
             **base_ev,
@@ -3430,6 +3463,10 @@ def _p_sse_reader_contract(tc: unittest.TestCase, tmp: Path):
         ("uppercase timings.mode", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "mode": "TP1-dflash2"}}), *done_term], {}, r"timings\.mode must match"),
         ("spaces in timings.mode", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "mode": "tp1 dflash2"}}), *done_term], {}, r"timings\.mode must match"),
         ("overlong timings.mode (>40 chars)", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "mode": "a" * 41}}), *done_term], {}, r"timings\.mode must match"),
+        ("unknown family timings.mode", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "mode": "other-mode"}}), *done_term], {}, r"timings\.mode has unknown family"),
+        ("tp0 timings.mode rejected", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "mode": "tp0-dflash2"}}), *done_term], {}, r"timings\.mode has unknown family"),
+        ("bare ds1214- timings.mode rejected", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "mode": "ds1214-"}}), *done_term], {}, r"timings\.mode has unknown family"),
+        ("bare tp1- timings.mode rejected", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "mode": "tp1-"}}), *done_term], {}, r"timings\.mode has unknown family"),
         ("bool timings.cached_prefix_tokens", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "cached_prefix_tokens": True}}), *done_term], {}, r"timings\.cached_prefix_tokens must be non-negative int"),
         ("negative timings.prefill_ms", [*tok_ev, *_ev({**base_ev, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": {**valid_timings, "prefill_ms": -1.0}}), *done_term], {}, r"timings\.prefill_ms must be finite non-negative number"),
         # Line, encoding, and JSON rules
@@ -3503,6 +3540,9 @@ def _p_sse_reader_contract(tc: unittest.TestCase, tmp: Path):
         ("usage.total_tokens != prompt + completion + reasoning (none)", _sse_lines(prompt_tokens=100, completion_tokens=32, rt=0, total_tokens=133), {}, r"usage\.total_tokens disagrees with prompt_tokens \+ completion_tokens \+ reasoning_tokens"),
         ("usage.total_tokens != prompt + completion + reasoning (thinking)", _sse_lines(prompt_tokens=100, completion_tokens=32, rt=9, total_tokens=132, timings_completion_tokens=41), {"max_tokens": 64, "reasoning_effort": "enabled", "max_reasoning_tokens": 64}, r"usage\.total_tokens disagrees with prompt_tokens \+ completion_tokens \+ reasoning_tokens"),
         ("completion_tokens + reasoning_tokens > timings.completion_tokens", _sse_lines(prompt_tokens=100, completion_tokens=32, rt=9, timings_completion_tokens=40), {"max_tokens": 64, "reasoning_effort": "enabled", "max_reasoning_tokens": 64}, r"usage completion_tokens \+ reasoning_tokens exceeds timings\.completion_tokens"),
+        ("DeepSeek completion_tokens + reasoning_tokens < timings.completion_tokens (32 + 9 vs 43)", _sse_lines(prompt_tokens=100, completion_tokens=32, rt=9, timings_completion_tokens=43, mode="ds1214-tp4-switch-dspark"), {"max_tokens": 64, "reasoning_effort": "enabled", "max_reasoning_tokens": 64}, r"usage completion_tokens \+ reasoning_tokens disagrees with timings\.completion_tokens"),
+        ("DeepSeek completion_tokens + reasoning_tokens > timings.completion_tokens", _sse_lines(prompt_tokens=100, completion_tokens=32, rt=9, timings_completion_tokens=40, mode="ds1214-tp4-switch-dspark"), {"max_tokens": 64, "reasoning_effort": "enabled", "max_reasoning_tokens": 64}, r"usage completion_tokens \+ reasoning_tokens disagrees with timings\.completion_tokens"),
+        ("DeepSeek Off completion_tokens != timings.completion_tokens", _sse_lines(prompt_tokens=100, completion_tokens=32, rt=0, timings_completion_tokens=33, mode="ds1214-tp4-switch-dspark"), {"max_tokens": 64, "reasoning_effort": "none"}, r"usage completion_tokens \+ reasoning_tokens disagrees with timings\.completion_tokens"),
         ("cached_tokens > prompt_tokens", _sse_lines(prompt_tokens=100, usage_cached=101, cached_prefix_tokens=101), {}, r"usage\.prompt_tokens_details\.cached_tokens exceeds usage\.prompt_tokens"),
         # Required LAST usage/timings fields and exact whole-number checks
         ("missing usage.prompt_tokens_details", _sse_lines(usage_ptd="__MISSING__"), {}, r"usage missing required field prompt_tokens_details"),
@@ -3738,8 +3778,24 @@ def _p_prefill_ms_required(tc: unittest.TestCase, tmp: Path):
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", model_name, "--label", "t", "--engine-revision", NEW_REV, "--concurrency", "1", "--out", str(tmp / "pcached.json")]), \
              mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=(model_name, 36864, ["none"])), \
              mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=h2h_http_cached):
-            with tc.assertRaisesRegex(RuntimeError, pat):
+            with tc.assertRaisesRegex(RuntimeError, pat) as cm:
                 ds1214_head_to_head.main()
+            if bad_cached in (68, 69):
+                tc.assertNotIn(str(bad_cached), str(cm.exception))
+    # Muse cold prefill where cached_prefix_tokens >= prompt_tokens also omits server values in the error.
+    calls = [0]
+    def h2h_http_cached_ge(req, timeout=None):
+        calls[0] += 1
+        body = json.loads(req.data.decode("utf-8"))
+        if calls[0] == 7:
+            return _FakeSSEResp(_sse_lines(model=body["model"], prompt_tokens=68, cached_prefix_tokens=68, completion_tokens=4))
+        return _FakeSSEResp(_sse_lines(model=body["model"], cached_prefix_tokens=0, completion_tokens=body["max_tokens"]))
+    with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "muse-glimmer-1.5-30b-nvfp4", "--label", "t", "--engine-revision", NEW_REV, "--concurrency", "1", "--out", str(tmp / "pcached_ge.json")]), \
+         mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("muse-glimmer-1.5-30b-nvfp4", 36864, ["none"])), \
+         mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=h2h_http_cached_ge):
+        with tc.assertRaisesRegex(RuntimeError, r"Prefill ~512 cached_prefix_tokens must be less than prompt_tokens\Z") as cm:
+            ds1214_head_to_head.main()
+        tc.assertNotIn("68", str(cm.exception))
     # Muse cold prefill with cached_prefix_tokens=68 passes, and all 4 prefill prompts start with distinct leading chars.
     seen_prefill_prompts = []
     calls = [0]
@@ -4029,7 +4085,7 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     ("`muse_context_sweep.py` stops if `timings.mode` is missing or changes across trials", _p_cs_timings_mode),
     # Row 2
     ("`eval_fuego.py` rejects negative or non-finite `--temperature`", _p_eval_fuego_bad_temp),
-    ('`eval_fuego.py` validates every diagnostic reply before scoring (shared `usage`/`timings` check with `bench/sse_reader.py`, consistent `timings.mode`, no `reasoning_content` key (even empty or null) when `reasoning_effort == "none"`, and positive `rounds`/`decode_ms`/`tok_per_sec` when `completion_tokens >= 2`)', _p_eval_fuego_diag_validation),
+    ('`eval_fuego.py` validates every diagnostic reply before scoring (shared `usage`/`timings` check with `bench/sse_reader.py`, required string `message.content` key where empty string stays a wrong answer, consistent `timings.mode`, no `reasoning_content` key (even empty or null) when `reasoning_effort == "none"`, and positive `rounds`/`decode_ms`/`tok_per_sec` when `completion_tokens >= 2`)', _p_eval_fuego_diag_validation),
     ('`eval_fuego.py` writes `temperature` and `parity_tokens`, runs parity at `temperature = 0.0` (`use_spec=False` vs `True`), verifies each arm reports the requested mode (AR vs consistent non-AR) with the same setup prefix before the last `"-"` across both arms and diagnostic replies, and sets `exact_match_ar = false` on empty or mismatched outputs', _p_eval_fuego_parity_empty_or_mismatch),
     ("`eval_fuego.py` stops if `gsm8k_test.jsonl` or `humaneval.jsonl` has fewer rows than requested", _p_eval_fuego_short_dataset),
     # Row 3
@@ -4040,7 +4096,7 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     ("`eval_broad.py --protocol` uses each suite's manifest `max_tokens`, sends `use_spec = true`, and never sends `max_reasoning_tokens` in `post_chat`", _p_eval_broad_post_chat_fields),
     # Row 4
     ("both Stage 3 programs hardcode `temperature = 0.0` and check `--reasoning-effort` against `/v1/models` `supported_reasoning_efforts` (stopping if missing, not a list, or effort not in it) and `--max-reasoning-tokens` (`1..16384`, forbidden for `none`)", _p_stage3_temp_and_effort_args),
-    ('`bench/sse_reader.py` (used by both Stage 3 programs and through `muse_context_sweep.py` by Stage 4) accepts only streams matching this rule: stream = any number of TEXT events, then exactly one LAST event, then exactly one "data: [DONE]" event, then nothing. event = one "data:" line (removing at most one leading ASCII space) and one empty line behind it, with ":" comment lines (each followed by one empty line) allowed before and between events. Every JSON object has a closed set of keys (any missing or unknown key stops): TEXT = {id (non-empty str, equal in all events), object ("chat.completion.chunk"), model (requested model), choices ([choice])}. LAST = {id, object, model, choices ([choice]), usage, timings}. choice = {index (0), delta, finish_reason} (finish_reason is null in TEXT and "stop" or "length" in LAST). delta = exactly one of content or reasoning_content (str) in TEXT, and {} in LAST. usage = {prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details ({cached_tokens}), completion_tokens_details ({reasoning_tokens})}. timings = the exact 13 fields of struct Timings (validated types, mode matching [a-z0-9-]{1,40}, non-negative values). If our server gets a new field one day, the reader changes in the same PR. Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere). Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309). Token counts come only as exact ints from usage with no fallback to timings, and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens <= timings.completion_tokens <= max_tokens + max_reasoning_tokens (0 if not sent)). Measured requests require visible content (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content in delta and non-zero reasoning_tokens, and refusal errors never echo server text, keys, or values.', _p_sse_reader_contract),
+    ('`bench/sse_reader.py` (used by both Stage 3 programs and through `muse_context_sweep.py` by Stage 4) accepts only streams matching this rule: stream = any number of TEXT events, then exactly one LAST event, then exactly one "data: [DONE]" event, then nothing. event = one "data:" line (removing at most one leading ASCII space) and one empty line behind it, with ":" comment lines (each followed by one empty line) allowed before and between events. Every JSON object has a closed set of keys (any missing or unknown key stops): TEXT = {id (non-empty str, equal in all events), object ("chat.completion.chunk"), model (requested model), choices ([choice])}. LAST = {id, object, model, choices ([choice]), usage, timings}. choice = {index (0), delta, finish_reason} (finish_reason is null in TEXT and "stop" or "length" in LAST). delta = exactly one of content or reasoning_content (str) in TEXT, and {} in LAST. usage = {prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details ({cached_tokens}), completion_tokens_details ({reasoning_tokens})}. timings = the exact 13 fields of struct Timings (validated types, mode matching [a-z0-9-]{1,40} with family ds1214-... or tp<N>-..., non-negative values). If our server gets a new field one day, the reader changes in the same PR. Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere). Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309). Token counts come only as exact ints from usage with no fallback to timings, and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens == timings.completion_tokens for ds1214-... and <= timings.completion_tokens for tp<N>-... (any other timings.mode stops), with timings.completion_tokens <= max_tokens + max_reasoning_tokens (0 if not sent)). Measured requests require visible content (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content in delta and non-zero reasoning_tokens, and refusal errors never echo server text, keys, or values.', _p_sse_reader_contract),
     ("`timings.cached_prefix_tokens` is required in workloads, prefix probe Turn 2, and every context-sweep request", _p_cached_prefix_required),
     ("`timings.prefill_ms` and cold `timings.cached_prefix_tokens` (`0`, or `0`/`68` for Muse) are required in every prefill request, recording `cached_prefix_tokens` and `prefill_tps = 1000 * (prompt_tokens - cached_prefix_tokens) / prefill_ms`", _p_prefill_ms_required),
     ('Thinking On `finish_reason != "stop"` stops in workloads, prefix probe (checking Turn 1 before Turn 2 is sent), and context-sweep trials', _p_thinking_finish_reason_stop),
@@ -4110,9 +4166,11 @@ class TestProtocolTableClaims(unittest.TestCase):
                     out[k] = False
                 elif sp == "short_text":
                     out[k] = "x"
+                elif sp == "score_pair":
+                    out[k] = [1, 1]
                 elif sp[0] == "schema":
                     out[k] = _skeleton(sp[1])
-                elif sp[0] in ("dict_of", "dict_of_prim", "scores"):
+                elif sp[0] in ("dict_of", "dict_of_prim"):
                     out[k] = {}
                 elif sp[0] == "list_of":
                     out[k] = []
@@ -4203,17 +4261,30 @@ class TestProtocolTableClaims(unittest.TestCase):
 
             self.assertEqual(crashes, [], f"Unexpected non-ValueError crashes on missing keys: {crashes}")
             expected_optional = {
-                "eval_none: scores.gsm8k",
-                "eval_none: scores.humaneval",
-                "eval_med: scores.gsm8k",
-                "eval_med: scores.humaneval",
-                "deep_eval: scores.gsm8k",
-                "deep_eval: scores.humaneval",
                 "cloud_eval: solve_time",
                 "cloud_buf_eval: solve_time",
                 "cloud_speed: sizes.short",
             }
             self.assertEqual(accepted, expected_optional)
+        finally:
+            env.close()
+
+    def test_legacy_haiku_finish_reason_exception_is_sha256_bound(self):
+        """Committed claude-haiku-5-5-none/speed.json passes without finish_reason only at its exact SHA-256."""
+        env = FixtureEnv()
+        try:
+            haiku_path = env.root / "bench/results/runs/cloud/claude-haiku-5-5-none/speed.json"
+            raw = haiku_path.read_bytes()
+            self.assertIn(hashlib.sha256(raw).hexdigest(), validate.LEGACY_CLOUD_SPEED_NO_FINISH_REASON_SHAS)
+            validate.validate()
+
+            # Mutating one trailing whitespace byte changes its SHA-256 -> exception no longer applies.
+            mut_raw = raw + b"\n"
+            haiku_path.write_bytes(mut_raw)
+            env.cloud["models"]["claude-haiku-5-5-none"]["speed_sha256"] = hashlib.sha256(mut_raw).hexdigest()
+            (env.root / "bench/results/cloud_v1.json").write_text(json.dumps(env.cloud, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"cloud\.claude-haiku-5-5-none\.speed\.sizes\.1024\.fresh\[0\]: missing required keys \['finish_reason'\]"):
+                validate.validate()
         finally:
             env.close()
 
