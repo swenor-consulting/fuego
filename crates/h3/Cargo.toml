@@ -26,3 +26,8 @@ path = "src/bin/stack_check.rs"
 [[bin]]
 name = "h3-sampler-check"
 path = "src/bin/sampler_check.rs"
+
+[[bin]]
+name = "h3-latent-check"
+path = "src/bin/latent_check.rs"
+required-features = ["cuda"]
