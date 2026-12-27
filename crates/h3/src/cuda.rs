@@ -16,10 +16,10 @@ use crate::fixture::MAX_ROWS;
 extern "C" {
     fn h3_workspace_bytes(rows: i32) -> usize;
     fn fuego_cublaslt_workspace_bytes() -> usize;
-    fn h3_score_create(handle: *mut *mut c_void) -> i32;
-    fn h3_score_destroy(handle: *mut c_void);
+    fn h3_score_create(plan: *mut *mut c_void, rows: i32) -> i32;
+    fn h3_score_destroy(plan: *mut c_void);
     fn h3_forward(
-        blas: *mut c_void,
+        plan: *const c_void,
         weights: *const *mut c_void,
         fl2va: i32,
         rows: i32,
@@ -150,26 +150,26 @@ fn upload(backend: &mut CudaUpload, data: &[u8]) -> Result<CudaWeight, String> {
     Ok(dst)
 }
 
-struct ScoreBlas(*mut c_void);
+struct ScorePlan(*mut c_void);
 
-impl ScoreBlas {
-    fn new() -> Result<Self, String> {
-        let mut handle = ptr::null_mut();
+impl ScorePlan {
+    fn new(rows: usize) -> Result<Self, String> {
+        let mut plan = ptr::null_mut();
         check(
-            unsafe { h3_score_create(&mut handle) },
-            "H3 cuBLAS initialization",
+            unsafe { h3_score_create(&mut plan, rows as i32) },
+            "H3 FP32 score GEMM plan",
         )?;
-        Ok(Self(handle))
+        Ok(Self(plan))
     }
 }
-impl Drop for ScoreBlas {
+impl Drop for ScorePlan {
     fn drop(&mut self) {
         unsafe { h3_score_destroy(self.0) };
     }
 }
 
 struct DeviceBlock<'a> {
-    blas: ScoreBlas,
+    scores: ScorePlan,
     weights: &'a [CudaWeight; 10],
     recipe: Recipe,
     rows: usize,
@@ -191,7 +191,7 @@ impl<'a> DeviceBlock<'a> {
         work_bytes: usize,
     ) -> Result<Self, String> {
         Ok(Self {
-            blas: ScoreBlas::new()?,
+            scores: ScorePlan::new(rows)?,
             weights,
             recipe,
             rows,
@@ -209,7 +209,7 @@ impl<'a> DeviceBlock<'a> {
         check(
             unsafe {
                 h3_forward(
-                    self.blas.0,
+                    self.scores.0,
                     weights.as_ptr(),
                     i32::from(self.recipe == Recipe::Fl2va),
                     self.rows as i32,
@@ -271,6 +271,8 @@ impl Job<'_> {
         let in_bytes = self.input.hidden.len();
         let fixture_bytes =
             in_bytes + self.input.modulation.len() + self.input.tags.len() + self.input.rope.len();
+        // The layout includes the score GEMM workspace; the shared projection
+        // workspace is separate and remains live alongside it.
         let work_bytes = unsafe { h3_workspace_bytes(rows as i32) };
         let shared_bytes = unsafe { fuego_cublaslt_workspace_bytes() };
         let device_run_bytes = fixture_bytes + in_bytes + work_bytes + shared_bytes;

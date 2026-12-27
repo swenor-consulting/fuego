@@ -58,9 +58,16 @@ fn synthetic(recipe: Recipe) {
             .map(|r| (r, (step * r + offset) % input, weight))
             .collect()
     };
-    let q = taps(QKV, WIDTH, 1, 0, 0.75);
-    let k = taps(QKV, WIDTH, 1, 5, 0.625);
-    let v = taps(QKV, WIDTH, 3, 11, 0.5);
+    // WIDTH is 42 * HEAD_DIM. A stride through the projection channels
+    // alone repeats heads 0–13 in heads 42–55. Give each head its own phase.
+    let head_taps = |step, offset, weight| -> Vec<Entry> {
+        (0..QKV)
+            .map(|r| (r, (step * r + offset + r / HEAD_DIM) % WIDTH, weight))
+            .collect()
+    };
+    let q = head_taps(1, 0, 0.75);
+    let k = head_taps(1, 5, 0.625);
+    let v = head_taps(3, 11, 0.5);
     let mut out = taps(WIDTH, QKV, 1, 0, 0.75);
     out.extend(taps(WIDTH, QKV, 1, WIDTH, 0.5));
     let mut up = taps(FF, WIDTH, 1, 29, 1.0);

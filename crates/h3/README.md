@@ -76,9 +76,11 @@ Update relative L2 must always be at most 1.25× the original. The reference
 bundle is rejected for nonfinite values, original BF16 output relative L2 or
 peak-relative largest error above 5%, or original BF16 update relative L2
 above 10%. The sixth line is the parity verdict (`1` pass or `0` fail) and
-accounted peak buffer bytes,
-including fixture and workspace buffers but not OS/driver usage. If timed, the
-seventh line is median, min and max device milliseconds, run count and warmup count.
+accounted peak buffer bytes, including fixture buffers, the 12 MiB FP32 score
+GEMM workspace and the separate BF16 projection workspace. Admission charges
+both workspaces before uploading weights; the count excludes OS and CUDA
+context overhead. If timed, the seventh line is median, min and max device
+milliseconds, run count and warmup count.
 Exit 1 is a parity failure; exit 2 is an input or runtime error (stderr). Keep these
 results private; Fuego's testing protocol does not yet cover media benchmarks.
 

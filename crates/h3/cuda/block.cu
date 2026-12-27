@@ -7,6 +7,7 @@
 extern "C" int fuego_cublaslt_bf16_gemm(const void*, const void*, float*, void*,
                                         int, int, int, float, cudaStream_t);
 #include <cmath>
+#include <new>
 #include "attention.cuh"
 
 namespace h3 {
@@ -31,6 +32,8 @@ struct Scratch {
         return reinterpret_cast<T*>(start);
     }
 };
+int padded_rows(int rows) { return (rows + key_tile - 1) / key_tile * key_tile; }
+
 struct Layout {
     int padded;
     int chunk;
@@ -38,8 +41,9 @@ struct Layout {
     bf16 *v, *attention_out, *x, *projected, *activated;
     bf16 *mod, *temb;
     float *attention_state, *mod_acc;
+    void* score_workspace;
     size_t bytes;
-    Layout(void* base, int rows) : padded((rows + key_tile - 1) / key_tile * key_tile), chunk(rows < slab ? rows : slab) {
+    Layout(void* base, int rows) : padded(padded_rows(rows)), chunk(rows < slab ? rows : slab) {
         Scratch s{0, static_cast<char*>(base)};
         q = s.take<float>(size_t(padded) * qkv);
         k = s.take<float>(size_t(padded) * qkv);
@@ -53,6 +57,7 @@ struct Layout {
         mod_acc = s.take<float>(2 * affine);
         // Process heads serially and reuse one FP32 score/probability matrix.
         attention_state = s.take<float>(size_t(rows) * padded);
+        score_workspace = s.take<char>(score_workspace_bytes);
         bytes = s.bytes;
     }
 };
@@ -177,17 +182,21 @@ bool gemm(int rows, int inner, int cols, const bf16* input, const bf16* weight, 
 
 extern "C" size_t h3_workspace_bytes(int rows) { return h3::Layout(nullptr, rows).bytes; }
 
-extern "C" int h3_score_create(cublasHandle_t* handle) {
-    auto status = cublasCreate(handle);
-    if (status != CUBLAS_STATUS_SUCCESS) return status;
-    status = cublasSetMathMode(*handle, CUBLAS_PEDANTIC_MATH);
-    if (status != CUBLAS_STATUS_SUCCESS) cublasDestroy(*handle);
-    return status;
+extern "C" int h3_score_create(h3::ScorePlan** out, int rows) {
+    auto plan = new (std::nothrow) h3::ScorePlan;
+    if (!plan) return CUBLAS_STATUS_ALLOC_FAILED;
+    auto status = plan->init(rows, h3::padded_rows(rows));
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        delete plan;
+        return status;
+    }
+    *out = plan;
+    return CUBLAS_STATUS_SUCCESS;
 }
 
-extern "C" void h3_score_destroy(cublasHandle_t handle) { cublasDestroy(handle); }
+extern "C" void h3_score_destroy(h3::ScorePlan* plan) { delete plan; }
 
-extern "C" int h3_forward(cublasHandle_t blas, const h3::BlockWeights* w, int fl2va,
+extern "C" int h3_forward(const h3::ScorePlan* plan, const h3::BlockWeights* w, int fl2va,
                           int rows, const h3::bf16* input, const void* time, const unsigned char* tags,
                           const h3::bf16* coeff, h3::bf16* output, void* work) {
     using namespace h3;
@@ -209,7 +218,8 @@ extern "C" int h3_forward(cublasHandle_t blas, const h3::BlockWeights* w, int fl
         pack_qkv<<<dim3(count, heads), head_dim>>>(s.q, s.k, s.v, s.projected,
                                                   w->norm_q, w->norm_k, coeff, start, s.padded);
     }
-    if (int status = attention(blas, s.q, s.k, s.v, s.attention_out, s.attention_state, rows, s.padded))
+    if (int status = attention(*plan, s.q, s.k, s.v, s.attention_out, s.attention_state,
+                               s.score_workspace, rows, s.padded))
         return status;
     for (int start = 0; start < rows; start += s.chunk) {
         int count = min(rows - start, s.chunk);
