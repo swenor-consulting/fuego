@@ -5,6 +5,57 @@ fn near(a: f64, b: f64) {
 }
 
 #[test]
+fn matches_reference_geometry_bit_for_bit_for_both_recipes() {
+    use sha2::{Digest, Sha256};
+
+    let images = [Reference::Image {
+        height: 28,
+        width: 16,
+    }; 3];
+    for (recipe, text, frames, audio, conditioning, expected) in [
+        (
+            Recipe::Fl2va,
+            335,
+            17,
+            93,
+            Conditioning::Keyframes(&[0, 55]),
+            "ced6cca823ced7f3380d288b6244f3d2b2aa4c71090191fcb901e6d643c97a9e",
+        ),
+        (
+            Recipe::Singularity,
+            844,
+            12,
+            65,
+            Conditioning::References(&images),
+            "b67650e91b16b51cf1698396c2abea0b1c487e5147bf057467dd60643aa991f4",
+        ),
+    ] {
+        let layout = Layout::new(
+            recipe,
+            vec![TextKind::Text; text],
+            Video {
+                frames,
+                height: 28,
+                width: 16,
+            },
+            audio,
+            conditioning,
+        )
+        .unwrap();
+        let mut hash = Sha256::new();
+        for row in layout.positions() {
+            for x in row {
+                hash.update(x.to_le_bytes());
+            }
+        }
+        assert_eq!(
+            &fuego_bundle::digest_hex(hash.finalize().as_ref()),
+            expected.as_bytes()
+        );
+    }
+}
+
+#[test]
 fn fl2va_preserves_text_kinds_and_anchors_keyframes_without_advancing_target_origin() {
     let layout = Layout::new(
         Recipe::Fl2va,
