@@ -14,7 +14,7 @@
 #
 # Usage:
 #   ./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile muse1 --speed-file /tmp/fuego_speed.json
-#   ./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile deep4-switch --model-config /path/to/served/model/config.json --speed-file /tmp/fuego_speed.json --sparkmodelbench
+#   ./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile deep4-switch --speed-file /tmp/fuego_speed.json --sparkmodelbench
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -42,9 +42,6 @@ while [[ $# -gt 0 ]]; do
         --base) BASE_REF="$2"; shift 2 ;;
         --speed-file) SPEED_FILE="$2"; shift 2 ;;
         --max-drop-pct) MAX_DROP_PCT="$2"; shift 2 ;;
-        --model-config)
-            if [[ ! -f "$2" ]]; then echo "ERROR: model config not found: $2" >&2; exit 2; fi
-            PARITY_CONFIG+=(--model-config "$(realpath "$2")"); shift 2 ;;
         --muse-prefill-chunk) PARITY_CONFIG+=(--muse-prefill-chunk "$2"); shift 2 ;;
         --allow-dirty) ALLOW_DIRTY=1; shift ;;
         --skip-cargo) RUN_CARGO=0; shift ;;

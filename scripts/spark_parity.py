@@ -12,7 +12,7 @@ import time
 import urllib.request
 import uuid
 
-from ci_gate import GateError, model_family
+from ci_gate import GateError, get_json, model_family
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 from sse_reader import http_open, mode_setup, sse_chat  # noqa: E402
@@ -54,11 +54,12 @@ def tokenize(url, text):
     return count
 
 
-def deepseek_boundaries(model_config):
-    if model_config is None:
-        raise GateError("DeepSeek parity needs --model-config pointing to the served checkpoint's config.json")
-    cfg = model_config["text_config"]
-    window, topk, ratios = cfg["sliding_window"], cfg["index_topk"], cfg["compress_ratios"]
+def deepseek_boundaries(url):
+    health = get_json(url, "/health")
+    cfg = health.get("attention") if isinstance(health, dict) else None
+    if not isinstance(cfg, dict):
+        raise GateError("DeepSeek /health did not report the loaded attention geometry")
+    window, topk, ratios = (cfg.get(key) for key in ("sliding_window", "index_topk", "compress_ratios"))
     if (type(window) is not int or window <= 0 or type(topk) is not int or topk <= 0
             or type(ratios) is not list or any(type(r) is not int or r < 0 for r in ratios)
             or not any(ratios)):
@@ -67,9 +68,9 @@ def deepseek_boundaries(model_config):
     return window, sorted({topk * r + r - 1 for r in ratios if r})
 
 
-def plan(url, family, model_config, muse_chunk):
+def plan(url, family, muse_chunk):
     if family == "deepseek":
-        window, index = deepseek_boundaries(model_config)
+        window, index = deepseek_boundaries(url)
         # Use the known regression prompts. Take the longest input past every cutoff,
         # and the other two far enough past the first index cutoff to catch late drift.
         targets = (index[-1] + MARGIN, index[0] + 2 * MARGIN, index[0] + 2 * MARGIN)
@@ -206,10 +207,10 @@ def eos_controls(url, model, setup):
     return failures
 
 
-def run(url, model, model_config=None, muse_chunk=1024):
+def run(url, model, muse_chunk=1024):
     start = time.monotonic()
     family = model_family(model)
-    cases, boundaries = plan(url, family, model_config, muse_chunk)
+    cases, boundaries = plan(url, family, muse_chunk)
     coverage, single, plain = [], [], []
     setup = None
     for i, case in enumerate(cases, 1):
@@ -253,12 +254,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--url", required=True)
     p.add_argument("--model", required=True)
-    p.add_argument("--model-config", type=Path)
     p.add_argument("--muse-prefill-chunk", type=int, default=1024)
     a = p.parse_args()
     try:
-        config = json.loads(a.model_config.read_text()) if a.model_config else None
-        status, detail = run(a.url, a.model, config, a.muse_prefill_chunk)
+        status, detail = run(a.url, a.model, a.muse_prefill_chunk)
     except (GateError, RuntimeError, OSError, TypeError, KeyError, ValueError) as exc:
         status, detail = "failed", f"could not complete comparison: {exc}"
     print("parity", status, " ".join(detail.split()), sep="\t", flush=True)

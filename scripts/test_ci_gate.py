@@ -359,8 +359,14 @@ class FakeServer(BaseHTTPRequestHandler):
 
     def do_GET(self):
         model = self.server.model
-        tp = 4 if model == self.deep_model else 1
-        self.reply({"model": model, "tp_size": tp} if self.path == "/health" else {"data": [{"id": model}]})
+        deep = model == self.deep_model
+        if self.path == "/health":
+            health = {"model": model, "tp_size": 4 if deep else 1}
+            if deep and self.server.scenario != "no-attention":
+                health["attention"] = {"index_topk": 512, "compress_ratios": [0, 1, 2], "sliding_window": 128}
+            self.reply(health)
+        else:
+            self.reply({"data": [{"id": model}]})
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -542,16 +548,19 @@ class TestScript(unittest.TestCase):
 
     def test_repeat_ar_that_differs_late_fails_at_its_context(self):
         self.change()
-        config = self.tmp / "config.json"
-        config.write_text(json.dumps({"text_config": {
-            "index_topk": 480, "compress_ratios": [0, 1, 2], "sliding_window": 128,
-        }}))
         code, out, receipt = self.run_gate(*self.serve(scenario="late-repeat", deep=True),
-                                           "--profile", "deep4-switch", "--model-config", str(config), *self.speed(deep=True))
+                                           "--profile", "deep4-switch", *self.speed(deep=True))
         parity = receipt["exact_ar_parity"]
         self.assertEqual(code, 1, out)
-        self.assertIn("decode boundaries 128, 480, 961", parity)
-        self.assertIn("prompt 1 repeat AR: first difference at context ~1033", parity)
+        self.assertIn("decode boundaries 128, 512, 1025", parity)
+        self.assertIn("prompt 1 repeat AR: first difference at context ~1097", parity)
+
+    def test_deepseek_cannot_prove_boundaries_without_live_attention_geometry(self):
+        self.change()
+        code, out, receipt = self.run_gate(*self.serve(scenario="no-attention", deep=True),
+                                           "--profile", "deep4-switch", *self.speed(deep=True))
+        self.assertEqual(code, 1, out)
+        self.assertIn("DeepSeek /health did not report the loaded attention geometry", receipt["exact_ar_parity"])
 
     def test_speculative_only_difference_fails(self):
         self.change()
@@ -586,12 +595,8 @@ class TestScript(unittest.TestCase):
 
     def test_deepseek_prefill_token_is_not_an_accepted_batch_draft(self):
         self.change()
-        config = self.tmp / "config.json"
-        config.write_text(json.dumps({"text_config": {
-            "index_topk": 480, "compress_ratios": [0, 1, 2], "sliding_window": 128,
-        }}))
         code, out, receipt = self.run_gate(*self.serve(scenario="no-batch-accepts", deep=True),
-                                           "--profile", "deep4-switch", "--model-config", str(config), *self.speed(deep=True))
+                                           "--profile", "deep4-switch", *self.speed(deep=True))
         self.assertEqual(code, 1, out)
         self.assertIn("batch coverage failed: speculative request did not prove draft acceptance",
                       receipt["exact_ar_parity"])
