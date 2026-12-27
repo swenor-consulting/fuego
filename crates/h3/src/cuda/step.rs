@@ -6,7 +6,7 @@ use super::{
 use crate::{
     ends::StepBundle,
     latent_rows::{self, AUDIO_ROW, VIDEO_ROW},
-    layout::{bf16, Conditioning, Layout, Source, TextKind, Times, Video, MAX_TIME_LEVELS},
+    layout::{Conditioning, Layout, Source, TextKind, Times, Video, MAX_TIME_LEVELS},
     sampler::{NoiseLevels, Step, Streams},
     time_embedding::sinusoidal_inputs,
 };
@@ -176,9 +176,7 @@ impl Step for Denoiser<'_> {
         latent_rows::audio(self.audio_frames, latents.audio, &mut self.packed_audio)?;
         // The reference sampler casts target latents at model entry. It does
         // not round the already prepared FP32 visual/audio conditioning again.
-        for x in self.packed_video.iter_mut().chain(&mut self.packed_audio) {
-            *x = f32::from_bits(u32::from(bf16(*x)) << 16);
-        }
+        latent_rows::round_model_boundary(&mut self.packed_video, &mut self.packed_audio);
         let input = inputs(&self.fixed, &self.packed_video, &self.packed_audio);
         let packed = self.front.pack(&self.layout, &input)?;
         let mut backend = CudaUpload;
@@ -232,6 +230,9 @@ impl Step for Denoiser<'_> {
         )?;
         read_f32(video.as_device_ptr(), &mut self.packed_video)?;
         read_f32(audio.as_device_ptr(), &mut self.packed_audio)?;
+        // The reference casts the velocity to the input's BF16 dtype at
+        // model exit. The sampler widens it to FP32 without a sign change.
+        latent_rows::round_model_boundary(&mut self.packed_video, &mut self.packed_audio);
         latent_rows::unpatch_video(self.video, &self.packed_video, velocities.video)?;
         latent_rows::unpack_audio(self.audio_frames, &self.packed_audio, velocities.audio)
     }

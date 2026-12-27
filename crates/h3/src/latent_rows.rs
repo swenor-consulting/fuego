@@ -107,6 +107,13 @@ fn stereo_rows(frames: usize, input: usize, output: usize) -> Result<usize, Stri
     Ok(frames * 2)
 }
 
+#[cfg(any(test, feature = "cuda"))]
+pub(crate) fn round_model_boundary(video: &mut [f32], audio: &mut [f32]) {
+    for x in video.iter_mut().chain(audio) {
+        *x = f32::from_bits(u32::from(crate::layout::bf16(*x)) << 16);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +153,16 @@ mod tests {
                 .unwrap_err()
                 .contains("even latent"));
         }
+    }
+
+    #[test]
+    fn model_boundary_uses_bf16_ties_to_even_without_changing_velocity_sign() {
+        let mut video = [1.0 + 1.0 / 256.0, -1.0 - 3.0 / 256.0];
+        let mut audio = [-0.0, 1.0 + 3.0 / 256.0];
+        round_model_boundary(&mut video, &mut audio);
+        assert_eq!(video, [1.0, -1.0 - 1.0 / 64.0]);
+        assert_eq!(audio[0].to_bits(), (-0.0f32).to_bits());
+        assert_eq!(audio[1], 1.0 + 1.0 / 64.0);
     }
 
     #[test]
