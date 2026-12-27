@@ -1036,6 +1036,15 @@ fn moe_uses_wnat(hidden: usize, inter_local: usize) -> bool {
     hidden % 64 == 0 && inter_local % 64 == 0 && inter_local <= 576
 }
 
+/// Match the linear cache's RoPE position, even when a tree node completes the group.
+fn compressed_group_start(pos: usize, ratio: usize) -> i32 {
+    (pos / ratio * ratio) as i32
+}
+
+fn completed_compression_pair(pos: usize) -> Option<(usize, i32)> {
+    (pos % 2 != 0).then(|| (pos / 2, compressed_group_start(pos, 2)))
+}
+
 fn linear_window_prefix(start_pos: usize, t: usize, win: usize, win_ring: usize, is_tree: bool) -> usize {
     // The first query may still need win - 1 history rows after all t writes.
     if !is_tree && start_pos > 0 && t > win_ring - win + 1 {
@@ -2000,7 +2009,9 @@ impl DeepSeekV41Runner {
                         if let Some(tm) = tree.filter(|m| !m.is_linear) {
                             shared.tree_base_cmp_len = start_pos;
                             shared.tree_stage_owners = (0..t).collect();
-                            tree_latent_pos = tm.pos_ids.clone();
+                            tree_latent_pos = tm.pos_ids.iter()
+                                .map(|&p| compressed_group_start(p as usize, compress_ratio))
+                                .collect();
                             cmp_len = start_pos + n_new_latents;
                         }
                     } else {
@@ -2067,7 +2078,7 @@ impl DeepSeekV41Runner {
                                         stream,
                                     );
                                     stage_owners.push(ti);
-                                    tree_latent_pos.push(p as i32);
+                                    tree_latent_pos.push(compressed_group_start(p, compress_ratio));
                                     n_new_latents += 1;
                                 }
                             }
@@ -5966,10 +5977,7 @@ impl DeepSeekV41Runner {
                             let st_sc = kv_st.comp_sc_state.as_ref().unwrap().ptr;
                             let src_kv = (self.scratch.comp_kv_f32.ptr as *const u8).add(i * f32_row) as *const c_void;
                             let src_sc = (self.scratch.comp_sc_f32.ptr as *const u8).add(i * f32_row) as *const c_void;
-                            if pos_ids[i] % 2 == 0 {
-                                spark_cuda_memcpy_d2d_async(st_kv, src_kv, f32_row, stream);
-                                spark_cuda_memcpy_d2d_async(st_sc, src_sc, f32_row, stream);
-                            } else {
+                            if let Some((cslot, rope_pos)) = completed_compression_pair(pos_ids[i]) {
                                 spark_cuda_memcpy_d2d_async((st_kv as *mut u8).add(f32_row) as *mut c_void, src_kv, f32_row, stream);
                                 spark_cuda_memcpy_d2d_async((st_sc as *mut u8).add(f32_row) as *mut c_void, src_sc, f32_row, stream);
                                 let out_idx = pool_slots.len();
@@ -5978,8 +5986,11 @@ impl DeepSeekV41Runner {
                                     (self.scratch.comp_latent.ptr as *mut u8).add(out_idx * bf16_row) as *mut c_void,
                                     1, head_dim as i32, stream,
                                 );
-                                pool_slots.push((i, cmp_ptr, pos_ids[i] / 2));
-                                pool_lpos.push(pos_ids[i] as i32);
+                                pool_slots.push((i, cmp_ptr, cslot));
+                                pool_lpos.push(rope_pos);
+                            } else {
+                                spark_cuda_memcpy_d2d_async(st_kv, src_kv, f32_row, stream);
+                                spark_cuda_memcpy_d2d_async(st_sc, src_sc, f32_row, stream);
                             }
                         }
                         if !pool_slots.is_empty() {
@@ -8883,6 +8894,40 @@ impl DSparkDrafter {
             }
         }
         (drafts, confs_out)
+    }
+}
+
+#[cfg(test)]
+mod compression_position_tests {
+    use super::{completed_compression_pair, compressed_group_start, DsTreeMeta};
+
+    #[test]
+    fn batch_slots_emit_only_completed_pairs_at_the_first_token_position() {
+        let positions = [257, 256, 7, 10, 11];
+        assert_eq!(
+            positions.map(completed_compression_pair),
+            [Some((128, 256)), None, Some((3, 6)), None, Some((5, 10))]
+        );
+    }
+
+    #[test]
+    fn tree_groups_use_linear_rope_positions() {
+        for start_pos in [256usize, 257] {
+            let tree = DsTreeMeta::new(&[-1, 0, 0, 2], start_pos);
+            assert!(!tree.is_linear);
+            // Accept the second branch: its physical node indices are not its token positions.
+            for ratio in [1, 2] {
+                let tree_positions: Vec<_> = [0, 2, 3].into_iter()
+                    .map(|node| tree.pos_ids[node] as usize)
+                    .filter(|&p| (p + 1) % ratio == 0)
+                    .map(|p| compressed_group_start(p, ratio))
+                    .collect();
+                let linear_positions: Vec<_> = (start_pos / ratio..(start_pos + 3) / ratio)
+                    .map(|group| (group * ratio) as i32)
+                    .collect();
+                assert_eq!(tree_positions, linear_positions, "start_pos={start_pos}, ratio={ratio}");
+            }
+        }
     }
 }
 
