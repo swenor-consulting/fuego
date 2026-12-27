@@ -212,7 +212,8 @@ schedule. Optional prepared references use `optional_cond_video_i
 [1,24,Tr,Hr,Wr]` and `optional_cond_audio_i [1,32,2,Tra]`, indexed
 consecutively from zero. Singularity groups video and audio with the same
 index. FL2VA accepts only single-frame video references at target spatial
-size and requires one comma-separated pixel frame index per reference.
+size and requires one comma-separated pixel frame index per reference,
+within the target latent timeline.
 Use `-` for no keyframe indices and `text` for all-text embeddings, or
 supply one `T` (text) or `V` (visual) per token in order.
 
