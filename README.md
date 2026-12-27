@@ -105,11 +105,39 @@ python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek \
   --out-root /models/deepseek-tp4 --engram-rank 0
 ```
 
+Use a new or empty `--out-root` for a full build; the packer will not overwrite
+an existing pack.
+
 Deploy `r0`–`r3` to their corresponding ranks. Every rank needs the small Engram
 weights and its token map. Only `--engram-rank` needs the two large table shards.
-They are symlinked to the official files by default; keep the snapshot accessible
-at that path on the owner, or pass `--copy-engram-tables` to copy them onto that
-rank.
+The Engram tables (about 190 GB) are copied and stamped by default; use
+`--link-engram-tables` to save disk space on the owner, keep the source snapshot
+accessible, and accept an unknown release when serving with those tables.
+Keep the `pack-build-*.log` file saved next to the rank directories.
+
+The packer and Engram repair verify the complete contents of the official
+1214 files they use against the pinned SHA-256 manifest. A mismatch stops the
+operation before it writes stamped weights. Use `--allow-unverified` for
+other releases or to deliberately skip verification; new files then carry no
+stamp and are served as release unknown. The pack build log records how long
+verification took.
+
+Verified weights, rank indexes and Engram token maps carry the original index
+SHA-256, Hugging Face commit, rank and TP size. Startup reads the stamps
+without hashing tensors and refuses either conflicting stamps or active
+weights from the wrong rank. `/health` and the model entry in `/v1/models`
+report `weights_checkpoint` with the release, index digest and
+`attested_commit` only when all active components agree. Missing stamps
+produce a warning and `weights_checkpoint: null`.
+An Engram repair that rewrites `config.json` also leaves the release unknown.
+On the Engram table owner, the loaded 1214 token mapping must also match the
+mapping derived from the official tokenizer, regardless of JSON formatting.
+
+Start all ranks with the same model options and `FUEGO_` settings. Start-up
+rejects mismatches, including a setting left unset on one rank but set to its
+default on another. Rank-local network/device and model paths, diagnostic-only
+switches, and Engram memory settings may differ. Mismatch logs list setting
+names without printing values.
 
 To repair an existing pack when only rank 2 has its exact source snapshot, stop
 all ranks. Repair rank 2 first so the new owner is ready before the other ranks
@@ -119,7 +147,7 @@ and extract the two transfer files:
 ```bash
 python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek \
   --out-root /models/deepseek-tp4 --repair-engram --repair-rank 2 --engram-rank 2 \
-  --export-engram-small /tmp/deepseek-engram
+  --link-engram-tables --export-engram-small /tmp/deepseek-engram
 ```
 
 Transfer only `engram-small.safetensors` and `engram_token_map.json` from that

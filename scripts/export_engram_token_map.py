@@ -9,10 +9,10 @@ import json
 import os
 
 
-def build_token_map(tokenizer_path, text_config):
+def build_token_map(tokenizer_json, text_config):
     from tokenizers import Regex, Tokenizer, normalizers
 
-    backend = Tokenizer.from_file(os.fspath(tokenizer_path))
+    backend = Tokenizer.from_str(tokenizer_json.decode("utf-8"))
     vocab_len = backend.get_vocab_size(with_added_tokens=True)
     expected_vocab = text_config["vocab_size"]
     if vocab_len != expected_vocab:
@@ -67,7 +67,8 @@ def main():
 
     with open(os.path.join(args.model_dir, "config.json")) as f:
         cfg = json.load(f)["text_config"]
-    token_map = build_token_map(os.path.join(args.model_dir, "tokenizer.json"), cfg)
+    with open(os.path.join(args.model_dir, "tokenizer.json"), "rb") as f:
+        token_map = build_token_map(f.read(), cfg)
     out_path = args.out or os.path.join(args.model_dir, "engram_token_map.json")
     with open(out_path, "w") as f:
         json.dump(token_map, f)

@@ -13,6 +13,8 @@
 //!   (576 on TP4, 288 on TP8) for zero All-to-All and tiny 10 KiB Switch 1-Hop Direct AllReduces.
 
 use crate::arch::{DeepSeekV41TextConfig, Ds1214TpLayout};
+use crate::deepseek_checkpoint;
+pub use crate::deepseek_checkpoint::DeepSeekCheckpoint;
 use crate::engram::{EngramCheckpoint, EngramHashState, EngramNvmeTable, ENGRAM_REPAIR};
 use crate::safetensors::SafetensorsStore;
 use fuego_kernels::*;
@@ -1174,6 +1176,7 @@ impl DsScratch {
 /// Complete DeepSeek-V4.1-Flash (DS1214) runner (supports partial-layer parity mode OR full 40L+DSpark TP1..TP8!).
 pub struct DeepSeekV41Runner {
     pub cfg: DeepSeekV41TextConfig,
+    pub weights_checkpoint: Option<DeepSeekCheckpoint>,
     pub layout: Ds1214TpLayout,
     pub max_seq: usize,
     pub stream: CudaStream,
@@ -1243,21 +1246,24 @@ fn engram_requires_a_single_complete_table_owner() {
 
 // Every rank reports even when local validation failed. Broadcast the first
 // error so rank 0 reports the cause and no rank enters the next collective alone.
-fn engram_startup_stage<T>(
+fn deepseek_startup_stage<T, const N: usize>(
     rdma: Option<&mut RdmaGroup>,
     rank: usize,
     local: Result<T, String>,
-    state: impl FnOnce(&T) -> u32,
-) -> Result<(T, Vec<u32>), String> {
-    let report = local.as_ref().map_or(STARTUP_FAILED, state);
+    state: impl FnOnce(&T) -> [u32; N],
+) -> Result<(T, Vec<[u32; N]>), String> {
+    let report = local.as_ref().map_or([STARTUP_FAILED; N], state);
     let Some(grp) = rdma else {
         return local.map(|value| (value, vec![report]))
             .map_err(|e| format!("DeepSeek checkpoint rank {rank}: {e}; {ENGRAM_REPAIR}"));
     };
-    let ranks: Vec<_> = grp.allgather_topk_batch_f32(&[(report, 0.0)], 0)
-        .into_iter().map(|(state, _)| state).collect();
+    let wire = report.map(|word| (word, 0.0));
+    let gathered = grp.allgather_topk_batch_f32(&wire, 0);
+    let ranks: Vec<_> = gathered.chunks_exact(N)
+        .map(|report| std::array::from_fn(|i| report[i].0))
+        .collect();
     grp.exchange_reuse_credits();
-    if let Some(failed) = ranks.iter().position(|&s| s == STARTUP_FAILED) {
+    if let Some(failed) = ranks.iter().position(|s| s[0] == STARTUP_FAILED) {
         let mut diagnostic = [0u8; 1024];
         if rank == failed {
             let text = local.as_ref().err().expect("local startup failure").as_bytes();
@@ -1270,6 +1276,92 @@ fn engram_startup_stage<T>(
         return Err(format!("DeepSeek checkpoint rank {failed}: {}; {ENGRAM_REPAIR}", text.trim_end_matches('\0')));
     }
     Ok((local.expect("successful startup status"), ranks))
+}
+
+const STARTUP_OPTIONS: [&str; 7] = [
+    "DSpark", "Engram", "--max-seq", "TP size", "max token capacity", "serving mode", "base weights",
+];
+const ENV_WORDS: usize = 32 / size_of::<u32>();
+const ENV_OFFSET: usize = 1 + STARTUP_OPTIONS.len();
+type StartupReport = [u32; ENV_OFFSET + ENV_WORDS];
+
+fn rank_local_env(name: &[u8]) -> bool {
+    name.starts_with(b"FUEGO_ENGRAM_") || matches!(
+        name,
+        b"FUEGO_ADDR" | b"FUEGO_TP4_IPS" | b"FUEGO_TP4_GID" | b"FUEGO_TP4_DEVS"
+            | b"FUEGO_HUB_IP1" | b"FUEGO_HUB_IP2" | b"FUEGO_MODEL_DIR" | b"FUEGO_DRAFT_DIR"
+            | b"FUEGO_DS_DEBUG" | b"FUEGO_LOG_ERO" | b"FUEGO_SP4_PROFILE" | b"FUEGO_MUSE_PROF"
+    )
+}
+
+fn startup_env(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> ([u32; ENV_WORDS], Vec<std::ffi::OsString>) {
+    use sha2::{Digest, Sha256};
+    let mut vars: Vec<_> = vars.into_iter().filter(|(name, _)| {
+        let name = name.as_encoded_bytes();
+        name.starts_with(b"FUEGO_") && !rank_local_env(name)
+    }).collect();
+    vars.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    let mut digest = Sha256::new();
+    for (name, value) in &vars {
+        for field in [name.as_encoded_bytes(), value.as_encoded_bytes()] {
+            digest.update((field.len() as u64).to_le_bytes());
+            digest.update(field);
+        }
+    }
+    let bytes = digest.finalize();
+    let words = std::array::from_fn(|i| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()));
+    (words, vars.into_iter().map(|(name, _)| name).collect())
+}
+
+fn check_startup_options(ranks: &[StartupReport], rank: usize, env_names: &[std::ffi::OsString]) -> Result<(), String> {
+    if ranks.iter().skip(1).any(|options| options[ENV_OFFSET..] != ranks[0][ENV_OFFSET..]) {
+        // Keep values out of logs: a FUEGO_ setting can contain private data.
+        eprintln!("[fuego] rank {rank}: compared FUEGO_ setting names: {env_names:?}");
+        return Err("FUEGO_ settings differ between the ranks".into());
+    }
+    for (rank, options) in ranks.iter().enumerate().skip(1) {
+        for (i, &name) in (1..).zip(&STARTUP_OPTIONS) {
+            if options[i] != ranks[0][i] {
+                return Err(format!("DeepSeek startup rank {rank}: {name} differs from rank 0 ({} vs {})", options[i], ranks[0][i]));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_a_different_start_option_before_loading() {
+    let expected = [1; ENV_OFFSET + ENV_WORDS];
+    let mut different = expected;
+    different[1] = 0;
+    assert_eq!(
+        check_startup_options(&[expected, expected, different], 0, &[]).unwrap_err(),
+        "DeepSeek startup rank 2: DSpark differs from rank 0 (0 vs 1)"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn startup_requires_matching_set_fuego_variables_except_rank_local_settings() {
+    let report = |settings: &[(&str, &str)]| {
+        let (digest, names) = startup_env(settings.iter().map(|&(k, v)| (k.into(), v.into())));
+        let mut report = [0; ENV_OFFSET + ENV_WORDS];
+        report[ENV_OFFSET..].copy_from_slice(&digest);
+        (report, names)
+    };
+    let (a, names) = report(&[("FUEGO_SP4_SUBPROF", "1"), ("FUEGO_DS1214_MAX_T", "5632"), ("FUEGO_MODEL_DIR", "/a")]);
+    let (b, _) = report(&[("FUEGO_MODEL_DIR", "/b"), ("FUEGO_DS1214_MAX_T", "5632"), ("FUEGO_SP4_SUBPROF", "1")]);
+    assert!(check_startup_options(&[a, b], 0, &names).is_ok());
+    for candidate in [
+        report(&[("FUEGO_SP4_SUBPROF", "0"), ("FUEGO_DS1214_MAX_T", "5632")]).0,
+        report(&[("FUEGO_SP4_SUBPROF", "1"), ("FUEGO_DS1214_MAX_T", "5632"), ("FUEGO_DSPARK_DRAFT_LEN", "5")]).0,
+    ] {
+        assert_eq!(check_startup_options(&[a, candidate], 0, &names).unwrap_err(),
+                   "FUEGO_ settings differ between the ranks");
+    }
 }
 
 impl DeepSeekV41Runner {
@@ -1290,13 +1382,50 @@ impl DeepSeekV41Runner {
         max_t: usize,
         load_embed_and_head: bool,
         load_engram_nvme: bool,
+        load_dspark: bool,
+        tokenizer_json: Result<Option<&[u8]>, &str>,
+        serving: bool,
         mut rdma: Option<RdmaGroup>,
-    ) -> Result<Self, String> {
+    ) -> Result<(Self, Option<DSparkDrafter>), String> {
+        let (environment, env_names) = if rdma.is_some() {
+            startup_env(std::env::vars_os())
+        } else {
+            ([0; ENV_WORDS], Vec::new())
+        };
         let local = (|| {
-            let cfg = DeepSeekV41TextConfig::load(model_dir)?;
-            let store = SafetensorsStore::open(model_dir)?;
+            let startup_size = |n, option| u32::try_from(n).map_err(|_| format!("{option} is too large"));
+            if let Some(grp) = rdma.as_ref() {
+                if tp_size != grp.world_size {
+                    return Err(format!("TP size {tp_size} does not match RDMA group size {}", grp.world_size));
+                }
+            }
+            let mut report = [0; ENV_OFFSET + ENV_WORDS];
+            report[1..ENV_OFFSET].copy_from_slice(&[
+                u32::from(load_dspark),
+                u32::from(load_engram_nvme),
+                startup_size(max_seq, "--max-seq")?,
+                startup_size(tp_size, "TP size")?,
+                startup_size(max_t, "max token capacity")?,
+                u32::from(serving),
+                u32::from(load_embed_and_head),
+            ]);
+            report[ENV_OFFSET..].copy_from_slice(&environment);
+            let tokenizer_json = tokenizer_json?;
+            let model_dir = std::path::Path::new(model_dir);
+            let config = model_dir.join("config.json");
+            let config_json = std::fs::read(&config).map_err(|e| format!("failed to read {}: {e}", config.display()))?;
+            let cfg = DeepSeekV41TextConfig::from_json(&config_json)?;
+            let store = SafetensorsStore::open_deepseek_layers(model_dir, Some(layer_ids))?;
+            store.validate_deepseek_index(load_dspark, load_engram_nvme && !cfg.engram_layer_ids.is_empty())?;
+            if rdma.is_some() && load_embed_and_head {
+                for name in ["embed.weight", "norm.weight", "head.weight"] {
+                    if !store.has(name) {
+                        return Err(format!("base weights: missing required tensor {name}"));
+                    }
+                }
+            }
             let checkpoint = EngramCheckpoint::inspect(
-                &cfg, &store, std::path::Path::new(model_dir), load_engram_nvme,
+                &cfg, &store, model_dir, load_engram_nvme,
             )?;
             if let Some(checkpoint) = &checkpoint {
                 if tp_size > 1 && rdma.is_none() {
@@ -1306,16 +1435,21 @@ impl DeepSeekV41Runner {
                     return Err(format!("layers.{}.engram is enabled but its layer was not selected; load all Engram layers or use --no-engram", l.layer_id));
                 }
             }
-            Ok((cfg, store, checkpoint))
-        })();
-        let ((cfg, store, checkpoint), ranks) = engram_startup_stage(
-            rdma.as_mut(), tp_rank, local, |(_, _, checkpoint)| match checkpoint {
+            let mut provenance = deepseek_checkpoint::inspect(&store, checkpoint.as_ref(), load_dspark, tp_rank, tp_size)?;
+            provenance.verify_serving_json(tp_rank, &config_json, tokenizer_json);
+            report[0] = match &checkpoint {
                 None => ENGRAM_DISABLED,
                 Some(c) if c.has_table => ENGRAM_TABLE,
                 Some(_) => ENGRAM_NO_TABLE,
-            },
-        )?;
-        let engram_host_rank = engram_host(&ranks).map_err(|e| format!("DeepSeek checkpoint: {e}; {ENGRAM_REPAIR}"))?;
+            };
+            Ok((cfg, store, checkpoint, provenance, report))
+        })();
+        let ((cfg, store, checkpoint, provenance, _), ranks) =
+            deepseek_startup_stage(rdma.as_mut(), tp_rank, local, |(_, _, _, _, report)| *report)?;
+        check_startup_options(&ranks, tp_rank, &env_names)?;
+        let weights_checkpoint = deepseek_checkpoint::agree(&provenance, rdma.as_mut(), tp_rank)?;
+        let engram: Vec<_> = ranks.iter().map(|report| report[0]).collect();
+        let engram_host_rank = engram_host(&engram).map_err(|e| format!("DeepSeek checkpoint: {e}; {ENGRAM_REPAIR}"))?;
         let layout = Ds1214TpLayout::new(&cfg, tp_rank, tp_size);
         let (engram_hash, mut engram_layers) = if let Some(checkpoint) = checkpoint {
             let local = checkpoint.layers.iter().enumerate()
@@ -1324,7 +1458,7 @@ impl DeepSeekV41Runner {
                         .map(|weights| (l.layer_id, weights))
                 })
                 .collect::<Result<std::collections::HashMap<_, _>, _>>();
-            let (weights, _) = engram_startup_stage(rdma.as_mut(), tp_rank, local, |_| ENGRAM_NO_TABLE)?;
+            let (weights, _) = deepseek_startup_stage(rdma.as_mut(), tp_rank, local, |_| [ENGRAM_NO_TABLE])?;
             let hash = EngramHashState::new(checkpoint.layers, checkpoint.map.token_map, checkpoint.map.pad_id);
             (Some(hash), weights)
         } else {
@@ -1341,40 +1475,48 @@ impl DeepSeekV41Runner {
             crate::tp::register_rdma_group_uma(grp);
         }
 
-        let embed_w = if load_embed_and_head && store.has("embed.weight") {
-            Some(upload_bytes(&store.read_bytes("embed.weight")?))
-        } else {
-            None
-        };
-        let final_norm = if load_embed_and_head && store.has("norm.weight") {
-            Some(upload_bytes(&store.read_bytes("norm.weight")?))
-        } else {
-            None
-        };
-        let head_w = if load_embed_and_head && store.has("head.weight") {
-            let hb = store.read_bytes("head.weight")?;
-            let meta = store.meta("head.weight")?;
-            if meta.shape[0] == layout.vocab_local {
-                Some(upload_bytes(&hb))
+        let local = (|| {
+            let embed_w = if load_embed_and_head && store.has("embed.weight") {
+                Some(upload_bytes(&store.read_bytes("embed.weight")?))
             } else {
-                let hs = slice_rows(&hb, cfg.hidden_size * 2, layout.vocab_start, layout.vocab_local);
-                Some(upload_bytes(&hs))
-            }
-        } else {
-            None
-        };
+                None
+            };
+            let final_norm = if load_embed_and_head && store.has("norm.weight") {
+                Some(upload_bytes(&store.read_bytes("norm.weight")?))
+            } else {
+                None
+            };
+            let head_w = if load_embed_and_head && store.has("head.weight") {
+                let hb = store.read_bytes("head.weight")?;
+                let meta = store.meta("head.weight")?;
+                if meta.shape[0] == layout.vocab_local {
+                    Some(upload_bytes(&hb))
+                } else {
+                    let hs = slice_rows(&hb, cfg.hidden_size * 2, layout.vocab_start, layout.vocab_local);
+                    Some(upload_bytes(&hs))
+                }
+            } else {
+                None
+            };
+            let layers = layer_ids.iter().map(|&lid| {
+                DsLayerWeights::load(
+                    &store, &cfg, &layout, &format!("layers.{lid}"), lid, engram_layers.remove(&lid),
+                )
+            }).collect::<Result<Vec<_>, _>>()?;
+            let dspark = if load_dspark {
+                let mut draft = DSparkDrafter::load(&store, cfg.clone(), tp_rank, tp_size, max_t)?;
+                draft.init_mxfp4_head(head_w.as_ref().ok_or("DSpark requires the output head")?, stream);
+                Some(draft)
+            } else {
+                None
+            };
+            Ok((embed_w, final_norm, head_w, layers, dspark))
+        })();
+        let ((embed_w, final_norm, head_w, mut layers, dspark), _) =
+            deepseek_startup_stage(rdma.as_mut(), tp_rank, local, |_| [ENGRAM_NO_TABLE])?;
 
-        let mut layers = Vec::with_capacity(layer_ids.len());
-        let mut kv_states = Vec::with_capacity(layer_ids.len());
-        for &lid in layer_ids {
-            let lw = DsLayerWeights::load(
-                &store,
-                &cfg,
-                &layout,
-                &format!("layers.{}", lid),
-                lid,
-                engram_layers.remove(&lid),
-            )?;
+        let mut kv_states = Vec::with_capacity(layers.len());
+        for lw in &layers {
             let ratio = lw.compress_ratio;
             let kv_state = DsLayerKvState {
                 window_kv: DeviceBuf::alloc_zeroed(cfg.sliding_window * 2 * cfg.head_dim * 2),
@@ -1409,7 +1551,6 @@ impl DeepSeekV41Runner {
                     None
                 },
             };
-            layers.push(lw);
             kv_states.push(kv_state);
         }
 
@@ -1453,8 +1594,15 @@ impl DeepSeekV41Runner {
             }
         }
 
-        Ok(Self {
+        // Engram tables can now use aligned direct reads on their inspected
+        // descriptors: all potentially shared weight reads above are done.
+        for table in layers.iter_mut().filter_map(|layer| layer.engram.as_mut()?.table.as_mut()) {
+            table.enable_direct_io();
+        }
+
+        Ok((Self {
             cfg,
+            weights_checkpoint,
             layout,
             max_seq,
             stream,
@@ -1479,7 +1627,7 @@ impl DeepSeekV41Runner {
             ffn_graphs: (0..16).map(|_| vec![None; layer_ids.len()]).collect(),
             super_graphs: (0..16).map(|_| [None; 4]).collect(),
             ffn_warmed: [false; 16],
-        })
+        }, dspark))
     }
 
     pub fn reset_profile(&mut self) {
@@ -6753,19 +6901,16 @@ pub struct DSparkDrafter {
 }
 
 impl DSparkDrafter {
-    pub fn load(model_dir: &str, tp_rank: usize, tp_size: usize, max_t: usize) -> Result<Self, String> {
-        let cfg = DeepSeekV41TextConfig::load(model_dir)?;
+    fn load(store: &SafetensorsStore, cfg: DeepSeekV41TextConfig, tp_rank: usize, tp_size: usize, max_t: usize) -> Result<Self, String> {
         let layout = Ds1214TpLayout::new(&cfg, tp_rank, tp_size);
-        let store = SafetensorsStore::open(model_dir)?;
-
-        let main_proj = DsFp8Weight::load_full(&store, "mtp.0.main_proj")?
+        let main_proj = DsFp8Weight::load_full(store, "mtp.0.main_proj")?
             .with_wnat(std::ptr::null_mut());
         let main_norm = upload_bytes(&store.read_bytes("mtp.0.main_norm.weight")?);
         let mut layers = Vec::with_capacity(cfg.num_nextn_predict_layers);
         let mut kv_windows = Vec::with_capacity(cfg.num_nextn_predict_layers);
         for s in 0..cfg.num_nextn_predict_layers {
             layers.push(DsLayerWeights::load(
-                &store,
+                store,
                 &cfg,
                 &layout,
                 &format!("mtp.{}", s),

@@ -17,7 +17,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use fuego_model::deepseek_v41::{verify_rows_before_index_cutoff, DSparkDrafter, DeepSeekV41Runner, DsKvSlot};
+use fuego_model::deepseek_v41::{
+    verify_rows_before_index_cutoff, DSparkDrafter, DeepSeekCheckpoint, DeepSeekV41Runner, DsKvSlot,
+};
 use fuego_rdma::{RdmaGroup, Topology};
 use serde::Serialize;
 use std::convert::Infallible;
@@ -396,6 +398,7 @@ struct DsAppState {
     prefill_chunk_tokens: usize,
     vocab_size: usize,
     engram_loaded: bool,
+    weights_checkpoint: Option<Arc<DeepSeekCheckpoint>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2071,6 +2074,7 @@ async fn handle_health(State(st): State<DsAppState>) -> impl IntoResponse {
         "max_model_len": st.max_seq,
         "prefill_chunk_tokens": st.prefill_chunk_tokens,
         "engram": st.engram_loaded,
+        "weights_checkpoint": st.weights_checkpoint.as_deref(),
         "default_reasoning_effort": "none",
         "supported_reasoning_efforts": ["none", "enabled"],
     }))
@@ -2085,6 +2089,7 @@ async fn handle_models(State(st): State<DsAppState>) -> impl IntoResponse {
             "owned_by": "fuego",
             "max_model_len": st.max_seq,
             "engram": st.engram_loaded,
+            "weights_checkpoint": st.weights_checkpoint.as_deref(),
             "default_reasoning_effort": "none",
             "supported_reasoning_efforts": ["none", "enabled"],
         }]
@@ -2607,7 +2612,20 @@ pub fn run_serve_ds1214(
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(5632);
-    let runner = DeepSeekV41Runner::load_layers(
+    let tokenizer = if rank == 0 {
+        (|| {
+            let bytes = std::fs::read(std::path::Path::new(model_dir).join("tokenizer.json"))
+                .map_err(|e| format!("failed to read tokenizer.json: {e}"))?;
+            let tokenizer = Tokenizer::from_bytes(&bytes).map_err(|e| format!("failed to parse tokenizer.json: {e}"))?;
+            Ok(Some((tokenizer, bytes)))
+        })()
+    } else {
+        Ok(None)
+    };
+    let tokenizer_json = tokenizer.as_ref()
+        .map(|pair| pair.as_ref().map(|(_, bytes)| bytes.as_slice()))
+        .map_err(String::as_str);
+    let (mut runner, dspark) = DeepSeekV41Runner::load_layers(
         model_dir,
         &all_layers,
         rank,
@@ -2616,24 +2634,19 @@ pub fn run_serve_ds1214(
         max_t_alloc,
         true,
         use_engram,
+        use_dspark,
+        tokenizer_json,
+        true,
         Some(grp),
     )
     .expect("DeepSeekV41Runner load failed");
-    let dspark = if use_dspark {
-        let mut ds = DSparkDrafter::load(model_dir, rank, 4, max_t_alloc).expect("DSpark load failed");
-        ds.init_mxfp4_head(runner.head_w.as_ref().unwrap(), runner.stream);
-        Some(ds)
-    } else {
-        None
-    };
 
     if rank != 0 {
         run_ds1214_worker_loop(runner, dspark, rank, topo_label, None);
         return;
     }
 
-    let tok_path = format!("{}/tokenizer.json", model_dir);
-    let tokenizer = Arc::new(Tokenizer::from_file(&tok_path).expect("load DS1214 tokenizer.json"));
+    let tokenizer = Arc::new(tokenizer.expect("coordinated tokenizer load succeeded").expect("rank zero tokenizer").0);
     let engram_loaded = runner.engram_loaded();
     println!(
         "[Fuego serve-ds1214 TP4 {}] Loaded in {:.2}s! Listening on http://{} (max_seq={}, DSpark={}, Engram={})",
@@ -2649,6 +2662,7 @@ pub fn run_serve_ds1214(
     let tl_worker = topo_label.clone();
     let vocab_size = runner.cfg.vocab_size;
     let prefill_chunk_tokens = runner.scratch.max_t;
+    let weights_checkpoint = runner.weights_checkpoint.take().map(Arc::new);
     let worker_send = DsWorkerSend(runner, dspark);
     std::thread::spawn(move || {
         worker_send.run(tl_worker, rx);
@@ -2662,6 +2676,7 @@ pub fn run_serve_ds1214(
         prefill_chunk_tokens,
         vocab_size,
         engram_loaded,
+        weights_checkpoint,
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -2815,6 +2830,7 @@ mod tests {
             prefill_chunk_tokens: 5632,
             vocab_size: 129_280,
             engram_loaded: false,
+            weights_checkpoint: None,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -3038,6 +3054,7 @@ mod tests {
             prefill_chunk_tokens: 512,
             vocab_size: 128,
             engram_loaded: false,
+            weights_checkpoint: None,
         };
         let worker = std::thread::spawn(move || {
             for job in job_rx {

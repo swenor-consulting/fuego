@@ -1,4 +1,5 @@
 pub mod arch;
+mod deepseek_checkpoint;
 pub mod deepseek_v41;
 pub mod dflash2;
 pub mod engram;
