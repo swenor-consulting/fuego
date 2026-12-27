@@ -7590,7 +7590,7 @@ impl DSparkDrafter {
         let bs = std::env::var("FUEGO_DSPARK_DRAFT_LEN")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .map(|v| v.clamp(1, 7))
+            .map(|v| v.clamp(1, Self::MAX_DRAFT_LEN))
             .unwrap_or(5);
         let h_dim = self.cfg.hidden_size;
         let head_dim = self.cfg.head_dim;
@@ -8032,15 +8032,18 @@ impl DSparkDrafter {
         rdma: Option<&mut RdmaGroup>,
         stream: CudaStream,
     ) -> (Vec<u32>, Vec<f32>) {
-        self.draft_block_greedy_deferred(
+        let (tokens, confs, _) = self.draft_block_deferred(
             last_token_id, main_hidden_ptr, 0, start_pos, embed_w, head_w,
-            cos_win, sin_win, scratch, rdma, stream, -1e9,
-        )
+            cos_win, sin_win, scratch, rdma, stream, false,
+        );
+        (tokens, confs)
     }
 
-    /// Deferred single-`main_proj` linear DSpark draft step with early confidence-gated Markov stop!
+    const MAX_DRAFT_LEN: usize = 7;
+
+    /// Deferred single-`main_proj` linear DSpark draft step.
     #[allow(clippy::too_many_arguments)]
-    pub fn draft_block_greedy_deferred(
+    pub fn draft_block_deferred(
         &mut self,
         last_token_id: u32,
         main_hidden_ptr: *const c_void, // [pending_prev_n + 1, 15360] BF16
@@ -8053,8 +8056,8 @@ impl DSparkDrafter {
         scratch: &mut DsScratch,
         mut rdma: Option<&mut RdmaGroup>,
         stream: CudaStream,
-        conf_thresh: f32,
-    ) -> (Vec<u32>, Vec<f32>) {
+        with_margin: bool,
+    ) -> (Vec<u32>, Vec<f32>, [f32; Self::MAX_DRAFT_LEN]) {
         let bs = self.run_dspark_backbone_and_logits(
             last_token_id, main_hidden_ptr, pending_prev_n, start_pos, embed_w, head_w,
             cos_win, sin_win, scratch, &mut rdma, stream,
@@ -8062,22 +8065,35 @@ impl DSparkDrafter {
         let h_dim = self.cfg.hidden_size;
         let vl = self.layout.vocab_local;
         let mr = self.cfg.dspark_markov_rank;
-        let use_markov_fp8 = std::env::var("FUEGO_DSPARK_MARKOV_FP8").map(|v| v == "1").unwrap_or(false);
+        let use_markov_fp8 = with_margin || std::env::var("FUEGO_DSPARK_MARKOV_FP8").as_deref() == Ok("1");
         let mut out_tokens = Vec::with_capacity(bs);
         let mut out_confs = Vec::with_capacity(bs);
+        let mut margins = [0.0; Self::MAX_DRAFT_LEN];
         let mut prev_tok = last_token_id;
         let conf_pre_norm = std::env::var("FUEGO_DSPARK_CONF_PRE_NORM").map(|v| v == "1").unwrap_or(false);
         let m_prev = scratch.mapped_prev_ptr();
         let m_id = scratch.mapped_ids_ptr();
         let m_val = scratch.mapped_vals_ptr();
         let m_conf = scratch.mapped_confs_ptr();
-        for step in 0..bs {
+        for (step, margin) in margins[..bs].iter_mut().enumerate() {
             let emb_ptr = unsafe { (self.markov_embed.ptr as *const u8).add((prev_tok as usize) * mr * 2) as *const c_void };
             let base_ptr = unsafe { (self.block_logits.ptr as *const f32).add(step * vl) };
             let conf_base = if conf_pre_norm { scratch.x_norm.ptr } else { scratch.sub_out.ptr };
             let x_ptr = unsafe { (conf_base as *const u8).add(step * h_dim * 2) as *const c_void };
             unsafe {
-                if use_markov_fp8 {
+                if with_margin {
+                    fuego_launch_ds_dspark_markov_fp8_top2(
+                        self.markov_fp8_w.as_ref().unwrap().ptr,
+                        self.markov_fp8_s.as_ref().unwrap().ptr as *const u8,
+                        emb_ptr,
+                        base_ptr,
+                        vl as i32,
+                        mr as i32,
+                        m_id,
+                        m_val,
+                        stream,
+                    );
+                } else if use_markov_fp8 {
                     fuego_launch_ds_dspark_markov_fp8_argmax(
                         self.markov_fp8_w.as_ref().unwrap().ptr,
                         self.markov_fp8_s.as_ref().unwrap().ptr as *const u8,
@@ -8116,28 +8132,32 @@ impl DSparkDrafter {
                     std::ptr::read_volatile(m_conf),
                 )
             };
-            let next_tok = if let Some(grp) = rdma.as_deref_mut() {
-                let step_slot = if crate::tp::use_switch_1hop_uma(grp) { step % 5 } else { (step * 2) & 7 };
-                grp.allreduce_argmax_f32(local_tok, best_v, step_slot).0
+            let rdma_step = rdma.as_deref_mut().map(|grp| {
+                let slot = if crate::tp::use_switch_1hop_uma(grp) { step % 5 } else { (step * 2) & 7 };
+                (grp, slot)
+            });
+            let next_tok = if with_margin {
+                let local_second = unsafe {
+                    (
+                        (self.layout.vocab_start + std::ptr::read_volatile(m_id.add(1)) as usize) as u32,
+                        std::ptr::read_volatile(m_val.add(1)),
+                    )
+                };
+                let (best, second) = if let Some((grp, slot)) = rdma_step {
+                    grp.allreduce_top2_f32((local_tok, best_v), local_second, slot)
+                } else {
+                    ((local_tok, best_v), local_second)
+                };
+                *margin = best.1 - second.1;
+                best.0
+            } else if let Some((grp, slot)) = rdma_step {
+                grp.allreduce_argmax_f32(local_tok, best_v, slot).0
             } else {
                 local_tok
             };
             out_tokens.push(next_tok);
             out_confs.push(conf);
             prev_tok = next_tok;
-            if step >= 1 && conf_thresh > -1e8 {
-                let c_sync = if let Some(grp) = rdma.as_deref_mut() {
-                    let mut b = conf.to_le_bytes();
-                    if crate::tp::use_switch_1hop_uma(grp) { grp.broadcast_bytes_1hop(0, &mut b, 4); } else { grp.broadcast_bytes(0, &mut b, 4); }
-                    let _ = grp.allreduce_argmax_f32(0, 0.0, 6);
-                    f32::from_le_bytes(b)
-                } else {
-                    conf
-                };
-                if c_sync < conf_thresh {
-                    break;
-                }
-            }
         }
         // Sync out_confs from rank 0 so ERO/SAM control flow is 100% bit-identical across all TP ranks!
         if let Some(grp) = rdma.as_deref_mut() {
@@ -8153,7 +8173,7 @@ impl DSparkDrafter {
                 *c = f32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
             }
         }
-        (out_tokens, out_confs)
+        (out_tokens, out_confs, margins)
     }
 
     /// Novel Spark-Adaptive Deep Speculation + Zero-Extra-Forward-Pass Markov-Branching Tree-DSpark!
