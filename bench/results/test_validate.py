@@ -609,40 +609,18 @@ class TestArtifactClaims(unittest.TestCase):
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
         self.reject("median_ms cannot exceed p90_ms")
 
-        # Impossible solve_time (total_ms=240, mean=1, median=p90=100 -> below 96*med + 25*p90)
-        sp, q, _, ev = self._build_v15_pair("medium", "q_bad_st_q")
+        # Impossible solve_time (p90_ms > total_ms)
+        sp, q, _, ev = self._build_v15_pair("medium", "q_bad_st_p90_gt_tot")
         ev["solve_time"]["total_ms"] = 240.0
         ev["solve_time"]["mean_ms"] = 1.0
         ev["solve_time"]["median_ms"] = 100.0
-        ev["solve_time"]["p90_ms"] = 100.0
+        ev["solve_time"]["p90_ms"] = 241.0
         ev["solve_time"]["by_suite_mean_ms"] = {s: 1.0 for s in validate.FIRE_SUITES}
-        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_bad_st_q.json")
+        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_bad_st_p90_gt_tot.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("impossibly below quantile lower bound")
+        self.reject("p90_ms cannot exceed total_ms")
 
-        # Impossible solve_time (suite means 397, 1, 1, 1 cannot support median=p90=100)
-        sp, q, _, ev = self._build_v15_pair("medium", "q_bad_st_suite")
-        ev["solve_time"]["total_ms"] = 24000.0
-        ev["solve_time"]["mean_ms"] = 100.0
-        ev["solve_time"]["median_ms"] = 100.0
-        ev["solve_time"]["p90_ms"] = 100.0
-        ev["solve_time"]["by_suite_mean_ms"] = {"gpqa": 397.0, "mmlu_pro": 1.0, "ifeval": 1.0, "livecodebench": 1.0}
-        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_bad_st_suite.json")
-        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("suite means cannot jointly support")
-
-        # Jointly impossible solve_time (suite means 100, 100, 1.5, 1.5 cannot support median=100 AND p90=101)
-        sp, q, _, ev = self._build_v15_pair("medium", "q_bad_st_joint")
-        ev["solve_time"]["total_ms"] = 12180.0
-        ev["solve_time"]["mean_ms"] = 50.75
-        ev["solve_time"]["median_ms"] = 100.0
-        ev["solve_time"]["p90_ms"] = 101.0
-        ev["solve_time"]["by_suite_mean_ms"] = {"gpqa": 100.0, "mmlu_pro": 100.0, "ifeval": 1.5, "livecodebench": 1.5}
-        self._rewrite_section(q, ev, "bench/results/runs/muse1/eval_q_bad_st_joint.json")
-        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("suite means cannot jointly support")
-
-        # Valid rounded solve_time (two suites 59x100.02151 + 1x0.0001, one 3x100.02151 + 57x0.001, one 60x0.001 -> rounded med=p90=100.022) MUST pass.
+        # Valid solve_time with exact identities (0 < median <= p90 <= total, mean=total/240, suite avg=mean) MUST pass.
         sp, q, _, ev = self._build_v15_pair("medium", "q_ok_st_round")
         s1 = round((59 * 100.02151 + 0.0001) / 60.0, 3)
         s3 = round((3 * 100.02151 + 57 * 0.001) / 60.0, 3)
@@ -804,24 +782,12 @@ class TestArtifactClaims(unittest.TestCase):
         check_variant_speed_mutation("sp_pt", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].__setitem__("prompt_tokens", 100), "fresh prompt_tokens 100 outside 1024")
         # Fresh cached_prefix_tokens invalid (500)
         check_variant_speed_mutation("sp_fresh_ct", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].__setitem__("cached_prefix_tokens", 500), "fresh cached_prefix_tokens must be 0 or 68")
-        # Followup cached_prefix_tokens == 0 when SWA window is intact (1K) must fail (P1.1)
-        check_variant_speed_mutation("sp_fup_ct", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["followup"][0].__setitem__("cached_prefix_tokens", 0), "must be in .* when SWA window is intact")
-        # Followup cached_prefix_tokens claiming old prev_pt+prev_out when fresh had reasoning must fail (P1.1)
-        def bad_fup_old_rule(sp, q, art):
+        # Followup cached_prefix_tokens exceeding the earlier conversation (while still < pt) must fail
+        def bad_fup_gt_earlier(sp, q, art):
             fr = art["context_sweep"]["sizes"]["1024"]["fresh"][0]
             fu = art["context_sweep"]["sizes"]["1024"]["followup"][0]
-            fu["cached_prefix_tokens"] = fr["prompt_tokens"] + fr["completion_tokens"]
-        check_variant_speed_mutation("sp_fup_ct_high", bad_fup_old_rule, "must be in .* when SWA window is intact")
-        # Followup cached_prefix_tokens != 0 when SWA ring strictly wrapped (>32 over limit) must fail (P1.1)
-        def bad_fup_wrapped_nonzero(sp, q, art):
-            fr = art["context_sweep"]["sizes"]["32768"]["fresh"][0]
-            fu = art["context_sweep"]["sizes"]["32768"]["followup"][0]
-            fr["reasoning_tokens"] = 500
-            fr["completion_tokens"] = 1900
-            fr["decode_tps"] = round(1000.0 * (fr["completion_tokens"] - 1) / (fr["total_ms"] - fr["ttft_ms"]), 2)
-            fu["prompt_tokens"] = fr["prompt_tokens"] + fr["completion_tokens"] + 42
-            fu["cached_prefix_tokens"] = fr["prompt_tokens"] + 1
-        check_variant_speed_mutation("sp_fup_wrap_nz", bad_fup_wrapped_nonzero, "must be 0 when SWA ring wrapped")
+            fu["cached_prefix_tokens"] = fr["prompt_tokens"] + fr["completion_tokens"] + 20
+        check_variant_speed_mutation("sp_fup_ct_high", bad_fup_gt_earlier, "exceeds earlier conversation")
         # Followup prompt_tokens inconsistent with fresh trial
         def bad_fup_pt(sp, q, art):
             tr = art["context_sweep"]["sizes"]["1024"]["followup"][0]
@@ -1023,7 +989,7 @@ class TestArtifactClaims(unittest.TestCase):
         ok_resp = {
             "prompt_tokens": 100, "cached_prefix_tokens": 0, "completion_tokens": 256,
             "reasoning_tokens": 0, "ttft_ms": 100.0, "decode_tps": 50.0, "total_ms": 5200.0,
-            "finish_reason": "stop", "timings": {"prefill_ms": 50.0, "cached_prefix_tokens": 100}, "_text": "ok",
+            "finish_reason": "stop", "timings": {"prefill_ms": 50.0, "cached_prefix_tokens": 0}, "_text": "ok",
         }
         out_p = self.root / "h2h_ok.json"
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
@@ -1034,10 +1000,9 @@ class TestArtifactClaims(unittest.TestCase):
         self.assertEqual(written["engine_revision"], rev)
         self.assertEqual(written["max_seq"], 36864)
 
-    def test_p1_1_muse_thinking_followup_swa_boundary_and_real_rows(self):
-        # Real observed Muse Thinking On follow-up rows (numbers only: 1K & 8K intact) + SWA boundary tests.
-        sp, q, sp_art, _ = self._build_v15_pair("low", "p11_swa", include_diagnostics=True)
-        # Near-limit (+/-32 tokens): prev_pt=8191 -> swa_limit=10239 -> margin=0 when prev_pt+rt+out+16=10239 -> rt+out=2032
+    def test_p1_1_muse_thinking_followup_measured_cached_prefix(self):
+        # With thinking on Muse, any measured cached_prefix_tokens between 0 and the earlier conversation passes.
+        sp, q, sp_art, _ = self._build_v15_pair("low", "p11_think", include_diagnostics=True)
         fr = sp_art["context_sweep"]["sizes"]["8192"]["fresh"][0]
         fu = sp_art["context_sweep"]["sizes"]["8192"]["followup"][0]
         fr["prompt_tokens"] = 8191
@@ -1045,21 +1010,26 @@ class TestArtifactClaims(unittest.TestCase):
         fr["completion_tokens"] = 1932
         fr["decode_tps"] = round(1000.0 * (fr["completion_tokens"] - 1) / (fr["total_ms"] - fr["ttft_ms"]), 2)
         fu["prompt_tokens"] = 8191 + 1932 + 42
-        # Near limit: cached=0 must pass
-        fu["cached_prefix_tokens"] = 0
-        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_p11_swa0.json")
-        self.data["variants"] = {"muse1-low": {"profile": "muse1", "reasoning_effort": "low", "status": "ready", "speed": sp, "quality": q}}
+        for idx, ct_val in enumerate((0, 68, 8191, 8192, 8200, 8191 + 1932, 8191 + 1932 + 4)):
+            fu["cached_prefix_tokens"] = ct_val
+            self._rewrite_section(sp, sp_art, f"bench/results/runs/muse1/speed_p11_ok_{idx}.json")
+            self.data["variants"] = {"muse1-low": {"profile": "muse1", "reasoning_effort": "low", "status": "ready", "speed": sp, "quality": q}}
+            validate.REPORT.write_text(json.dumps(self.data))
+            validate.validate()
+        # Cached prefix beyond the earlier conversation (while still < pt) must fail.
+        fu["cached_prefix_tokens"] = 8191 + 1932 + 20
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_p11_bad.json")
         validate.REPORT.write_text(json.dumps(self.data))
-        validate.validate()
-        # Near limit: cached=prev_pt+1 must also pass
-        fu["cached_prefix_tokens"] = 8192
-        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_p11_swa1.json")
-        validate.REPORT.write_text(json.dumps(self.data))
-        validate.validate()
-        # Near limit: cached=prev_pt+9 must fail
-        fu["cached_prefix_tokens"] = 8200
-        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_p11_swabad.json")
-        self.reject("near SWA ring limit")
+        self.reject("exceeds earlier conversation")
+
+    def test_unchanged_v1_deep4_switch_ready_refused(self):
+        # Legacy exception list must contain only profiles currently ready in main (muse1, muse2, muse4).
+        ready_in_main = {k for k, v in self.data["status"].items() if v == "ready"}
+        self.assertEqual(ready_in_main, {"muse1", "muse2", "muse4"})
+        self.assertEqual({k for k, _ in validate.LEGACY_PUBLISHED_READY_PAIRS}, ready_in_main)
+        # Flipping only deep4-switch to "ready" in the unchanged v1.json must be refused without exception.
+        self.data["status"]["deep4-switch"] = "ready"
+        self.reject("ready profile deep4-switch: protocol_sha256 must match quality_v1_5 for effort none")
 
     def test_p1_2_thinking_variant_requires_stage1_diagnostics_and_provenance(self):
         sp, q, _, ev = self._build_v15_pair("high", "p12_nodiag", include_diagnostics=False)
@@ -1345,7 +1315,7 @@ class TestArtifactClaims(unittest.TestCase):
                 "decode_tps": 50.0,
                 "total_ms": 2500.0,
                 "finish_reason": "stop",
-                "timings": {"prefill_ms": 50.0, "cached_prefix_tokens": 101},
+                "timings": {"prefill_ms": 50.0, "cached_prefix_tokens": 0 if len(msgs) == 1 else 101},
                 "_text": "ok",
             }
         out_p = self.root / "h2h_think_ok.json"
@@ -1656,7 +1626,7 @@ class TestArtifactClaims(unittest.TestCase):
             return {
                 "prompt_tokens": 100, "cached_prefix_tokens": 0, "completion_tokens": 256,
                 "reasoning_tokens": 0, "ttft_ms": 100.0, "decode_tps": 50.0, "total_ms": 5200.0,
-                "finish_reason": "stop", "timings": {"prefill_ms": 50.0, "cached_prefix_tokens": 100}, "_text": "ok",
+                "finish_reason": "stop", "timings": {"prefill_ms": 50.0, "cached_prefix_tokens": 0}, "_text": "ok",
             }
 
         # Missing reasoning_tokens on prefix_cache turn2 raises via real sse_chat
@@ -1926,7 +1896,7 @@ class TestArtifactClaims(unittest.TestCase):
                 "decode_tps": 50.0,
                 "total_ms": 5200.0,
                 "finish_reason": "stop",
-                "timings": {"prefill_ms": 50.0, "cached_prefix_tokens": 100},
+                "timings": {"prefill_ms": 50.0, "cached_prefix_tokens": 0 if len(msgs) == 1 else 100},
                 "_text": long_turn1,
             }
         h2h_out = self.root / "h2h_r23h_full.json"

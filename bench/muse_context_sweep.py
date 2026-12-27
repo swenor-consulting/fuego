@@ -100,7 +100,7 @@ def sse_chat(
                 saw_done = True
                 break
             try:
-                obj = json.loads(payload)
+                obj = json.loads(payload, parse_constant=lambda c: (_ for _ in ()).throw(json.JSONDecodeError(f"Non-standard JSON constant {c!r}", payload, 0)))
             except json.JSONDecodeError as exc:
                 raise RuntimeError(f"Malformed JSON in SSE data line: {exc}") from exc
             if not isinstance(obj, dict):

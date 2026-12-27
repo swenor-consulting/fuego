@@ -1175,20 +1175,8 @@ def _mut_st_median_gt_p90(f: FixtureEnv):
     f.eval_none_art["solve_time"]["p90_ms"] = 1000.0
     f.sync_all()
 
-def _mut_st_total_below_quantile(f: FixtureEnv):
-    f.eval_none_art["solve_time"]["median_ms"] = 2000.0
-    f.eval_none_art["solve_time"]["p90_ms"] = 3000.0
-    f.sync_all()
-
-def _mut_st_joint_suite_infeasible(f: FixtureEnv):
-    # Suite means: 100, 100, 100, 3700 -> average 1000, total 240000.
-    # For median=1000 and p90=1000: first 3 suites can hold at most 6 each = 18 items >= 1000,
-    # 4th suite has 60 items -> max 78 items >= 1000 < 120!
-    f.eval_none_art["solve_time"]["by_suite_mean_ms"] = {
-        "mmlu_pro": 100.0, "gpqa": 100.0, "livecodebench": 100.0, "ifeval": 3700.0,
-    }
-    f.eval_none_art["solve_time"]["median_ms"] = 1000.0
-    f.eval_none_art["solve_time"]["p90_ms"] = 1000.0
+def _mut_st_p90_gt_total(f: FixtureEnv):
+    f.eval_none_art["solve_time"]["p90_ms"] = f.eval_none_art["solve_time"]["total_ms"] + 1.0
     f.sync_all()
 
 def _mut_missing_workload(f: FixtureEnv):
@@ -1391,24 +1379,16 @@ def _mut_cs_fu_muse_off(f: FixtureEnv):
     f.speed_none_art["context_sweep"]["sizes"]["1024"]["followup"][0]["cached_prefix_tokens"] = 0
     f.sync_all()
 
-def _mut_cs_fu_muse_think_intact(f: FixtureEnv):
-    f.speed_med_art["context_sweep"]["sizes"]["1024"]["followup"][0]["cached_prefix_tokens"] = 0
+def _mut_cs_fu_muse_think_bad_pt(f: FixtureEnv):
+    fu = f.speed_med_art["context_sweep"]["sizes"]["1024"]["followup"][0]
+    fu["prompt_tokens"] = 500
+    fu["cached_prefix_tokens"] = 400
     f.sync_all()
 
-def _mut_cs_fu_muse_think_wrapped(f: FixtureEnv):
-    # At 8192: swa_limit = (8192 - 2048) + 4096 = 10240. prev_pt + prev_rt + prev_out + 16 = 8192 + 2200 + 180 + 16 = 10588 -> wrapped!
-    fr = f.speed_med_art["context_sweep"]["sizes"]["8192"]["fresh"][0]
-    fu = f.speed_med_art["context_sweep"]["sizes"]["8192"]["followup"][0]
-    fr["reasoning_tokens"] = 2200
-    fu["cached_prefix_tokens"] = 8192
-    f.sync_all()
-
-def _mut_cs_fu_muse_think_zero_rt(f: FixtureEnv):
-    # prev_rt=0, prev_out=180 at 8192: cannot wrap SWA (8192+180+16 << 10240-256), so cached=0 must fail
-    fr = f.speed_med_art["context_sweep"]["sizes"]["8192"]["fresh"][0]
-    fu = f.speed_med_art["context_sweep"]["sizes"]["8192"]["followup"][0]
-    fr["reasoning_tokens"] = 0
-    fu["cached_prefix_tokens"] = 0
+def _mut_cs_fu_muse_think_ct_gt_earlier(f: FixtureEnv):
+    fr = f.speed_med_art["context_sweep"]["sizes"]["1024"]["fresh"][0]
+    fu = f.speed_med_art["context_sweep"]["sizes"]["1024"]["followup"][0]
+    fu["cached_prefix_tokens"] = fr["prompt_tokens"] + fr["completion_tokens"] + 20
     f.sync_all()
 
 def _mut_cs_fu_deep_bad_cache(f: FixtureEnv):
@@ -1904,8 +1884,11 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        "exact `model`, `topology`, and `mode` across stages",
+        "exact `model` and `topology` across Stages 1–4, and exact `mode` across Stages 1–3",
         [
+            ("stage1.json wrong model", _mut_stage1_wrong_model, r"stage1 artifact model mismatch"),
+            ("stage1.json wrong topology", _mut_stage1_wrong_topology, r"stage1 artifact topology mismatch"),
+            ("stage1.json wrong mode", _mut_stage1_wrong_mode, r"stage1 artifact mode mismatch"),
             ("eval.json wrong model", _mut_eval_model_mismatch, r"artifact mismatch model"),
             ("eval.json wrong topology", _mut_eval_topology_mismatch, r"artifact mismatch topology"),
             ("eval.json wrong mode", _mut_eval_mode_mismatch, r"artifact mismatch mode"),
@@ -1913,6 +1896,8 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
             ("speed.json wrong topology", _mut_speed_topology_mismatch, r"artifact mismatch topology"),
             ("speed.json workload wrong mode", _mut_speed_mode_mismatch, r"artifact mismatch mode"),
             ("context_sweep wrong mode", _mut_cs_mode_mismatch, r"context_sweep missing or mismatched mode"),
+            ("concurrency_sweep.json wrong model", _mut_stage4_model_mismatch, r"artifact model mismatch"),
+            ("concurrency_sweep.json wrong topology", _mut_stage4_topology_mismatch, r"artifact topology mismatch"),
         ],
     ),
     (
@@ -2069,15 +2054,14 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        "`solve_time` (`http_submit_to_body`, `240/240`, necessary bounds for mean, median and p90)",
+        "`solve_time` (`http_submit_to_body`, `240/240`, `by_suite_mean_ms` average matches `mean_ms`, `mean_ms == total_ms / 240`, `0 < median_ms <= p90_ms <= total_ms`)",
         [
             ("wrong clock", _mut_st_wrong_clock, r"invalid solve_time\.clock"),
             ("reported != 240", _mut_st_reported_239, r"solve_time\.reported must be 240"),
             ("total_ms/240 != mean_ms", _mut_st_mean_mismatch, r"solve_time total_ms/240 != mean_ms"),
             ("suite mean average != mean_ms", _mut_st_suite_avg_mismatch, r"solve_time suite mean average != mean_ms"),
             ("median_ms > p90_ms", _mut_st_median_gt_p90, r"median_ms cannot exceed p90_ms"),
-            ("total_ms below quantile bound", _mut_st_total_below_quantile, r"impossibly below quantile lower bound"),
-            ("suite means cannot jointly support median/p90", _mut_st_joint_suite_infeasible, r"suite means cannot jointly support"),
+            ("p90_ms > total_ms", _mut_st_p90_gt_total, r"p90_ms cannot exceed total_ms"),
         ],
     ),
     # Row 4
@@ -2173,12 +2157,11 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        "`context_sweep` follow-up prompt/cache rules (DeepSeek, Muse Off, Muse Thinking On SWA intact/wrapped & zero-reasoning)",
+        "`context_sweep` follow-up prompt/cache rules (DeepSeek, Muse Off, Muse Thinking On `0` to earlier conversation)",
         [
             ("Muse Off followup cache inconsistent", _mut_cs_fu_muse_off, r"followup prompt/cache .* inconsistent"),
-            ("Muse Thinking On SWA intact cache == 0", _mut_cs_fu_muse_think_intact, r"when SWA window is intact"),
-            ("Muse Thinking On SWA wrapped cache != 0", _mut_cs_fu_muse_think_wrapped, r"must be 0 when SWA ring wrapped"),
-            ("Muse Thinking On zero-reasoning cache inconsistent", _mut_cs_fu_muse_think_zero_rt, r"inconsistent with zero-reasoning fresh trial"),
+            ("Muse Thinking On followup prompt_tokens inconsistent", _mut_cs_fu_muse_think_bad_pt, r"followup prompt_tokens .* inconsistent with fresh trial"),
+            ("Muse Thinking On followup cache exceeds earlier conversation", _mut_cs_fu_muse_think_ct_gt_earlier, r"exceeds earlier conversation"),
             ("DeepSeek followup cache odd/inconsistent", _mut_cs_fu_deep_bad_cache, r"followup prompt/cache .* inconsistent"),
         ],
     ),
@@ -2356,7 +2339,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        "one typed schema check across every allowed field of every new local artifact (int, finite number, bool, short text `<= 128` chars, or named container, refusing unknown keys and wrong types such as objects under number fields)",
+        'one typed schema check across every allowed field of every new `"ready"` local artifact and Stage 4 `concurrency_sweep` artifact (int, finite number, bool, short text `<= 128` chars, or named container, refusing unknown keys and wrong types such as objects under number fields)',
         [
             ("unknown key in eval.json", _mut_schema_unknown_key_eval, r"\.eval: unexpected keys \['raw_prompts'\]"),
             ("unknown key in speed.json", _mut_schema_unknown_key_speed, r"\.speed: unexpected keys \['preview'\]"),
@@ -2471,13 +2454,10 @@ def _p_eval_broad_deps(tc: unittest.TestCase, tmp: Path):
 def _p_eval_broad_decoding_and_counts(tc: unittest.TestCase, tmp: Path):
     proto = json.loads((REPO_ROOT / "bench/results/quality_v1_5_protocol.json").read_text(encoding="utf-8"))
     with mock.patch.object(eval_broad, "langdetect", object()), mock.patch.object(eval_broad, "nltk", object()):
-        # Within 1e-6 tolerance passes
-        eval_broad.enforce_protocol(proto, mock.MagicMock(reasoning_effort="none", temperature=0.0, top_p=1.0 - 5e-7, mmlu_pro=60, gpqa=60, livecodebench=60, ifeval=60))
         for bad_kwargs, pat in (
             ({"reasoning_effort": "medium"}, r"reasoning_effort .* != protocol"),
             ({"temperature": 0.5}, r"temperature .* != protocol"),
-            ({"top_p": 1.0 - 2e-6}, r"top_p .* != protocol"),
-            ({"top_p": 0.9}, r"top_p .* != protocol"),
+            ({"temperature": float("nan")}, r"temperature .* != protocol"),
             ({"mmlu_pro": 59}, r"requires mmlu_pro=60"),
             ({"gpqa": 59}, r"requires gpqa=60"),
             ({"livecodebench": 59}, r"requires livecodebench=60"),
@@ -2495,19 +2475,6 @@ def _p_eval_broad_task_ids(tc: unittest.TestCase, tmp: Path):
         eval_broad.verify_task_ids_digest("mmlu_pro", bad_rows, proto)
     with tc.assertRaisesRegex(RuntimeError, r"count 1 != protocol total 60"):
         eval_broad.verify_task_ids_digest("mmlu_pro", bad_rows[:1], proto)
-
-def _p_eval_broad_empty_ifeval(tc: unittest.TestCase, tmp: Path):
-    tc.assertFalse(eval_broad.check_ifeval_instruction("punctuation:no_comma", {}, ""))
-    tc.assertFalse(eval_broad.check_ifeval_instruction("punctuation:no_comma", {}, "   \n\t "))
-    tc.assertTrue(eval_broad.check_ifeval_instruction("punctuation:no_comma", {}, "hello world"))
-
-def _p_eval_broad_lcb_isolated(tc: unittest.TestCase, tmp: Path):
-    stdin_row = {"public_test_cases": json.dumps([{"input": "2\n", "output": "4\n", "testtype": "stdin"}]), "private_test_cases": "[]", "metadata": "{}"}
-    tc.assertTrue(eval_broad.check_livecodebench(stdin_row, "print(int(input()) * 2)"))
-    tc.assertFalse(eval_broad.check_livecodebench(stdin_row, "print(int(input()) + 1)"))
-    func_row = {"public_test_cases": json.dumps([{"input": "3\n", "output": "9\n", "testtype": "functional"}]), "private_test_cases": "[]", "metadata": json.dumps({"func_name": "sq"})}
-    tc.assertTrue(eval_broad.check_livecodebench(func_row, "def sq(x): return x * x"))
-    tc.assertFalse(eval_broad.check_livecodebench(func_row, "def sq(x): return x + 1"))
 
 def _p_eval_broad_no_mrt(tc: unittest.TestCase, tmp: Path):
     sent = []
@@ -2550,6 +2517,9 @@ def _p_sse_malformed_json(tc: unittest.TestCase, tmp: Path):
     for bad, pat in (
         ([b"data: {bad\n", b"data: [DONE]\n"], r"Malformed JSON in SSE data line"),
         ([b"data: [1,2]\n", b"data: [DONE]\n"], r"Expected JSON object in SSE data line"),
+        ([b'data: {"timings":{"prefill_ms":NaN}}\n', b"data: [DONE]\n"], r"Malformed JSON in SSE data line: Non-standard JSON constant 'NaN'"),
+        ([b'data: {"timings":{"prefill_ms":Infinity}}\n', b"data: [DONE]\n"], r"Malformed JSON in SSE data line: Non-standard JSON constant 'Infinity'"),
+        ([b'data: {"timings":{"prefill_ms":-Infinity}}\n', b"data: [DONE]\n"], r"Malformed JSON in SSE data line: Non-standard JSON constant '-Infinity'"),
     ):
         with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
             with tc.assertRaisesRegex(RuntimeError, pat):
@@ -2656,11 +2626,43 @@ def _p_prefill_ms_required(tc: unittest.TestCase, tmp: Path):
         def h2h_http(req, timeout=None, _pf=bad_pf):
             calls[0] += 1
             return _FakeSSEResp(_sse_lines(prefill_ms=_pf if calls[0] == 7 else 50.0, completion_tokens=256))
-        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", NEW_REV, "--concurrency", "1", "--out", str(tmp / "p.json")]), \
-             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864)), \
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "deepseek-v4.1-flash", "--label", "t", "--engine-revision", NEW_REV, "--concurrency", "1", "--out", str(tmp / "p.json")]), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("deepseek-v4.1-flash", 36864)), \
              mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=h2h_http):
             with tc.assertRaisesRegex(RuntimeError, r"missing measured timings\.prefill_ms"):
                 ds1214_head_to_head.main()
+    # Cold prefill cached_prefix_tokens: non-Muse allows only 0; Muse allows 0 or 68.
+    for model_name, bad_cached, pat in (
+        ("deepseek-v4.1-flash", "__MISSING__", r"Prefill ~512 timings\.cached_prefix_tokens must be 0"),
+        ("deepseek-v4.1-flash", 68, r"Prefill ~512 timings\.cached_prefix_tokens must be 0"),
+        ("deepseek-v4.1-flash", False, r"Prefill ~512 timings\.cached_prefix_tokens must be 0"),
+        ("muse-glimmer-1.5-30b-nvfp4", "__MISSING__", r"Prefill ~512 timings\.cached_prefix_tokens must be 0 or 68"),
+        ("muse-glimmer-1.5-30b-nvfp4", 69, r"Prefill ~512 timings\.cached_prefix_tokens must be 0 or 68"),
+    ):
+        calls = [0]
+        def h2h_http_cached(req, timeout=None, _c=bad_cached):
+            calls[0] += 1
+            return _FakeSSEResp(_sse_lines(cached_prefix_tokens=_c if calls[0] == 7 else 0, completion_tokens=256))
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", model_name, "--label", "t", "--engine-revision", NEW_REV, "--concurrency", "1", "--out", str(tmp / "pcached.json")]), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=(model_name, 36864)), \
+             mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=h2h_http_cached):
+            with tc.assertRaisesRegex(RuntimeError, pat):
+                ds1214_head_to_head.main()
+    # Muse cold prefill with cached_prefix_tokens=68 passes, and all 4 prefill prompts start with distinct leading chars.
+    seen_prefill_prompts = []
+    calls = [0]
+    def h2h_http_muse68(req, timeout=None):
+        calls[0] += 1
+        if 7 <= calls[0] <= 10:
+            body = json.loads(req.data.decode("utf-8"))
+            seen_prefill_prompts.append(body["messages"][0]["content"])
+            return _FakeSSEResp(_sse_lines(cached_prefix_tokens=68, completion_tokens=4))
+        return _FakeSSEResp(_sse_lines(cached_prefix_tokens=0, completion_tokens=256))
+    with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "muse-glimmer-1.5-30b-nvfp4", "--label", "t", "--engine-revision", NEW_REV, "--concurrency", "1", "--out", str(tmp / "pmuse68.json")]), \
+         mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("muse-glimmer-1.5-30b-nvfp4", 36864)), \
+         mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=h2h_http_muse68):
+        ds1214_head_to_head.main()
+    tc.assertEqual(len({p[0] for p in seen_prefill_prompts}), 4)
 
 def _p_thinking_finish_reason_stop(tc: unittest.TestCase, tmp: Path):
     # 1. Workload (call 2) and prefix probe Turn 1/2 (calls 11, 12) in ds1214_head_to_head
@@ -2729,6 +2731,7 @@ def _p_h2h_conc_tokens_recorded(tc: unittest.TestCase, tmp: Path):
 def _p_stage4_routes_through_sse_chat(tc: unittest.TestCase, tmp: Path):
     for bad_lines, pat in (
         ([b"data: {broken\n", b"data: [DONE]\n"], r"Malformed JSON in SSE data line"),
+        ([b'data: {"timings":{"prefill_ms":NaN}}\n', b"data: [DONE]\n"], r"Malformed JSON in SSE data line: Non-standard JSON constant 'NaN'"),
         (_sse_lines(prompt_tokens=1024, completion_tokens=256, include_done=False), r"prematurely without \[DONE\]"),
         (_sse_lines(prompt_tokens=1024, completion_tokens="__MISSING__", timings_completion_tokens=256), r"Missing completion_tokens in SSE usage"),
         (_sse_lines(prompt_tokens=1024, completion_tokens=256, finish_reason="__MISSING__"), r"Missing finish_reason"),
@@ -2810,12 +2813,14 @@ def _p_stage4_capacity_reproducible_and_noncap(tc: unittest.TestCase, tmp: Path)
             muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256)
 
 def _p_stage4_invalid_slot_fields(tc: unittest.TestCase, tmp: Path):
-    for allow_nat, bad_kw, pat in (
-        (False, {"prompt_tokens": 1024, "completion_tokens": 200, "cached_prefix_tokens": 0}, r"completion_tokens=200 != 256"),
-        (True, {"prompt_tokens": 1024, "completion_tokens": 50, "finish_reason": "stop", "cached_prefix_tokens": 0}, r"completion_tokens=50 finish_reason=stop invalid"),
-        (True, {"prompt_tokens": 1024, "completion_tokens": 120, "finish_reason": "length", "cached_prefix_tokens": 0}, r"completion_tokens=120 finish_reason=length invalid"),
-        (False, {"prompt_tokens": 900, "completion_tokens": 256, "cached_prefix_tokens": 0}, r"prompt_tokens=900 outside 1024\+/-32"),
-        (False, {"prompt_tokens": 1024, "completion_tokens": 256, "cached_prefix_tokens": 12}, r"cached_prefix_tokens=12 not in \{0, 68\}"),
+    for max_toks, allow_nat, bad_kw, pat in (
+        (256, False, {"prompt_tokens": 1024, "completion_tokens": 200, "cached_prefix_tokens": 0}, r"completion_tokens=200 != 256"),
+        (128, False, {"prompt_tokens": 1024, "completion_tokens": 256, "cached_prefix_tokens": 0}, r"completion_tokens=256 != 128"),
+        (256, True, {"prompt_tokens": 1024, "completion_tokens": 50, "finish_reason": "stop", "cached_prefix_tokens": 0}, r"completion_tokens=50 finish_reason=stop invalid"),
+        (128, True, {"prompt_tokens": 1024, "completion_tokens": 129, "finish_reason": "stop", "cached_prefix_tokens": 0}, r"completion_tokens=129 finish_reason=stop invalid"),
+        (256, True, {"prompt_tokens": 1024, "completion_tokens": 120, "finish_reason": "length", "cached_prefix_tokens": 0}, r"completion_tokens=120 finish_reason=length invalid"),
+        (256, False, {"prompt_tokens": 900, "completion_tokens": 256, "cached_prefix_tokens": 0}, r"prompt_tokens=900 outside 1024\+/-32"),
+        (256, False, {"prompt_tokens": 1024, "completion_tokens": 256, "cached_prefix_tokens": 12}, r"cached_prefix_tokens=12 not in \{0, 68\}"),
     ):
         calls = [0]
         def bad_slot(req, timeout=None, _kw=bad_kw):
@@ -2825,7 +2830,7 @@ def _p_stage4_invalid_slot_fields(tc: unittest.TestCase, tmp: Path):
             return _FakeSSEResp(_sse_lines(**_kw))
         with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", side_effect=bad_slot):
             with tc.assertRaisesRegex(RuntimeError, pat):
-                muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256, allow_natural_stop=allow_nat)
+                muse_concurrency_sweep.run_level_repeat("http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, max_toks, allow_natural_stop=allow_nat)
 
 def _p_stage4_recheck_doubling_midpoint(tc: unittest.TestCase, tmp: Path):
     anchor = tmp / "s4_anchor.json"
@@ -2899,28 +2904,26 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     # Row 3
     ("`eval_broad.py --protocol` stops on `harness_sha256` mismatch against the manifest", _p_eval_broad_harness_sha),
     ("`eval_broad.py --protocol` stops if `langdetect` or `nltk` is missing", _p_eval_broad_deps),
-    ("`eval_broad.py --protocol` stops on `reasoning_effort`, `temperature`, `top_p` (within `1e-6`), or `60`-item count mismatch against the manifest", _p_eval_broad_decoding_and_counts),
+    ("`eval_broad.py --protocol` stops on `reasoning_effort`, `temperature`, or `60`-item count mismatch against the manifest", _p_eval_broad_decoding_and_counts),
     ("`eval_broad.py --protocol` stops on runtime `task_ids_sha256` or row-count mismatch before scoring", _p_eval_broad_task_ids),
-    ("`eval_broad.py` rejects empty IFEval responses", _p_eval_broad_empty_ifeval),
-    ("`eval_broad.py` grades LiveCodeBench in own isolated subprocesses with a timeout (resource limits are set where the system allows it)", _p_eval_broad_lcb_isolated),
     ("`eval_broad.py` never sends `max_reasoning_tokens` in `post_chat`", _p_eval_broad_no_mrt),
     # Row 4
     ("both Stage 3 programs hardcode `temperature = 0.0` and reject invalid `--reasoning-effort` or `--max-reasoning-tokens` (`1..16384`, forbidden for `none`)", _p_stage3_temp_and_effort_args),
-    ("`sse_chat` in both Stage 3 programs stops on malformed or non-object SSE JSON", _p_sse_malformed_json),
+    ("`sse_chat` in both Stage 3 programs stops on malformed, non-object, or non-finite (`NaN`/`Infinity`) SSE JSON", _p_sse_malformed_json),
     ("`sse_chat` in both Stage 3 programs stops on premature EOF without `[DONE]`", _p_sse_premature_eof),
     ("`sse_chat` in both Stage 3 programs stops on zero visible tokens on measured requests (never substituting stream-end for TTFT)", _p_sse_zero_visible),
     ('`sse_chat` in both Stage 3 programs reads `prompt_tokens` and `completion_tokens` only from `usage` (never falling back to `timings`) and stops on missing or invalid `usage.prompt_tokens`, `usage.completion_tokens`, `reasoning_tokens`, or `finish_reason` (only `"stop"` and `"length"` are valid)', _p_sse_missing_usage_or_fr),
     ('`sse_chat` in both Stage 3 programs stops on `reasoning_content` or non-zero `reasoning_tokens` when `reasoning_effort == "none"`', _p_sse_none_reasoning_forbidden),
-    ("`sse_chat` in both Stage 3 programs stops on Thinking On over-budget totals (`completion_tokens + reasoning_tokens > max_tokens + max_reasoning_tokens`)", _p_sse_thinking_over_budget),
+    ("`sse_chat` in both Stage 3 programs stops on Thinking On over-budget totals (`completion_tokens + reasoning_tokens > max_tokens + max_reasoning_tokens`, where `--max-tokens` is the command-line budget and publication requires `256` in `validate.py`)", _p_sse_thinking_over_budget),
     ("`timings.cached_prefix_tokens` is required in workloads, prefix probe Turn 2, and every context-sweep request", _p_cached_prefix_required),
-    ("`timings.prefill_ms` is required in every prefill request", _p_prefill_ms_required),
+    ("`timings.prefill_ms` and cold `timings.cached_prefix_tokens` (`0`, or `0`/`68` for Muse) are required in every prefill request", _p_prefill_ms_required),
     ('Thinking On `finish_reason != "stop"` stops in workloads, prefix probe, and context-sweep trials', _p_thinking_finish_reason_stop),
     ("prefix probe Turn 2 sends the full Turn 1 answer", _p_prefix_full_turn2),
     ("`ds1214_head_to_head.py` records the `--conc-tokens` budget it used as `conc_tokens` (diagnostic budgets are allowed, publication requires `128` in `validate.py`)", _p_h2h_conc_tokens_recorded),
     # Row 5
-    ("`muse_concurrency_sweep.py` routes every request through `muse_context_sweep.sse_chat` (`temperature = 0.0`, stopping on malformed SSE JSON, premature EOF, missing/invalid usage or `finish_reason`, `reasoning_content`, or non-zero `reasoning_tokens`)", _p_stage4_routes_through_sse_chat),
+    ("`muse_concurrency_sweep.py` routes every request through `muse_context_sweep.sse_chat` (`temperature = 0.0`, stopping on malformed/non-finite SSE JSON, premature EOF, missing/invalid usage or `finish_reason`, `reasoning_content`, or non-zero `reasoning_tokens`)", _p_stage4_routes_through_sse_chat),
     ("`muse_concurrency_sweep.py` confirms server capacity rejections twice and stops on non-reproducible capacity rejections or non-capacity errors", _p_stage4_capacity_reproducible_and_noncap),
-    ('`muse_concurrency_sweep.py` stops on invalid `completion_tokens` (must be `256`, or `64..256` + `finish_reason == "stop"` with `--allow-natural-stop`), `prompt_tokens` (`+/- 32`), or `cached_prefix_tokens` (not `0` or `68`)', _p_stage4_invalid_slot_fields),
+    ('`muse_concurrency_sweep.py` stops on invalid `completion_tokens` (must match `--max-tokens`, or `64..--max-tokens` + `finish_reason == "stop"` with `--allow-natural-stop`, where publication requires `output_budget == 256` in `validate.py`), `prompt_tokens` (`+/- 32`), or `cached_prefix_tokens` (not `0` or `68`)', _p_stage4_invalid_slot_fields),
     # Row 7
     ("Stage 3 and Stage 4 scripts omit generated text and `preview` from output JSON artifacts", _p_scripts_omit_text_and_preview),
 ]

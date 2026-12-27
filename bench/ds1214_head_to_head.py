@@ -120,7 +120,7 @@ def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
                 saw_done = True
                 break
             try:
-                obj = json.loads(payload)
+                obj = json.loads(payload, parse_constant=lambda c: (_ for _ in ()).throw(json.JSONDecodeError(f"Non-standard JSON constant {c!r}", payload, 0)))
             except json.JSONDecodeError as exc:
                 raise RuntimeError(f"Malformed JSON in SSE data line: {exc}") from exc
             if not isinstance(obj, dict):
@@ -312,13 +312,20 @@ def main():
     results["avg_decode_tps"] = round(sum(tps_list) / len(tps_list), 2)
     print(f"  >>> 5-Workload Mean Decode: {results['avg_decode_tps']:.2f} tok/s", flush=True)
 
-    # 2. Cold Prefill (512, 1024, 2048, 4096 approx tokens, unique prefix per length!)
+    # 2. Cold Prefill (512, 1024, 2048, 4096 approx tokens, distinct leading digit per length!)
+    allowed_cold_cached = (0, 68) if model.startswith("muse") else (0,)
     for target_len in [512, 1024, 2048, 4096]:
-        p_txt = f"[COLD_RUN_{args.label}_{target_len}_{int(time.time())}]\n" + make_filler_prompt(target_len)
+        p_txt = f"{target_len} [COLD_RUN_{args.label}_{target_len}_{int(time.time())}]\n" + make_filler_prompt(target_len)
         res = sse_chat(args.url, model, [{"role": "user", "content": p_txt}], 4, extra=workload_extra, api_key=api_key)
         ptok = res["prompt_tokens"]
         if ptok <= 0:
             raise RuntimeError(f"Prefill ~{target_len} missing measured prompt_tokens")
+        pf_cached = (res.get("timings") or {}).get("cached_prefix_tokens")
+        if type(pf_cached) is not int or pf_cached not in allowed_cold_cached:
+            allowed_desc = "0 or 68" if model.startswith("muse") else "0"
+            raise RuntimeError(
+                f"Prefill ~{target_len} timings.cached_prefix_tokens must be {allowed_desc} (got {pf_cached!r})"
+            )
         pf_ms = (res.get("timings") or {}).get("prefill_ms")
         if type(pf_ms) not in (int, float) or not math.isfinite(pf_ms) or pf_ms <= 0:
             raise RuntimeError(f"Prefill ~{target_len} missing measured timings.prefill_ms")
