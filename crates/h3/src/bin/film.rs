@@ -1,0 +1,405 @@
+use fuego_bundle::{MemoryBudget, Reservation};
+use fuego_h3::{
+    bundle::Recipe,
+    cuda::{Denoiser, FrontData, FrontRows, StepSpec},
+    ends::StepBundle,
+    fixture::{Fixture, FIXTURE_HEADER_BUDGET, MAX_ROWS},
+    latent_rows,
+    layout::{bf16, Conditioning, Reference, Source, TextKind, Video},
+    sampler::{sample, Schedule, Streams},
+};
+use std::{
+    collections::BTreeMap,
+    env,
+    ffi::OsString,
+    fs::{self, OpenOptions},
+    io::{BufWriter, Cursor, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    process::{self, ExitCode},
+};
+
+type Input = Fixture<Cursor<Vec<u8>>>;
+const TEXT_DIM: usize = 5120;
+const MAX_INPUT_BYTES: u64 = (MAX_ROWS as u64) * (TEXT_DIM as u64) * 4 + FIXTURE_HEADER_BUDGET;
+
+fn argument(arg: &OsString) -> Result<&str, String> {
+    arg.to_str()
+        .ok_or_else(|| "invalid argument encoding".into())
+}
+
+fn f32_values(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
+    bytes
+        .chunks_exact(4)
+        .map(|p| f32::from_le_bytes(p.try_into().unwrap()))
+}
+
+fn read_f32(input: &Input, name: &str, dims: &[usize]) -> Result<Vec<f32>, String> {
+    Ok(f32_values(input.tensor(name, "F32", dims)?).collect())
+}
+
+fn video_shape(dims: &[usize]) -> Result<Video, String> {
+    match dims {
+        &[1, 24, frames, height, width]
+            if frames != 0 && height >= 2 && width >= 2 && height % 2 == 0 && width % 2 == 0 =>
+        {
+            Ok(Video {
+                frames,
+                height,
+                width,
+            })
+        }
+        _ => Err("expected [1,24,T,H,W] with nonempty, even spatial latents".into()),
+    }
+}
+
+fn audio_frames(dims: &[usize]) -> Result<usize, String> {
+    match dims {
+        &[1, 32, 2, frames] if frames != 0 => Ok(frames),
+        _ => Err("expected [1,32,2,Ta] with nonempty time".into()),
+    }
+}
+
+#[derive(Default)]
+struct ReferenceInput<'a> {
+    video: Option<&'a str>,
+    audio: Option<&'a str>,
+}
+
+fn references(input: &Input) -> Result<Vec<ReferenceInput<'_>>, String> {
+    let mut groups = BTreeMap::<usize, ReferenceInput>::new();
+    for name in input.names() {
+        let (index, video) = if let Some(i) = name.strip_prefix("optional_cond_video_") {
+            (i, true)
+        } else if let Some(i) = name.strip_prefix("optional_cond_audio_") {
+            (i, false)
+        } else if matches!(
+            name,
+            "video_noise" | "audio_noise" | "text_embedding" | "sigmas"
+        ) {
+            continue;
+        } else {
+            return Err("unexpected H3 film tensor".into());
+        };
+        let i = index
+            .parse::<usize>()
+            .ok()
+            .filter(|i| i.to_string() == index)
+            .ok_or("invalid H3 film reference index")?;
+        let pair = groups.entry(i).or_default();
+        if video {
+            pair.video = Some(name);
+        } else {
+            pair.audio = Some(name);
+        }
+    }
+    groups
+        .into_iter()
+        .enumerate()
+        .map(|(expected, (index, group))| {
+            (expected == index)
+                .then_some(group)
+                .ok_or_else(|| "H3 film reference indices must be contiguous from zero".into())
+        })
+        .collect()
+}
+
+fn text_kinds(arg: &str, tokens: usize) -> Result<Vec<TextKind>, String> {
+    if !(1..=MAX_ROWS).contains(&tokens) {
+        return Err("invalid film text length".into());
+    }
+    if arg == "text" {
+        return Ok(vec![TextKind::Text; tokens]);
+    }
+    if arg.len() != tokens {
+        return Err("expected one T or V for each text token".into());
+    }
+    arg.bytes()
+        .map(|tag| match tag {
+            b'T' => Ok(TextKind::Text),
+            b'V' => Ok(TextKind::Visual),
+            _ => Err("expected one T or V for each text token".into()),
+        })
+        .collect()
+}
+
+fn keyframes(arg: &str) -> Result<Vec<usize>, String> {
+    if arg == "-" {
+        return Ok(Vec::new());
+    }
+    arg.split(',')
+        .map(|index| {
+            index
+                .parse::<usize>()
+                .map_err(|_| "invalid pixel frame index".into())
+        })
+        .collect()
+}
+
+fn pack_reference(
+    input: &Input,
+    reference: ReferenceInput<'_>,
+    index: usize,
+    keyframe: bool,
+    packed: &mut Vec<(Source, Vec<f32>)>,
+) -> Result<Reference, String> {
+    let audio = if let Some(name) = reference.audio {
+        if keyframe {
+            return Err("FL2VA keyframes do not accept audio conditioning".into());
+        }
+        let dims = input.shape(name)?;
+        let frames = audio_frames(&dims)?;
+        let latent = read_f32(input, name, &dims)?;
+        let mut rows = vec![0.0; latent.len()];
+        latent_rows::audio(frames, &latent, &mut rows)?;
+        packed.push((Source::ReferenceAudio(index), rows));
+        Some(frames)
+    } else {
+        None
+    };
+    if let Some(name) = reference.video {
+        let dims = input.shape(name)?;
+        let video = video_shape(&dims)?;
+        let latent = read_f32(input, name, &dims)?;
+        let mut rows = vec![0.0; latent.len()];
+        latent_rows::video(video, &latent, &mut rows)?;
+        packed.push((
+            if keyframe {
+                Source::Keyframe(index)
+            } else {
+                Source::ReferenceVideo(index)
+            },
+            rows,
+        ));
+        Ok(if video.frames == 1 && audio.is_none() {
+            Reference::Image {
+                height: video.height,
+                width: video.width,
+            }
+        } else {
+            Reference::Clip {
+                video,
+                audio_frames: audio.unwrap_or(0),
+            }
+        })
+    } else {
+        Ok(Reference::Audio {
+            frames: audio.ok_or("missing reference stream")?,
+        })
+    }
+}
+
+fn write_output(
+    path: &Path,
+    shape: &Streams<&[usize]>,
+    state: Streams<Vec<f32>>,
+) -> Result<(), String> {
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(format!(".fuego-part-{}", process::id()));
+    let temporary = Path::new(&temporary);
+    let err = |e: std::io::Error| format!("private H3 film output: {}", e.kind());
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(temporary)
+        .map_err(err)?;
+    let publish = || -> Result<(), String> {
+        let nv = state.video.len() * 4;
+        let na = state.audio.len() * 4;
+        let mut header = serde_json::to_vec(&serde_json::json!({
+            "video_latent": { "dtype": "F32", "shape": shape.video, "data_offsets": [0, nv] },
+            "audio_latent": { "dtype": "F32", "shape": shape.audio, "data_offsets": [nv, nv + na] },
+        }))
+        .map_err(|_| "cannot encode H3 film output header")?;
+        header.resize(header.len().next_multiple_of(8), b' ');
+        let mut writer = BufWriter::new(file);
+        writer
+            .write_all(&(header.len() as u64).to_le_bytes())
+            .map_err(err)?;
+        writer.write_all(&header).map_err(err)?;
+        for value in state.video.into_iter().chain(state.audio) {
+            writer.write_all(&value.to_le_bytes()).map_err(err)?;
+        }
+        writer.flush().map_err(err)?;
+        writer.get_ref().sync_all().map_err(err)?;
+        fs::hard_link(temporary, path).map_err(err)
+    };
+    let result = publish();
+    let cleanup = fs::remove_file(temporary).map_err(err);
+    result.and(cleanup)
+}
+
+fn run(args: &[OsString]) -> Result<(), String> {
+    let [root, root_sha, input, input_sha, output, budget_mib, tags, anchors] = args else {
+        return Err("usage: h3-film STEP_ROOT STEP_SHA256 INPUT SHA256 OUTPUT BUDGET_MIB TEXT_KINDS KEYFRAME_PIXELS".into());
+    };
+    let budget = argument(budget_mib)?
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(1 << 20))
+        .ok_or("invalid H3 film memory budget")?;
+    let budget = MemoryBudget::system(budget)?;
+    let input_path = Path::new(input);
+    let bytes = input_path
+        .metadata()
+        .map_err(|e| format!("private H3 film input: {}", e.kind()))?
+        .len();
+    if bytes > MAX_INPUT_BYTES {
+        return Err("private H3 film input exceeds byte limit".into());
+    }
+    // One digest-pinned snapshot, packed rows, original latents and sampler buffers.
+    let host = 5 * bytes + FIXTURE_HEADER_BUDGET;
+    budget.admit(Reservation {
+        load_peak_bytes: host,
+        peak_bytes: host,
+    })?;
+    let input = Input::open_snapshot(input_path, argument(input_sha)?, bytes)
+        .map_err(|_| "invalid private H3 film input or SHA256 mismatch")?;
+    let bundle = StepBundle::open(Path::new(root), argument(root_sha)?)?;
+    let recipe = bundle.recipe();
+    let dims_v = input.shape("video_noise")?;
+    let dims_a = input.shape("audio_noise")?;
+    let dims_t = input.shape("text_embedding")?;
+    let dims_s = input.shape("sigmas")?;
+    let video = video_shape(&dims_v)?;
+    let audio_frames = audio_frames(&dims_a)?;
+    let [1, tokens, TEXT_DIM] = dims_t.as_slice() else {
+        return Err("expected text_embedding [1,L,5120]".into());
+    };
+    let kinds = text_kinds(argument(tags)?, *tokens)?;
+    if !matches!(dims_s.as_slice(), [5] | [9]) {
+        return Err("expected 4- or 8-pass H3 video sigmas".into());
+    }
+    let schedule = Schedule::from_video_sigmas(&read_f32(&input, "sigmas", &dims_s)?)?;
+    let anchors = keyframes(argument(anchors)?)?;
+    let references = references(&input)?;
+    if recipe == Recipe::Fl2va && anchors.len() != references.len() {
+        return Err("supply one FL2VA pixel frame index per keyframe".into());
+    }
+    if recipe == Recipe::Singularity && !anchors.is_empty() {
+        return Err("Singularity references do not take pixel frame indices".into());
+    }
+    let mut packed = Vec::new();
+    let mut layouts = Vec::with_capacity(references.len());
+    for (i, r) in references.into_iter().enumerate() {
+        let layout = pack_reference(&input, r, i, recipe == Recipe::Fl2va, &mut packed)?;
+        if recipe == Recipe::Fl2va
+            && !matches!(layout, Reference::Image {height, width} if height == video.height && width == video.width)
+        {
+            return Err("FL2VA keyframes must have one frame and target spatial dimensions".into());
+        }
+        layouts.push(layout);
+    }
+    let conditioning = if recipe == Recipe::Fl2va {
+        Conditioning::Keyframes(&anchors)
+    } else {
+        Conditioning::References(&layouts)
+    };
+    let reference_rows: Vec<_> = packed
+        .iter()
+        .map(|(source, data)| FrontRows {
+            source: *source,
+            data: match source {
+                Source::ReferenceAudio(_) => FrontData::Audio(data),
+                _ => FrontData::Video(data),
+            },
+        })
+        .collect();
+    let text = f32_values(input.tensor("text_embedding", "F32", &dims_t)?)
+        .map(bf16)
+        .collect::<Vec<_>>();
+    if text.iter().any(|bits| bits & 0x7f80 == 0x7f80)
+        || packed
+            .iter()
+            .any(|(_, rows)| rows.iter().any(|x| !x.is_finite()))
+    {
+        return Err("nonfinite H3 film conditioning".into());
+    }
+    let state = Streams {
+        video: read_f32(&input, "video_noise", &dims_v)?,
+        audio: read_f32(&input, "audio_noise", &dims_a)?,
+    };
+    drop(input);
+    let mut denoiser = Denoiser::load(
+        StepSpec {
+            video,
+            audio_frames,
+            text_kinds: kinds,
+            text: FrontData::Text(&text),
+            conditioning,
+            reference_rows: &reference_rows,
+        },
+        bundle,
+        budget,
+        host,
+    )?;
+    let state = sample(&mut denoiser, &(), &schedule, state)?;
+    write_output(
+        Path::new(output),
+        &Streams {
+            video: dims_v.as_slice(),
+            audio: dims_a.as_slice(),
+        },
+        state,
+    )
+}
+
+fn main() -> ExitCode {
+    match run(&env::args_os().skip(1).collect::<Vec<_>>()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("{err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    #[test]
+    fn decoder_exchange_has_private_distinct_tensors_and_never_replaces_output() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            env::temp_dir().join(format!("fuego-h3-exchange-{}-{nonce}", process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("film.safetensors");
+        let shape = Streams {
+            video: &[1, 24, 1, 2, 2][..],
+            audio: &[1, 32, 2, 1][..],
+        };
+        let state = |v, a| Streams {
+            video: vec![v; 96],
+            audio: vec![a; 64],
+        };
+        write_output(&path, &shape, state(0.75, -0.5)).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        let first = fs::read(&path).unwrap();
+        assert!(write_output(&path, &shape, state(0.0, 0.0)).is_err());
+        let last = fs::read(&path).unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(last, first);
+        let len = u64::from_le_bytes(first[..8].try_into().unwrap()) as usize;
+        let header: serde_json::Value = serde_json::from_slice(&first[8..8 + len]).unwrap();
+        assert_eq!(
+            header["video_latent"],
+            serde_json::json!({"dtype":"F32","shape":[1,24,1,2,2],"data_offsets":[0,384]})
+        );
+        assert_eq!(
+            header["audio_latent"],
+            serde_json::json!({"dtype":"F32","shape":[1,32,2,1],"data_offsets":[384,640]})
+        );
+        let ordered = f32_values(&first[8 + len..]);
+        assert!(ordered.eq(std::iter::repeat_n(0.75, 96).chain(std::iter::repeat_n(-0.5, 64))));
+    }
+}

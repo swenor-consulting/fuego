@@ -140,6 +140,17 @@ impl<R: Read + Seek> Fixture<R> {
         Entry::deserialize(entry).map_err(|e| format!("fixture tensor {name}: {e}"))
     }
 
+    pub fn shape(&self, name: &str) -> Result<Vec<usize>, String> {
+        Ok(self.entry(name)?.shape)
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.entries
+            .keys()
+            .map(String::as_str)
+            .filter(|name| *name != "__metadata__")
+    }
+
     pub fn rows(&self, name: &str, width: usize) -> Result<usize, String> {
         let entry = self.entry(name)?;
         match entry.shape.as_slice() {
