@@ -163,6 +163,22 @@ those active times. They support prepared reference inputs without a noise
 draw or denoise mask. The packed block and stack APIs accept 1–4 active
 levels; their existing fixture commands still read the two-level format.
 
+### Front/back weight export
+
+The latent step root extends the packed stack with `ends/` and an
+independently pinned `step.json` (`version: 1`, `stack_sha256`,
+`ends_sha256`). The digests bind the exact `stack.json` and
+`ends/bundle.json` bytes. `ends` uses the indexed bundle format and matches
+the stack's variant and upstream identity. Its hashed `ends.json` records
+`mode: "merged"` and the same `adapter_sha256`. Export the eight effective
+BF16 text-refiner matrices with the adapter already merged, not side
+adapter tensors. `h3-stack-check verify-step STEP_ROOT STEP_SHA256`
+preflights the joined inventory and hashes every component without CUDA.
+
+`latent_rows` packs FP32 video and audio into their projection rows, with
+zero bottom/right video padding and all left-side audio rows before the
+right-side rows. It does not run the projections.
+
 ## Sampler
 
 `fuego_h3::sampler` is CPU-only. It accepts the exact four- or eight-pass
