@@ -3,12 +3,16 @@
 
 Accepts only streams matching:
 1. Strict UTF-8 (no errors="replace"); only "data:", empty lines, and ":" comments.
-2. Every data line (except [DONE]) is one JSON object with finite numbers only.
-3. Non-null finish_reason ("stop" or "length") once; usage once in or after that event;
-   timings at most once in or after that event (no duplicates, even when equal).
+2. Every data line (except [DONE]) is one JSON object with no repeated keys at any depth,
+   finite numbers only, and no non-null "error".
+3. At most one choice per event (index 0 or absent); non-null finish_reason ("stop" or
+   "length") once; usage once in or after that event; timings at most once in or after
+   that event (no duplicates, even when equal).
 4. No content or reasoning_content after the finish_reason event; then [DONE] once with
    nothing behind it (only SSE event-delimiter blank lines).
-5. Whole-number token counts only from usage with no fallback to timings.
+5. Whole-number token counts only from usage with no fallback to timings (if both
+   usage.reasoning_tokens and completion_tokens_details.reasoning_tokens are present,
+   they must be equal).
 """
 import json
 import math
@@ -38,6 +42,15 @@ def _parse_finite_float(token: str) -> float:
     if not math.isfinite(val):
         raise json.JSONDecodeError(f"Non-finite float {token!r}", token, 0)
     return val
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
+    out: dict = {}
+    for key, val in pairs:
+        if key in out:
+            raise json.JSONDecodeError(f"Duplicate JSON key {key!r}", key, 0)
+        out[key] = val
+    return out
 
 
 def _require_obj(val, label: str) -> dict:
@@ -87,19 +100,30 @@ def read_sse_stream(
             continue
 
         try:
-            obj = json.loads(payload, parse_constant=_reject_json_constant, parse_float=_parse_finite_float)
+            obj = json.loads(
+                payload,
+                parse_constant=_reject_json_constant,
+                parse_float=_parse_finite_float,
+                object_pairs_hook=_reject_duplicate_keys,
+            )
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"Malformed JSON in SSE data line: {exc}") from exc
         if not isinstance(obj, dict):
             raise RuntimeError(f"Expected JSON object in SSE data line, got {type(obj).__name__}")
+        if obj.get("error") is not None:
+            raise RuntimeError(f"Error object in SSE event: {obj['error']!r}")
 
         prev_finished = saw_finish
         choices = obj.get("choices")
         if choices is not None:
             if not isinstance(choices, list):
                 raise RuntimeError(f"Expected JSON list for SSE choices, got {type(choices).__name__}")
+            if len(choices) > 1:
+                raise RuntimeError(f"Expected at most one choice per SSE event, got {len(choices)}")
             for ch in choices:
                 _require_obj(ch, "SSE choices")
+                if "index" in ch and (type(ch["index"]) is not int or ch["index"] != 0):
+                    raise RuntimeError(f"Expected SSE choice index 0 or absent, got {ch['index']!r}")
                 fr = ch.get("finish_reason")
                 if fr is not None:
                     if saw_finish:
@@ -167,14 +191,18 @@ def read_sse_stream(
     ctd = usage.get("completion_tokens_details")
     if ctd is not None:
         _require_obj(ctd, "completion_tokens_details")
-    if isinstance(ctd, dict) and "reasoning_tokens" in ctd:
-        reasoning_toks = ctd["reasoning_tokens"]
-    elif "reasoning_tokens" in usage:
-        reasoning_toks = usage["reasoning_tokens"]
-    else:
+    has_ctd = isinstance(ctd, dict) and "reasoning_tokens" in ctd
+    has_top = "reasoning_tokens" in usage
+    if not has_ctd and not has_top:
         raise RuntimeError("Missing reasoning_tokens in SSE usage")
-    if type(reasoning_toks) is not int or reasoning_toks < 0:
-        raise RuntimeError(f"Invalid reasoning_tokens in SSE usage (expected non-negative int, got {reasoning_toks!r})")
+    ctd_rt = ctd["reasoning_tokens"] if has_ctd else None
+    top_rt = usage["reasoning_tokens"] if has_top else None
+    for val in ([ctd_rt] if has_ctd else []) + ([top_rt] if has_top else []):
+        if type(val) is not int or val < 0:
+            raise RuntimeError(f"Invalid reasoning_tokens in SSE usage (expected non-negative int, got {val!r})")
+    if has_ctd and has_top and ctd_rt != top_rt:
+        raise RuntimeError(f"Conflicting reasoning_tokens in SSE usage: {top_rt} vs completion_tokens_details {ctd_rt}")
+    reasoning_toks = ctd_rt if has_ctd else top_rt
 
     if reasoning_effort == "none" and reasoning_toks != 0:
         raise RuntimeError(f"Emitted reasoning_tokens={reasoning_toks} while reasoning_effort='none'")
