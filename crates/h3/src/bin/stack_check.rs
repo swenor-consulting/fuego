@@ -100,7 +100,7 @@ mod gpu {
             tags: &tags,
             rope: &rope,
             time,
-            levels: std::array::from_fn(|i| {
+            levels: &std::array::from_fn::<_, 2, _>(|i| {
                 f32::from_le_bytes(levels[4 * i..4 * i + 4].try_into().unwrap())
             }),
         };

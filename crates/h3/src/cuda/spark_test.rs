@@ -51,7 +51,7 @@ fn matrix(
     upload(backend, &bytes).unwrap()
 }
 
-fn synthetic(recipe: Recipe) {
+fn synthetic(recipe: Recipe, levels: &[f32]) {
     let started = Instant::now();
     let taps = |n, input, step, offset, weight| -> Vec<Entry> {
         (0..n)
@@ -112,10 +112,12 @@ fn synthetic(recipe: Recipe) {
                 .collect()
         })
         .collect();
-    let tags: Vec<_> = (0..PATTERNS).map(|r| (r % 6) as u8).collect();
+    let tags: Vec<_> = (0..PATTERNS)
+        .map(|r| (r % (3 * levels.len())) as u8)
+        .collect();
     let (_, dim) = recipe.modulation_input();
-    let coords: Vec<_> = (0..2 * dim)
-        .map(|i| (i / dim) as f64 * 1.5 + (i % 7) as f64 / 8.0 - 0.75)
+    let coords: Vec<_> = (0..levels.len() * dim)
+        .map(|i| f64::from(levels[i / dim]) * 1.5 + (i % 7) as f64 / 8.0 - 0.75)
         .collect();
     let mod_weight = taps(AFFINE, dim, 1, 3, 0.125);
     let bias: Vec<_> = (0..AFFINE)
@@ -243,11 +245,11 @@ fn synthetic(recipe: Recipe) {
         tags: &tags,
         rope: &rope,
         time: 0.0,
-        levels: [0.0, 1.0],
+        levels,
     };
     let rows = input.check(recipe).unwrap();
     let device = DeviceSequence::new(&mut backend, recipe, &input, rows, unsafe {
-        h3_workspace_bytes(rows as i32)
+        h3_workspace_bytes(rows as i32, input.levels.len() as i32)
     })
     .unwrap();
     device.forward(&weights, 0).unwrap();
@@ -266,7 +268,15 @@ fn synthetic(recipe: Recipe) {
 #[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
 fn synthetic_block_matches_scalar_oracle() {
     for recipe in [Recipe::Fl2va, Recipe::Singularity] {
-        synthetic(recipe);
+        synthetic(recipe, &[0.0, 1.0]);
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
+fn synthetic_block_routes_four_time_levels() {
+    for recipe in [Recipe::Fl2va, Recipe::Singularity] {
+        synthetic(recipe, &[0.125, 0.5, 0.999, 1.0]);
     }
 }
 
