@@ -542,5 +542,227 @@
       "revision": "8c14c41285c1558466fdf0a5c516d3205dde5da1",
       "measured_at": "2026-12-25T18:20:40Z"
     }
+  },
+  "variants": {
+    "muse1-low": {
+      "profile": "muse1",
+      "reasoning_effort": "low",
+      "status": "ready",
+      "speed": {
+        "model": "muse",
+        "sparks": 1,
+        "topology": "local",
+        "source": {
+          "kind": "sse",
+          "sha256": "202e6e144fb1cec52bc0fc73362386314f95a980307f8fd0a38a52456073fa5d",
+          "revision": "cf561d3332ee9adbac5552023c09247365f4e9bf",
+          "artifact": "bench/results/runs/muse1-low/speed.json",
+          "measured_at": "2026-12-27T13:05:29Z"
+        },
+        "decode": {
+          "code_python": 57.69,
+          "code_rust": 49.49,
+          "chat_tech": 23.91,
+          "json_struct": 73.18,
+          "agentic_edit": 37.35
+        },
+        "prefill": {
+          "512": {
+            "tokens": 609,
+            "tps": 2838.7
+          },
+          "1024": {
+            "tokens": 1115,
+            "tps": 1693.6
+          },
+          "2048": {
+            "tokens": 2123,
+            "tps": 1893.0
+          },
+          "4096": {
+            "tokens": 4139,
+            "tps": 1955.9
+          }
+        },
+        "concurrency": {
+          "1": {
+            "aggregate": 84.59,
+            "ttft_ms": 449.1
+          },
+          "4": {
+            "aggregate": 80.58,
+            "ttft_ms": 1894.0
+          },
+          "8": {
+            "aggregate": 105.27,
+            "ttft_ms": 4360.1
+          },
+          "12": {
+            "aggregate": 164.34,
+            "ttft_ms": 4424.2
+          },
+          "16": {
+            "aggregate": 203.0,
+            "ttft_ms": 6210.1
+          }
+        },
+        "prefix_ms": 2120.23,
+        "prefix_gain": 1.28
+      },
+      "quality": {
+        "model": "muse",
+        "sparks": 1,
+        "topology": "local",
+        "source": {
+          "kind": "eval",
+          "sha256": "bdb4dfe2227d8e9c0da0e07a8cccd40faf76d2bb5c4eadf11bb8373609c60f97",
+          "revision": "cf561d3332ee9adbac5552023c09247365f4e9bf",
+          "artifact": "bench/results/runs/muse1-low/eval.json",
+          "measured_at": "2026-12-26T16:05:00Z"
+        },
+        "exact_match_ar": true,
+        "scores": {
+          "gpqa": [
+            44,
+            60
+          ],
+          "mmlu_pro": [
+            39,
+            60
+          ],
+          "ifeval": [
+            54,
+            60
+          ],
+          "livecodebench": [
+            44,
+            60
+          ],
+          "gsm8k": [
+            39,
+            40
+          ],
+          "humaneval": [
+            20,
+            20
+          ]
+        },
+        "index_v1": {
+          "protocol_sha256": "0132936ff952773395ec96884e53382e42cbda22132f581ddacb8203efbb7387",
+          "weights_revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
+          "quantization": "NVFP4"
+        }
+      }
+    },
+    "muse1-medium": {
+      "profile": "muse1",
+      "reasoning_effort": "medium",
+      "status": "ready",
+      "speed": {
+        "model": "muse",
+        "sparks": 1,
+        "topology": "local",
+        "source": {
+          "kind": "sse",
+          "sha256": "e74e4d57b87e70826ec082f65059c84062afb82c673d6538398481848b631fda",
+          "revision": "cf561d3332ee9adbac5552023c09247365f4e9bf",
+          "artifact": "bench/results/runs/muse1-medium/speed.json",
+          "measured_at": "2026-12-27T12:43:03Z"
+        },
+        "decode": {
+          "code_python": 70.55,
+          "code_rust": 66.2,
+          "chat_tech": 25.28,
+          "json_struct": 98.27,
+          "agentic_edit": 40.68
+        },
+        "prefill": {
+          "512": {
+            "tokens": 609,
+            "tps": 2822.4
+          },
+          "1024": {
+            "tokens": 1115,
+            "tps": 1694.0
+          },
+          "2048": {
+            "tokens": 2123,
+            "tps": 1884.2
+          },
+          "4096": {
+            "tokens": 4139,
+            "tps": 1946.1
+          }
+        },
+        "concurrency": {
+          "1": {
+            "aggregate": 12.11,
+            "ttft_ms": 15405.9
+          },
+          "4": {
+            "aggregate": 50.45,
+            "ttft_ms": 22085.8
+          },
+          "8": {
+            "aggregate": 77.38,
+            "ttft_ms": 35796.1
+          },
+          "12": {
+            "aggregate": 101.89,
+            "ttft_ms": 38427.7
+          },
+          "16": {
+            "aggregate": 128.21,
+            "ttft_ms": 44795.5
+          }
+        },
+        "prefix_ms": 5781.0,
+        "prefix_gain": 1.04
+      },
+      "quality": {
+        "model": "muse",
+        "sparks": 1,
+        "topology": "local",
+        "source": {
+          "kind": "eval",
+          "sha256": "b5d1ba79f657f4fcfbc147d8da88cfd0c5fca89b5d8f47833e9e7893b0ac192d",
+          "revision": "cf561d3332ee9adbac5552023c09247365f4e9bf",
+          "artifact": "bench/results/runs/muse1-medium/eval.json",
+          "measured_at": "2026-12-26T18:21:00Z"
+        },
+        "exact_match_ar": true,
+        "scores": {
+          "gpqa": [
+            47,
+            60
+          ],
+          "mmlu_pro": [
+            43,
+            60
+          ],
+          "ifeval": [
+            57,
+            60
+          ],
+          "livecodebench": [
+            41,
+            60
+          ],
+          "gsm8k": [
+            39,
+            40
+          ],
+          "humaneval": [
+            20,
+            20
+          ]
+        },
+        "index_v1": {
+          "protocol_sha256": "201b64724d3e2769eb31dee2daaf2d088c9e49669614ad21f39e4386b20f8a43",
+          "weights_revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
+          "quantization": "NVFP4"
+        }
+      }
+    }
   }
 }
