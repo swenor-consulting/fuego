@@ -175,7 +175,7 @@ class Reference:
             pad_id = config['engram_pad_id']
             if token_map is None:
                 from export_engram_token_map import build_token_map
-                lookup = build_token_map(checkpoint.directory / 'tokenizer.json', {
+                lookup = build_token_map((checkpoint.directory / 'tokenizer.json').read_bytes(), {
                     'vocab_size': config['vocab_size'],
                     'engram_compressed_vocab_size': config['engram_compressed_vocab_size'],
                     'engram_pad_token_id': pad_id,

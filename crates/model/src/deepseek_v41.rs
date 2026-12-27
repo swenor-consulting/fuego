@@ -1304,11 +1304,13 @@ fn deepseek_startup_stage<T, const N: usize>(
     Ok((local.expect("successful startup status"), ranks))
 }
 
-const STARTUP_OPTIONS: [&str; 14] = [
+const STARTUP_OPTIONS: [&str; 21] = [
     "DSpark", "Engram", "--max-seq", "TP size", "FUEGO_DS1214_MAX_T",
     "FUEGO_C1_RDMA_FP8", "FUEGO_C2C_SUPERGRAPH", "FUEGO_SP4_PREFILL",
-    "FUEGO_DSPARK_DRAFT_LEN", "FUEGO_RDMA_ALGO", "FUEGO_DS_PROFILE",
-    "serving mode", "FUEGO_PREWARM_SP4", "base weights",
+    "FUEGO_DSPARK_DRAFT_LEN", "FUEGO_RDMA_ALGO (host BF16)", "FUEGO_RDMA_ALGO (UMA)",
+    "FUEGO_RDMA_PREFILL_FP8", "FUEGO_RDMA_PREFILL_FP4", "FUEGO_SWITCH_1HOP_RS", "FUEGO_SWITCH_1HOP_AG",
+    "FUEGO_SWITCH_CHUNK_KB (RS/raw AG)", "FUEGO_SWITCH_CHUNK_KB (FP8 AG)",
+    "FUEGO_DS_PROFILE", "serving mode", "FUEGO_PREWARM_SP4", "base weights",
 ];
 type StartupReport = [u32; STARTUP_OPTIONS.len() + 1];
 
@@ -1361,12 +1363,18 @@ impl DeepSeekV41Runner {
     ) -> Result<(Self, Option<DSparkDrafter>), String> {
         let profile_enabled = std::env::var("FUEGO_DS_PROFILE").as_deref() == Ok("1");
         let local = (|| {
+            use crate::tp;
             let startup_size = |n, option| u32::try_from(n).map_err(|_| format!("{option} is too large"));
             if let Some(grp) = rdma.as_ref() {
                 if tp_size != grp.world_size {
                     return Err(format!("TP size {tp_size} does not match RDMA group size {}", grp.world_size));
                 }
             }
+            let tp4 = tp_size == 4 && rdma.is_some();
+            let sp4 = tp4 && use_sp4_prefill();
+            let fp4 = sp4 && tp::use_prefill_fp4_wire();
+            let switch_rs = sp4 && rdma.as_ref().is_some_and(tp::use_switch_1hop_rs);
+            let switch_ag = sp4 && rdma.as_ref().is_some_and(tp::use_switch_1hop_ag);
             let mut report: StartupReport = [
                 ENGRAM_DISABLED,
                 u32::from(load_dspark),
@@ -1376,10 +1384,16 @@ impl DeepSeekV41Runner {
                 startup_size(max_t, "FUEGO_DS1214_MAX_T")?,
                 u32::from(use_c1_rdma_fp8(3)),
                 u32::from(use_c2c_supergraph()),
-                u32::from(tp_size == 4 && use_sp4_prefill()),
+                u32::from(sp4),
                 if load_dspark { dspark_draft_len() as u32 } else { 0 },
-                u32::from(tp_size == 4 && rdma.as_ref().is_some_and(|group| group.topo != fuego_rdma::Topology::DirectRing)
-                    && std::env::var("FUEGO_RDMA_ALGO").as_deref() == Ok("1hop")),
+                u32::from(rdma.as_ref().is_some_and(RdmaGroup::use_bidir_2hop_bf16)),
+                u32::from(rdma.as_ref().is_some_and(tp::use_switch_1hop_uma)),
+                u32::from(tp4 && tp::use_prefill_fp8_wire()),
+                u32::from(fp4),
+                u32::from(switch_rs),
+                u32::from(switch_ag),
+                if switch_rs || switch_ag { startup_size(tp::switch_chunk_kb(8192), "FUEGO_SWITCH_CHUNK_KB")? } else { 0 },
+                if switch_ag && !fp4 { startup_size(tp::switch_chunk_kb(1024), "FUEGO_SWITCH_CHUNK_KB")? } else { 0 },
                 u32::from(profile_enabled),
                 u32::from(serving),
                 u32::from(serving && !profile_enabled && std::env::var("FUEGO_PREWARM_SP4").as_deref() != Ok("0")),

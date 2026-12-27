@@ -8,6 +8,8 @@ import unittest
 
 import torch
 from safetensors.torch import save_file
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ds1214_reference import Checkpoint, main as cli_main
@@ -159,9 +161,13 @@ class ReferenceModelTest(unittest.TestCase):
                 path.parent / n for n in ('cfg.json', 'tokens.json', 'output.json', 'hidden.pt'))
             config_file.write_text(json.dumps(cfg))
             tokens_file.write_text(json.dumps({'read': {'varied 7': {'ids': text}, 'varied 1': {'ids': [2]}}}))
+            # Same identity mapping as the sidecar used above; the CLI must
+            # derive it from tokenizer.json when no override is given.
+            Tokenizer(WordLevel({f'token{i}': i for i in range(cfg['vocab_size'])})).save(
+                str(path / 'tokenizer.json'))
             cli_main(['score', '--checkpoint', str(path), '--config', str(config_file), '--tokens', str(tokens_file),
                       '--read-case', 'varied 1', '--read-case', 'varied 7', '--output', str(output),
-                      '--device', 'cpu', '--token-map', str(sidecar), '--layer-norms',
+                      '--device', 'cpu', '--layer-norms',
                       '--hidden-output', str(hidden), '--hidden-case', 'varied 7', '--position', '6'])
             payload = json.loads(output.read_text())
             self.assertEqual(payload['release'], 'unknown')
