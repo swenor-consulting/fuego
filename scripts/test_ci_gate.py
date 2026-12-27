@@ -214,6 +214,62 @@ class TestSpeed(unittest.TestCase):
                 else:
                     self.assertRaises(ci_gate.GateError, spark_speed.server_pid)
 
+    def test_measure_allows_empty_reset_and_warmup(self):
+        import sse_reader  # noqa: E402
+
+        class _FakeSSEResp:
+            def __init__(self, lines):
+                self._lines = lines
+            def __enter__(self):
+                return iter(self._lines)
+            def __exit__(self, *a):
+                return False
+
+        def make_stream(empty: bool, max_tok: int):
+            ct = 0 if empty else max_tok
+            lines = []
+            if not empty:
+                lines.extend([b'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n', b"\n"])
+            last = {
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": 16, "completion_tokens": ct, "total_tokens": 16 + ct,
+                    "prompt_tokens_details": {"cached_tokens": 0},
+                    "completion_tokens_details": {"reasoning_tokens": 0},
+                },
+                "timings": {
+                    "mode": "tp1-dflash2", "prompt_tokens": 16, "cached_prefix_tokens": 0,
+                    "completion_tokens": ct + (1 if empty else 0), "rounds": 10 if not empty else 0,
+                },
+            }
+            lines.extend([f"data: {json.dumps(last)}\n".encode("utf-8"), b"\n", b"data: [DONE]\n", b"\n"])
+            return lines
+
+        calls = [0]
+        def fake_urlopen(req, timeout=None):
+            calls[0] += 1
+            body = json.loads(req.data.decode("utf-8"))
+            # Call 1 = 1-token AR reset (empty ok), call 2 = unmeasured warmup (empty ok), calls 3.. = measured
+            return _FakeSSEResp(make_stream(empty=(calls[0] <= 2), max_tok=body["max_tokens"]))
+
+        with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
+             mock.patch.object(spark_speed, "get_json", side_effect=[{"model": "muse", "tp_size": 1}, {"data": [{"id": "muse"}]}]), \
+             mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=fake_urlopen):
+            pid, sess = spark_speed.measure("http://127.0.0.1:18080", "head", "a" * 40)
+        self.assertEqual(pid, os.getpid())
+        self.assertEqual(len(sess["samples"]), len(spark_speed.WORKLOADS) * spark_speed.ROUNDS)
+        # A measured workload returning empty completion must still fail.
+        calls[0] = 0
+        def empty_measured_urlopen(req, timeout=None):
+            calls[0] += 1
+            body = json.loads(req.data.decode("utf-8"))
+            return _FakeSSEResp(make_stream(empty=(calls[0] == 3), max_tok=body["max_tokens"]))
+        with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
+             mock.patch.object(spark_speed, "get_json", side_effect=[{"model": "muse", "tp_size": 1}, {"data": [{"id": "muse"}]}]), \
+             mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=empty_measured_urlopen):
+            with self.assertRaisesRegex(RuntimeError, "No visible content tokens received"):
+                spark_speed.measure("http://127.0.0.1:18080", "head", "a" * 40)
+
 
 class FakeServer(BaseHTTPRequestHandler):
     def reply(self, body):

@@ -62,14 +62,9 @@ def sse_chat(
         allow_empty_completion=allow_empty_completion,
     )
     timings = rec["timings"]
-    if "cached_prefix_tokens" not in timings:
-        raise RuntimeError("Missing cached_prefix_tokens in timings")
-    raw_cached = timings["cached_prefix_tokens"]
-    if type(raw_cached) is not int or raw_cached < 0:
-        raise RuntimeError(f"Invalid cached_prefix_tokens in timings (expected non-negative int, got {raw_cached!r})")
     return {
         "prompt_tokens": rec["prompt_tokens"],
-        "cached_prefix_tokens": raw_cached,
+        "cached_prefix_tokens": timings["cached_prefix_tokens"],
         "completion_tokens": rec["completion_tokens"],
         "reasoning_tokens": rec["reasoning_tokens"],
         "ttft_ms": rec["ttft_ms"],

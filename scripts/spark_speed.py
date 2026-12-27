@@ -59,10 +59,16 @@ def measure(url, build, commit):
     }
     # A plain AR request drops the prefix cache. Otherwise its values, and with them the tokens per round,
     # would depend on what this server did before.
-    sse_chat(url, model, [{"role": "user", "content": "Say hello."}], 1, extra={"reasoning_effort": "none", "use_spec": False})
+    sse_chat(
+        url, model, [{"role": "user", "content": "Say hello."}], 1,
+        extra={"reasoning_effort": "none", "use_spec": False}, allow_empty_completion=True,
+    )
     # The last workload is the warmup: each measured request then follows the same request as in later rounds.
     for i, (name, prompt, max_tokens) in enumerate([WORKLOADS[-1]] + WORKLOADS * ROUNDS):
-        r = sse_chat(url, model, [{"role": "user", "content": prompt}], max_tokens, extra={"reasoning_effort": "none"})
+        r = sse_chat(
+            url, model, [{"role": "user", "content": prompt}], max_tokens,
+            extra={"reasoning_effort": "none"}, allow_empty_completion=(i == 0),
+        )
         if server_pid() != pid:
             raise GateError("the server changed during the measurement")
         if i == 0:

@@ -1314,7 +1314,7 @@ class TestArtifactClaims(unittest.TestCase):
         sse_lines = [
             b'data: {"choices":[{"index":0,"delta":{"reasoning_content":"thinking..."},"finish_reason":null}]}\n',
             b"\n",
-            b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":20,"completion_tokens":0,"completion_tokens_details":{"reasoning_tokens":32}},"timings":{"mode":"tp1-dflash2","prefill_ms":10.0,"cached_prefix_tokens":0}}\n',
+            b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":20,"completion_tokens":0,"total_tokens":52,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":32}},"timings":{"mode":"tp1-dflash2","prefill_ms":10.0,"prompt_tokens":20,"cached_prefix_tokens":0,"completion_tokens":32}}\n',
             b"\n",
             b"data: [DONE]\n",
             b"\n",
@@ -1505,11 +1505,11 @@ class TestArtifactClaims(unittest.TestCase):
 
         # 5. Premature EOF without [DONE] rejected in both SSE helpers; calibration allows empty completion.
         eof_lines = [
-            b'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1,"completion_tokens_details":{"reasoning_tokens":0}},"timings":{"cached_prefix_tokens":0,"mode":"tp1-dflash2"}}\n',
+            b'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}},"timings":{"prompt_tokens":10,"cached_prefix_tokens":0,"completion_tokens":1,"mode":"tp1-dflash2"}}\n',
             b"\n",
         ]
         cal_empty_done = [
-            b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1024,"completion_tokens":0,"completion_tokens_details":{"reasoning_tokens":0}},"timings":{"cached_prefix_tokens":0,"mode":"tp1-dflash2"}}\n',
+            b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1024,"completion_tokens":0,"total_tokens":1024,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}},"timings":{"prompt_tokens":1024,"cached_prefix_tokens":0,"completion_tokens":1,"mode":"tp1-dflash2"}}\n',
             b"\n",
             b"data: [DONE]\n",
             b"\n",
@@ -1664,10 +1664,20 @@ class TestArtifactClaims(unittest.TestCase):
             def __exit__(self, *a): return False
 
         def make_sse_lines(prompt_tokens=100, completion_tokens=256, reasoning_tokens=0, finish_reason="stop", cached_prefix_tokens=0, prefill_ms=50.0, mode="tp1-dflash2"):
-            usage = {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens}
+            usage = {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens + (reasoning_tokens or 0),
+                "prompt_tokens_details": {"cached_tokens": 0 if cached_prefix_tokens is None else cached_prefix_tokens},
+            }
             if reasoning_tokens is not None:
                 usage["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
-            timings = {"mode": mode, "prefill_ms": prefill_ms}
+            timings = {
+                "mode": mode,
+                "prefill_ms": prefill_ms,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens + (reasoning_tokens or 0),
+            }
             if cached_prefix_tokens is not None:
                 timings["cached_prefix_tokens"] = cached_prefix_tokens
             text_rec = {"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}]}
@@ -1696,18 +1706,15 @@ class TestArtifactClaims(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Missing reasoning_tokens"):
                 ds1214_head_to_head.main()
 
-        # Missing timings.cached_prefix_tokens on prefix_cache turn2 raises (no fallback to 0)
+        # Missing timings.cached_prefix_tokens on prefix_cache turn2 raises via real sse_chat (no fallback to 0)
         calls = [0]
-        def missing_t2_cached(*args, **kwargs):
+        def missing_t2_cached_http(req, timeout=None):
             calls[0] += 1
-            r = make_ok_resp()
-            if calls[0] == 12:
-                r["timings"].pop("cached_prefix_tokens")
-            return r
+            return _FakeResp(make_sse_lines(cached_prefix_tokens=None if calls[0] == 12 else 0))
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--concurrency", "1", "--out", str(out_p)]), \
              mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864, ["none"])), \
-             mock.patch.object(ds1214_head_to_head, "sse_chat", side_effect=missing_t2_cached):
-            with self.assertRaisesRegex(RuntimeError, "Prefix probe turn2 missing measured timings.cached_prefix_tokens"):
+             mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=missing_t2_cached_http):
+            with self.assertRaisesRegex(RuntimeError, r"Missing timings\.cached_prefix_tokens in LAST SSE event"):
                 ds1214_head_to_head.main()
 
         # Missing reasoning_tokens on Thinking Off workload raises via real sse_chat
@@ -1986,7 +1993,13 @@ class TestArtifactClaims(unittest.TestCase):
             def __exit__(self, *a): return False
 
         def make_lines(prompt_tokens=100, completion_tokens=32, rt="__ZERO__", finish_reason="stop", cached_prefix_tokens=0, prefill_ms=50.0, mode="tp1-dflash2"):
-            usage = {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens}
+            rt_int = 0 if rt in ("__ZERO__", "__MISSING__") else rt
+            usage = {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens + rt_int,
+                "prompt_tokens_details": {"cached_tokens": cached_prefix_tokens},
+            }
             if rt == "__ZERO__":
                 usage["completion_tokens_details"] = {"reasoning_tokens": 0}
             elif rt != "__MISSING__":
@@ -1995,7 +2008,11 @@ class TestArtifactClaims(unittest.TestCase):
             rec = {
                 "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                 "usage": usage,
-                "timings": {"mode": mode, "prefill_ms": prefill_ms, "cached_prefix_tokens": cached_prefix_tokens},
+                "timings": {
+                    "mode": mode, "prefill_ms": prefill_ms,
+                    "prompt_tokens": prompt_tokens, "cached_prefix_tokens": cached_prefix_tokens,
+                    "completion_tokens": completion_tokens + rt_int,
+                },
             }
             return [
                 f"data: {json.dumps(text_rec)}\n".encode("utf-8"),

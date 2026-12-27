@@ -1218,22 +1218,19 @@ def check_concurrency_sweep_meta(meta, profile_key, ctx, expected_effort="none",
             f"{ctx}.{sz_k}: level 1 must be context_sweep_anchor")
         if sz_obj["stop_reason"] in {"decline", "useful_decline", "safety_limit"}:
             req({"1", "2", "4", "8"} <= set(lvls), f"{ctx}.{sz_k}: {sz_obj['stop_reason']} sweep must cover at least 1, 2, 4, 8")
-        has_cap_level = any(isinstance(lv, dict) and lv.get("status") == "capacity_exceeded" for lv in lvls.values())
-        if sz_obj["stop_reason"] == "capacity_exceeded":
-            req(has_cap_level,
-                f"{ctx}.{sz_k}: stop_reason=capacity_exceeded requires at least one confirmed capacity_exceeded level")
-        else:
-            req(not has_cap_level,
-                f"{ctx}.{sz_k}: capacity_exceeded level requires stop_reason=capacity_exceeded (got {sz_obj['stop_reason']!r})")
+        has_doubling_cap_level = False
         for c_str, lv in lvls.items():
             req(isinstance(c_str, str) and c_str.isdigit() and int(c_str) >= 1 and str(int(c_str)) == c_str,
                 f"{ctx}.{sz_k}: invalid concurrency level key {c_str!r}")
+            c_int = int(c_str)
             req(isinstance(lv, dict) and set(lv) <= ALLOWED_STAGE4_LEVEL_KEYS, f"{ctx}.{sz_k}.c{c_str}: unexpected keys")
             st = lv.get("status")
             req(st in {"ok", "capacity_exceeded"}, f"{ctx}.{sz_k}.c{c_str}: invalid status")
             if st == "capacity_exceeded":
                 req(c_str != "1" and lv.get("reason") == "server_capacity" and lv.get("confirmed") is True,
                     f"{ctx}.{sz_k}.c{c_str}: capacity_exceeded must have reason=server_capacity and confirmed=true")
+                if (c_int & (c_int - 1)) == 0:
+                    has_doubling_cap_level = True
             elif c_str != "1":
                 reps = lv.get("repeats")
                 req(isinstance(reps, list) and len(reps) == 3, f"{ctx}.{sz_k}.c{c_str}: expected 3 repeats")
@@ -1266,6 +1263,12 @@ def check_concurrency_sweep_meta(meta, profile_key, ctx, expected_effort="none",
                         check_decode_timing(rq["total_ms"], rq["ttft_ms"], rq["completion_tokens"], rq["decode_tps"], rctx)
                     rep_rates.append(1000.0 * sum(r["completion_tokens"] for r in reqs) / rep["wall_ms"])
                 ok_rates.append((int(c_str), float(statistics.median(rep_rates))))
+        if sz_obj["stop_reason"] == "capacity_exceeded":
+            req(has_doubling_cap_level,
+                f"{ctx}.{sz_k}: stop_reason=capacity_exceeded requires at least one confirmed capacity_exceeded doubling level (2, 4, 8, ...)")
+        else:
+            req(not has_doubling_cap_level,
+                f"{ctx}.{sz_k}: capacity_exceeded at doubling level requires stop_reason=capacity_exceeded (got {sz_obj['stop_reason']!r})")
         req("peak_concurrency" in sz_obj, f"{ctx}.{sz_k}: missing peak_concurrency")
         pk = sz_obj["peak_concurrency"]
         req(type(pk) is int and pk >= 1 and str(pk) in lvls and lvls[str(pk)].get("status") == "ok",
@@ -1506,8 +1509,8 @@ def validate_cloud(cloud_path: Path):
                     f"cloud.{slug}: ready Anthropic speed requires sizes 1024, 8192, and 32768")
                 expected_delivery = "streamed"
             elif prov == "OpenAI":
-                req({"8192", "32768"} <= set(sp["sizes"]),
-                    f"cloud.{slug}: ready OpenAI speed requires sizes 8192 and 32768")
+                req(set(sp["sizes"]) == {"8192", "32768"},
+                    f"cloud.{slug}: ready OpenAI speed requires exactly sizes 8192 and 32768")
                 expected_delivery = "buffered"
             else:
                 expected_delivery = None

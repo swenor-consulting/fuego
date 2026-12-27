@@ -120,12 +120,12 @@ def _extract_diag_reply(resp, *, reasoning_effort: str, expected_mode: str | Non
     content = msg.get("content")
     if content is not None and not isinstance(content, str):
         raise RuntimeError(f"{ctx}: message.content must be string, got {type(content).__name__}")
+    if reasoning_effort == "none" and "reasoning_content" in msg:
+        raise RuntimeError(f"{ctx}: unexpected reasoning_content key while reasoning_effort='none'")
     rc = msg.get("reasoning_content")
     if rc is not None and not isinstance(rc, str):
         raise RuntimeError(f"{ctx}: message.reasoning_content must be string, got {type(rc).__name__}")
     if reasoning_effort == "none":
-        if rc:
-            raise RuntimeError(f"{ctx}: unexpected reasoning_content emitted while reasoning_effort='none'")
         ans = content or ""
     else:
         ans = content or rc or ""
@@ -175,11 +175,11 @@ def _extract_parity_reply(resp, *, want_spec: bool, reasoning_effort: str, ctx: 
     content = msg.get("content")
     if content is not None and not isinstance(content, str):
         raise RuntimeError(f"{ctx}: message.content must be string, got {type(content).__name__}")
+    if reasoning_effort == "none" and "reasoning_content" in msg:
+        raise RuntimeError(f"{ctx}: unexpected reasoning_content key while reasoning_effort='none'")
     rc = msg.get("reasoning_content")
     if rc is not None and not isinstance(rc, str):
         raise RuntimeError(f"{ctx}: message.reasoning_content must be string, got {type(rc).__name__}")
-    if reasoning_effort == "none" and rc:
-        raise RuntimeError(f"{ctx}: unexpected reasoning_content emitted while reasoning_effort='none'")
     t = resp.get("timings")
     if not isinstance(t, dict):
         raise RuntimeError(f"{ctx}: response missing timings object")

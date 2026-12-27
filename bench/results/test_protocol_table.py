@@ -104,10 +104,14 @@ def _sse_lines(
     prefill_ms=50.0,
     mode="tp1-dflash2",
     content="ok",
-    reasoning_content=None,
+    reasoning_content="__ABSENT__",
     include_done=True,
-    timings_prompt_tokens="__MISSING__",
-    timings_completion_tokens="__MISSING__",
+    usage_cached="__AUTO__",
+    usage_ptd="__AUTO__",
+    total_tokens="__AUTO__",
+    timings_prompt_tokens="__AUTO__",
+    timings_completion_tokens="__AUTO__",
+    last_delta=None,
 ):
     usage: dict = {}
     if prompt_tokens != "__MISSING__":
@@ -116,10 +120,21 @@ def _sse_lines(
         usage["completion_tokens"] = completion_tokens
     if rt != "__MISSING__":
         usage["completion_tokens_details"] = {"reasoning_tokens": rt}
+    if usage_ptd == "__AUTO__":
+        uc = cached_prefix_tokens if usage_cached == "__AUTO__" else usage_cached
+        if uc != "__MISSING__":
+            usage["prompt_tokens_details"] = {"cached_tokens": uc}
+    elif usage_ptd != "__MISSING__":
+        usage["prompt_tokens_details"] = usage_ptd
+    if total_tokens == "__AUTO__":
+        if all(type(x) is int for x in (prompt_tokens, completion_tokens, rt)):
+            usage["total_tokens"] = prompt_tokens + completion_tokens + rt
+    elif total_tokens != "__MISSING__":
+        usage["total_tokens"] = total_tokens
     delta: dict = {}
     if content is not None:
         delta["content"] = content
-    if reasoning_content is not None:
+    if reasoning_content != "__ABSENT__":
         delta["reasoning_content"] = reasoning_content
     timings: dict = {}
     if mode != "__MISSING__":
@@ -128,15 +143,23 @@ def _sse_lines(
         timings["prefill_ms"] = prefill_ms
     if cached_prefix_tokens != "__MISSING__":
         timings["cached_prefix_tokens"] = cached_prefix_tokens
-    if timings_prompt_tokens != "__MISSING__":
+    if timings_prompt_tokens == "__AUTO__":
+        if prompt_tokens != "__MISSING__":
+            timings["prompt_tokens"] = prompt_tokens
+    elif timings_prompt_tokens != "__MISSING__":
         timings["prompt_tokens"] = timings_prompt_tokens
-    if timings_completion_tokens != "__MISSING__":
+    if timings_completion_tokens == "__AUTO__":
+        if type(completion_tokens) is int and type(rt) is int:
+            timings["completion_tokens"] = completion_tokens + rt
+        elif type(completion_tokens) is int:
+            timings["completion_tokens"] = completion_tokens
+    elif timings_completion_tokens != "__MISSING__":
         timings["completion_tokens"] = timings_completion_tokens
     lines: list[bytes] = []
     if delta:
         text_rec = {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
         lines.extend([f"data: {json.dumps(text_rec)}\n".encode("utf-8"), b"\n"])
-    choice: dict = {"index": 0, "delta": {}}
+    choice: dict = {"index": 0, "delta": {} if last_delta is None else dict(last_delta)}
     if finish_reason != "__MISSING__":
         choice["finish_reason"] = finish_reason
     rec = {"choices": [choice], "usage": usage, "timings": timings}
@@ -1655,6 +1678,13 @@ def _mut_stage4_cap_level_with_safety_limit(f: FixtureEnv):
     }
     f.sync_all()
 
+def _mut_stage4_cap_midpoint_only_with_cap_stop(f: FixtureEnv):
+    f.stage4_art["sizes"]["1024"]["stop_reason"] = "capacity_exceeded"
+    f.stage4_art["sizes"]["1024"]["levels"]["6"] = {
+        "status": "capacity_exceeded", "reason": "server_capacity", "confirmed": True,
+    }
+    f.sync_all()
+
 def _mut_stage4_only_2_repeats(f: FixtureEnv):
     f.stage4_art["sizes"]["1024"]["levels"]["2"]["repeats"].pop()
     f.sync_all()
@@ -1920,6 +1950,22 @@ def _mut_cloud_speed_2_trials(f: FixtureEnv):
 
 def _mut_cloud_speed_bad_size(f: FixtureEnv):
     f.cloud_speed_art["sizes"]["2048"] = copy.deepcopy(f.cloud_speed_art["sizes"]["1024"])
+    f.write_registries()
+
+def _mut_cloud_speed_openai_extra_1024(f: FixtureEnv):
+    extra = copy.deepcopy(f.cloud_buf_speed_art["sizes"]["8192"])
+    for i, tr in enumerate(extra["fresh"]):
+        tr["prompt_id"] = f"c_buf_1024_{i}"
+        tr["prompt_tokens"] = 1024
+    f.cloud_buf_speed_art["sizes"]["1024"] = extra
+    f.write_registries()
+
+def _mut_cloud_speed_openai_extra_short(f: FixtureEnv):
+    extra = copy.deepcopy(f.cloud_buf_speed_art["sizes"]["8192"])
+    for i, tr in enumerate(extra["fresh"]):
+        tr["prompt_id"] = f"c_buf_short_{i}"
+        tr["prompt_tokens"] = 120
+    f.cloud_buf_speed_art["sizes"]["short"] = extra
     f.write_registries()
 
 def _mut_cloud_speed_dup_pid(f: FixtureEnv):
@@ -2518,13 +2564,14 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        '`stop_reason == "capacity_exceeded"` if and only if at least one confirmed `capacity_exceeded` level (`c != 1`, `reason == "server_capacity"`, `confirmed == true`) is present',
+        '`stop_reason == "capacity_exceeded"` if and only if at least one confirmed `capacity_exceeded` doubling level (`2, 4, 8, ...`, `reason == "server_capacity"`, `confirmed == true`) is present (midpoint `capacity_exceeded` levels allowed with any `stop_reason`)',
         [
-            ("capacity_exceeded with zero capacity_exceeded levels", _mut_stage4_cap_exceeded_zero_levels, r"requires at least one confirmed capacity_exceeded level"),
+            ("capacity_exceeded with zero capacity_exceeded levels", _mut_stage4_cap_exceeded_zero_levels, r"requires at least one confirmed capacity_exceeded doubling level"),
+            ("capacity_exceeded with only midpoint c=6 capacity_exceeded", _mut_stage4_cap_midpoint_only_with_cap_stop, r"requires at least one confirmed capacity_exceeded doubling level"),
             ("capacity_exceeded wrong reason", _mut_stage4_cap_bad_reason, r"must have reason=server_capacity and confirmed=true"),
             ("capacity_exceeded confirmed=false", _mut_stage4_cap_unconfirmed, r"must have reason=server_capacity and confirmed=true"),
-            ("capacity_exceeded level with stop_reason=decline", _mut_stage4_cap_level_with_decline, r"capacity_exceeded level requires stop_reason=capacity_exceeded \(got 'decline'\)"),
-            ("capacity_exceeded level with stop_reason=safety_limit", _mut_stage4_cap_level_with_safety_limit, r"capacity_exceeded level requires stop_reason=capacity_exceeded \(got 'safety_limit'\)"),
+            ("capacity_exceeded doubling level with stop_reason=decline", _mut_stage4_cap_level_with_decline, r"capacity_exceeded at doubling level requires stop_reason=capacity_exceeded \(got 'decline'\)"),
+            ("capacity_exceeded doubling level with stop_reason=safety_limit", _mut_stage4_cap_level_with_safety_limit, r"capacity_exceeded at doubling level requires stop_reason=capacity_exceeded \(got 'safety_limit'\)"),
         ],
     ),
     (
@@ -2620,13 +2667,15 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        'cloud ready `speed.json` non-symlink SHA-256, `output_budget == 256`, required provider sizes and delivery (`Anthropic` `1024/8192/32768` `streamed` with decode timing, `OpenAI` `8192/32768` `buffered` omitting `ttft_ms`/`decode_tps`, `short` supplemental), 3 fresh trials per size, unique `prompt_id` per size, `completion_tokens >= 80`, `token_source == "provider"`, `reasoning_tokens >= 0` (`0` for `none`), and positive `prompt_tokens` (`+/- 32` on non-`short`, tolerance skipped on `short`)',
+        'cloud ready `speed.json` non-symlink SHA-256, `output_budget == 256`, required provider sizes and delivery (`Anthropic` `1024/8192/32768` `streamed` with decode timing and optional `short`, `OpenAI` exact `8192/32768` `buffered` omitting `ttft_ms`/`decode_tps`), 3 fresh trials per size, unique `prompt_id` per size, `completion_tokens >= 80`, `token_source == "provider"`, `reasoning_tokens >= 0` (`0` for `none`), and positive `prompt_tokens` (`+/- 32` on non-`short`, tolerance skipped on `short`)',
         [
             ("symlink cloud speed.json", _mut_cloud_speed_symlink, r"must not traverse symlink"),
             ("speed_sha256 mismatch", _mut_cloud_speed_sha_mismatch, r"speed_sha256 mismatch"),
             ("output_budget != 256", _mut_cloud_speed_bad_budget, r"speed metadata mismatch"),
             ("Anthropic missing required 32768", _mut_cloud_speed_anthropic_missing_size, r"ready Anthropic speed requires sizes 1024, 8192, and 32768"),
-            ("OpenAI missing required 32768", _mut_cloud_speed_openai_missing_size, r"ready OpenAI speed requires sizes 8192 and 32768"),
+            ("OpenAI missing required 32768", _mut_cloud_speed_openai_missing_size, r"ready OpenAI speed requires exactly sizes 8192 and 32768"),
+            ("OpenAI extra third size 1024", _mut_cloud_speed_openai_extra_1024, r"ready OpenAI speed requires exactly sizes 8192 and 32768"),
+            ("OpenAI extra third size short", _mut_cloud_speed_openai_extra_short, r"ready OpenAI speed requires exactly sizes 8192 and 32768"),
             ("only 2 fresh trials", _mut_cloud_speed_2_trials, r"expected 3 fresh trials"),
             ("invalid speed size 2048", _mut_cloud_speed_bad_size, r"bad speed size 2048"),
             ("duplicate prompt_id", _mut_cloud_speed_dup_pid, r"missing or duplicate prompt_id"),
@@ -2757,7 +2806,9 @@ def _p_eval_fuego_diag_validation(tc: unittest.TestCase, tmp: Path):
     zero_t = {"mode": "tp1-dflash2", "completion_tokens": 0, "prefill_ms": 0.0, "decode_ms": 0.0, "rounds": 0, "saguaro_hits": 0, "saguaro_misses": 0, "draft_ms_avg": 0.0, "verify_ms_avg": 0.0, "tok_per_sec": 0.0, "avg_tok_per_round": 0.0}
     cases = [
         ("mixed diagnostic modes", [{"choices": [{"message": {"content": "#### 2"}}], "timings": {**good_t, "mode": "tp2-dflash2"}}, {"choices": [{"message": {"content": "#### 4"}}], "timings": good_t}], r"inconsistent timings\.mode"),
-        ("reasoning-only with none", [{"choices": [{"message": {"content": "", "reasoning_content": "#### 2"}}], "timings": good_t}], r"unexpected reasoning_content emitted while reasoning_effort='none'"),
+        ("reasoning-only with none", [{"choices": [{"message": {"content": "", "reasoning_content": "#### 2"}}], "timings": good_t}], r"unexpected reasoning_content key while reasoning_effort='none'"),
+        ("empty reasoning_content key with none", [{"choices": [{"message": {"content": "#### 2", "reasoning_content": ""}}], "timings": good_t}], r"unexpected reasoning_content key while reasoning_effort='none'"),
+        ("null reasoning_content key with none", [{"choices": [{"message": {"content": "#### 2", "reasoning_content": None}}], "timings": good_t}], r"unexpected reasoning_content key while reasoning_effort='none'"),
         ("negative prefill_ms", [{"choices": [{"message": {"content": "#### 2"}}], "timings": {**good_t, "prefill_ms": -1.0}}], r"timings\.prefill_ms must be finite >= 0"),
         ("missing prefill_ms", [{"choices": [{"message": {"content": "#### 2"}}], "timings": {k: v for k, v in good_t.items() if k != "prefill_ms"}}], r"timings\.prefill_ms must be finite >= 0"),
         ("nan prefill_ms", [{"choices": [{"message": {"content": "#### 2"}}], "timings": {**good_t, "prefill_ms": float("nan")}}], r"timings\.prefill_ms must be finite >= 0"),
@@ -2808,6 +2859,15 @@ def _p_eval_fuego_parity_empty_or_mismatch(tc: unittest.TestCase, tmp: Path):
              mock.patch.object(eval_fuego, "post_chat", side_effect=bad_parity):
             with tc.assertRaisesRegex(RuntimeError, pat):
                 eval_fuego.main()
+    # Parity also forbids the reasoning_content key (non-empty, empty, or null) when reasoning_effort="none".
+    for rc_val in ("step", "", None):
+        def bad_parity_rc(url, model, msgs, max_tokens=512, temperature=0.0, use_spec=True, reasoning_effort="none", _rc=rc_val):
+            return {"choices": [{"message": {"content": "same", "reasoning_content": _rc}}], "timings": {"mode": "tp1-dflash2" if use_spec else "tp1-ar"}}
+        with tc.subTest(parity_rc=rc_val):
+            with mock.patch.object(sys, "argv", ["eval_fuego.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--gsm8k", "0", "--humaneval", "0", "--parity-prompts", "1"]), \
+                 mock.patch.object(eval_fuego, "post_chat", side_effect=bad_parity_rc):
+                with tc.assertRaisesRegex(RuntimeError, r"unexpected reasoning_content key while reasoning_effort='none'"):
+                    eval_fuego.main()
 
 def _p_eval_fuego_short_dataset(tc: unittest.TestCase, tmp: Path):
     ed = tmp / "evaldata"
@@ -2978,8 +3038,15 @@ def _p_sse_reader_contract(tc: unittest.TestCase, tmp: Path):
     def _raw(s: str) -> bytes:
         return f"data: {s}\n".encode("utf-8")
 
-    valid_usage = {"prompt_tokens": 100, "completion_tokens": 32, "completion_tokens_details": {"reasoning_tokens": 0}}
-    valid_timings = {"mode": "tp1-dflash2", "prefill_ms": 20.0, "cached_prefix_tokens": 0}
+    valid_usage = {
+        "prompt_tokens": 100, "completion_tokens": 32, "total_tokens": 132,
+        "prompt_tokens_details": {"cached_tokens": 0},
+        "completion_tokens_details": {"reasoning_tokens": 0},
+    }
+    valid_timings = {
+        "mode": "tp1-dflash2", "prefill_ms": 20.0,
+        "prompt_tokens": 100, "cached_prefix_tokens": 0, "completion_tokens": 32,
+    }
     tok_ev = _ev({"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}]})
     done_ev = _ev({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": valid_usage, "timings": valid_timings})
     done_term = [b"data: [DONE]\n", b"\n"]
@@ -3006,17 +3073,21 @@ def _p_sse_reader_contract(tc: unittest.TestCase, tmp: Path):
         *_ev({
             "id": "chatcmpl-fuego-ds-1700000000000", "object": "chat.completion.chunk", "model": "deepseek-v4.1-flash",
             "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 120, "completion_tokens": 40, "total_tokens": 160, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 12}},
-            "timings": {"prompt_tokens": 120, "cached_prefix_tokens": 0, "completion_tokens": 52, "prefill_ms": 30.0, "decode_ms": 300.0, "tok_per_sec": 173.3, "rounds": 15, "avg_tok_per_round": 3.47, "draft_ms_avg": 2.5, "verify_ms_avg": 11.0, "saguaro_hits": 0, "saguaro_misses": 0, "mode": "ds1214-tp4-switch-dspark"},
+            "usage": {"prompt_tokens": 120, "completion_tokens": 32, "total_tokens": 161, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 9}},
+            "timings": {"prompt_tokens": 120, "cached_prefix_tokens": 0, "completion_tokens": 43, "prefill_ms": 30.0, "decode_ms": 300.0, "tok_per_sec": 173.3, "rounds": 15, "avg_tok_per_round": 3.47, "draft_ms_avg": 2.5, "verify_ms_avg": 11.0, "saguaro_hits": 0, "saguaro_misses": 0, "mode": "ds1214-tp4-switch-dspark"},
         }),
         *done_term,
     ]
     m_res = sse_reader.read_sse_stream(muse_server_stream, max_tokens=256, reasoning_effort="none")
     tc.assertEqual((m_res["prompt_tokens"], m_res["completion_tokens"], m_res["reasoning_tokens"], m_res["finish_reason"], m_res["_text"]), (100, 32, 0, "stop", "Hello"))
     d_res = sse_reader.read_sse_stream(ds_server_stream, max_tokens=256, reasoning_effort="enabled", max_reasoning_tokens=512)
-    tc.assertEqual((d_res["prompt_tokens"], d_res["completion_tokens"], d_res["reasoning_tokens"], d_res["finish_reason"], d_res["_text"]), (120, 40, 12, "stop", "answer"))
+    tc.assertEqual((d_res["prompt_tokens"], d_res["completion_tokens"], d_res["reasoning_tokens"], d_res["finish_reason"], d_res["_text"]), (120, 32, 9, "stop", "answer"))
     empty_ok = sse_reader.read_sse_stream(
-        [*_ev({"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 0, "completion_tokens_details": {"reasoning_tokens": 0}}, "timings": valid_timings}), *done_term],
+        [*_ev({
+            "choices": [{"delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 0, "total_tokens": 10, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}},
+            "timings": {**valid_timings, "prompt_tokens": 10, "completion_tokens": 1},
+        }), *done_term],
         max_tokens=16, reasoning_effort="none", allow_empty_completion=True,
     )
     tc.assertEqual(empty_ok["completion_tokens"], 0)
@@ -3121,9 +3192,32 @@ def _p_sse_reader_contract(tc: unittest.TestCase, tmp: Path):
         ("missing reasoning_tokens", _sse_lines(rt="__MISSING__"), {}, r"Missing reasoning_tokens"),
         ("negative reasoning_tokens", _sse_lines(rt=-1), {}, r"Invalid reasoning_tokens"),
         ("bool reasoning_tokens", _sse_lines(rt=False), {}, r"Invalid reasoning_tokens"),
-        ("reasoning_content when effort=none", _sse_lines(reasoning_content="thought"), {"reasoning_effort": "none"}, r"Unexpected reasoning_content emitted"),
+        ("reasoning_content when effort=none", _sse_lines(reasoning_content="thought"), {"reasoning_effort": "none"}, r"Unexpected reasoning_content key in SSE delta"),
+        ("empty reasoning_content key when effort=none", _sse_lines(reasoning_content=""), {"reasoning_effort": "none"}, r"Unexpected reasoning_content key in SSE delta"),
+        ("null reasoning_content key when effort=none", _sse_lines(reasoning_content=None), {"reasoning_effort": "none"}, r"Unexpected reasoning_content key in SSE delta"),
+        ("empty reasoning_content key in LAST delta when effort=none", _sse_lines(last_delta={"reasoning_content": ""}), {"reasoning_effort": "none"}, r"Unexpected reasoning_content key in SSE delta"),
+        ("null reasoning_content key in LAST delta when effort=none", _sse_lines(last_delta={"reasoning_content": None}), {"reasoning_effort": "none"}, r"Unexpected reasoning_content key in SSE delta"),
         ("non-zero reasoning_tokens when effort=none", _sse_lines(rt=4), {"reasoning_effort": "none"}, r"Emitted reasoning_tokens=4 while reasoning_effort='none'"),
         ("Thinking On over budget", _sse_lines(completion_tokens=40, rt=100), {"max_tokens": 32, "reasoning_effort": "medium", "max_reasoning_tokens": 64}, r"Token total \(40 \+ 100\) exceeds 96"),
+        # LAST usage/timings cross-checks: one bad stream per equation with two values each valid alone
+        ("usage.prompt_tokens != timings.prompt_tokens", _sse_lines(prompt_tokens=100, timings_prompt_tokens=99), {}, r"usage\.prompt_tokens \(100\) != timings\.prompt_tokens \(99\)"),
+        ("usage.prompt_tokens_details.cached_tokens != timings.cached_prefix_tokens", _sse_lines(prompt_tokens=100, usage_cached=68, cached_prefix_tokens=0), {}, r"usage\.prompt_tokens_details\.cached_tokens \(68\) != timings\.cached_prefix_tokens \(0\)"),
+        ("usage.total_tokens != prompt + completion + reasoning (none)", _sse_lines(prompt_tokens=100, completion_tokens=32, rt=0, total_tokens=133), {}, r"usage\.total_tokens \(133\) != prompt_tokens \+ completion_tokens \+ reasoning_tokens \(132\)"),
+        ("usage.total_tokens != prompt + completion + reasoning (thinking)", _sse_lines(prompt_tokens=100, completion_tokens=32, rt=9, total_tokens=132, timings_completion_tokens=41), {"max_tokens": 64, "reasoning_effort": "enabled", "max_reasoning_tokens": 64}, r"usage\.total_tokens \(132\) != prompt_tokens \+ completion_tokens \+ reasoning_tokens \(141\)"),
+        ("completion_tokens + reasoning_tokens > timings.completion_tokens", _sse_lines(prompt_tokens=100, completion_tokens=32, rt=9, timings_completion_tokens=40), {"max_tokens": 64, "reasoning_effort": "enabled", "max_reasoning_tokens": 64}, r"completion_tokens \+ reasoning_tokens \(41\) > timings\.completion_tokens \(40\)"),
+        ("cached_tokens > prompt_tokens", _sse_lines(prompt_tokens=100, usage_cached=101, cached_prefix_tokens=101), {}, r"cached_tokens \(101\) exceeds prompt_tokens \(100\)"),
+        # Required LAST usage/timings fields and exact whole-number checks
+        ("missing usage.prompt_tokens_details", _sse_lines(usage_ptd="__MISSING__"), {}, r"Missing prompt_tokens_details in SSE usage"),
+        ("null usage.prompt_tokens_details", _sse_lines(usage_ptd=None), {}, r"Expected JSON object for SSE usage\.prompt_tokens_details"),
+        ("missing usage.prompt_tokens_details.cached_tokens", _sse_lines(usage_ptd={}), {}, r"Missing prompt_tokens_details\.cached_tokens in SSE usage"),
+        ("bool usage.prompt_tokens_details.cached_tokens", _sse_lines(usage_cached=False), {}, r"Invalid prompt_tokens_details\.cached_tokens in SSE usage"),
+        ("float usage.prompt_tokens_details.cached_tokens", _sse_lines(usage_cached=0.0), {}, r"Invalid prompt_tokens_details\.cached_tokens in SSE usage"),
+        ("missing usage.total_tokens", _sse_lines(total_tokens="__MISSING__"), {}, r"Missing total_tokens in SSE usage"),
+        ("bool usage.total_tokens", _sse_lines(total_tokens=True), {}, r"Invalid total_tokens in SSE usage"),
+        ("float usage.total_tokens", _sse_lines(total_tokens=132.0), {}, r"Invalid total_tokens in SSE usage"),
+        ("missing timings.prompt_tokens", _sse_lines(timings_prompt_tokens="__MISSING__"), {}, r"Missing timings\.prompt_tokens in LAST SSE event"),
+        ("missing timings.cached_prefix_tokens", _sse_lines(cached_prefix_tokens="__MISSING__", usage_cached=0), {}, r"Missing timings\.cached_prefix_tokens in LAST SSE event"),
+        ("missing timings.completion_tokens", _sse_lines(timings_completion_tokens="__MISSING__"), {}, r"Missing timings\.completion_tokens in LAST SSE event"),
     ]
     for name, lines, kw, pat in bad_streams:
         opts = {"max_tokens": 32, "reasoning_effort": "none"}
@@ -3169,24 +3263,21 @@ def _p_sse_reader_contract(tc: unittest.TestCase, tmp: Path):
         muse_context_sweep.main()
 
 def _p_cached_prefix_required(tc: unittest.TestCase, tmp: Path):
-    # 1. Context sweep sse_chat requires timings.cached_prefix_tokens
-    bad = _sse_lines(cached_prefix_tokens="__MISSING__")
+    # 1. Context sweep sse_chat requires timings.cached_prefix_tokens (enforced in read_sse_stream)
+    bad = _sse_lines(cached_prefix_tokens="__MISSING__", usage_cached=0)
     with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
-        with tc.assertRaisesRegex(RuntimeError, r"Missing cached_prefix_tokens in timings"):
+        with tc.assertRaisesRegex(RuntimeError, r"Missing timings\.cached_prefix_tokens in LAST SSE event"):
             muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="none")
     # 2. ds1214_head_to_head workloads (call 2) and prefix probe Turn 2 (call 12) require timings.cached_prefix_tokens
-    for target_call, pat in (
-        (2, r"Workload .* missing measured timings\.cached_prefix_tokens"),
-        (12, r"Prefix probe turn2 missing measured timings\.cached_prefix_tokens"),
-    ):
+    for target_call in (2, 12):
         calls = [0]
         def h2h_http(req, timeout=None, _t=target_call):
             calls[0] += 1
-            return _FakeSSEResp(_sse_lines(cached_prefix_tokens="__MISSING__" if calls[0] == _t else 0, completion_tokens=256))
+            return _FakeSSEResp(_sse_lines(cached_prefix_tokens="__MISSING__" if calls[0] == _t else 0, usage_cached=0, completion_tokens=256))
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", NEW_REV, "--concurrency", "1", "--out", str(tmp / "c.json")]), \
              mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864, ["none"])), \
              mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=h2h_http):
-            with tc.assertRaisesRegex(RuntimeError, pat):
+            with tc.assertRaisesRegex(RuntimeError, r"Missing timings\.cached_prefix_tokens in LAST SSE event"):
                 ds1214_head_to_head.main()
 
 def _p_prefill_ms_required(tc: unittest.TestCase, tmp: Path):
@@ -3202,16 +3293,17 @@ def _p_prefill_ms_required(tc: unittest.TestCase, tmp: Path):
                 ds1214_head_to_head.main()
     # Cold prefill cached_prefix_tokens: non-Muse allows only 0; Muse allows 0 or 68.
     for model_name, bad_cached, pat in (
-        ("deepseek-v4.1-flash", "__MISSING__", r"Prefill ~512 timings\.cached_prefix_tokens must be 0"),
+        ("deepseek-v4.1-flash", "__MISSING__", r"Missing timings\.cached_prefix_tokens in LAST SSE event"),
         ("deepseek-v4.1-flash", 68, r"Prefill ~512 timings\.cached_prefix_tokens must be 0"),
         ("deepseek-v4.1-flash", False, r"Invalid timings\.cached_prefix_tokens"),
-        ("muse-glimmer-1.5-30b-nvfp4", "__MISSING__", r"Prefill ~512 timings\.cached_prefix_tokens must be 0 or 68"),
+        ("muse-glimmer-1.5-30b-nvfp4", "__MISSING__", r"Missing timings\.cached_prefix_tokens in LAST SSE event"),
         ("muse-glimmer-1.5-30b-nvfp4", 69, r"Prefill ~512 timings\.cached_prefix_tokens must be 0 or 68"),
     ):
         calls = [0]
         def h2h_http_cached(req, timeout=None, _c=bad_cached):
             calls[0] += 1
-            return _FakeSSEResp(_sse_lines(cached_prefix_tokens=_c if calls[0] == 7 else 0, completion_tokens=256))
+            uc = 0 if _c in ("__MISSING__", False) else _c
+            return _FakeSSEResp(_sse_lines(cached_prefix_tokens=_c if calls[0] == 7 else 0, usage_cached=uc if calls[0] == 7 else 0, completion_tokens=256))
         with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", model_name, "--label", "t", "--engine-revision", NEW_REV, "--concurrency", "1", "--out", str(tmp / "pcached.json")]), \
              mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=(model_name, 36864, ["none"])), \
              mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=h2h_http_cached):
@@ -3502,7 +3594,7 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     ("`muse_context_sweep.py` stops if `timings.mode` is missing or changes across trials", _p_cs_timings_mode),
     # Row 2
     ("`eval_fuego.py` rejects negative or non-finite `--temperature`", _p_eval_fuego_bad_temp),
-    ('`eval_fuego.py` validates every diagnostic reply before scoring (consistent non-empty `timings.mode`, no `reasoning_content` when `reasoning_effort == "none"`, whole-number non-negative `completion_tokens`/`rounds` and finite non-negative timings (including `prefill_ms`) with positive `rounds`/`decode_ms`/`tok_per_sec` when `completion_tokens >= 2`)', _p_eval_fuego_diag_validation),
+    ('`eval_fuego.py` validates every diagnostic reply before scoring (consistent non-empty `timings.mode`, no `reasoning_content` key (even empty or null) when `reasoning_effort == "none"`, whole-number non-negative `completion_tokens`/`rounds` and finite non-negative timings (including `prefill_ms`) with positive `rounds`/`decode_ms`/`tok_per_sec` when `completion_tokens >= 2`)', _p_eval_fuego_diag_validation),
     ("`eval_fuego.py` writes `temperature` and `parity_tokens`, runs parity at `temperature = 0.0` (`use_spec=False` vs `True`), verifies each arm reports the requested mode (AR vs consistent non-AR), and sets `exact_match_ar = false` on empty or mismatched outputs", _p_eval_fuego_parity_empty_or_mismatch),
     ("`eval_fuego.py` stops if `gsm8k_test.jsonl` or `humaneval.jsonl` has fewer rows than requested", _p_eval_fuego_short_dataset),
     # Row 3
@@ -3513,7 +3605,7 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     ("`eval_broad.py --protocol` uses each suite's manifest `max_tokens`, sends `use_spec = true`, and never sends `max_reasoning_tokens` in `post_chat`", _p_eval_broad_post_chat_fields),
     # Row 4
     ("both Stage 3 programs hardcode `temperature = 0.0` and check `--reasoning-effort` against `/v1/models` `supported_reasoning_efforts` (stopping if missing, not a list, or effort not in it) and `--max-reasoning-tokens` (`1..16384`, forbidden for `none`)", _p_stage3_temp_and_effort_args),
-    ('`bench/sse_reader.py` (used by both Stage 3 programs and through `muse_context_sweep.py` by Stage 4) accepts only streams matching this rule: stream = any number of TEXT events, then exactly one LAST event, then exactly one "data: [DONE]" event, then nothing. event = one "data:" line (removing at most one leading ASCII space) and one empty line behind it, with ":" comment lines (each followed by one empty line) allowed before and between events. TEXT = one JSON object, exactly one choice (index 0 or absent), finish_reason null, the keys usage and timings are not there (null counts as there), no error. LAST = one JSON object, exactly one choice (index 0 or absent), finish_reason "stop" or "length", usage and timings there as JSON objects, no error. Other top-level keys (id, object, model, created) are ignored. Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere). Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309). Token counts come only as exact ints from usage with no fallback to timings (equal reasoning_tokens when both usage.reasoning_tokens and completion_tokens_details.reasoning_tokens are present), timings keeps only the 13 known fields with validated types and non-negative values, measured requests require visible content (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content and non-zero reasoning_tokens, and Thinking On requires completion_tokens + reasoning_tokens <= max_tokens + max_reasoning_tokens.', _p_sse_reader_contract),
+    ('`bench/sse_reader.py` (used by both Stage 3 programs and through `muse_context_sweep.py` by Stage 4) accepts only streams matching this rule: stream = any number of TEXT events, then exactly one LAST event, then exactly one "data: [DONE]" event, then nothing. event = one "data:" line (removing at most one leading ASCII space) and one empty line behind it, with ":" comment lines (each followed by one empty line) allowed before and between events. TEXT = one JSON object, exactly one choice (index 0 or absent), finish_reason null, the keys usage and timings are not there (null counts as there), no error. LAST = one JSON object, exactly one choice (index 0 or absent), finish_reason "stop" or "length", usage and timings there as JSON objects, no error. Other top-level keys (id, object, model, created) are ignored. Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere). Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309). Token counts come only as exact ints from usage with no fallback to timings (equal reasoning_tokens when both usage.reasoning_tokens and completion_tokens_details.reasoning_tokens are present), and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens <= timings.completion_tokens). timings keeps only the 13 known fields with validated types and non-negative values, measured requests require visible content (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids the reasoning_content key (even empty or null) and non-zero reasoning_tokens, and Thinking On requires completion_tokens + reasoning_tokens <= max_tokens + max_reasoning_tokens.', _p_sse_reader_contract),
     ("`timings.cached_prefix_tokens` is required in workloads, prefix probe Turn 2, and every context-sweep request", _p_cached_prefix_required),
     ("`timings.prefill_ms` and cold `timings.cached_prefix_tokens` (`0`, or `0`/`68` for Muse) are required in every prefill request, recording `cached_prefix_tokens` and `prefill_tps = 1000 * (prompt_tokens - cached_prefix_tokens) / prefill_ms`", _p_prefill_ms_required),
     ('Thinking On `finish_reason != "stop"` stops in workloads, prefix probe (checking Turn 1 before Turn 2 is sent), and context-sweep trials', _p_thinking_finish_reason_stop),
@@ -3595,6 +3687,93 @@ class TestProtocolTableClaims(unittest.TestCase):
             validate.validate()
         finally:
             env.close()
+
+    def test_stage4_real_program_midpoint_capacity_exceeded_accepted(self):
+        """Real muse_concurrency_sweep.main() output where doubling ends in decline or safety_limit
+        and midpoint refinement (c=6) hits confirmed capacity_exceeded must be accepted by validate.py."""
+        import time
+        import urllib.error
+
+        for scenario, max_safe, wall_by_c, expected_stop, expected_peak in (
+            # 1, 2, 4 rise (anchor ~40 tok/s; c=2 -> ~12800, c=4 -> ~25600), c=8 declines (~12800 <= 25600),
+            # then midpoint c=3 succeeds and midpoint c=6 hits HTTP 507 twice.
+            ("decline", 32, {2: 0.04, 4: 0.04, 8: 0.16, 3: 0.05}, "decline", 4),
+            # 1, 2, 4, 8 rise until safety_limit=8, then midpoint c=6 hits HTTP 507 twice.
+            ("safety_limit", 8, {2: 0.08, 4: 0.06, 8: 0.04}, "safety_limit", 8),
+        ):
+            with self.subTest(scenario=scenario):
+                env = FixtureEnv()
+                try:
+                    anchor_path = env.root / env.speed_none_rel
+                    out_path = env.root / f"real_stage4_{scenario}.json"
+                    model = env.speed_none_art["model"]
+                    rev = env.speed_none_art["engine_revision"]
+
+                    class _TimedSSE:
+                        def __init__(self, lines, delay_s):
+                            self._lines = lines
+                            self._delay_s = delay_s
+                        def __enter__(self):
+                            def gen():
+                                if self._delay_s > 0:
+                                    time.sleep(self._delay_s / 2.0)
+                                yield self._lines[0]
+                                yield self._lines[1]
+                                if self._delay_s > 0:
+                                    time.sleep(self._delay_s / 2.0)
+                                for ln in self._lines[2:]:
+                                    yield ln
+                            return gen()
+                        def __exit__(self, *a):
+                            return False
+
+                    def fake_urlopen(req, timeout=None):
+                        body = json.loads(req.data.decode("utf-8"))
+                        user_msg = body["messages"][0]["content"]
+                        if user_msg.startswith(("Say ready", "Reset conc ", "[CONC_CAL_")):
+                            return _FakeSSEResp(_sse_lines(prompt_tokens=1024 if user_msg.startswith("[CONC_CAL_") else 10, completion_tokens=0, content=None))
+                        m = re.search(r"_C(\d+)_", user_msg)
+                        assert m, f"Unexpected prompt: {user_msg[:80]}"
+                        c_val = int(m.group(1))
+                        if c_val == 6:
+                            raise urllib.error.HTTPError(req.full_url, 507, "Insufficient Storage", {}, None)
+                        return _TimedSSE(
+                            _sse_lines(prompt_tokens=1024, completion_tokens=256, finish_reason="length"),
+                            wall_by_c[c_val],
+                        )
+
+                    argv = [
+                        "muse_concurrency_sweep.py",
+                        "--url", "http://127.0.0.1:18080",
+                        "--setup", "muse1",
+                        "--topology", "local",
+                        "--engine-revision", rev,
+                        "--anchor-speed-json", str(anchor_path),
+                        "--sizes", "1024",
+                        "--reps", "3",
+                        "--max-tokens", "256",
+                        "--max-safe-concurrency", str(max_safe),
+                        "--out", str(out_path),
+                    ]
+                    with mock.patch.object(sys, "argv", argv), \
+                         mock.patch.object(muse_concurrency_sweep, "detect_model", return_value=model), \
+                         mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=fake_urlopen):
+                        muse_concurrency_sweep.main()
+
+                    produced = json.loads(out_path.read_text(encoding="utf-8"))
+                    sz_out = produced["sizes"]["1024"]
+                    self.assertEqual(sz_out["stop_reason"], expected_stop)
+                    self.assertEqual(sz_out["peak_concurrency"], expected_peak)
+                    self.assertEqual(
+                        sz_out["levels"]["6"],
+                        {"status": "capacity_exceeded", "reason": "server_capacity", "confirmed": True},
+                    )
+                    # Validate the exact file produced by muse_concurrency_sweep.main() through validate.py
+                    env.stage4_art = produced
+                    env.sync_all()
+                    validate.validate()
+                finally:
+                    env.close()
 
     def test_stage4_helper_behaviors(self):
         with tempfile.TemporaryDirectory() as td:

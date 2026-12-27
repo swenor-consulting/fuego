@@ -144,9 +144,6 @@ def main():
     for name, prompt, max_tok in WORKLOADS:
         res = sse_chat(args.url, model, [{"role": "user", "content": prompt}], max_tok, extra=workload_extra, api_key=api_key)
         res.pop("_text", None)
-        wl_cached = (res.get("timings") or {}).get("cached_prefix_tokens")
-        if type(wl_cached) is not int or wl_cached < 0:
-            raise RuntimeError(f"Workload {name} missing measured timings.cached_prefix_tokens (got {wl_cached!r})")
         if max_rsn is not None and res["finish_reason"] != "stop":
             raise RuntimeError(
                 f"Workload {name} ended with finish_reason={res['finish_reason']!r} (must be 'stop' for thinking runs; budget reached)"
@@ -176,8 +173,8 @@ def main():
         ptok = res["prompt_tokens"]
         if ptok <= 0:
             raise RuntimeError(f"Prefill ~{target_len} missing measured prompt_tokens")
-        pf_cached = (res.get("timings") or {}).get("cached_prefix_tokens")
-        if type(pf_cached) is not int or pf_cached not in allowed_cold_cached:
+        pf_cached = res["timings"]["cached_prefix_tokens"]
+        if pf_cached not in allowed_cold_cached:
             allowed_desc = "0 or 68" if model.startswith("muse") else "0"
             raise RuntimeError(
                 f"Prefill ~{target_len} timings.cached_prefix_tokens must be {allowed_desc} (got {pf_cached!r})"
@@ -231,9 +228,7 @@ def main():
         raise RuntimeError(
             f"Prefix probe turn2 ended with finish_reason={t2['finish_reason']!r} (must be 'stop' for thinking runs; budget reached)"
         )
-    t2_cached = (t2.get("timings") or {}).get("cached_prefix_tokens")
-    if type(t2_cached) is not int or t2_cached < 0:
-        raise RuntimeError(f"Prefix probe turn2 missing measured timings.cached_prefix_tokens (got {t2_cached!r})")
+    t2_cached = t2["timings"]["cached_prefix_tokens"]
     pc_rec = {
         "turn1_ttft_ms": t1["ttft_ms"],
         "turn2_ttft_ms": t2["ttft_ms"],

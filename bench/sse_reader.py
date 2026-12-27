@@ -8,7 +8,8 @@ LAST = one JSON object, exactly one choice (index 0 or absent), finish_reason "s
 Other top-level keys (id, object, model, created) are ignored.
 Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere).
 Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309).
-Token counts come only as exact ints from usage with no fallback to timings (equal reasoning_tokens when both usage.reasoning_tokens and completion_tokens_details.reasoning_tokens are present), timings keeps only the 13 known fields with validated types and non-negative values, measured requests require visible content (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content and non-zero reasoning_tokens, and Thinking On requires completion_tokens + reasoning_tokens <= max_tokens + max_reasoning_tokens.
+Token counts come only as exact ints from usage with no fallback to timings (equal reasoning_tokens when both usage.reasoning_tokens and completion_tokens_details.reasoning_tokens are present), and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens <= timings.completion_tokens).
+timings keeps only the 13 known fields with validated types and non-negative values, measured requests require visible content (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids the reasoning_content key (even empty or null) and non-zero reasoning_tokens, and Thinking On requires completion_tokens + reasoning_tokens <= max_tokens + max_reasoning_tokens.
 """
 import json
 import math
@@ -228,19 +229,17 @@ def read_sse_stream(
 
         if "delta" in ch:
             delta = _require_obj(ch["delta"], "SSE delta")
+            if reasoning_effort == "none" and "reasoning_content" in delta:
+                raise RuntimeError("Unexpected reasoning_content key in SSE delta while reasoning_effort='none'")
             for field in ("reasoning_content", "content"):
                 val = delta.get(field)
                 if val is not None:
                     if not isinstance(val, str):
                         raise RuntimeError(f"Expected string for SSE {field}, got {type(val).__name__}")
-                    if val:
-                        if field == "reasoning_content":
-                            if reasoning_effort == "none":
-                                raise RuntimeError("Unexpected reasoning_content emitted while reasoning_effort='none'")
-                        else:
-                            if t_first is None:
-                                t_first = time.perf_counter()
-                            text_parts.append(val)
+                    if val and field == "content":
+                        if t_first is None:
+                            t_first = time.perf_counter()
+                        text_parts.append(val)
 
     if need_blank is not None:
         raise RuntimeError(f"Unterminated SSE {need_blank} (missing trailing empty line)")
@@ -281,6 +280,21 @@ def read_sse_stream(
         raise RuntimeError(f"Conflicting reasoning_tokens in SSE usage: {top_rt} vs completion_tokens_details {ctd_rt}")
     reasoning_toks = ctd_rt if has_ctd else top_rt
 
+    if "prompt_tokens_details" not in usage:
+        raise RuntimeError("Missing prompt_tokens_details in SSE usage")
+    ptd = _require_obj(usage["prompt_tokens_details"], "SSE usage.prompt_tokens_details")
+    if "cached_tokens" not in ptd:
+        raise RuntimeError("Missing prompt_tokens_details.cached_tokens in SSE usage")
+    usage_cached = ptd["cached_tokens"]
+    if type(usage_cached) is not int or usage_cached < 0:
+        raise RuntimeError(f"Invalid prompt_tokens_details.cached_tokens in SSE usage (expected non-negative int, got {usage_cached!r})")
+
+    if "total_tokens" not in usage:
+        raise RuntimeError("Missing total_tokens in SSE usage")
+    total_toks = usage["total_tokens"]
+    if type(total_toks) is not int or total_toks < 0:
+        raise RuntimeError(f"Invalid total_tokens in SSE usage (expected non-negative int, got {total_toks!r})")
+
     if reasoning_effort == "none" and reasoning_toks != 0:
         raise RuntimeError(f"Emitted reasoning_tokens={reasoning_toks} while reasoning_effort='none'")
     if max_reasoning_tokens is not None and comp_toks + reasoning_toks > max_tokens + max_reasoning_tokens:
@@ -301,6 +315,27 @@ def read_sse_stream(
             if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
                 raise RuntimeError(f"Invalid timings.{k} (expected finite non-negative number, got {v!r})")
         clean_timings[k] = v
+
+    for req_k in ("prompt_tokens", "cached_prefix_tokens", "completion_tokens"):
+        if req_k not in clean_timings:
+            raise RuntimeError(f"Missing timings.{req_k} in LAST SSE event")
+
+    if usage_cached > prompt_toks:
+        raise RuntimeError(f"SSE cached_tokens ({usage_cached}) exceeds prompt_tokens ({prompt_toks})")
+    if prompt_toks != clean_timings["prompt_tokens"]:
+        raise RuntimeError(f"SSE usage.prompt_tokens ({prompt_toks}) != timings.prompt_tokens ({clean_timings['prompt_tokens']})")
+    if usage_cached != clean_timings["cached_prefix_tokens"]:
+        raise RuntimeError(
+            f"SSE usage.prompt_tokens_details.cached_tokens ({usage_cached}) != timings.cached_prefix_tokens ({clean_timings['cached_prefix_tokens']})"
+        )
+    if total_toks != prompt_toks + comp_toks + reasoning_toks:
+        raise RuntimeError(
+            f"SSE usage.total_tokens ({total_toks}) != prompt_tokens + completion_tokens + reasoning_tokens ({prompt_toks + comp_toks + reasoning_toks})"
+        )
+    if comp_toks + reasoning_toks > clean_timings["completion_tokens"]:
+        raise RuntimeError(
+            f"SSE completion_tokens + reasoning_tokens ({comp_toks + reasoning_toks}) > timings.completion_tokens ({clean_timings['completion_tokens']})"
+        )
 
     decode_tps = ((comp_toks - 1) / gen_s) if comp_toks > 1 else (comp_toks / max(total_ms * 1e-3, 1e-6))
     return {
