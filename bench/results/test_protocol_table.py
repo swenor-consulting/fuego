@@ -14,6 +14,7 @@ Parses "## What the program checks" directly from bench/TESTING_PROTOCOL.md and 
 import contextlib
 import copy
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -2341,7 +2342,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        "exact `model` and `topology` across Stages 1–4, and exact `mode` on Stage 1, Stage 2, and Stage 3 workloads and `context_sweep`",
+        "exact `model` and `topology` across Stages 1–4, and matching `mode_setup` on Stage 1, Stage 2, and Stage 3 workloads and `context_sweep`",
         [
             ("stage1.json wrong model", _mut_stage1_wrong_model, r"stage1: artifact mismatch model"),
             ("stage1.json wrong topology", _mut_stage1_wrong_topology, r"stage1: artifact mismatch topology"),
@@ -2407,7 +2408,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        "`stage1.json` matching `model`, `topology`, `mode`, and `engine_revision`",
+        "`stage1.json` matching `model`, `topology`, `mode_setup`, and `engine_revision`",
         [
             ("wrong model", _mut_stage1_wrong_model, r"stage1: artifact mismatch model"),
             ("wrong topology", _mut_stage1_wrong_topology, r"stage1: artifact mismatch topology"),
@@ -2723,7 +2724,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
     ),
     # Row 6
     (
-        "required `cloud_v1.json` with exact top-level keys, exact integer `version == 1`, and original `none` `protocol_sha256`",
+        "required `cloud_v1.json` with exact top-level keys, exact integer `version == 1`, and the digest of the manifest in this repository for `none`",
         [
             ("missing cloud_v1.json", _mut_cloud_missing_file, r"cloud_v1\.json: missing artifact"),
             ("unexpected top-level key", _mut_cloud_extra_top_key, r"cloud_v1\.json: unexpected top-level keys"),
@@ -2752,7 +2753,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        "valid calendar UTC `measured_at`, valid `reasoning_effort`, and matching original per-effort `protocol_sha256`",
+        "valid calendar UTC `measured_at`, valid `reasoning_effort`, and the digest of the manifest in this repository for each effort",
         [
             ("non-UTC measured_at", _mut_cloud_bad_measured_at, r"invalid measured_at"),
             ("impossible calendar date measured_at (2026-02-31)", _mut_invalid_calendar_cloud_measured_at, r"invalid measured_at"),
@@ -2875,7 +2876,6 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
             ("unknown key in concurrency_sweep.json", _mut_schema_unknown_key_stage4, r"unexpected keys \['extra'\]"),
             ("missing scores.gsm8k in local eval.json", lambda f: (f.eval_none_art["scores"].pop("gsm8k"), f.sync_all()), r"quality\.muse1\.scores: missing required keys \['gsm8k'\]"),
             ("missing scores.humaneval in local eval.json", lambda f: (f.eval_none_art["scores"].pop("humaneval"), f.sync_all()), r"quality\.muse1\.scores: missing required keys \['humaneval'\]"),
-            ("stage4 max_seq disagrees with anchor context_sweep", lambda f: (f.stage4_art.__setitem__("max_seq", 49152), f.sync_all()), r"concurrency_sweep\.muse1\.anchor: artifact mismatch max_seq"),
             ("object under number field", _mut_schema_obj_under_number, r"avg_tok_per_round: expected finite number, got dict"),
             ("object under int field", _mut_schema_obj_under_int, r"slot: expected int, got dict"),
             ("bool under number field", _mut_schema_bool_under_number, r"avg_acc: expected finite number, got bool"),
@@ -2920,6 +2920,22 @@ def _p_stage3_max_model_len(tc: unittest.TestCase, tmp: Path):
 
 def _p_cs_timings_mode(tc: unittest.TestCase, tmp: Path):
     # Call 1 is warmup (ignores mode); calls 2+ are the reset/fresh/followup trials.
+    # Same mode_setup with different execution way (tp1-dflash2 then tp1-specsched) is accepted.
+    ok_modes = iter(["tp1-dflash2", "tp1-specsched"])
+    ok_n = [0]
+    def ok_sse(url, model, msgs, max_tokens=256, reasoning_effort="none", max_reasoning_tokens=None, allow_empty_completion=False):
+        ok_n[0] += 1
+        if ok_n[0] == 1 or allow_empty_completion:
+            return {"prompt_tokens": 6, "cached_prefix_tokens": 0, "completion_tokens": 2, "reasoning_tokens": 0, "ttft_ms": 1.0, "decode_tps": 10.0, "total_ms": 2.0, "finish_reason": "stop", "mode": "tp1-specsched", "_text": "ok"}
+        return {"prompt_tokens": 1024, "cached_prefix_tokens": 0, "completion_tokens": 256, "reasoning_tokens": 0, "ttft_ms": 50.0, "decode_tps": 100.0, "total_ms": 2600.0, "finish_reason": "length", "mode": next(ok_modes, "tp1-dflash2"), "_text": "answer"}
+    out_ok = tmp / "cs_mode_ok.json"
+    with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", NEW_REV, "--sizes", "1024", "--reps", "1", "--out", str(out_ok)]), \
+         mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("m", 36864, ["none"])), \
+         mock.patch.object(muse_context_sweep, "build_prompt_for_target", return_value="CAL\nbody"), \
+         mock.patch.object(muse_context_sweep, "sse_chat", side_effect=ok_sse):
+        muse_context_sweep.main()
+    tc.assertEqual(json.loads(out_ok.read_text(encoding="utf-8"))["mode"], "tp1-dflash2")
+
     for trial_modes, pat in (
         ([""], r"missing timings\.mode"),
         (["tp1-dflash2", "tp2-dflash2"], r"Inconsistent timings\.mode"),
@@ -2953,8 +2969,22 @@ def _p_eval_fuego_diag_validation(tc: unittest.TestCase, tmp: Path):
     zero_t = _full_timings(prompt_tokens=20, cached_prefix_tokens=0, completion_tokens=0, prefill_ms=0.0, decode_ms=0.0, rounds=0, draft_ms_avg=0.0, verify_ms_avg=0.0, tok_per_sec=0.0, avg_tok_per_round=0.0)
     zero_u = _full_usage(prompt_tokens=20, completion_tokens=0, rt=0, cached_tokens=0)
     two_u = _full_usage(prompt_tokens=20, completion_tokens=2, rt=0, cached_tokens=0)
+    # Positive: tp1-dflash2 followed by an empty answer with tp1-specsched is accepted (same mode_setup).
+    ok_replies = iter([
+        {"choices": [{"message": {"content": "#### 2"}}], "usage": good_u, "timings": {**good_t, "mode": "tp1-dflash2"}},
+        {"choices": [{"message": {"content": ""}}], "usage": zero_u, "timings": {**zero_t, "mode": "tp1-specsched"}},
+    ])
+    out_ok = tmp / "ef_diag_specsched.json"
+    with mock.patch.object(sys, "argv", ["eval_fuego.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--evaldata", str(ed), "--gsm8k", "2", "--humaneval", "0", "--parity-prompts", "0", "--out", str(out_ok)]), \
+         mock.patch.object(eval_fuego, "post_chat", side_effect=lambda *a, **k: next(ok_replies)):
+        eval_fuego.main()
+    ok_sum = json.loads(out_ok.read_text(encoding="utf-8"))
+    tc.assertEqual(ok_sum["gsm8k_correct"], 1)
+    tc.assertEqual(ok_sum["gsm8k_total"], 2)
+    tc.assertEqual(ok_sum["mode"], "tp1-dflash2")
+
     cases = [
-        ("mixed diagnostic modes", [{"choices": [{"message": {"content": "#### 2"}}], "usage": good_u, "timings": {**good_t, "mode": "tp2-dflash2"}}, {"choices": [{"message": {"content": "#### 4"}}], "usage": good_u, "timings": good_t}], r"inconsistent timings\.mode"),
+        ("mixed diagnostic setup (tp1 then tp4)", [{"choices": [{"message": {"content": "#### 2"}}], "usage": good_u, "timings": {**good_t, "mode": "tp1-dflash2"}}, {"choices": [{"message": {"content": "#### 4"}}], "usage": good_u, "timings": {**good_t, "mode": "tp4-dflash2"}}], r"inconsistent timings\.mode"),
         ("missing content key", [{"choices": [{"message": {}}], "usage": good_u, "timings": good_t}], r"message missing required field content"),
         ("null content value", [{"choices": [{"message": {"content": None}}], "usage": good_u, "timings": good_t}], r"message\.content must be str, got NoneType"),
         ("reasoning-only with none", [{"choices": [{"message": {"content": "", "reasoning_content": "#### 2"}}], "usage": good_u, "timings": good_t}], r"unexpected reasoning_content key while reasoning_effort is none"),
@@ -3006,6 +3036,44 @@ def _p_eval_fuego_parity_empty_or_mismatch(tc: unittest.TestCase, tmp: Path):
     tc.assertFalse(summary["exact_match_ar"])
     tc.assertEqual(summary["parity_matched"], 0)
     tc.assertEqual(calls, [(0.0, False), (0.0, True), (0.0, False), (0.0, True)])
+
+    # Positive: parity accepts tp1-dflash2 then tp1-specsched on spec arm (same mode_setup), while stopping on tp1 then tp4.
+    mix_calls = [0]
+    def mix_spec_parity(url, model, msgs, max_tokens=512, temperature=0.0, use_spec=True, reasoning_effort="none"):
+        mix_calls[0] += 1
+        if not use_spec:
+            m = "tp1-ar"
+        else:
+            m = "tp1-dflash2" if mix_calls[0] <= 2 else "tp1-specsched"
+        return {
+            "choices": [{"message": {"content": "same"}}],
+            "usage": _full_usage(prompt_tokens=20, completion_tokens=4, rt=0, cached_tokens=0),
+            "timings": _full_timings(prompt_tokens=20, cached_prefix_tokens=0, completion_tokens=4, mode=m),
+        }
+    out_mix = tmp / "ef_parity_mix.json"
+    with mock.patch.object(sys, "argv", ["eval_fuego.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--gsm8k", "0", "--humaneval", "0", "--parity-prompts", "2", "--out", str(out_mix)]), \
+         mock.patch.object(eval_fuego, "post_chat", side_effect=mix_spec_parity):
+        eval_fuego.main()
+    tc.assertTrue(json.loads(out_mix.read_text(encoding="utf-8"))["exact_match_ar"])
+
+    # Thinking-on parity compares both content and reasoning_content: reasoning-only identical replies match,
+    # while mismatched reasoning_content or all-empty replies fail parity.
+    for tag, ar_msg, sp_msg, ct, rt, want_match in (
+        ("reasoning_only_match", {"content": "", "reasoning_content": "step 1"}, {"content": "", "reasoning_content": "step 1"}, 0, 12, True),
+        ("reasoning_diff", {"content": "ok", "reasoning_content": "step 1"}, {"content": "ok", "reasoning_content": "step 2"}, 2, 12, False),
+        ("both_empty", {"content": "", "reasoning_content": ""}, {"content": "", "reasoning_content": ""}, 0, 0, False),
+    ):
+        def think_parity(url, model, msgs, max_tokens=512, temperature=0.0, use_spec=True, reasoning_effort="low", _a=ar_msg, _s=sp_msg, _ct=ct, _rt=rt):
+            return {
+                "choices": [{"message": dict(_s if use_spec else _a)}],
+                "usage": _full_usage(prompt_tokens=20, completion_tokens=_ct, rt=_rt, cached_tokens=0),
+                "timings": _full_timings(prompt_tokens=20, cached_prefix_tokens=0, completion_tokens=_ct + _rt, mode="tp4-dflash2" if use_spec else "tp4-ar"),
+            }
+        out_th = tmp / f"ef_parity_think_{tag}.json"
+        with mock.patch.object(sys, "argv", ["eval_fuego.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--reasoning-effort", "low", "--gsm8k", "0", "--humaneval", "0", "--parity-prompts", "1", "--out", str(out_th)]), \
+             mock.patch.object(eval_fuego, "post_chat", side_effect=think_parity):
+            eval_fuego.main()
+        tc.assertEqual(json.loads(out_th.read_text(encoding="utf-8"))["exact_match_ar"], want_match, tag)
 
     # Parity refuses identical AR mode on both arms, spec mode on AR arm, or mismatched setup prefixes.
     for ar_mode, sp_mode, pat in (
@@ -3648,24 +3716,30 @@ def _p_sse_reader_contract(tc: unittest.TestCase, tmp: Path):
         else:
             tc.fail("Expected eval_fuego._extract_diag_reply to fail")
 
-    # HTTP errors from urlopen never echo reason phrase or body, and direct loads_strict_json never echoes keys/constants.
+    # HTTP errors and http.client.HTTPException (e.g. BadStatusLine, IncompleteRead) from the shared wrapper
+    # never echo server reason phrase, status line, or body.
     http_err = urllib.error.HTTPError("http://127.0.0.1:18080/v1/models", 502, marker, {}, BytesIO(marker.encode("utf-8")))
-    for call_fn in (
-        lambda: sse_reader.detect_model_info("http://127.0.0.1:18080"),
-        lambda: sse_reader.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 16),
-        lambda: eval_fuego.post_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}]),
+    for err, expected_substr in (
+        (http_err, "HTTP 502"),
+        (http.client.BadStatusLine(marker), "HTTP protocol error"),
+        (http.client.IncompleteRead(marker.encode("utf-8")), "HTTP protocol error"),
     ):
-        with mock.patch.object(urllib.request, "urlopen", side_effect=http_err):
-            try:
-                call_fn()
-            except RuntimeError as exc:
-                tb_text = traceback.format_exc()
-                tc.assertIn("HTTP 502", str(exc))
-                tc.assertIsNone(exc.__cause__)
-                tc.assertNotIn(marker, str(exc))
-                tc.assertNotIn(marker, tb_text)
-            else:
-                tc.fail("Expected HTTP error to raise RuntimeError")
+        for call_fn in (
+            lambda: sse_reader.detect_model_info("http://127.0.0.1:18080"),
+            lambda: sse_reader.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 16),
+            lambda: eval_fuego.post_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}]),
+        ):
+            with mock.patch.object(urllib.request, "urlopen", side_effect=err):
+                try:
+                    call_fn()
+                except RuntimeError as exc:
+                    tb_text = traceback.format_exc()
+                    tc.assertIn(expected_substr, str(exc))
+                    tc.assertIsNone(exc.__cause__)
+                    tc.assertNotIn(marker, str(exc))
+                    tc.assertNotIn(marker, tb_text)
+                else:
+                    tc.fail("Expected HTTP error to raise RuntimeError")
     for raw_json in (f'{{"{marker}": 1, "{marker}": 2}}', '{"x": NaN}', '{"x": 1e309}'):
         try:
             sse_reader.loads_strict_json(raw_json)
@@ -3901,6 +3975,55 @@ def _p_h2h_conc_tokens_recorded(tc: unittest.TestCase, tmp: Path):
         with tc.assertRaisesRegex(RuntimeError, r"timings\.completion_tokens exceeds token budget"):
             ds1214_head_to_head.main()
 
+def _p_stage4_mode_setup_check(tc: unittest.TestCase, tmp: Path):
+    # Stage 4 checks mode_setup(timings.mode) against --setup and --topology on every reply.
+    # Valid same-setup different-way mode (tp1-specsched-batch on muse1/local) is accepted.
+    calls = [0]
+    def ok_http(req, timeout=None):
+        calls[0] += 1
+        if calls[0] == 1:
+            return _FakeSSEResp(_sse_lines(prompt_tokens=10, completion_tokens=2, mode="tp1-specsched"))
+        return _FakeSSEResp(_sse_lines(prompt_tokens=1024, completion_tokens=256, mode="tp1-specsched-batch"))
+    with mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=ok_http):
+        rep, cap = muse_concurrency_sweep.run_level_repeat(
+            "http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256, topology="local"
+        )
+    tc.assertFalse(cap)
+    tc.assertEqual(len(rep["requests"]), 1)
+
+    # Wrong setup on slot reply (tp4-dflash2 when setup is muse1/local) stops.
+    calls_bad = [0]
+    def bad_slot_http(req, timeout=None):
+        calls_bad[0] += 1
+        if calls_bad[0] == 1:
+            return _FakeSSEResp(_sse_lines(prompt_tokens=10, completion_tokens=2, mode="tp1-dflash2"))
+        return _FakeSSEResp(_sse_lines(prompt_tokens=1024, completion_tokens=256, mode="tp4-dflash2"))
+    with mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=bad_slot_http):
+        with tc.assertRaisesRegex(RuntimeError, r"timings\.mode setup mismatch"):
+            muse_concurrency_sweep.run_level_repeat(
+                "http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256, topology="local"
+            )
+
+    # Wrong setup on reset reply (tp4-specsched when setup is muse1/local) stops.
+    with mock.patch.object(sse_reader.urllib.request, "urlopen", return_value=_FakeSSEResp(_sse_lines(prompt_tokens=10, completion_tokens=2, mode="tp4-specsched"))):
+        with tc.assertRaisesRegex(RuntimeError, r"timings\.mode setup mismatch"):
+            muse_concurrency_sweep.run_level_repeat(
+                "http://127.0.0.1:18080", "m", "muse1", 1024, "body", 1, 1, 1, 256, topology="local"
+            )
+
+    # Mismatched CLI --setup / --topology stops before issuing requests.
+    with mock.patch.object(sys, "argv", ["muse_concurrency_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "deep4-switch", "--topology", "ring", "--engine-revision", NEW_REV, "--anchor-speed-json", str(tmp / "none.json"), "--out", str(tmp / "s4.json")]):
+        with tc.assertRaisesRegex(ValueError, r"Unknown or mismatched --setup/--topology"):
+            muse_concurrency_sweep.main()
+
+    # Warmup reply with wrong setup (tp1-dflash2 when --setup muse4 --topology switch) stops.
+    with mock.patch.object(sys, "argv", ["muse_concurrency_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse4", "--topology", "switch", "--engine-revision", NEW_REV, "--anchor-speed-json", str(tmp / "none.json"), "--out", str(tmp / "s4.json")]), \
+         mock.patch.object(muse_concurrency_sweep, "detect_model", return_value="m"), \
+         mock.patch.object(sse_reader.urllib.request, "urlopen", return_value=_FakeSSEResp(_sse_lines(prompt_tokens=10, completion_tokens=2, mode="tp1-dflash2"))):
+        with tc.assertRaisesRegex(RuntimeError, r"Warmup timings\.mode setup mismatch"):
+            muse_concurrency_sweep.main()
+
+
 def _p_stage4_routes_through_sse_chat(tc: unittest.TestCase, tmp: Path):
     tc.assertIs(muse_concurrency_sweep.sse_chat, muse_context_sweep.sse_chat)
     sent_temps = []
@@ -4082,11 +4205,11 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     # Row 1
     ("`eval_fuego.py` (when `--engine-revision` is passed), `ds1214_head_to_head.py`, and `muse_context_sweep.py` reject invalid or all-zero `--engine-revision`", _p_reject_bad_engine_rev),
     ("both Stage 3 programs read `max_model_len` from `/v1/models`, write `max_seq`, and stop if missing or invalid", _p_stage3_max_model_len),
-    ("`muse_context_sweep.py` stops if `timings.mode` is missing or changes across trials", _p_cs_timings_mode),
+    ("`muse_context_sweep.py` stops if `timings.mode` is missing or its `mode_setup` changes across trials", _p_cs_timings_mode),
     # Row 2
     ("`eval_fuego.py` rejects negative or non-finite `--temperature`", _p_eval_fuego_bad_temp),
-    ('`eval_fuego.py` validates every diagnostic reply before scoring (shared `usage`/`timings` check with `bench/sse_reader.py`, required string `message.content` key where empty string stays a wrong answer, consistent `timings.mode`, no `reasoning_content` key (even empty or null) when `reasoning_effort == "none"`, and positive `rounds`/`decode_ms`/`tok_per_sec` when `completion_tokens >= 2`)', _p_eval_fuego_diag_validation),
-    ('`eval_fuego.py` writes `temperature` and `parity_tokens`, runs parity at `temperature = 0.0` (`use_spec=False` vs `True`), verifies each arm reports the requested mode (AR vs consistent non-AR) with the same setup prefix before the last `"-"` across both arms and diagnostic replies, and sets `exact_match_ar = false` on empty or mismatched outputs', _p_eval_fuego_parity_empty_or_mismatch),
+    ('`eval_fuego.py` validates every diagnostic reply before scoring (shared `usage`/`timings` check with `bench/sse_reader.py`, required string `message.content` key where empty string stays a wrong answer, consistent `mode_setup(timings.mode)`, no `reasoning_content` key (even empty or null) when `reasoning_effort == "none"`, and positive `rounds`/`decode_ms`/`tok_per_sec` when `completion_tokens >= 2`)', _p_eval_fuego_diag_validation),
+    ('`eval_fuego.py` writes `temperature` and `parity_tokens`, runs parity at `temperature = 0.0` (`use_spec=False` vs `True`), verifies each arm reports the requested way (AR vs non-AR) with the same `mode_setup` across both arms and diagnostic replies, and sets `exact_match_ar = false` on empty or mismatched outputs', _p_eval_fuego_parity_empty_or_mismatch),
     ("`eval_fuego.py` stops if `gsm8k_test.jsonl` or `humaneval.jsonl` has fewer rows than requested", _p_eval_fuego_short_dataset),
     # Row 3
     ("`eval_broad.py --protocol` stops on `harness_sha256` mismatch against the manifest", _p_eval_broad_harness_sha),
@@ -4096,7 +4219,7 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     ("`eval_broad.py --protocol` uses each suite's manifest `max_tokens`, sends `use_spec = true`, and never sends `max_reasoning_tokens` in `post_chat`", _p_eval_broad_post_chat_fields),
     # Row 4
     ("both Stage 3 programs hardcode `temperature = 0.0` and check `--reasoning-effort` against `/v1/models` `supported_reasoning_efforts` (stopping if missing, not a list, or effort not in it) and `--max-reasoning-tokens` (`1..16384`, forbidden for `none`)", _p_stage3_temp_and_effort_args),
-    ('`bench/sse_reader.py` (used by both Stage 3 programs and through `muse_context_sweep.py` by Stage 4) accepts only streams matching this rule: stream = any number of TEXT events, then exactly one LAST event, then exactly one "data: [DONE]" event, then nothing. event = one "data:" line (removing at most one leading ASCII space) and one empty line behind it, with ":" comment lines (each followed by one empty line) allowed before and between events. Every JSON object has a closed set of keys (any missing or unknown key stops): TEXT = {id (non-empty str, equal in all events), object ("chat.completion.chunk"), model (requested model), choices ([choice])}. LAST = {id, object, model, choices ([choice]), usage, timings}. choice = {index (0), delta, finish_reason} (finish_reason is null in TEXT and "stop" or "length" in LAST). delta = exactly one of content or reasoning_content (str) in TEXT, and {} in LAST. usage = {prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details ({cached_tokens}), completion_tokens_details ({reasoning_tokens})}. timings = the exact 13 fields of struct Timings (validated types, mode matching [a-z0-9-]{1,40} with family ds1214-... or tp<N>-..., non-negative values). If our server gets a new field one day, the reader changes in the same PR. Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere). Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309). Token counts come only as exact ints from usage with no fallback to timings, and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens == timings.completion_tokens for ds1214-... and <= timings.completion_tokens for tp<N>-... (any other timings.mode stops), with timings.completion_tokens <= max_tokens + max_reasoning_tokens (0 if not sent)). Measured requests require visible content (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content in delta and non-zero reasoning_tokens, and refusal errors never echo server text, keys, or values.', _p_sse_reader_contract),
+    ('`bench/sse_reader.py` (used by both Stage 3 programs and through `muse_context_sweep.py` by Stage 4) accepts only streams matching this rule: stream = any number of TEXT events, then exactly one LAST event, then exactly one "data: [DONE]" event, then nothing. event = one "data:" line (removing at most one leading ASCII space) and one empty line behind it, with ":" comment lines (each followed by one empty line) allowed before and between events. Every JSON object has a closed set of keys (any missing or unknown key stops): TEXT = {id (non-empty str, equal in all events), object ("chat.completion.chunk"), model (requested model), choices ([choice])}. LAST = {id, object, model, choices ([choice]), usage, timings}. choice = {index (0), delta, finish_reason} (finish_reason is null in TEXT and "stop" or "length" in LAST). delta = exactly one of content or reasoning_content (str) in TEXT, and {} in LAST. usage = {prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details ({cached_tokens}), completion_tokens_details ({reasoning_tokens})}. timings = the exact 13 fields of struct Timings (validated types, mode matching [a-z0-9-]{1,40} with setup tp<N> or ds1214-tp<N>-<topo>, non-negative values). If our server gets a new field one day, the reader changes in the same PR. Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere). Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309). Token counts come only as exact ints from usage with no fallback to timings, and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens == timings.completion_tokens for ds1214-tp<N>-<topo>-... and <= timings.completion_tokens for tp<N>-... (any other timings.mode stops), with timings.completion_tokens <= max_tokens + max_reasoning_tokens (0 if not sent)). Measured requests require visible content (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content in delta and non-zero reasoning_tokens, and refusal errors (including HTTPError and http.client.HTTPException in the shared HTTP wrapper) never echo server text, keys, or values.', _p_sse_reader_contract),
     ("`timings.cached_prefix_tokens` is required in workloads, prefix probe Turn 2, and every context-sweep request", _p_cached_prefix_required),
     ("`timings.prefill_ms` and cold `timings.cached_prefix_tokens` (`0`, or `0`/`68` for Muse) are required in every prefill request, recording `cached_prefix_tokens` and `prefill_tps = 1000 * (prompt_tokens - cached_prefix_tokens) / prefill_ms`", _p_prefill_ms_required),
     ('Thinking On `finish_reason != "stop"` stops in workloads, prefix probe (checking Turn 1 before Turn 2 is sent), and context-sweep trials', _p_thinking_finish_reason_stop),
@@ -4104,6 +4227,7 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     ("`ds1214_head_to_head.py` enforces the `--conc-tokens` budget per request before summing and records it as `conc_tokens` (diagnostic budgets are allowed, publication requires `128` in `validate.py`)", _p_h2h_conc_tokens_recorded),
     # Row 5
     ("`muse_concurrency_sweep.py` routes every request through `muse_context_sweep.sse_chat` (`bench/sse_reader.py`, `temperature = 0.0`)", _p_stage4_routes_through_sse_chat),
+    ("`muse_concurrency_sweep.py` checks `mode_setup(timings.mode)` against `--setup` and `--topology` on every reply, stopping on mismatch", _p_stage4_mode_setup_check),
     ("`muse_concurrency_sweep.py` confirms HTTP `429`/`507` server capacity rejections twice and stops on non-reproducible capacity rejections or any `5xx` / other non-capacity error", _p_stage4_capacity_reproducible_and_noncap),
     ('`muse_concurrency_sweep.py` stops on invalid `completion_tokens` (must match `--max-tokens`, or with `--allow-natural-stop`, `64..--max-tokens` with `finish_reason == "stop"` below `--max-tokens` and `"stop"` or `"length"` at `--max-tokens`, where publication requires `output_budget == 256` in `validate.py`), `prompt_tokens` (`+/- 32`), or `cached_prefix_tokens` (not `0` or `68`)', _p_stage4_invalid_slot_fields),
     # Row 7
@@ -4124,6 +4248,15 @@ class TestProtocolTableClaims(unittest.TestCase):
     def test_every_validate_claim_condition_fails_for_the_right_reason(self):
         base = FixtureEnv()
         try:
+            validate.validate()
+            # Stage 4 max_seq is an operator choice and not compared against anchor context_sweep.
+            base.stage4_art["max_seq"] = 49152
+            # Same mode_setup with another execution way (tp1-specsched) is accepted across stages.
+            base.stage1_art["mode"] = "tp1-specsched"
+            base.eval_none_art["mode"] = "tp1-specsched"
+            base.speed_none_art["workloads"]["code_python"]["timings"]["mode"] = "tp1-specsched"
+            base.speed_none_art["context_sweep"]["mode"] = "tp1-specsched"
+            base.sync_all()
             validate.validate()
         finally:
             base.close()

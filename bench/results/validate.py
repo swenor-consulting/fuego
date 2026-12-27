@@ -15,7 +15,7 @@ REPORT = ROOT / "bench/results/v1.json"
 _BENCH_DIR = str(ROOT / "bench")
 if _BENCH_DIR not in sys.path:
     sys.path.insert(0, _BENCH_DIR)
-from sse_reader import loads_strict_json, timings_mode_family  # noqa: E402
+from sse_reader import loads_strict_json, mode_setup, timings_mode_family  # noqa: E402
 
 
 def load_strict_json_file(path: Path, ctx: str):
@@ -670,10 +670,14 @@ def _is_legacy_pair(profile_key, sp_entry, q_entry, effort="none", is_variant=Fa
     return legacy is not None and legacy[0] == q_src.get("sha256") and legacy[1] == sp_src.get("sha256")
 
 
-def _local_registry_fields(run: dict, key: str, section: str, effort: str | None = None) -> dict:
+def _expected_mode_setup(key: str) -> str:
     model, sparks, topology = PROFILES[key]
+    return f"tp{sparks}" if model == "muse" else f"ds1214-tp{sparks}-{topology}"
+
+
+def _local_registry_fields(run: dict, key: str, section: str, effort: str | None = None) -> dict:
+    model, _, topology = PROFILES[key]
     expected_model = {"muse": "muse-glimmer-1.5-30b-nvfp4", "deep": "deepseek-v4.1-flash"}[model]
-    mode = f"tp{sparks}-dflash2" if model == "muse" else f"ds1214-tp4-{topology}-dspark"
     fields: dict = {
         "model": expected_model,
         "topology": topology,
@@ -685,7 +689,6 @@ def _local_registry_fields(run: dict, key: str, section: str, effort: str | None
     if effort is not None:
         fields["reasoning_effort"] = effort
     if section == "quality":
-        fields["mode"] = mode
         iv = run.get("index_v1")
         if isinstance(iv, dict) and "protocol_sha256" in iv:
             fields["protocol_sha256"] = iv["protocol_sha256"]
@@ -698,8 +701,7 @@ def _local_registry_fields(run: dict, key: str, section: str, effort: str | None
 def check_artifact(run, key, section, ctx, effort=None):
     src = run["source"]
     art = load_strict_json_file(ROOT / src["artifact"], f"{ctx}.artifact")
-    model, sparks, topology = PROFILES[key]
-    mode = f"tp{sparks}-dflash2" if model == "muse" else f"ds1214-tp4-{topology}-dspark"
+    expected_setup = _expected_mode_setup(key)
 
     def match(field, actual, expected):
         req(actual == expected, f"{ctx}: artifact mismatch {field}")
@@ -707,13 +709,15 @@ def check_artifact(run, key, section, ctx, effort=None):
     reg_fields = _local_registry_fields(run, key, section, effort=effort)
     check_shared_fields(reg_fields, art, ctx)
     if isinstance(art.get("context_sweep"), dict):
-        check_shared_fields({**reg_fields, "mode": mode}, art["context_sweep"], ctx)
+        check_shared_fields(reg_fields, art["context_sweep"], ctx)
+        if "mode" in art["context_sweep"]:
+            match("mode", mode_setup(art["context_sweep"]["mode"]), expected_setup)
     if section == "speed":
         for container_k in ("workloads", "prefill", "concurrency", "prefix_cache"):
             req(isinstance(art.get(container_k), dict), f"{ctx}: artifact {container_k} must be object")
         for sample in art["workloads"].values():
             req(isinstance(sample, dict) and isinstance(sample.get("timings"), dict), f"{ctx}: workload entry missing timings object")
-            match("mode", sample["timings"].get("mode"), mode)
+            match("mode", mode_setup(sample["timings"].get("mode")), expected_setup)
         for wk, v in art["workloads"].items():
             req("decode_tps" in v, f"{ctx}: workload {wk} missing decode_tps")
         for pk, v in art["prefill"].items():
@@ -730,7 +734,7 @@ def check_artifact(run, key, section, ctx, effort=None):
         }
     else:
         req("mode" in art, f"{ctx}: artifact missing mode")
-        match("mode", art["mode"], mode)
+        match("mode", mode_setup(art["mode"]), expected_setup)
         scores = dict(art.get("scores", {}))
         for suite, field in (("gsm8k", "gsm8k_correct"), ("humaneval", "humaneval_pass")):
             if field in art or suite + "_total" in art:
@@ -847,14 +851,14 @@ def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=Non
             if expected_max_reasoning_tokens is not None:
                 req(cs_mrt == expected_max_reasoning_tokens, f"{ctx}: context_sweep max_reasoning_tokens ({cs_mrt}) != speed artifact ({expected_max_reasoning_tokens})")
         if profile_key is not None:
-            model_k, sparks_k, topo_k = PROFILES[profile_key]
+            model_k, _, topo_k = PROFILES[profile_key]
             expected_model = {"muse": "muse-glimmer-1.5-30b-nvfp4", "deep": "deepseek-v4.1-flash"}[model_k]
-            expected_mode = f"tp{sparks_k}-dflash2" if model_k == "muse" else f"ds1214-tp4-{topo_k}-dspark"
+            expected_setup = _expected_mode_setup(profile_key)
             req(cs.get("model") == expected_model, f"{ctx}: context_sweep missing or mismatched model")
             req(cs.get("setup") == profile_key, f"{ctx}: context_sweep missing or mismatched setup")
             req(cs.get("topology") == topo_k, f"{ctx}: context_sweep missing or mismatched topology")
             if require_mode or "mode" in cs:
-                req(cs.get("mode") == expected_mode, f"{ctx}: context_sweep missing or mismatched mode (expected {expected_mode!r}, got {cs.get('mode')!r})")
+                req(mode_setup(cs.get("mode")) == expected_setup, f"{ctx}: context_sweep missing or mismatched mode (expected setup {expected_setup!r}, got {cs.get('mode')!r})")
         if expected_revision is not None:
             req(cs.get("engine_revision") == expected_revision, f"{ctx}: context_sweep missing or mismatched engine_revision")
         if expected_max_seq is not None:
@@ -1014,11 +1018,11 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
         req(hashlib.sha256(st1_path.read_bytes()).hexdigest() == st1_sha, f"{ctx}: stage1 artifact sha256 mismatch")
         st1_art = load_strict_json_file(st1_path, f"{ctx}.stage1")
         check_artifact_schema(st1_art, "stage1", f"{ctx}.stage1")
-        check_shared_fields(ev_art, st1_art, f"{ctx}.stage1", skip=frozenset({"label", "reasoning_effort"}))
-        expected_mode = f"tp{PROFILES[profile_key][1]}-dflash2" if model_k == "muse" else f"ds1214-tp4-{topo_k}-dspark"
+        check_shared_fields(ev_art, st1_art, f"{ctx}.stage1", skip=frozenset({"label", "reasoning_effort", "mode"}))
+        expected_setup = _expected_mode_setup(profile_key)
         req(st1_art.get("model") == expected_model, f"{ctx}: stage1 artifact model mismatch")
         req(st1_art.get("topology") == topo_k, f"{ctx}: stage1 artifact topology mismatch")
-        req(st1_art.get("mode") == expected_mode, f"{ctx}: stage1 artifact mode mismatch")
+        req(mode_setup(st1_art.get("mode")) == expected_setup, f"{ctx}.stage1: artifact mismatch mode")
         req(st1_art.get("reasoning_effort") == "none", f"{ctx}: stage1 artifact reasoning_effort must be 'none'")
         st1_temp = st1_art.get("temperature")
         req(type(st1_temp) in (int, float) and math.isfinite(st1_temp) and st1_temp == 0,
@@ -1345,7 +1349,7 @@ def check_concurrency_sweep_meta(meta, profile_key, ctx, expected_effort="none",
     anchor_sp = load_strict_json_file(anchor_path, f"{ctx}.anchor")
     anchor_cs = anchor_sp.get("context_sweep")
     req(isinstance(anchor_cs, dict), f"{ctx}: anchor speed artifact missing context_sweep")
-    check_shared_fields(anchor_cs, art_obj, f"{ctx}.anchor", skip=frozenset({"sizes"}))
+    check_shared_fields(anchor_cs, art_obj, f"{ctx}.anchor", skip=frozenset({"sizes", "max_seq"}))
     req(anchor_cs.get("model") == art_obj["model"] and anchor_cs.get("topology") == art_obj["topology"]
         and anchor_cs.get("setup") == art_obj["setup"]
         and anchor_cs.get("reasoning_effort") == art_obj["reasoning_effort"]

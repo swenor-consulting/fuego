@@ -27,7 +27,7 @@ import urllib.error
 from pathlib import Path
 
 from muse_context_sweep import build_prompt_for_target, detect_model, sse_chat
-from sse_reader import HttpStatusError, loads_strict_json
+from sse_reader import HttpStatusError, expected_mode_setup, loads_strict_json, mode_setup
 
 
 def unrounded_median_total_tps(repeats) -> float:
@@ -46,8 +46,13 @@ def is_server_capacity_http_error(exc: Exception) -> bool:
     return isinstance(exc, (urllib.error.HTTPError, HttpStatusError)) and exc.code in (429, 507)
 
 
-def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c: int, pass_idx: int, rep: int, max_tokens: int, reasoning_effort: str = "none", allow_natural_stop: bool = False):
-    _ = sse_chat(url, model, [{"role": "user", "content": f"Reset conc {sz} c{c} p{pass_idx} r{rep}."}], max_tokens=2, reasoning_effort="none", allow_empty_completion=True)
+def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c: int, pass_idx: int, rep: int, max_tokens: int, reasoning_effort: str = "none", allow_natural_stop: bool = False, topology: str | None = None):
+    expected_setup = expected_mode_setup(setup, topology)
+    if expected_setup is None:
+        raise ValueError(f"Unknown or mismatched setup/topology: {setup!r} / {topology!r}")
+    reset_res = sse_chat(url, model, [{"role": "user", "content": f"Reset conc {sz} c{c} p{pass_idx} r{rep}."}], max_tokens=2, reasoning_effort="none", allow_empty_completion=True)
+    if mode_setup(reset_res.get("mode")) != expected_setup:
+        raise RuntimeError(f"Reset at ctx={sz} c={c} p{pass_idx} r{rep}: timings.mode setup mismatch")
 
     wall_start = [0.0]
 
@@ -67,6 +72,9 @@ def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c
             barrier.wait(timeout=30)
             res = sse_chat(url, model, [{"role": "user", "content": prompt}], max_tokens=max_tokens, reasoning_effort=reasoning_effort)
             res.pop("_text", None)
+            if mode_setup(res.get("mode")) != expected_setup:
+                fatal_errors.append(f"slot {slot}: timings.mode setup mismatch")
+                return
             ct = res["completion_tokens"]
             fr = res["finish_reason"]
             rt_val = res["reasoning_tokens"]
@@ -153,6 +161,7 @@ def load_or_init_checkpoint(path: Path | None, expected_meta: dict) -> dict:
 def measure_pass_resumable(
     url: str, model: str, setup: str, sz: int, cal_body: str, c: int, pass_idx: int, reps: int, max_tokens: int,
     ckpt: dict, ckpt_path: Path | None, reasoning_effort: str = "none", allow_natural_stop: bool = False,
+    topology: str | None = None,
 ):
     sz_state = ckpt["sizes"].setdefault(str(sz), {})
     c_state = sz_state.setdefault(str(c), {"passes": {}, "final": None})
@@ -169,10 +178,10 @@ def measure_pass_resumable(
 
     repeats = list(p_state["repeats"])
     for rep in range(len(repeats) + 1, reps + 1):
-        rep_rec, cap_hit = run_level_repeat(url, model, setup, sz, cal_body, c, pass_idx, rep, max_tokens, reasoning_effort=reasoning_effort, allow_natural_stop=allow_natural_stop)
+        rep_rec, cap_hit = run_level_repeat(url, model, setup, sz, cal_body, c, pass_idx, rep, max_tokens, reasoning_effort=reasoning_effort, allow_natural_stop=allow_natural_stop, topology=topology)
         if cap_hit:
             print(f"[{setup} ctx={sz} c={c:2d}] Server capacity rejection observed; confirming with second independent attempt...", flush=True)
-            _, cap_hit2 = run_level_repeat(url, model, setup, sz, cal_body, c, pass_idx + 100, 1, max_tokens, reasoning_effort=reasoning_effort, allow_natural_stop=allow_natural_stop)
+            _, cap_hit2 = run_level_repeat(url, model, setup, sz, cal_body, c, pass_idx + 100, 1, max_tokens, reasoning_effort=reasoning_effort, allow_natural_stop=allow_natural_stop, topology=topology)
             if not cap_hit2:
                 raise RuntimeError(f"Non-reproducible capacity error at ctx={sz} c={c}; aborting run")
             p_state["status"] = "capacity_exceeded"
@@ -243,8 +252,14 @@ def main():
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
+    expected_setup = expected_mode_setup(args.setup, args.topology)
+    if expected_setup is None:
+        raise ValueError(f"Unknown or mismatched --setup/--topology: {args.setup!r} / {args.topology!r}")
+
     model = detect_model(args.url)
-    _ = sse_chat(args.url, model, [{"role": "user", "content": "Say ready in one word."}], max_tokens=8, reasoning_effort="none", allow_empty_completion=True)
+    warm = sse_chat(args.url, model, [{"role": "user", "content": "Say ready in one word."}], max_tokens=8, reasoning_effort="none", allow_empty_completion=True)
+    if mode_setup(warm.get("mode")) != expected_setup:
+        raise RuntimeError("Warmup timings.mode setup mismatch")
 
     harness_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     helper_sha = hashlib.sha256((Path(__file__).resolve().parent / "muse_context_sweep.py").read_bytes()).hexdigest()
@@ -290,7 +305,7 @@ def main():
         l1_tps = l1_map[sz_str]
         print(f"[{args.setup} ctx={sz}] Verified Level 1 anchor unrounded median total_tps={l1_tps:.4f}", flush=True)
 
-        cal_txt = build_prompt_for_target(args.url, model, sz, f"CONC_CAL_{sz}_{int(time.time())}")
+        cal_txt = build_prompt_for_target(args.url, model, sz, f"CONC_CAL_{sz}_{int(time.time())}", expected_setup=expected_setup)
         cal_body = cal_txt.split("\n", 1)[1]
 
         tested: dict[int, tuple[dict, float]] = {1: ({"status": "ok", "source": "context_sweep_anchor"}, l1_tps)}
@@ -309,10 +324,10 @@ def main():
                 tps = unrounded_median_total_tps(entry["repeats"]) if entry.get("status") == "ok" else 0.0
                 print(f"[{args.setup} ctx={sz} c={c}] Resumed finalized level from checkpoint (status={entry['status']} tps={tps:.4f})", flush=True)
             else:
-                entry, tps = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, c, 1, args.reps, args.max_tokens, ckpt, ckpt_path, reasoning_effort=args.reasoning_effort, allow_natural_stop=args.allow_natural_stop)
+                entry, tps = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, c, 1, args.reps, args.max_tokens, ckpt, ckpt_path, reasoning_effort=args.reasoning_effort, allow_natural_stop=args.allow_natural_stop, topology=args.topology)
                 if entry["status"] == "ok" and rank_key(tps, c) <= rank_key(best_dbl_tps, best_dbl_c):
                     print(f"[{args.setup} ctx={sz} c={c}] Dip/tie ({tps:.4f} vs best {best_dbl_tps:.4f} @ c={best_dbl_c}), confirming...", flush=True)
-                    entry2, tps2 = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, c, 2, args.reps, args.max_tokens, ckpt, ckpt_path, reasoning_effort=args.reasoning_effort, allow_natural_stop=args.allow_natural_stop)
+                    entry2, tps2 = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, c, 2, args.reps, args.max_tokens, ckpt, ckpt_path, reasoning_effort=args.reasoning_effort, allow_natural_stop=args.allow_natural_stop, topology=args.topology)
                     if entry2["status"] != "ok":
                         entry, tps = entry2, 0.0
                     else:
@@ -358,7 +373,7 @@ def main():
                 print(f"[{args.setup} ctx={sz} c={cand}] Resumed refinement from checkpoint (tps={tps:.4f})", flush=True)
             else:
                 print(f"[{args.setup} ctx={sz}] Midpoint refinement at c={cand}...", flush=True)
-                entry, tps = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, cand, 1, args.reps, args.max_tokens, ckpt, ckpt_path, reasoning_effort=args.reasoning_effort, allow_natural_stop=args.allow_natural_stop)
+                entry, tps = measure_pass_resumable(args.url, model, args.setup, sz, cal_body, cand, 1, args.reps, args.max_tokens, ckpt, ckpt_path, reasoning_effort=args.reasoning_effort, allow_natural_stop=args.allow_natural_stop, topology=args.topology)
                 c_state["final"] = entry
                 save_checkpoint(ckpt_path, ckpt)
             tested[cand] = (entry, tps)

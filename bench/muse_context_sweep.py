@@ -11,7 +11,7 @@ import re
 import time
 import urllib.request
 
-from sse_reader import detect_model_info, sse_chat as _sse_chat
+from sse_reader import detect_model_info, mode_setup, sse_chat as _sse_chat
 
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
 ZERO_SHA = "0" * 40
@@ -76,7 +76,14 @@ def sse_chat(
     }
 
 
-def build_prompt_for_target(url: str, model: str, target_tokens: int, tag: str) -> str:
+def build_prompt_for_target(
+    url: str,
+    model: str,
+    target_tokens: int,
+    tag: str,
+    *,
+    expected_setup: str | None = None,
+) -> str:
     # Fast 2-step calibration using max_tokens=1 and reasoning_effort="none" so actual prompt_tokens lands within +/-20 tokens of target!
     n_paras = max(1, (target_tokens - 110) // 62)
     def make_txt(np_):
@@ -87,6 +94,8 @@ def build_prompt_for_target(url: str, model: str, target_tokens: int, tag: str) 
         url, model, [{"role": "user", "content": txt}],
         max_tokens=1, reasoning_effort="none", allow_empty_completion=True,
     )
+    if expected_setup is not None and mode_setup(probe.get("mode")) != expected_setup:
+        raise RuntimeError("Calibration timings.mode setup mismatch")
     pt = probe["prompt_tokens"]
     if pt > 0 and abs(pt - target_tokens) > 25:
         toks_per_para = max((pt - 110) / max(n_paras, 1), 20.0)
@@ -140,7 +149,8 @@ def main():
     }
     if max_reasoning_tokens is not None:
         sweep["max_reasoning_tokens"] = max_reasoning_tokens
-    observed_modes = set()
+    observed_setups = set()
+    first_mode = None
 
     for sz_str in [s.strip() for s in args.sizes.split(",") if s.strip()]:
         sz = int(sz_str)
@@ -166,8 +176,13 @@ def main():
             mode_val = res.get("mode") or ""
             if not mode_val:
                 raise RuntimeError(f"Trial {pid} missing timings.mode")
-            observed_modes.add(mode_val)
-            if len(observed_modes) > 1:
+            setup_val = mode_setup(mode_val)
+            if setup_val is None:
+                raise RuntimeError(f"Trial {pid} invalid timings.mode")
+            if first_mode is None:
+                first_mode = mode_val
+            observed_setups.add(setup_val)
+            if len(observed_setups) > 1:
                 raise RuntimeError("Inconsistent timings.mode across sweep trials")
             assistant_txt = res.pop("_text", "")
             rec = {
@@ -209,8 +224,13 @@ def main():
             fmode_val = fres.get("mode") or ""
             if not fmode_val:
                 raise RuntimeError(f"Trial {fpid} missing timings.mode")
-            observed_modes.add(fmode_val)
-            if len(observed_modes) > 1:
+            fsetup_val = mode_setup(fmode_val)
+            if fsetup_val is None:
+                raise RuntimeError(f"Trial {fpid} invalid timings.mode")
+            if first_mode is None:
+                first_mode = fmode_val
+            observed_setups.add(fsetup_val)
+            if len(observed_setups) > 1:
                 raise RuntimeError("Inconsistent timings.mode across sweep trials")
             fres.pop("_text", None)
             frec = {
@@ -237,8 +257,8 @@ def main():
 
         sweep["sizes"][str(sz)] = {"fresh": fresh_trials, "followup": followup_trials}
 
-    if observed_modes:
-        sweep["mode"] = next(iter(observed_modes))
+    if first_mode is not None:
+        sweep["mode"] = first_mode
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(sweep, f, indent=2)
         f.write("\n")

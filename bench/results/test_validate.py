@@ -1462,9 +1462,16 @@ class TestArtifactClaims(unittest.TestCase):
         import muse_context_sweep  # noqa: E402
         import eval_fuego  # noqa: E402
 
-        # 1. Context sweep wrong mode rejected.
+        # 1. Context sweep wrong mode_setup rejected; same-setup variant mode (tp1-specsched) accepted.
+        sp, q, sp_art, _ = self._build_v15_pair("medium", "pa_mode_ok", include_diagnostics=True)
+        sp_art["context_sweep"]["mode"] = "tp1-specsched"
+        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_pa_mode_ok.json")
+        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
+        validate.REPORT.write_text(json.dumps(self.data))
+        validate.validate()
+
         sp, q, sp_art, _ = self._build_v15_pair("medium", "pa_mode", include_diagnostics=True)
-        sp_art["context_sweep"]["mode"] = "tp1-ar"
+        sp_art["context_sweep"]["mode"] = "tp4-dflash2"
         self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_pa_mode.json")
         self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
         self.reject("variants.muse1-medium.speed: artifact mismatch mode")

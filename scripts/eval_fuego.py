@@ -19,9 +19,10 @@ _BENCH_DIR = str(Path(__file__).resolve().parents[1] / "bench")
 if _BENCH_DIR not in sys.path:
     sys.path.insert(0, _BENCH_DIR)
 from sse_reader import (  # noqa: E402
-    HttpStatusError,
     detect_model_info,
+    http_open,
     loads_strict_json,
+    mode_setup,
     strict_json_error_kind,
     validate_usage_and_timings,
 )
@@ -46,11 +47,8 @@ def post_chat(base_url: str, model: str, messages, max_tokens: int = 384, temper
         data=body,
         headers={"Content-Type": "application/json"},
     )
-    try:
-        with urllib.request.urlopen(req, timeout=180) as r:
-            raw = r.read()
-    except urllib.error.HTTPError as exc:
-        raise HttpStatusError(exc.code, "/v1/chat/completions") from None
+    with http_open(req, timeout=180, ctx="/v1/chat/completions") as r:
+        raw = r.read()
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -127,13 +125,6 @@ def _is_ar_mode(mode: str) -> bool:
     return low == "autoregressive" or low == "ar" or low.endswith("-ar")
 
 
-def _mode_setup(mode: str) -> str:
-    setup, sep, _ = mode.rpartition("-")
-    if not sep or not setup:
-        raise RuntimeError("timings.mode missing setup prefix")
-    return setup
-
-
 def _extract_chat_reply(resp, *, max_tokens: int, reasoning_effort: str, ctx: str) -> tuple[str, str, dict]:
     if type(resp) is not dict:
         raise RuntimeError(f"{ctx}: response must be dict, got {type(resp).__name__}")
@@ -174,8 +165,13 @@ def _extract_diag_reply(
 ) -> tuple[str, dict, str]:
     content, rc, t = _extract_chat_reply(resp, max_tokens=max_tokens, reasoning_effort=reasoning_effort, ctx=ctx)
     mode = t["mode"]
-    if expected_mode is not None and mode != expected_mode:
-        raise RuntimeError(f"{ctx}: inconsistent timings.mode")
+    cur_setup = mode_setup(mode)
+    if cur_setup is None:
+        raise RuntimeError(f"{ctx}: timings.mode has unknown setup")
+    if expected_mode is not None:
+        exp_setup = mode_setup(expected_mode)
+        if exp_setup is None or cur_setup != exp_setup:
+            raise RuntimeError(f"{ctx}: inconsistent timings.mode")
     if t["completion_tokens"] >= 2:
         if t["rounds"] <= 0:
             raise RuntimeError(f"{ctx}: timings.rounds must be positive int when completion_tokens >= 2")
@@ -193,15 +189,15 @@ def _extract_parity_reply(
     want_spec: bool,
     reasoning_effort: str,
     ctx: str,
-) -> tuple[str, str]:
-    content, _, t = _extract_chat_reply(resp, max_tokens=max_tokens, reasoning_effort=reasoning_effort, ctx=ctx)
+) -> tuple[str, str, str]:
+    content, rc, t = _extract_chat_reply(resp, max_tokens=max_tokens, reasoning_effort=reasoning_effort, ctx=ctx)
     mode = t["mode"]
     if want_spec:
         if _is_ar_mode(mode):
             raise RuntimeError(f"{ctx}: speculative parity arm reported AR mode")
     elif not _is_ar_mode(mode):
         raise RuntimeError(f"{ctx}: autoregressive parity arm reported non-AR mode")
-    return content, mode
+    return content, rc, mode
 
 
 def main():
@@ -254,13 +250,15 @@ def main():
             ]
             resp = post_chat(args.url, model, msgs, max_tokens=args.max_tokens, temperature=args.temperature,
                              use_spec=use_spec, reasoning_effort=args.reasoning_effort)
-            ans, t, mode_name = _extract_diag_reply(
+            ans, t, reply_mode = _extract_diag_reply(
                 resp,
                 max_tokens=args.max_tokens,
                 reasoning_effort=args.reasoning_effort,
                 expected_mode=mode_name or None,
                 ctx=f"GSM8K #{i+1}",
             )
+            if not mode_name:
+                mode_name = reply_mode
             gold = extract_gsm8k_gold(row["answer"])
             pred = extract_gsm8k_pred(ans)
             ok = numbers_equal(pred, gold)
@@ -298,13 +296,15 @@ def main():
             ]
             resp = post_chat(args.url, model, msgs, max_tokens=args.max_tokens, temperature=args.temperature,
                              use_spec=use_spec, reasoning_effort=args.reasoning_effort)
-            ans, t, mode_name = _extract_diag_reply(
+            ans, t, reply_mode = _extract_diag_reply(
                 resp,
                 max_tokens=args.max_tokens,
                 reasoning_effort=args.reasoning_effort,
                 expected_mode=mode_name or None,
                 ctx=f"HumanEval #{i+1}",
             )
+            if not mode_name:
+                mode_name = reply_mode
             ok = check_humaneval(row["prompt"], ans, row["test"], row["entry_point"])
             if ok:
                 he_ok += 1
@@ -333,36 +333,40 @@ def main():
             "Return a JSON object with keys name, port, and enabled for a web server.",
             "Solve step by step: what is 17 * 23 + 45?",
         ][: args.parity_prompts]
-        parity_ar_mode = None
-        parity_sp_mode = mode_name if (mode_name and use_spec) else None
+        parity_setup = mode_setup(mode_name) if mode_name else None
         for pi, q in enumerate(parity_qs):
             msgs = [{"role": "user", "content": q}]
             r_ar = post_chat(args.url, model, msgs, max_tokens=args.parity_tokens, temperature=0.0,
                              use_spec=False, reasoning_effort=args.reasoning_effort)
             r_sp = post_chat(args.url, model, msgs, max_tokens=args.parity_tokens, temperature=0.0,
                              use_spec=True, reasoning_effort=args.reasoning_effort)
-            a_ar, ar_mode = _extract_parity_reply(
+            a_ar, rc_ar, ar_mode = _extract_parity_reply(
                 r_ar, max_tokens=args.parity_tokens, want_spec=False, reasoning_effort=args.reasoning_effort, ctx=f"Parity #{pi+1} AR",
             )
-            a_sp, sp_mode = _extract_parity_reply(
+            a_sp, rc_sp, sp_mode = _extract_parity_reply(
                 r_sp, max_tokens=args.parity_tokens, want_spec=True, reasoning_effort=args.reasoning_effort, ctx=f"Parity #{pi+1} spec",
             )
-            if ar_mode == sp_mode:
-                raise RuntimeError(f"Parity #{pi+1}: AR and speculative arms reported identical timings.mode")
-            if _mode_setup(ar_mode) != _mode_setup(sp_mode) or (mode_name and _mode_setup(mode_name) != _mode_setup(sp_mode)):
+            ar_setup = mode_setup(ar_mode)
+            sp_setup = mode_setup(sp_mode)
+            if ar_setup is None or sp_setup is None or ar_setup != sp_setup or (parity_setup is not None and sp_setup != parity_setup):
                 raise RuntimeError(f"Parity #{pi+1}: mismatched setup prefix across timings.mode")
-            if parity_ar_mode is not None and ar_mode != parity_ar_mode:
-                raise RuntimeError(f"Parity #{pi+1}: inconsistent AR timings.mode")
-            if parity_sp_mode is not None and sp_mode != parity_sp_mode:
-                raise RuntimeError(f"Parity #{pi+1}: inconsistent speculative timings.mode")
-            parity_ar_mode = ar_mode
-            parity_sp_mode = sp_mode
+            parity_setup = sp_setup
             parity_total += 1
-            if bool(a_ar.strip()) and a_ar == a_sp:
+            if args.reasoning_effort == "none":
+                matched = bool(a_ar.strip()) and a_ar == a_sp
+            else:
+                matched = bool(a_ar.strip() or rc_ar.strip()) and a_ar == a_sp and rc_ar == rc_sp
+            if matched:
                 parity_matched += 1
             else:
-                print(f"  [PARITY DIFF #{pi+1}] ar_len={len(a_ar)} sp_len={len(a_sp)}", flush=True)
-            print(f"[{args.label}] PARITY {pi+1}/{len(parity_qs)}: exact={bool(a_ar.strip()) and a_ar == a_sp}", flush=True)
+                if args.reasoning_effort == "none":
+                    print(f"  [PARITY DIFF #{pi+1}] ar_len={len(a_ar)} sp_len={len(a_sp)}", flush=True)
+                else:
+                    print(
+                        f"  [PARITY DIFF #{pi+1}] ar_len={len(a_ar)}+{len(rc_ar)} sp_len={len(a_sp)}+{len(rc_sp)}",
+                        flush=True,
+                    )
+            print(f"[{args.label}] PARITY {pi+1}/{len(parity_qs)}: exact={matched}", flush=True)
 
     agg_tps = total_toks / total_decode_s if total_decode_s > 0 else 0.0
     agg_tpr = total_toks / total_rounds if total_rounds > 0 else 0.0

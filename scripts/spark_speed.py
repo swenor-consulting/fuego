@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "bench"), str(ROOT / "scripts")]
 from ci_gate import DEFAULT_MAX_DROP_PCT, GateError, check_server, git, load_profiles  # noqa: E402
 from ds1214_head_to_head import WORKLOADS, sse_chat  # noqa: E402
-from sse_reader import detect_model_info, loads_strict_json, strict_json_error_kind  # noqa: E402
+from sse_reader import detect_model_info, http_open, loads_strict_json, strict_json_error_kind  # noqa: E402
 
 ORDER = ("base", "head", "head", "base")
 ROUNDS = 2
@@ -48,10 +48,10 @@ def server_pid():
 
 def get_health(url):
     try:
-        with urllib.request.urlopen(f"{url.rstrip('/')}/health", timeout=10) as r:
+        with http_open(f"{url.rstrip('/')}/health", timeout=10, ctx=f"cannot read {url}/health") as r:
             raw = r.read()
-    except urllib.error.HTTPError as e:
-        raise GateError(f"cannot read {url}/health: HTTP {e.code}") from None
+    except RuntimeError as e:
+        raise GateError(str(e)) from None
     except OSError as e:
         raise GateError(f"cannot read {url}/health: {type(e).__name__}") from None
     try:

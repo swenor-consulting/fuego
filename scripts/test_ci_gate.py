@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tests for scripts/ci_gate.py and the ci_spark.sh run around it. No GPU, no cargo, no network."""
+import http.client
 import io
 import json
 import os
@@ -323,14 +324,18 @@ class TestSpeed(unittest.TestCase):
                 spark_speed.measure("http://127.0.0.1:18080", "head", "a" * 40)
         canary = "GATE_HTTP_REASON_CANARY_9012"
         http_err = urllib.error.HTTPError("http://127.0.0.1:18080/health", 503, canary, {}, io.BytesIO(canary.encode("utf-8")))
-        for fn in (
-            lambda: spark_speed.get_health("http://127.0.0.1:18080"),
-            lambda: ci_gate.get_json("http://127.0.0.1:18080", "/health"),
+        for err, pat in (
+            (http_err, r"HTTP 503"),
+            (http.client.BadStatusLine(canary), r"HTTP protocol error"),
         ):
-            with mock.patch.object(urllib.request, "urlopen", side_effect=http_err):
-                with self.assertRaisesRegex(ci_gate.GateError, r"HTTP 503") as cm:
-                    fn()
-                self.assertNotIn(canary, str(cm.exception))
+            for fn in (
+                lambda: spark_speed.get_health("http://127.0.0.1:18080"),
+                lambda: ci_gate.get_json("http://127.0.0.1:18080", "/health"),
+            ):
+                with mock.patch.object(urllib.request, "urlopen", side_effect=err):
+                    with self.assertRaisesRegex(ci_gate.GateError, pat) as cm:
+                        fn()
+                    self.assertNotIn(canary, str(cm.exception))
 
 
 class FakeServer(BaseHTTPRequestHandler):
