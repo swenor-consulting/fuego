@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fuego Hardware, Cross-Model Regression & SparkModelBench CI Gate
 # Runs on NVIDIA DGX Spark (GB10, sm_121a) and emits a copy-pasteable PR Proof block:
-#   Gate 0: Automatic diff scope classification (muse-only / deepseek-only / shared / gate-scripts / non-engine)
+#   Gate 0: Automatic text-model diff scope; isolated crates use their own DGX Spark proof.
 #   Gate 1: Registry/protocol validation + full workspace Rust unit tests (cargo test --workspace)
 #   Gate 2: Live HTTP/SSE engine contract suite (bench/test_engine_contract.py)
 #   Gate 3: Fast cross-model regression check (5/5 exact AR parity + decode speed of the PR head against its merge base)
@@ -90,7 +90,7 @@ record() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$GATES"; }
 echo "=== [CI Gate 0: Diff Scope & Required Cross-Model Proofs] ==="
 SCOPE_JSON="$(python3 scripts/ci_gate.py scope --base "$BASE_REF")"
 echo "Scope: $SCOPE_JSON"
-PREFLIGHT=(--url "$URL" --profile "$PROFILE" --max-drop-pct "$MAX_DROP_PCT")
+PREFLIGHT=(--scope "$SCOPE_JSON" --url "$URL" --profile "$PROFILE" --max-drop-pct "$MAX_DROP_PCT")
 if [[ "$RUN_REGRESSION" -eq 0 ]]; then PREFLIGHT+=(--skip-regression); fi
 MODEL_ID="$(python3 scripts/ci_gate.py preflight "${PREFLIGHT[@]}")"
 rm -f "$PROOF_OUT"

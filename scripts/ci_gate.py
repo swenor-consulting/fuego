@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
 """Scope and verdict decisions for scripts/ci_spark.sh. Needs no GPU; tested by scripts/test_ci_gate.py."""
 import argparse
+import ast
 import hashlib
 import json
 import math
 import os
 import subprocess
 import sys
-import urllib.error
-import urllib.request
-from pathlib import Path
-
-_BENCH_DIR = str(Path(__file__).resolve().parents[1] / "bench")
-if _BENCH_DIR not in sys.path:
-    sys.path.insert(0, _BENCH_DIR)
-from sse_reader import http_open  # noqa: E402
+import tomllib
+from pathlib import Path, PurePosixPath
 
 V1_PATH = Path(__file__).resolve().parents[1] / "bench/results/v1.json"
 DEFAULT_MAX_DROP_PCT = 2.0
@@ -43,6 +38,15 @@ GATE_FILES = {
 }
 BUILD_FILES = {"Cargo.toml", "Cargo.lock"}
 SHARED_PREFIXES = ("crates/", ".cargo/", "rust-toolchain")
+SCOPE_GATE = "scripts/ci_gate.py"
+ISOLATED_CRATES = {
+    "crates/h3": ("h3-only", "CONTRIBUTING.md#h3-isolated-crate-proof"),
+}
+SERVER_CRATE = "crates/engine"
+DEPENDENCY_TABLES = (
+    "dependencies", "build-dependencies", "dev-dependencies",
+    "build_dependencies", "dev_dependencies",
+)
 
 HOST_GATES = ("registry", "cargo")
 LIVE_GATES = ("contract", "parity", "speed")
@@ -74,10 +78,92 @@ def classify(files):
 
 
 def git(*args):
-    r = subprocess.run(["git", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    r = subprocess.run(
+        ["git", "--no-replace-objects", "--literal-pathspecs", *args],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
     if r.returncode != 0:
         raise GateError(f"git {' '.join(args)}: {os.fsdecode(r.stderr).strip()}")
     return os.fsdecode(r.stdout)
+
+
+def committed_manifest(head, folder):
+    path = (PurePosixPath(folder) / "Cargo.toml").as_posix()
+    entry = git("ls-tree", "--full-tree", head, "--", path)
+    if not entry.startswith(("100644 blob ", "100755 blob ")):
+        raise ValueError(f"{path} is not a regular committed manifest")
+    return tomllib.loads(git("show", f"{head}:{path}"))
+
+
+def local_dependency(parent, path):
+    parts = list(PurePosixPath(parent).parts)
+    child = PurePosixPath(path)
+    if not path or child.is_absolute() or "\\" in path:
+        raise ValueError("not a repository-relative Cargo dependency")
+    # A parent traversal after descending can hide a symlink or missing directory.
+    descending = False
+    for part in child.parts:
+        if part == "..":
+            if descending or not parts:
+                raise ValueError("cannot resolve Cargo dependency path from Git")
+            parts.pop()
+        else:
+            descending = True
+            parts.append(part)
+    return PurePosixPath(*parts).as_posix()
+
+
+def server_isolated(head, crate):
+    """Prove non-reachability in the committed local graph, not in Cargo's active feature set."""
+    try:
+        root = committed_manifest(head, ".")
+        if "patch" in root or "replace" in root or git("ls-tree", "--full-tree", head, "--", ".cargo"):
+            return False  # Source/path overrides are not covered by the manifest walk.
+        inherited = root["workspace"].get("dependencies", {})
+        if not isinstance(committed_manifest(head, crate)["package"]["name"], str):
+            return False
+        todo = [SERVER_CRATE]
+        seen = set()
+        while todo:
+            folder = todo.pop()
+            if folder == crate or folder.startswith(crate + "/"):
+                return False
+            if folder in seen:
+                continue
+            seen.add(folder)
+            manifest = committed_manifest(head, folder)
+            package = manifest["package"]
+            if "workspace" in package or "workspace" in manifest:
+                return False
+            name = package["name"]
+            if not isinstance(name, str) or (folder == SERVER_CRATE and name != "fuego"):
+                return False
+            for table in (manifest, *manifest.get("target", {}).values()):
+                for key in DEPENDENCY_TABLES:
+                    for name, spec in table.get(key, {}).items():
+                        parent = folder
+                        if isinstance(spec, dict) and "workspace" in spec:
+                            if spec["workspace"] is not True:
+                                return False
+                            spec, parent = inherited[name], "."
+                        if isinstance(spec, str):
+                            continue  # Registry version; not a local edge.
+                        if not isinstance(spec, dict) or "git" in spec or "workspace" in spec:
+                            return False
+                        if "path" in spec:
+                            path = spec["path"]
+                            if not isinstance(path, str):
+                                return False
+                            todo.append(local_dependency(parent, path))
+                        elif not isinstance(spec["version"], str):
+                            return False
+    except (GateError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+    return True
+
+
+def is_documentation(path):
+    return path.endswith(".md") and ("/" not in path or path.startswith("docs/"))
 
 
 def diff_scope(base):
@@ -85,11 +171,41 @@ def diff_scope(base):
         base_commit = git("rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").strip()
     except GateError as e:
         raise GateError(f"base ref {base!r} not found; fetch it or pass --base <ref> ({e})") from None
-    files = [f for f in git("diff", "-z", "--no-renames", "--name-only", f"{base_commit}...HEAD").split("\0") if f]
+    head = git("rev-parse", "--verify", "HEAD").strip()
+    merge_base = git("merge-base", base_commit, head).strip()
+    files = [
+        f for f in git("diff", "-z", "--no-renames", "--no-relative", "--name-only", merge_base, head).split("\0")
+        if f
+    ]
     if not files:
         raise GateError(f"no committed changes between {base!r} and HEAD; pass --base <ref> to name what this run must prove")
-    merge_base = git("merge-base", base_commit, "HEAD").strip()
-    return {**classify(files), "base": base, "base_commit": base_commit, "merge_base": merge_base}
+    result = {**classify(files), "base": base, "base_commit": base_commit, "merge_base": merge_base}
+    if result["scope"] != "shared" and SCOPE_GATE not in files:
+        return result
+
+    # A different policy cannot grant its own relief. Maintainers run this scope
+    # command from a trusted copy of the base gate, not from the candidate's code.
+    try:
+        base_source = git("show", f"{base_commit}:{SCOPE_GATE}")
+        if SCOPE_GATE in files:
+            # The pre-isolation base still requires its original Muse gate-script proof.
+            if any(isinstance(node, ast.Assign)
+                   and any(isinstance(t, ast.Name) and t.id == "ISOLATED_CRATES" for t in node.targets)
+                   for node in ast.parse(base_source).body):
+                result.update(scope="shared", required_models=["muse", "deepseek"])
+            return result
+        if merge_base != base_commit or base_source != Path(__file__).read_text(encoding="utf-8"):
+            return result
+    except (GateError, OSError, SyntaxError, UnicodeError):
+        return {**result, "scope": "shared", "required_models": ["muse", "deepseek"]}
+    for crate, (scope, proof) in ISOLATED_CRATES.items():
+        prefix = crate + "/"
+        if (any(f.startswith(prefix) for f in files)
+                and all(f.startswith(prefix) or is_documentation(f) for f in files)
+                and server_isolated(head, crate)):
+            result.update(scope=scope, required_models=[], required_crate_proof=proof)
+            break
+    return result
 
 
 def model_family(model_id):
@@ -122,6 +238,12 @@ def check_server(profile, profiles, health):
 
 
 def get_json(url, path):
+    # The base scope probe must not import code from the candidate checkout.
+    bench_dir = str(V1_PATH.parents[1])
+    if bench_dir not in sys.path:
+        sys.path.insert(0, bench_dir)
+    from sse_reader import http_open
+
     try:
         with http_open(f"{url.rstrip('/')}{path}", timeout=10, ctx=f"cannot read {url}{path}") as r:
             return json.loads(r.read())
@@ -263,6 +385,7 @@ def main():
     p = sub.add_parser("scope")
     p.add_argument("--base", required=True)
     p = sub.add_parser("preflight")
+    p.add_argument("--scope", required=True)
     p.add_argument("--url", default="")
     p.add_argument("--profile", default="")
     p.add_argument("--skip-regression", action="store_true")
@@ -274,6 +397,10 @@ def main():
     p.add_argument("--max-drop-pct", type=float, required=True)
     a = ap.parse_args()
     try:
+        if a.cmd != "scope":
+            proof = json.loads(a.scope).get("required_crate_proof")
+            if proof:
+                raise GateError(f"text-model gate does not prove this scope; use the DGX Spark proof in {proof}")
         if a.cmd == "scope":
             print(json.dumps(diff_scope(a.base)))
         elif a.cmd == "preflight":

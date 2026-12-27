@@ -384,6 +384,12 @@ class TestScript(unittest.TestCase):
             self.write(test, "import unittest\nclass T(unittest.TestCase):\n    def test(self): pass\n")
         self.write("bench/test_engine_contract.py", "print('CONTRACT CHECKS: 15/15 passed')\n")
         self.write("crates/kernels/old.cu", "one\ntwo\nthree\n")
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/engine", "crates/model", "crates/h3"]\n')
+        self.write("crates/engine/Cargo.toml",
+                   '[package]\nname = "fuego"\n[dependencies]\nmodel = { path = "../model" }\n')
+        self.write("crates/model/Cargo.toml", '[package]\nname = "model"\n')
+        self.write("crates/h3/Cargo.toml", '[package]\nname = "fuego-h3"\n')
+        self.write("crates/h3/block.cu", "block\n")
         self.write(".gitignore", "__pycache__/\n")
         self.git("init", "-q", "-b", "main")
         self.commit()
@@ -527,6 +533,92 @@ class TestScript(unittest.TestCase):
         self.write("untracked.txt", "x")
         self.assert_refused("uncommitted")
         self.assert_incomplete(["clean commit: 1 uncommitted files"], *self.serve(), "--profile", "muse1", "--allow-dirty", *self.speed())
+
+    def scope(self, gate=None):
+        output = subprocess.check_output(
+            [sys.executable, "-I", str(gate or self.repo / "scripts/ci_gate.py"), "scope", "--base", "main"],
+            cwd=self.repo, env=GIT_ENV, text=True,
+        )
+        return json.loads(output)
+
+    def assert_scope(self, name, models, proof=None, gate=None):
+        result = self.scope(gate)
+        self.assertEqual((result["scope"], result["required_models"], result.get("required_crate_proof")),
+                         (name, models, proof))
+
+    def test_h3_only_and_markdown(self):
+        self.change("crates/h3/build.rs")
+        proof = "CONTRIBUTING.md#h3-isolated-crate-proof"
+        self.assert_scope("h3-only", [], proof)
+        self.change("docs/film.md")
+        trusted = self.tmp / "base_gate.py"
+        trusted.write_text(self.git("show", "main:scripts/ci_gate.py") + "\n", encoding="utf-8")
+        self.assert_scope("h3-only", [], proof, gate=trusted)
+        self.assert_refused(f"use the DGX Spark proof in {proof}")
+
+    def test_h3_mixed_changes_stay_shared(self):
+        for path in ("crates/kernels/old.cu", "Cargo.lock", "Cargo.toml", "scripts/eval_broad.py",
+                     "crates/new_crate/src/lib.rs", "bench/results/v1.json"):
+            with self.subTest(path=path):
+                self.git("reset", "-q", "--hard", "main")
+                self.change("crates/h3/block.cu")
+                self.change(path)
+                self.assert_scope("shared", BOTH)
+
+    def test_h3_rename_and_delete_use_both_sides_of_the_diff(self):
+        self.git("mv", "crates/kernels/old.cu", "crates/h3/moved.cu")
+        self.commit()
+        self.assert_scope("shared", BOTH)
+        self.git("reset", "-q", "--hard", "main")
+        self.git("rm", "crates/h3/block.cu")
+        self.commit()
+        self.assert_scope("h3-only", [], "CONTRIBUTING.md#h3-isolated-crate-proof")
+        self.git("rm", "crates/h3/Cargo.toml")
+        self.commit()
+        self.assert_scope("shared", BOTH)
+
+    def test_committed_server_edges_disable_h3_scope(self):
+        direct = ("crates/engine/Cargo.toml", '[dev-dependencies]\nfilm = { path = "../h3", package = "fuego-h3" }\n')
+        indirect = ("crates/model/Cargo.toml",
+                    '[target."cfg(target_arch = \\"aarch64\\")".build-dependencies]\nfilm = { workspace = true }\n')
+        optional = ("crates/model/Cargo.toml",
+                    '[dependencies]\nfilm = { path = "../h3", package = "fuego-h3", optional = true }\n')
+        unresolved = ("crates/model/Cargo.toml", '[dependencies]\nmissing = { path = "../absent" }\n')
+        for path, edge in (direct, indirect, optional, unresolved):
+            with self.subTest(edge=edge):
+                original = self.git("rev-parse", "main")
+                baseline = (self.repo / path).read_text(encoding="utf-8")
+                if edge == indirect[1]:
+                    workspace = (self.repo / "Cargo.toml").read_text(encoding="utf-8")
+                    self.write("Cargo.toml", workspace + '[workspace.dependencies]\n'
+                               'film = { path = "crates/h3", package = "fuego-h3" }\n')
+                self.change(path, baseline + "\n" + edge)
+                # Isolate the graph guard from the mixed-path rule: only H3 now differs.
+                self.git("branch", "-f", "main", "HEAD")
+                self.change("crates/h3/block.cu")
+                self.write(path, baseline)  # The uncommitted manifest cannot hide a committed edge.
+                self.assert_scope("shared", BOTH)
+                self.git("branch", "-f", "main", original)
+                self.git("reset", "-q", "--hard", "main")
+
+    def test_scope_gate_cannot_nominate_a_crate_in_its_own_pr(self):
+        gate = "scripts/ci_gate.py"
+        base_source = (self.repo / gate).read_text(encoding="utf-8")
+        trusted = self.tmp / "base_gate.py"
+        trusted.write_text(base_source, encoding="utf-8")
+        self.change(gate, base_source.replace("crates/h3", "crates/new_crate"))
+        self.assert_scope("shared", BOTH, gate=trusted)
+        self.change("crates/new_crate/src/lib.rs")
+        self.assert_scope("shared", BOTH, gate=trusted)
+        self.assert_scope("shared", BOTH)
+
+    def test_installing_scope_keeps_the_pre_isolation_bases_muse_proof(self):
+        gate = "scripts/ci_gate.py"
+        new_source = (self.repo / gate).read_text(encoding="utf-8")
+        self.change(gate, "def classify(files): pass\n")
+        self.git("branch", "-f", "main", "HEAD")
+        self.change(gate, new_source)
+        self.assert_scope("gate-scripts", ["muse"])
 
     def test_base_ref(self):
         self.assert_refused("no committed changes")

@@ -25,7 +25,7 @@ python3 -m unittest bench/results/test_validate.py -v
 
 1. Fork `swenor-consulting/fuego` and open a PR against `main`.
 2. Confirm the public GitHub Actions check (`Registry, Protocol & Harness Checks` on `ubuntu-latest`) passes green.
-3. For any Rust, CUDA, or server change, first measure the speed against the merge base, then run `./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile muse1 --speed-file /tmp/fuego_speed.json` (the profile of the server you started) against your clean PR commit on your own DGX Spark ([section 4](#4-spark-hardware--sparkmodelbench-ci-gate); add `--sparkmodelbench` for kernel, sampling, or serving changes) and paste the generated **Spark CI Proof** block into the PR description.
+3. For any Rust, CUDA, or server change, submit the DGX Spark proof for your exact, clean PR head ([section 4](#4-spark-hardware--sparkmodelbench-ci-gate)). Unless the base gate assigns an isolated-crate proof, measure against the merge base, then run `ci_spark.sh` with the profile you served and paste its **Spark CI Proof** block into the PR description (add `--sparkmodelbench` for kernel, sampling, or serving changes).
 4. A pasted proof block is your claim, not independent verification. The maintainer reads the diff and runs their own checks on their Sparks; that run is the gate before merging to `main`.
 
 ### 2. Rust Unit Tests & Release Build
@@ -65,6 +65,8 @@ This checks live HTTP/SSE invariants and prints how many checks ran and passed, 
 
 Running `ci_spark.sh` on a pull request executes that pull request’s code as your user, including `validate.py`, tests and `build.rs`. Read the diff first and use an account without credentials.
 
+The text-model commands below do not apply when the [base gate classifies the PR as isolated](.github/review-policy.md#required-ci); use the crate proof linked by that gate at the exact head instead. To classify, run `python3 -I /path/to/trusted-base/scripts/ci_gate.py scope --base <base-commit>` from the candidate repository root, not the candidate's copy of the gate.
+
 First compare the decode speed of your commit with its merge base. Nothing else may use the GPU, so stop your own server. On 1 Spark this command builds both commits under `target/`, starts their servers in turn and measures them:
 
 ```bash
@@ -92,6 +94,25 @@ The speed check fails when a workload loses more than 2% of its tokens per secon
 `--profile` must match the running server (`muse1`, `muse2`, `muse4`, `deep4-switch` or `deep4-ring`). The diff is taken against `origin/main`; pass `--base <ref>` for another base. The script refuses uncommitted files.
 
 It exits 0 only when every gate your diff needs ran and passed. Otherwise it prints `INCOMPLETE` with the missing or failed gates, writes them to the receipt and exits 1. It exits 2 when the run cannot start. Skipping a required gate, or `--allow-dirty`, always gives `INCOMPLETE`. So does a speed measurement that proves nothing: other builds than the merge base and your commit, a missing session, requests that differ in prompt, token count or cached prefix, or more spread within one build than the limit (measure again on an idle Spark). A DeepSeek proof you cannot produce is listed as pending and does not make a Muse run incomplete.
+
+### H3 isolated-crate proof
+
+On an exclusive DGX Spark with CUDA enabled and at the exact, clean PR head:
+
+```bash
+cargo build --locked --release -p fuego-h3 --features cuda --bin h3-block-check
+cargo test --locked --release -p fuego-h3 --features cuda \
+  synthetic_block_matches_scalar_oracle -- --ignored --nocapture
+```
+
+The synthetic test must pass both recipes against the FP64 scalar oracle.
+Follow the [H3 README](crates/h3/README.md#run-on-a-spark) for the local checker.
+Use the operator's pinned case records for both recipes at blocks 0, 25 and
+49, with 8,192 MiB and five runs each; require 6/6 parity passes. A case
+record for another block and an exchanged FP32 reference must both exit 2
+(missing fixture tensor and SHA-256 mismatch respectively). Record the
+revision, hardware, CUDA version, commands, results and refusal reasons in
+the PR without private captures or measurements. See [PR #40](https://github.com/swenor-consulting/fuego/pull/40) for the reference run.
 
 ## Repo Rules & Standards
 
