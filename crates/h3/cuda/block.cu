@@ -27,7 +27,7 @@ struct Layout {
     float* mod_acc;
     void* attention_work;
     size_t bytes;
-    Layout(void* base, const AttentionShape& a) : chunk(min(a.rows, slab)) {
+    Layout(void* base, const AttentionShape& a, int levels) : chunk(min(a.rows, slab)) {
         Scratch s{0, static_cast<char*>(base)};
         const size_t channels = size_t(a.padded) * qkv;
         q = s.take<bf16>(channels);
@@ -37,9 +37,9 @@ struct Layout {
         x = s.take<bf16>(size_t(chunk) * width);
         projected = s.take<bf16>(size_t(chunk) * (2 * ff)); // packed QKV or MLP
         activated = s.take<bf16>(size_t(chunk) * ff);
-        mod = s.take<bf16>(2 * affine);
-        temb = s.take<bf16>(2 * dense_time);
-        mod_acc = s.take<float>(2 * affine);
+        mod = s.take<bf16>(levels * affine);
+        temb = s.take<bf16>(levels * dense_time);
+        mod_acc = s.take<float>(levels * affine);
         attention_work = s.take<char>(AttentionScratch(nullptr, a).bytes);
         bytes = s.bytes;
     }
@@ -135,21 +135,21 @@ __global__ void swiglu(bf16* out, const bf16* packed) {
     }
 }
 
-__global__ void activate_time(bf16* out, const bf16* in) {
+__global__ void activate_time(bf16* out, const bf16* in, int count) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < 2 * dense_time)
+    if (i < count)
         out[i] = __float2bfloat16(silu(__bfloat162float(in[i]))); // BF16 GEMM operand
 }
 
-__global__ void dense_bias(bf16* out, const float* product, const bf16* bias) {
+__global__ void dense_bias(bf16* out, const float* product, const bf16* bias, int count) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < 2 * affine)
+    if (i < count)
         out[i] = __float2bfloat16(product[i] + __bfloat162float(bias[i % affine])); // round after FP32 bias addition
 }
 
-__global__ void fl2va_mod(bf16* out, const float* input, const __half* weight, const __half* bias) {
+__global__ void fl2va_mod(bf16* out, const float* input, const __half* weight, const __half* bias, int count) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 2 * affine) return;
+    if (i >= count) return;
     const float* time = input + (i / affine) * 8;
     int c = i % affine;
     float value = __half2float(bias[c]);
@@ -181,8 +181,8 @@ private:
 };
 } // namespace h3
 
-extern "C" size_t h3_workspace_bytes(int rows) {
-    return h3::Layout(nullptr, h3::AttentionShape(rows, h3::AttentionKind::bf16_values)).bytes;
+extern "C" size_t h3_workspace_bytes(int rows, int levels) {
+    return h3::Layout(nullptr, h3::AttentionShape(rows, h3::AttentionKind::bf16_values), levels).bytes;
 }
 
 extern "C" size_t h3_attention_workspace_bytes(const h3::AttentionPlan* plan) {
@@ -225,21 +225,23 @@ extern "C" int h3_attention(const h3::AttentionPlan* plan, const void* q, const 
 
 namespace h3 {
 template<typename Project>
-int forward(const AttentionPlan* plan, const BlockWeights* w, int fl2va,
+int forward(const AttentionPlan* plan, const BlockWeights* w, int fl2va, int levels,
             const bf16* input, const void* time, const unsigned char* tags,
             const bf16* coeff, bf16* output, void* work, const Project& project) {
     const auto& a = plan->shape;
     const int rows = a.rows;
-    Layout s(work, a);
+    Layout s(work, a, levels);
+    const int mod_count = levels * affine;
     if (fl2va) {
-        fl2va_mod<<<(2 * affine + 255) / 256, 256>>>(s.mod, static_cast<const float*>(time),
-                                                     static_cast<const __half*>(w->mod_weight),
-                                                     static_cast<const __half*>(w->mod_bias));
+        fl2va_mod<<<(mod_count + 255) / 256, 256>>>(s.mod, static_cast<const float*>(time),
+            static_cast<const __half*>(w->mod_weight), static_cast<const __half*>(w->mod_bias), mod_count);
     } else {
-        activate_time<<<(2 * dense_time + 255) / 256, 256>>>(s.temb, static_cast<const bf16*>(time));
+        const int time_count = levels * dense_time;
+        activate_time<<<(time_count + 255) / 256, 256>>>(s.temb, static_cast<const bf16*>(time), time_count);
         if (!fuego_cublaslt_bf16_gemm(w->mod_weight, s.temb, s.mod_acc, nullptr,
-                                      affine, dense_time, 2, 1.0f, nullptr)) return -1;
-        dense_bias<<<(2 * affine + 255) / 256, 256>>>(s.mod, s.mod_acc, static_cast<const bf16*>(w->mod_bias));
+                                      affine, dense_time, levels, 1.0f, nullptr)) return -1;
+        dense_bias<<<(mod_count + 255) / 256, 256>>>(s.mod, s.mod_acc,
+            static_cast<const bf16*>(w->mod_bias), mod_count);
     }
     for (int start = 0; start < rows; start += s.chunk) {
         int count = min(rows - start, s.chunk);
@@ -266,8 +268,8 @@ int forward(const AttentionPlan* plan, const BlockWeights* w, int fl2va,
 }
 } // namespace h3
 
-extern "C" int h3_forward(const h3::AttentionPlan* plan, const h3::BlockWeights* w, int fl2va,
+extern "C" int h3_forward(const h3::AttentionPlan* plan, const h3::BlockWeights* w, int fl2va, int levels,
                           const h3::bf16* input, const void* time, const unsigned char* tags,
                           const h3::bf16* coeff, h3::bf16* output, void* work) {
-    return h3::forward(plan, w, fl2va, input, time, tags, coeff, output, work, h3::MergedProjection{*w});
+    return h3::forward(plan, w, fl2va, levels, input, time, tags, coeff, output, work, h3::MergedProjection{*w});
 }

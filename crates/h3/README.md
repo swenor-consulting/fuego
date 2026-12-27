@@ -150,6 +150,19 @@ also save those states. Runs with checkpoints do not report timing. The
 `none` timing is one packed pass without file transfer, not a sampled film
 or an independent parity result.
 
+## Latent step layout
+
+`layout::Layout` builds packed row ranges and FP64 `(t, h, w)` positions
+for text, prepared keyframes or ordered references, target stereo audio,
+and target video. Text tokens can have visual modulation tags without
+moving out of the text segment. `Layout::routing` sorts the active times
+and selects modulation rows by time and modality; `Layout::rope_pairs`
+emits axis-major BF16 rotary pairs. `time_embedding::TimeWeights` emits
+interpolated FP32 FL2VA coordinates or BF16 Singularity embeddings for
+those active times. They support prepared reference inputs without a noise
+draw or denoise mask. The packed block and stack APIs accept 1–4 active
+levels; their existing fixture commands still read the two-level format.
+
 ## Sampler
 
 `fuego_h3::sampler` is CPU-only. It accepts the exact four- or eight-pass

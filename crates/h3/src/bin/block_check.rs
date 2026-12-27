@@ -94,7 +94,7 @@ fn run(args: &[String]) -> Result<bool, String> {
             tags: &tags,
             rope: &rope,
             time,
-            levels,
+            levels: &levels,
         },
         fp32: &truth,
         original_bf16: &baseline,
