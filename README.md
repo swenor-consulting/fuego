@@ -92,12 +92,15 @@ export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
 
 ### 4 Sparks (DeepSeek-V4.1-Flash, Switch 1-Hop Direct)
 
-Prepare the official `DeepSeek-V4.1-Flash-1214` snapshot as a TP4 pack.
-The sharder requires Python `numpy` and `tokenizers==0.22.2`:
+Prepare an official DeepSeek-V4.1-Flash snapshot as a TP4 pack.
+Keep the exact checkpoint revision used to build the pack: Engram tables,
+small weights, and the tokenizer used for the token map must come from that
+same checkpoint. Do not mix 1017 and 1214 tensors, even if the config and
+tokenizer match. The sharder requires Python `numpy` and `tokenizers==0.22.2`:
 
 ```bash
-python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-ds1214 \
-  --out-root /models/ds1214-tp4 --engram-rank 0
+python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek \
+  --out-root /models/deepseek-tp4 --engram-rank 0
 ```
 
 Deploy `r0`–`r3` to their corresponding ranks. Every rank needs the small Engram
@@ -106,23 +109,23 @@ They are symlinked to the official files by default; keep the snapshot accessibl
 at that path on the owner, or pass `--copy-engram-tables` to copy them onto that
 rank.
 
-To repair an existing pack when only rank 2 has the official snapshot, stop all
-ranks. Repair rank 2 first so the new owner is ready before the other ranks
+To repair an existing pack when only rank 2 has its exact source snapshot, stop
+all ranks. Repair rank 2 first so the new owner is ready before the other ranks
 drop any old table references. On rank 2, repair its pack, link the tables,
 and extract the two transfer files:
 
 ```bash
-python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-ds1214 \
-  --out-root /models/ds1214-tp4 --repair-engram --repair-rank 2 --engram-rank 2 \
-  --export-engram-small /tmp/ds1214-engram
+python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek \
+  --out-root /models/deepseek-tp4 --repair-engram --repair-rank 2 --engram-rank 2 \
+  --export-engram-small /tmp/deepseek-engram
 ```
 
 Transfer only `engram-small.safetensors` and `engram_token_map.json` from that
-directory to `/tmp/ds1214-engram` on each non-owner. On rank 0, run:
+directory to `/tmp/deepseek-engram` on each non-owner. On rank 0, run:
 
 ```bash
-python3 scripts/shard_ds1214_tp4.py --engram-small-from /tmp/ds1214-engram \
-  --out-root /models/ds1214-tp4 --repair-engram --repair-rank 0 --engram-rank 2
+python3 scripts/shard_ds1214_tp4.py --engram-small-from /tmp/deepseek-engram \
+  --out-root /models/deepseek-tp4 --repair-engram --repair-rank 0 --engram-rank 2
 ```
 
 Repeat on ranks 1 and 3 with their own `--repair-rank` and the same
@@ -139,7 +142,7 @@ export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
 
 # Ranks 0..3 (pass --http-bind only on rank 0):
 ./target/release/fuego serve-ds1214 \
-  --model-dir /models/ds1214-tp4/r0 \
+  --model-dir /models/deepseek-tp4/r0 \
   --rank 0 --topo switch --max-seq 36864 \
   --http-bind 0.0.0.0:18080
 ```
