@@ -1307,7 +1307,7 @@ impl DeepSeekV41Runner {
         load_engram_nvme: bool,
         load_dspark: bool,
         mut rdma: Option<RdmaGroup>,
-    ) -> Result<Self, String> {
+    ) -> Result<(Self, Option<DSparkDrafter>), String> {
         let local = (|| {
             let cfg = DeepSeekV41TextConfig::load(model_dir)?;
             let store = SafetensorsStore::open(model_dir)?;
@@ -1471,7 +1471,20 @@ impl DeepSeekV41Runner {
             }
         }
 
-        Ok(Self {
+        let dspark = if load_dspark {
+            let mut draft = DSparkDrafter::load(&store, cfg.clone(), tp_rank, tp_size, max_t)?;
+            draft.init_mxfp4_head(head_w.as_ref().expect("DSpark requires the output head"), stream);
+            Some(draft)
+        } else {
+            None
+        };
+        // Engram tables can now use aligned direct reads on their inspected
+        // descriptors: all potentially shared weight reads above are done.
+        for table in layers.iter_mut().filter_map(|layer| layer.engram.as_mut()?.table.as_mut()) {
+            table.enable_direct_io();
+        }
+
+        Ok((Self {
             cfg,
             weights_checkpoint,
             layout,
@@ -1500,7 +1513,7 @@ impl DeepSeekV41Runner {
             super_graphs: (0..16).map(|_| [None; 4]).collect(),
             super_graphs_tree: (0..16).map(|_| [None; 4]).collect(),
             ffn_warmed: [false; 16],
-        })
+        }, dspark))
     }
 
     pub fn reset_profile(&mut self) {
@@ -7318,19 +7331,16 @@ pub struct DSparkDrafter {
 }
 
 impl DSparkDrafter {
-    pub fn load(model_dir: &str, tp_rank: usize, tp_size: usize, max_t: usize) -> Result<Self, String> {
-        let cfg = DeepSeekV41TextConfig::load(model_dir)?;
+    fn load(store: &SafetensorsStore, cfg: DeepSeekV41TextConfig, tp_rank: usize, tp_size: usize, max_t: usize) -> Result<Self, String> {
         let layout = Ds1214TpLayout::new(&cfg, tp_rank, tp_size);
-        let store = SafetensorsStore::open(model_dir)?;
-
-        let main_proj = DsFp8Weight::load_full(&store, "mtp.0.main_proj")?
+        let main_proj = DsFp8Weight::load_full(store, "mtp.0.main_proj")?
             .with_wnat(std::ptr::null_mut());
         let main_norm = upload_bytes(&store.read_bytes("mtp.0.main_norm.weight")?);
         let mut layers = Vec::with_capacity(cfg.num_nextn_predict_layers);
         let mut kv_windows = Vec::with_capacity(cfg.num_nextn_predict_layers);
         for s in 0..cfg.num_nextn_predict_layers {
             layers.push(DsLayerWeights::load(
-                &store,
+                store,
                 &cfg,
                 &layout,
                 &format!("mtp.{}", s),

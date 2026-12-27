@@ -2653,7 +2653,7 @@ pub fn run_serve_ds1214(
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(5632);
-    let mut runner = DeepSeekV41Runner::load_layers(
+    let (mut runner, dspark) = DeepSeekV41Runner::load_layers(
         model_dir,
         &all_layers,
         rank,
@@ -2666,13 +2666,6 @@ pub fn run_serve_ds1214(
         Some(grp),
     )
     .expect("DeepSeekV41Runner load failed");
-    let dspark = if use_dspark {
-        let mut ds = DSparkDrafter::load(model_dir, rank, 4, max_t_alloc).expect("DSpark load failed");
-        ds.init_mxfp4_head(runner.head_w.as_ref().unwrap(), runner.stream);
-        Some(ds)
-    } else {
-        None
-    };
 
     if rank != 0 {
         run_ds1214_worker_loop(runner, dspark, rank, topo_label, None);

@@ -7,5 +7,6 @@ edition.workspace = true
 fuego-kernels = { path = "../kernels" }
 fuego-rdma = { path = "../rdma" }
 fuego-spec = { path = "../spec" }
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Deserialize, Debug)]
 struct IndexFile {
@@ -12,7 +13,7 @@ struct IndexFile {
 }
 
 struct Shard {
-    file: File,
+    file: Arc<File>,
     checkpoint: Option<serde_json::Value>,
     components: u8,
 }
@@ -102,7 +103,7 @@ impl SafetensorsStore {
                 let meta: TensorMeta = serde_json::from_value(v).map_err(|e| format!("{fname}: {k}: {e}"))?;
                 entries.insert(k, (fname.clone(), base, meta));
             }
-            files.insert(fname, Shard { file: f, checkpoint, components });
+            files.insert(fname, Shard { file: Arc::new(f), checkpoint, components });
         }
         Ok(Self { dir, files, entries, index_metadata, missing_components })
     }
@@ -170,14 +171,14 @@ impl SafetensorsStore {
         Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    /// Return `(full_file_path, byte_offset_in_file, TensorMeta)` for zero-RAM `pread()` access (e.g. Engram tables).
-    pub fn locate(&self, name: &str) -> Result<(PathBuf, u64, TensorMeta), String> {
+    /// Return the inspected file and tensor offset for zero-RAM `pread()` access.
+    pub(crate) fn locate(&self, name: &str) -> Result<(&Arc<File>, u64, &TensorMeta), String> {
         let (fname, base, meta) = self
             .entries
             .get(name)
             .ok_or_else(|| format!("missing tensor: {}", name))?;
         let start = base.checked_add(meta.data_offsets[0] as u64)
             .ok_or_else(|| format!("{name}: invalid tensor offset"))?;
-        Ok((self.dir.join(fname), start, meta.clone()))
+        Ok((&self.files[fname].file, start, meta))
     }
 }

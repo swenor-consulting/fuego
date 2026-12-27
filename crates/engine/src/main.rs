@@ -4,7 +4,7 @@ mod server;
 
 use saguaro::{run_saguaro_worker, SaguaroClient};
 use server::{run_http_server, EngineWorker};
-use fuego_model::deepseek_v41::{DSparkDrafter, DeepSeekV41Runner};
+use fuego_model::deepseek_v41::DeepSeekV41Runner;
 use fuego_model::dflash2::DFlash2Runner;
 use fuego_model::muse::{MuseGlimmerRunner, Nvfp4Linear};
 use fuego_model::safetensors::SafetensorsStore;
@@ -1502,7 +1502,7 @@ fn run_ds1214_tp4(
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| if std::env::var("FUEGO_DS1214_PREFILL_LENS").is_ok() { 2048 } else { prompt.len().min(512).max(16) });
-    let mut runner = DeepSeekV41Runner::load_layers(
+    let (mut runner, mut dspark) = DeepSeekV41Runner::load_layers(
         model_dir,
         &all_layers,
         rank,
@@ -1515,13 +1515,6 @@ fn run_ds1214_tp4(
         Some(grp),
     )
     .expect("DeepSeekV41Runner TP4 load failed");
-    let mut dspark = if use_dspark {
-        let mut ds = DSparkDrafter::load(model_dir, rank, 4, max_t_alloc).expect("DSpark load failed");
-        ds.init_mxfp4_head(runner.head_w.as_ref().unwrap(), runner.stream);
-        Some(ds)
-    } else {
-        None
-    };
     if rank == 0 {
         println!("[Fuego DS1214 TP4 {:?}] Loaded in {:.2}s!", topo, t_load.elapsed().as_secs_f64());
     }
@@ -1778,7 +1771,7 @@ fn run_ds1214_parity(model_dir: &str, layers_csv: &str, prompt: &[u32], out_bin:
         prompt.len()
     );
     let t0 = Instant::now();
-    let mut runner = DeepSeekV41Runner::load_layers(
+    let (mut runner, _) = DeepSeekV41Runner::load_layers(
         model_dir,
         &layer_ids,
         0,

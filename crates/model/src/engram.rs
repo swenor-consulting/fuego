@@ -7,15 +7,10 @@
 
 use std::alloc::{alloc, dealloc, Layout};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{File, OpenOptions};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-
-#[cfg(target_arch = "aarch64")]
-const LINUX_O_DIRECT: i32 = 0x10000;
-#[cfg(not(target_arch = "aarch64"))]
-const LINUX_O_DIRECT: i32 = 0x4000;
 
 use crate::arch::{DeepSeekV41TextConfig, DS1214_ENGRAM_LAYER_IDS};
 use crate::safetensors::SafetensorsStore;
@@ -211,13 +206,13 @@ fn validate_engram_tensor(
     shape: &[usize],
     item_bytes: usize,
 ) -> Result<(), String> {
-    let (path, start, meta) = store.locate(name)?;
+    let (file, start, meta) = store.locate(name)?;
     if meta.dtype != dtype || meta.shape != shape {
         return Err(format!("{name}: expected {dtype} {shape:?}, got {} {:?}", meta.dtype, meta.shape));
     }
     let bytes = shape.iter().try_fold(item_bytes, |n, &d| n.checked_mul(d))
         .ok_or_else(|| format!("{name}: tensor shape is too large"))?;
-    let file_bytes = std::fs::metadata(&path).map_err(|e| format!("{name}: {e}"))?.len();
+    let file_bytes = file.metadata().map_err(|e| format!("{name}: {e}"))?.len();
     if meta.data_offsets[1].checked_sub(meta.data_offsets[0]) != Some(bytes)
         || start.checked_add(bytes as u64).is_none_or(|end| end > file_bytes)
     {
@@ -400,7 +395,7 @@ pub struct EngramNvmeTable {
     pub num_embeddings: usize,
     pub head_dim: usize,
     pub scale_cols: usize,
-    cache: HashMap<u64, Vec<u8>>, // row_id -> [head_dim] FP8 weight bytes (scales in RAM!)
+    cache: HashMap<u64, Vec<u8>>, // FP8 weight bytes and, unless already in RAM, the row's scales
     cache_cap: usize,
     pending: Option<PendingEngramFetch>,
 }
@@ -413,13 +408,10 @@ impl EngramNvmeTable {
         head_dim: usize,
         cache_cap: usize,
     ) -> Result<Self, String> {
-        let (w_path, w_start, w_meta) = store.locate(weight_tensor_name)?;
-        let (s_path, s_start, _s_meta) = store.locate(scale_tensor_name)?;
-        if w_path != s_path {
-            return Err(format!(
-                "engram weight and scale in different files: {:?} vs {:?}",
-                w_path, s_path
-            ));
+        let (file, w_start, w_meta) = store.locate(weight_tensor_name)?;
+        let (scale_file, s_start, _) = store.locate(scale_tensor_name)?;
+        if !Arc::ptr_eq(file, scale_file) {
+            return Err(format!("{weight_tensor_name} and {scale_tensor_name} are in different files"));
         }
         let num_embeddings = w_meta.shape[0];
         let scale_cols = head_dim / 32;
@@ -430,9 +422,8 @@ impl EngramNvmeTable {
             .unwrap_or(true);
         let scales_ram = if use_ram_scales {
             let s_bytes = num_embeddings * scale_cols;
-            let buffered = File::open(&w_path).map_err(|e| format!("open {}: {}", w_path.display(), e))?;
             let mut sbuf = vec![0u8; s_bytes];
-            buffered
+            file
                 .read_exact_at(&mut sbuf, s_start)
                 .map_err(|e| format!("read engram scales ({} bytes): {}", s_bytes, e))?;
             Some(sbuf)
@@ -440,25 +431,12 @@ impl EngramNvmeTable {
             None
         };
 
-        // Open with O_DIRECT for 40x higher random NVMe IOPS (zero kernel page-cache thrash!)
-        let (file, use_direct) = match OpenOptions::new()
-            .read(true)
-            .custom_flags(LINUX_O_DIRECT)
-            .open(&w_path)
-        {
-            Ok(f) => (Arc::new(f), true),
-            Err(_) => {
-                let f = File::open(&w_path).map_err(|e| format!("open {}: {}", w_path.display(), e))?;
-                (Arc::new(f), false)
-            }
-        };
-
         // Warm persistent 64-thread O_DIRECT pool once at load time
         let _ = EngramIoPool::global();
 
         Ok(Self {
-            file,
-            use_direct,
+            file: Arc::clone(file),
+            use_direct: false,
             weight_data_start: w_start,
             scale_data_start: s_start,
             scales_ram,
@@ -469,6 +447,21 @@ impl EngramNvmeTable {
             cache_cap: cache_cap.max(524288),
             pending: None,
         })
+    }
+
+    // Switch the inspected file description to direct I/O only after all
+    // buffered weight loads finish; tables may share it with other tensors.
+    pub(crate) fn enable_direct_io(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = self.file.as_raw_fd();
+            // The Arc keeps this file descriptor open across both fcntl calls.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            self.use_direct = flags >= 0
+                && (flags & libc::O_DIRECT != 0
+                    || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_DIRECT) } == 0);
+        }
     }
 
     /// Kick off non-blocking deduplicated parallel O_DIRECT NVMe fetch for all `row_ids`!
@@ -490,11 +483,7 @@ impl EngramNvmeTable {
                 packed[base + hd..base + row_bytes].copy_from_slice(&sram[soff..soff + sc]);
             }
             if let Some(w_cached) = self.cache.get(&rid) {
-                packed[base..base + hd].copy_from_slice(w_cached);
-                if self.scales_ram.is_none() {
-                    let s_off = self.scale_data_start + rid * (sc as u64);
-                    let _ = self.file.read_exact_at(&mut packed[base + hd..base + row_bytes], s_off);
-                }
+                packed[base..base + w_cached.len()].copy_from_slice(w_cached);
             } else {
                 let midx = *miss_id_to_idx.entry(rid).or_insert_with(|| {
                     let id = unique_misses.len();
@@ -552,6 +541,7 @@ impl EngramNvmeTable {
             }
         }
         let has_ram_scales = self.scales_ram.is_some();
+        let cache_bytes = if has_ram_scales { hd } else { row_bytes };
         if self.cache.len() + p.miss_slots.len() >= self.cache_cap {
             self.cache.clear();
         }
@@ -562,7 +552,7 @@ impl EngramNvmeTable {
             if !has_ram_scales {
                 p.packed[base + hd..base + row_bytes].copy_from_slice(&src[hd..row_bytes]);
             }
-            self.cache.entry(rid).or_insert_with(|| src[..hd].to_vec());
+            self.cache.entry(rid).or_insert_with(|| src[..cache_bytes].to_vec());
         }
         debug_assert_eq!(p.packed.len(), p.n_rows * row_bytes);
         Ok(std::mem::take(&mut p.packed))
@@ -883,6 +873,40 @@ mod tests {
                     .unwrap().is_none());
             }
         }
+    }
+
+    #[test]
+    fn engram_table_reads_inspected_weights_and_scales_after_path_replacement() {
+        let path = std::env::temp_dir().join(format!("fuego-engram-open-table-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let root = CheckpointDir(path);
+        let write_table = |path: &Path, weight, scale| {
+            let header = serde_json::to_vec(&serde_json::json!({
+                "layers.1.engram.embed.weight": {"dtype": "F8_E4M3", "shape": [1, 32], "data_offsets": [0, 32]},
+                "layers.1.engram.embed.scale": {"dtype": "F8_E8M0", "shape": [1, 1], "data_offsets": [32, 33]},
+            })).unwrap();
+            let mut file = File::create(path).unwrap();
+            file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+            file.write_all(&header).unwrap();
+            file.write_all(&[weight; 32]).unwrap();
+            file.write_all(&[scale]).unwrap();
+        };
+
+        let packed = root.0.join("model.safetensors");
+        write_table(&packed, 17, 127);
+        let inspected = SafetensorsStore::open(&root.0).unwrap();
+        let replacement = root.0.join("replacement.safetensors");
+        write_table(&replacement, 84, 99);
+        std::fs::rename(replacement, packed).unwrap();
+
+        let mut table = EngramNvmeTable::open(
+            &inspected, "layers.1.engram.embed.weight", "layers.1.engram.embed.scale", 32, 16,
+        ).unwrap();
+        table.enable_direct_io();
+        let mut expected = vec![17; 32];
+        expected.push(127);
+        assert_eq!(table.fetch_rows_batch(&[0]).unwrap(), expected);
+        assert_eq!(table.fetch_rows_batch(&[0]).unwrap(), expected);
     }
 
     #[test]
