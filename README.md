@@ -92,12 +92,54 @@ export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
 
 ### 4 Sparks (DeepSeek-V4.1-Flash, Switch 1-Hop Direct)
 
+Prepare the official `DeepSeek-V4.1-Flash-1214` snapshot as a TP4 pack.
+The sharder requires Python `numpy` and `tokenizers==0.22.2`:
+
+```bash
+python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-ds1214 \
+  --out-root /models/ds1214-tp4 --engram-rank 0
+```
+
+Deploy `r0`–`r3` to their corresponding ranks. Every rank needs the small Engram
+weights and its token map. Only `--engram-rank` needs the two large table shards.
+They are symlinked to the official files by default; keep the snapshot accessible
+at that path on the owner, or pass `--copy-engram-tables` to copy them onto that
+rank.
+
+To repair an existing pack when only rank 2 has the official snapshot, stop all
+ranks. Repair rank 2 first so the new owner is ready before the other ranks
+drop any old table references. On rank 2, repair its pack, link the tables,
+and extract the two transfer files:
+
+```bash
+python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-ds1214 \
+  --out-root /models/ds1214-tp4 --repair-engram --repair-rank 2 --engram-rank 2 \
+  --export-engram-small /tmp/ds1214-engram
+```
+
+Transfer only `engram-small.safetensors` and `engram_token_map.json` from that
+directory to `/tmp/ds1214-engram` on each non-owner. On rank 0, run:
+
+```bash
+python3 scripts/shard_ds1214_tp4.py --engram-small-from /tmp/ds1214-engram \
+  --out-root /models/ds1214-tp4 --repair-engram --repair-rank 0 --engram-rank 2
+```
+
+Repeat on ranks 1 and 3 with their own `--repair-rank` and the same
+`--engram-rank 2`. The non-owners need no snapshot. Repair validates the
+transferred files before updating the index and does not rewrite any backbone shards.
+Single-rank repairs keep any former table files in place. If repair lists old
+files, remove them only after all ranks have started with the new owner.
+
+Startup fails if any rank lacks valid Engram data, or if there is not exactly
+one table owner. Pass `--no-engram` on **all** ranks to intentionally run without it.
+
 ```bash
 export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
 
 # Ranks 0..3 (pass --http-bind only on rank 0):
 ./target/release/fuego serve-ds1214 \
-  --model-dir /path/to/deepseek-v4.1-flash-tp4 \
+  --model-dir /models/ds1214-tp4/r0 \
   --rank 0 --topo switch --max-seq 36864 \
   --http-bind 0.0.0.0:18080
 ```
@@ -106,6 +148,8 @@ export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
 
 Both servers expose `/health`, `/v1/models`, `/tokenize`, `/v1/completions`, and `/v1/chat/completions`.
 DeepSeek’s `/health` includes `prefill_chunk_tokens`, the maximum number of prompt tokens processed per prefill chunk.
+DeepSeek’s `/health` and `/v1/models` report `engram: true` when Engram is loaded and `engram: false` when it is off.
+The DeepSeek contract harness expects Engram by default; pass `--no-engram` to the harness only when testing an intentionally disabled server.
 
 - `POST /tokenize` takes `prompt` text and optional `add_special_tokens` (default `true`). On DeepSeek this prepends BOS. The response includes `tokens`, `count`, and `max_model_len`.
 - `POST /v1/completions` accepts text or a nonempty array of vocabulary token IDs as `prompt`. IDs are used exactly as supplied, with no automatic BOS. Empty text, empty arrays, and invalid numeric IDs (negative, fractional, or outside the vocabulary) return HTTP 400. Arrays with nonnumeric elements are rejected during JSON deserialization with HTTP 422.

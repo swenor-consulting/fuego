@@ -67,6 +67,14 @@ jobs:
       - name: Test the Spark gate's scope and verdict rules
         run: python3 -m unittest scripts/test_ci_gate.py
 
+      - name: Test the DeepSeek HTTP contract harness
+        run: python3 -m unittest bench.test_engine_contract_harness
+
+      - name: Test DeepSeek checkpoint sharding and repair
+        run: |
+          python3 -m pip install 'numpy==2.4.1' 'tokenizers==0.22.2'
+          python3 -m unittest scripts.test_shard_ds1214_tp4
+
       - name: Verify pinned quality_v1_4 harness_sha256 matches scripts/eval_broad.py
         run: |
           python3 - <<'PY'
