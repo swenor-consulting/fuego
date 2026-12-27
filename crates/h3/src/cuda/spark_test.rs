@@ -246,12 +246,12 @@ fn synthetic(recipe: Recipe) {
         levels: [0.0, 1.0],
     };
     let rows = input.check(recipe).unwrap();
-    let device = DeviceBlock::new(&mut backend, &weights, recipe, &input, rows, unsafe {
+    let device = DeviceSequence::new(&mut backend, recipe, &input, rows, unsafe {
         h3_workspace_bytes(rows as i32)
     })
     .unwrap();
-    device.forward().unwrap();
-    let actual = device.readback().unwrap();
+    device.forward(&weights, 0).unwrap();
+    let actual = device.readback(rows).unwrap();
     for (name, start) in [("whole block", 0), ("second slab", FIRST_SLAB * WIDTH)] {
         let delta = difference(&actual[start..], &expected[start..], None).unwrap();
         assert!(

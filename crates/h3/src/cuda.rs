@@ -1,5 +1,5 @@
 use crate::{
-    bundle::{self, Recipe, WIDTH},
+    bundle::{self, Recipe, TENSOR_COUNT, WIDTH},
     case::Case,
     fixture::MAX_ROWS,
     metrics::{difference, original_differences, Difference},
@@ -189,23 +189,19 @@ impl Drop for AttentionPlan {
     }
 }
 
-struct DeviceBlock<'a> {
+struct DeviceSequence {
     attention: AttentionPlan,
-    weights: &'a [CudaWeight; 10],
     recipe: Recipe,
-    rows: usize,
-    x: CudaWeight,
+    slots: [CudaWeight; 2],
     modulation: CudaWeight,
     tags: CudaWeight,
     rope: CudaWeight,
-    out: CudaWeight,
     work: CudaWeight,
 }
 
-impl<'a> DeviceBlock<'a> {
+impl DeviceSequence {
     fn new(
         backend: &mut CudaUpload,
-        weights: &'a [CudaWeight; 10],
         recipe: Recipe,
         input: &Input<'_>,
         rows: usize,
@@ -213,31 +209,31 @@ impl<'a> DeviceBlock<'a> {
     ) -> Result<Self, String> {
         Ok(Self {
             attention: AttentionPlan::new(rows, AttentionKind::Bf16Values)?,
-            weights,
             recipe,
-            rows,
-            x: upload(backend, input.hidden)?,
+            slots: [
+                upload(backend, input.hidden)?,
+                backend.allocate(input.hidden.len())?,
+            ],
             modulation: upload(backend, input.modulation)?,
             tags: upload(backend, input.tags)?,
             rope: upload(backend, input.rope)?,
-            out: backend.allocate(input.hidden.len())?,
             work: backend.allocate(work_bytes)?,
         })
     }
 
-    fn forward(&self) -> Result<(), String> {
-        let weights = self.weights.each_ref().map(CudaWeight::as_device_ptr);
+    fn forward(&self, weights: &[CudaWeight; TENSOR_COUNT], source: usize) -> Result<(), String> {
+        let weights = weights.each_ref().map(CudaWeight::as_device_ptr);
         check(
             unsafe {
                 h3_forward(
                     self.attention.0,
                     weights.as_ptr(),
                     i32::from(self.recipe == Recipe::Fl2va),
-                    self.x.as_device_ptr(),
+                    self.slots[source].as_device_ptr(),
                     self.modulation.as_device_ptr(),
                     self.tags.as_device_ptr(),
                     self.rope.as_device_ptr(),
-                    self.out.as_device_ptr(),
+                    self.slots[source ^ 1].as_device_ptr(),
                     self.work.as_device_ptr(),
                 )
             },
@@ -245,18 +241,33 @@ impl<'a> DeviceBlock<'a> {
         )
     }
 
-    fn readback(&self) -> Result<Vec<f32>, String> {
-        check(unsafe { spark_cuda_sync() }, "H3 forward synchronization")?;
-        let mut raw = vec![0u8; self.rows * WIDTH * 2];
+    fn read_slot(&self, slot: usize, offset: usize, dst: &mut [u8]) -> Result<(), String> {
         check(
             unsafe {
-                spark_cuda_memcpy_d2h(raw.as_mut_ptr().cast(), self.out.as_device_ptr(), raw.len())
+                spark_cuda_memcpy_d2h(
+                    dst.as_mut_ptr().cast(),
+                    self.slots[slot]
+                        .as_device_ptr()
+                        .cast::<u8>()
+                        .add(offset)
+                        .cast(),
+                    dst.len(),
+                )
             },
             "H3 output download",
-        )?;
+        )
+    }
+
+    fn readback(&self, rows: usize) -> Result<Vec<f32>, String> {
+        check(unsafe { spark_cuda_sync() }, "H3 forward synchronization")?;
+        let mut raw = vec![0u8; rows * WIDTH * 2];
+        self.read_slot(1, 0, &mut raw)?;
         Ok(bf16_values(&raw).collect())
     }
 }
+
+mod stack_run;
+pub use stack_run::{Checkpoints, StackReport, StackRun};
 
 #[cfg(test)]
 mod spark_test;
@@ -322,16 +333,10 @@ impl Job<'_> {
         )?;
         let peak_buffer_bytes =
             weights.resident_bytes + (device_run_bytes.max(STAGING_BYTES) + host_bytes) as u64;
-        let device = DeviceBlock::new(
-            &mut backend,
-            &weights.weights,
-            weights.recipe,
-            &self.input,
-            rows,
-            work_bytes,
-        )?;
-        device.forward()?;
-        let actual = device.readback()?;
+        let device =
+            DeviceSequence::new(&mut backend, weights.recipe, &self.input, rows, work_bytes)?;
+        device.forward(&weights.weights, 0)?;
+        let actual = device.readback(rows)?;
         let parity = Parity {
             candidate: difference(&actual, self.fp32, None)?,
             baseline,
@@ -348,7 +353,7 @@ impl Job<'_> {
         drop((input, actual));
         const WARMUPS: usize = 3;
         for _ in 0..WARMUPS {
-            device.forward()?;
+            device.forward(&weights.weights, 0)?;
         }
         check(unsafe { spark_cuda_sync() }, "H3 warmups")?;
         let start = Event::new()?;
@@ -356,7 +361,7 @@ impl Job<'_> {
         let mut times = Vec::with_capacity(self.runs);
         for _ in 0..self.runs {
             start.record()?;
-            device.forward()?;
+            device.forward(&weights.weights, 0)?;
             end.record()?;
             check(unsafe { cudaEventSynchronize(end.0) }, "H3 timed forward")?;
             let mut ms = 0.0;

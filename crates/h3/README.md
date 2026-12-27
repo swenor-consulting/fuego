@@ -111,3 +111,40 @@ normalizes the same weights that enter the value product:
 cargo test --locked --release -p fuego-h3 --features cuda \
   cuda::spark_test::attention_ -- --ignored --nocapture --test-threads=1
 ```
+
+## Packed 50-block stack
+
+Keep one recipe per root. `stack.json` is version `1` and contains `recipe`,
+`mode` (only `"merged"` is accepted), `upstream_repository`, `upstream_revision`,
+`adapter_sha256`, and `blocks`. `blocks` holds exactly 50 entries in ordinal
+order, each with integer `block` and the lowercase `bundle_sha256` of that
+block's `bundle.json`. `b00/` through `b49/` use the standalone block-bundle
+format above, with the corresponding ordinal in `block.json`. Export the same
+effective weights as the original (add the adapter, round once); loading
+never merges or casts weights. Pin the SHA-256 of `stack.json` independently.
+
+```sh
+cargo run --locked --release -p fuego-h3 --bin h3-stack-check -- \
+  verify STACK_ROOT STACK_SHA256
+```
+
+This CPU command preflights every block, then checks every component digest
+without storing weight payloads. It prints the stack digest and the accounted
+resident bytes. A missing, wrong, corrupted or misordered block is an error.
+
+```sh
+cargo run --locked --release -p fuego-h3 --features cuda --bin h3-stack-check -- \
+  run STACK_ROOT STACK_SHA256 FIXTURE FIXTURE_SHA256 ROW_RUNS \
+  BUDGET-MiB NEW_OUTPUT_DIR none
+```
+
+The packed fixture uses `b0.in`, `positions`, `modulation`, `time`, and `levels`
+as above; `ROW_RUNS` supplies the exact packed row tags. This command admits
+the complete resident stack and workspace before upload, then runs blocks
+0–49 once with alternating BF16 states. It writes the final state to
+`b49.bf16` in the new output directory (little-endian BF16 `[rows,5376]`,
+no header), and reports its SHA-256 and accounted memory peak. Replace `none`
+with `digest` to report checkpoints from blocks 0, 25 and 49, or `files` to
+also save those states. Runs with checkpoints do not report timing. The
+`none` timing is one packed pass without file transfer, not a sampled film
+or an independent parity result.

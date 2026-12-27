@@ -157,10 +157,28 @@ __global__ void fl2va_mod(bf16* out, const float* input, const __half* weight, c
     out[i] = __float2bfloat16(value); // FL2VA stays FP32 until the coefficients are applied
 }
 
-bool gemm(int rows, int inner, int cols, const bf16* input, const bf16* weight, bf16* output) {
-    // Shared BF16 projections use FP32 sums and round once at the output.
-    return fuego_cublaslt_bf16_gemm(weight, input, nullptr, output, cols, inner, rows, 1.0f, nullptr);
-}
+enum class Projection { qkv, attention_out, ff_in, ff_out };
+
+struct MergedProjection {
+    const BlockWeights& weights;
+
+    bool operator()(Projection product, int rows, const bf16* input, bf16* output) const {
+        // This owns the output cast: a composed projection can instead add
+        // B(Ax) to Wx before storing the BF16 result.
+        switch (product) {
+        case Projection::qkv: return gemm(rows, width, 3 * qkv, input, weights.qkv_proj, output);
+        case Projection::attention_out: return gemm(rows, qkv, width, input, weights.out_proj, output);
+        case Projection::ff_in: return gemm(rows, width, 2 * ff, input, weights.up, output);
+        case Projection::ff_out: return gemm(rows, ff, width, input, weights.down, output);
+        }
+        return false;
+    }
+
+private:
+    static bool gemm(int rows, int inner, int cols, const bf16* input, const bf16* weight, bf16* output) {
+        return fuego_cublaslt_bf16_gemm(weight, input, nullptr, output, cols, inner, rows, 1.0f, nullptr);
+    }
+};
 } // namespace h3
 
 extern "C" size_t h3_workspace_bytes(int rows) {
@@ -205,10 +223,11 @@ extern "C" int h3_attention(const h3::AttentionPlan* plan, const void* q, const 
     return CUBLAS_STATUS_INVALID_VALUE;
 }
 
-extern "C" int h3_forward(const h3::AttentionPlan* plan, const h3::BlockWeights* w, int fl2va,
-                          const h3::bf16* input, const void* time, const unsigned char* tags,
-                          const h3::bf16* coeff, h3::bf16* output, void* work) {
-    using namespace h3;
+namespace h3 {
+template<typename Project>
+int forward(const AttentionPlan* plan, const BlockWeights* w, int fl2va,
+            const bf16* input, const void* time, const unsigned char* tags,
+            const bf16* coeff, bf16* output, void* work, const Project& project) {
     const auto& a = plan->shape;
     const int rows = a.rows;
     Layout s(work, a);
@@ -225,7 +244,7 @@ extern "C" int h3_forward(const h3::AttentionPlan* plan, const h3::BlockWeights*
     for (int start = 0; start < rows; start += s.chunk) {
         int count = min(rows - start, s.chunk);
         norm_affine<<<count, 256>>>(s.x, input + size_t(start) * width, w->norm1, s.mod, tags + start);
-        if (!gemm(count, width, 3 * qkv, s.x, w->qkv_proj, s.projected)) return -2;
+        if (!project(Projection::qkv, count, s.x, s.projected)) return -2;
         pack_qkv<<<dim3(count, heads), head_dim>>>(s.q, s.k, s.v, s.projected,
                                                   w->norm_q, w->norm_k, coeff, start, a.padded);
     }
@@ -235,13 +254,20 @@ extern "C" int h3_forward(const h3::AttentionPlan* plan, const h3::BlockWeights*
         int count = min(rows - start, s.chunk);
         auto x = input + size_t(start) * width;
         auto out = output + size_t(start) * width;
-        if (!gemm(count, qkv, width, s.attention_out + size_t(start) * qkv, w->out_proj, s.x)) return -3;
+        if (!project(Projection::attention_out, count, s.attention_out + size_t(start) * qkv, s.x)) return -3;
         residual<<<count, 256>>>(out, x, s.x, s.mod + 2 * width, tags + start);
         norm_affine<<<count, 256>>>(s.x, out, w->norm2, s.mod + 3 * width, tags + start);
-        if (!gemm(count, width, 2 * ff, s.x, w->up, s.projected)) return -4;
+        if (!project(Projection::ff_in, count, s.x, s.projected)) return -4;
         swiglu<<<count, 256>>>(s.activated, s.projected);
-        if (!gemm(count, ff, width, s.activated, w->down, s.x)) return -5;
+        if (!project(Projection::ff_out, count, s.activated, s.x)) return -5;
         residual<<<count, 256>>>(out, out, s.x, s.mod + 5 * width, tags + start);
     }
     return cudaGetLastError();
+}
+} // namespace h3
+
+extern "C" int h3_forward(const h3::AttentionPlan* plan, const h3::BlockWeights* w, int fl2va,
+                          const h3::bf16* input, const void* time, const unsigned char* tags,
+                          const h3::bf16* coeff, h3::bf16* output, void* work) {
+    return h3::forward(plan, w, fl2va, input, time, tags, coeff, output, work, h3::MergedProjection{*w});
 }
