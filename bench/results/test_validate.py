@@ -348,6 +348,7 @@ class TestArtifactClaims(unittest.TestCase):
         sp_art["engine_revision"] = rev
         sp_art["max_seq"] = 36864 if effort == "none" else 49152
         sp_art["reasoning_effort"] = effort
+        sp_art["conc_tokens"] = 128
         sp_art["context_sweep"]["engine_revision"] = rev
         sp_art["context_sweep"]["max_seq"] = 36864 if effort == "none" else 49152
         sp_art["context_sweep"]["reasoning_effort"] = effort
@@ -2103,6 +2104,37 @@ class TestArtifactClaims(unittest.TestCase):
             self.reject("new ready run requires source.measured_at")
         self.data["speed"]["muse1"] = orig_sp_m1
         self.data["quality"]["muse1"] = orig_q_m1
+
+
+        # 5. Blocking review check: no timings fallback when usage.completion_tokens / prompt_tokens is null or absent
+        #    (even with Thinking On and timings populated), and finish_reason must be 'stop' or 'length' (not 'error').
+        for field in ("completion_tokens", "prompt_tokens"):
+            for missing_val in ("__MISSING__", None):
+                u = {"prompt_tokens": 100, "completion_tokens": 32, "completion_tokens_details": {"reasoning_tokens": 40}}
+                if missing_val == "__MISSING__":
+                    u.pop(field)
+                else:
+                    u[field] = None
+                rec = {
+                    "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+                    "usage": u,
+                    "timings": {"mode": "tp1-dflash2", "prefill_ms": 50.0, "cached_prefix_tokens": 0, "prompt_tokens": 100, "completion_tokens": 300},
+                }
+                lines = [f"data: {json.dumps(rec)}\n".encode("utf-8"), b"data: [DONE]\n"]
+                with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeResp(lines)):
+                    with self.assertRaisesRegex(RuntimeError, f"Missing {field} in SSE usage"):
+                        ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra={"reasoning_effort": "medium", "max_reasoning_tokens": 512})
+                with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeResp(lines)):
+                    with self.assertRaisesRegex(RuntimeError, f"Missing {field} in SSE usage"):
+                        muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="medium", max_reasoning_tokens=512)
+
+        err_fr_lines = make_lines(finish_reason="error")
+        with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeResp(err_fr_lines)):
+            with self.assertRaisesRegex(RuntimeError, "Invalid finish_reason in SSE stream: 'error'"):
+                ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra={"reasoning_effort": "none"})
+        with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeResp(err_fr_lines)):
+            with self.assertRaisesRegex(RuntimeError, "Invalid finish_reason in SSE stream: 'error'"):
+                muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="none")
 
 
 if __name__ == "__main__":

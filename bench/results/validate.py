@@ -6,6 +6,7 @@ import math
 import re
 import statistics
 import sys
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -235,6 +236,7 @@ ARTIFACT_SCHEMAS = {
         "max_seq": "int",
         "reasoning_effort": "short_text",
         "max_reasoning_tokens": "int",
+        "conc_tokens": "int",
         "workloads": ("dict_of", "workload"),
         "avg_decode_tps": "number",
         "prefill": ("dict_of", "prefill"),
@@ -499,6 +501,16 @@ def pos_int(v, name):
     req(type(v) is int and v > 0, f"{name}: must be positive int")
 
 
+def is_valid_iso_utc(val) -> bool:
+    if not isinstance(val, str) or not ISO_UTC.match(val):
+        return False
+    try:
+        datetime.strptime(val, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return False
+    return True
+
+
 def check_source(src, kinds, ctx):
     req(isinstance(src, dict), f"{ctx}: source must be object")
     req(set(src) <= {"kind", "sha256", "revision", "artifact", "measured_at"}, f"{ctx}: unexpected source keys")
@@ -508,7 +520,7 @@ def check_source(src, kinds, ctx):
         req(isinstance(src["revision"], str) and bool(HEX40.match(src["revision"])) and src["revision"] != ZERO_SHA,
             f"{ctx}: revision must be non-zero 40-char git SHA")
     if "measured_at" in src:
-        req(isinstance(src["measured_at"], str) and bool(ISO_UTC.match(src["measured_at"])), f"{ctx}: measured_at must be ISO-8601 UTC ending in Z")
+        req(is_valid_iso_utc(src["measured_at"]), f"{ctx}: measured_at must be valid ISO-8601 UTC ending in Z")
     req("artifact" in src, f"{ctx}: source needs the artifact its numbers come from")
     art = resolve_repo_artifact(src["artifact"], ctx)
     digest = hashlib.sha256(art.read_bytes()).hexdigest()
@@ -964,6 +976,8 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
         pos_int(sp_max_seq, f"{ctx}.speed.max_seq")
         req(isinstance(sp_art.get("url"), str) and bool(LOOPBACK_URL_RE.match(sp_art["url"])),
             f"{ctx}.speed: artifact url must be sanitized to loopback, got {sp_art.get('url')!r}")
+        req(type(sp_art.get("conc_tokens")) is int and sp_art["conc_tokens"] == 128,
+            f"{ctx}.speed: artifact requires conc_tokens=128 for publication, got {sp_art.get('conc_tokens')!r}")
     req(
         sp_art.get("reasoning_effort") == effort,
         f"{ctx}.speed: artifact reasoning_effort mismatch (expected {effort!r}, got {sp_art.get('reasoning_effort')!r})",
@@ -1142,7 +1156,7 @@ def check_concurrency_sweep_meta(meta, profile_key, ctx, expected_effort="none",
     req(isinstance(expected_revision, str) and bool(HEX40.match(expected_revision)) and expected_revision != ZERO_SHA,
         f"{ctx}: missing valid anchor speed revision")
     req(meta["revision"] == expected_revision, f"{ctx}: revision must match speed revision")
-    req(isinstance(meta["measured_at"], str) and bool(ISO_UTC.match(meta["measured_at"])), f"{ctx}: invalid measured_at")
+    req(is_valid_iso_utc(meta["measured_at"]), f"{ctx}: invalid measured_at")
     art = resolve_repo_artifact(meta["artifact"], ctx)
     req(hashlib.sha256(art.read_bytes()).hexdigest() == meta["sha256"], f"{ctx}: sha256 mismatch")
     art_obj = json.loads(art.read_text(encoding="utf-8"))
@@ -1436,7 +1450,7 @@ def validate_cloud(cloud_path: Path):
             req(bool(URL_RE.match(str(entry["context_source_url"]))), f"cloud.{slug}: invalid context_source_url")
         eff = entry.get("reasoning_effort")
         req(eff in EFFORTS, f"cloud.{slug}: missing/invalid reasoning_effort {eff}")
-        req(bool(ISO_UTC.match(str(entry.get("measured_at", "")))), f"cloud.{slug}: invalid measured_at")
+        req(is_valid_iso_utc(entry.get("measured_at")), f"cloud.{slug}: invalid measured_at")
         expected_proto = pinned_protocol_sha_for_effort(eff)
         req(entry.get("protocol_sha256") == expected_proto, f"cloud.{slug}: protocol_sha256 mismatch for effort {eff}")
         mv = entry.get("model_version") or entry["model_id"]
@@ -1497,8 +1511,8 @@ def validate_cloud(cloud_path: Path):
                     req(type(rt) is int and rt >= 0, f"cloud.{slug}.{sz_k}: reasoning_tokens must be non-negative int")
                     if eff == "none":
                         req(rt == 0, f"cloud.{slug}.{sz_k}: effort=none trial must have reasoning_tokens=0")
+                    pos_int(tr.get("prompt_tokens"), f"cloud.{slug}.{sz_k}.prompt_tokens")
                     if sz_k != "short":
-                        pos_int(tr.get("prompt_tokens"), f"cloud.{slug}.{sz_k}.prompt_tokens")
                         req(abs(tr["prompt_tokens"] - int(sz_k)) <= 32, f"cloud.{slug}.{sz_k}: prompt_tokens outside +/-32")
                     pos(tr.get("total_ms"), f"cloud.{slug}.{sz_k}.total_ms")
                     if deliv == "streamed":

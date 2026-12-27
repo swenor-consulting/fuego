@@ -104,6 +104,8 @@ def _sse_lines(
     content="ok",
     reasoning_content=None,
     include_done=True,
+    timings_prompt_tokens="__MISSING__",
+    timings_completion_tokens="__MISSING__",
 ):
     usage: dict = {}
     if prompt_tokens != "__MISSING__":
@@ -124,6 +126,10 @@ def _sse_lines(
         timings["prefill_ms"] = prefill_ms
     if cached_prefix_tokens != "__MISSING__":
         timings["cached_prefix_tokens"] = cached_prefix_tokens
+    if timings_prompt_tokens != "__MISSING__":
+        timings["prompt_tokens"] = timings_prompt_tokens
+    if timings_completion_tokens != "__MISSING__":
+        timings["completion_tokens"] = timings_completion_tokens
     choice: dict = {"delta": delta}
     if finish_reason != "__MISSING__":
         choice["finish_reason"] = finish_reason
@@ -310,6 +316,7 @@ class FixtureEnv:
             "engine_revision": rev,
             "max_seq": max_seq,
             "reasoning_effort": effort,
+            "conc_tokens": 128,
             "workloads": workloads,
             "avg_decode_tps": dtps,
             "prefill": prefill,
@@ -564,6 +571,22 @@ class FixtureEnv:
             "reasoning_effort": "none",
             "output_budget": 256,
             "sizes": {
+                "short": {
+                    "fresh": [
+                        {
+                            "prompt_id": f"cl_short_{i}",
+                            "prompt_tokens": 45,
+                            "completion_tokens": 120,
+                            "reasoning_tokens": 0,
+                            "token_source": "provider",
+                            "delivery": "streamed",
+                            "ttft_ms": 200.0,
+                            "total_ms": 2200.0,
+                            "decode_tps": round(1000.0 * 119 / 2000.0, 2),
+                        }
+                        for i in range(3)
+                    ]
+                },
                 "1024": {
                     "fresh": [
                         {
@@ -880,6 +903,22 @@ def _mut_stage4_bad_measured_at(f: FixtureEnv):
 
 def _mut_cloud_bad_measured_at(f: FixtureEnv):
     f.cloud_entry["measured_at"] = "2026-12-26 12:00:00"
+    f.write_registries()
+
+def _mut_invalid_calendar_speed_measured_at(f: FixtureEnv):
+    f.v1["speed"]["muse1"]["source"]["measured_at"] = "2026-02-31T12:00:00Z"
+    f.write_registries()
+
+def _mut_invalid_calendar_quality_measured_at(f: FixtureEnv):
+    f.v1["quality"]["muse1"]["source"]["measured_at"] = "2026-02-31T12:00:00Z"
+    f.write_registries()
+
+def _mut_invalid_calendar_stage4_measured_at(f: FixtureEnv):
+    f.v1["concurrency_sweep"]["muse1"]["measured_at"] = "2026-02-31T12:00:00Z"
+    f.write_registries()
+
+def _mut_invalid_calendar_cloud_measured_at(f: FixtureEnv):
+    f.cloud_entry["measured_at"] = "2026-02-31T12:00:00Z"
     f.write_registries()
 
 def _mut_weights_rev_zero(f: FixtureEnv):
@@ -1287,6 +1326,14 @@ def _mut_pc_t2_cached_oob(f: FixtureEnv):
 
 def _mut_pc_speedup_mismatch(f: FixtureEnv):
     f.speed_none_art["prefix_cache"]["speedup_x"] = 9.9
+    f.sync_all()
+
+def _mut_conc_tokens_missing(f: FixtureEnv):
+    f.speed_none_art.pop("conc_tokens")
+    f.sync_all()
+
+def _mut_conc_tokens_not_128(f: FixtureEnv):
+    f.speed_none_art["conc_tokens"] = 64
     f.sync_all()
 
 def _mut_conc_users_mismatch(f: FixtureEnv):
@@ -1741,6 +1788,14 @@ def _mut_cloud_speed_pt_oob(f: FixtureEnv):
     f.cloud_speed_art["sizes"]["1024"]["fresh"][0]["prompt_tokens"] = 900
     f.write_registries()
 
+def _mut_cloud_speed_short_missing_pt(f: FixtureEnv):
+    f.cloud_speed_art["sizes"]["short"]["fresh"][0].pop("prompt_tokens")
+    f.write_registries()
+
+def _mut_cloud_speed_short_zero_pt(f: FixtureEnv):
+    f.cloud_speed_art["sizes"]["short"]["fresh"][0]["prompt_tokens"] = 0
+    f.write_registries()
+
 def _mut_url_rfc1918(f: FixtureEnv):
     f.speed_none_art["url"] = "http://192.168.1.50:18080"
     f.sync_all()
@@ -1869,13 +1924,17 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        "required UTC `measured_at` on new ready `speed`/`quality` sources (and Stage 4 / cloud)",
+        "required valid calendar UTC `measured_at` on new ready `speed`/`quality` sources (and Stage 4 / cloud)",
         [
             ("missing speed.source.measured_at", _mut_missing_speed_measured_at, r"requires source\.measured_at"),
             ("missing quality.source.measured_at", _mut_missing_quality_measured_at, r"requires source\.measured_at"),
-            ("non-UTC speed.source.measured_at", _mut_non_utc_measured_at, r"measured_at must be ISO-8601 UTC"),
+            ("non-UTC speed.source.measured_at", _mut_non_utc_measured_at, r"measured_at must be valid ISO-8601 UTC"),
+            ("impossible calendar date on speed.source.measured_at (2026-02-31)", _mut_invalid_calendar_speed_measured_at, r"measured_at must be valid ISO-8601 UTC"),
+            ("impossible calendar date on quality.source.measured_at (2026-02-31)", _mut_invalid_calendar_quality_measured_at, r"measured_at must be valid ISO-8601 UTC"),
             ("invalid Stage 4 measured_at", _mut_stage4_bad_measured_at, r"concurrency_sweep\.muse1: invalid measured_at"),
+            ("impossible calendar date on Stage 4 measured_at (2026-02-31)", _mut_invalid_calendar_stage4_measured_at, r"concurrency_sweep\.muse1: invalid measured_at"),
             ("invalid cloud measured_at", _mut_cloud_bad_measured_at, r"cloud\.test-cloud-none: invalid measured_at"),
+            ("impossible calendar date on cloud measured_at (2026-02-31)", _mut_invalid_calendar_cloud_measured_at, r"cloud\.test-cloud-none: invalid measured_at"),
         ],
     ),
     (
@@ -2085,8 +2144,10 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        "baseline `concurrency` `users`, `total_tokens` cap, `avg_ttft_ms <= wall_s`, and `agg_tps` formula",
+        "baseline `concurrency` `conc_tokens == 128`, `users`, `total_tokens` cap, `avg_ttft_ms <= wall_s`, and `agg_tps` formula",
         [
+            ("missing conc_tokens", _mut_conc_tokens_missing, r"artifact requires conc_tokens=128"),
+            ("diagnostic conc_tokens=64 refused for publication", _mut_conc_tokens_not_128, r"artifact requires conc_tokens=128"),
             ("users != concurrency level", _mut_conc_users_mismatch, r"users must match level"),
             ("total_tokens exceeds cap", _mut_conc_total_tokens_gt_cap, r"total_tokens .* outside"),
             ("avg_ttft_ms > wall_s", _mut_conc_ttft_gt_wall, r"avg_ttft_ms .* exceeds wall_s"),
@@ -2231,9 +2292,10 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        "UTC `measured_at`, valid `reasoning_effort`, and matching per-effort `protocol_sha256`",
+        "valid calendar UTC `measured_at`, valid `reasoning_effort`, and matching per-effort `protocol_sha256`",
         [
             ("non-UTC measured_at", _mut_cloud_bad_measured_at, r"invalid measured_at"),
+            ("impossible calendar date measured_at (2026-02-31)", _mut_invalid_calendar_cloud_measured_at, r"invalid measured_at"),
             ("invalid reasoning_effort", _mut_cloud_bad_effort, r"missing/invalid reasoning_effort"),
             ("mismatched protocol_sha256", _mut_cloud_bad_entry_proto, r"protocol_sha256 mismatch for effort"),
         ],
@@ -2265,7 +2327,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        'cloud ready `speed.json` non-symlink SHA-256, `output_budget == 256`, 3 fresh trials per size (`short/1024/8192/32768`), unique `prompt_id` per size, uniform `delivery` (`streamed` with decode timing or `buffered` omitting `ttft_ms`/`decode_tps`), `completion_tokens >= 80`, `token_source == "provider"`, `reasoning_tokens >= 0` (`0` for `none`), and `prompt_tokens` (`+/- 32` non-`short`)',
+        'cloud ready `speed.json` non-symlink SHA-256, `output_budget == 256`, 3 fresh trials per size (`short/1024/8192/32768`), unique `prompt_id` per size, uniform `delivery` (`streamed` with decode timing or `buffered` omitting `ttft_ms`/`decode_tps`), `completion_tokens >= 80`, `token_source == "provider"`, `reasoning_tokens >= 0` (`0` for `none`), and positive `prompt_tokens` (`+/- 32` on non-`short`, tolerance skipped on `short`)',
         [
             ("symlink cloud speed.json", _mut_cloud_speed_symlink, r"must not traverse symlink"),
             ("speed_sha256 mismatch", _mut_cloud_speed_sha_mismatch, r"speed_sha256 mismatch"),
@@ -2281,6 +2343,8 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
             ("reasoning_tokens < 0", _mut_cloud_speed_rt_neg, r"reasoning_tokens must be non-negative int"),
             ("reasoning_tokens != 0 for none", _mut_cloud_speed_rt_nonzero_none, r"effort=none trial must have reasoning_tokens=0"),
             ("prompt_tokens outside +/- 32", _mut_cloud_speed_pt_oob, r"prompt_tokens outside \+/-32"),
+            ("short missing prompt_tokens", _mut_cloud_speed_short_missing_pt, r"short\.prompt_tokens: must be positive int"),
+            ("short zero prompt_tokens", _mut_cloud_speed_short_zero_pt, r"short\.prompt_tokens: must be positive int"),
         ],
     ),
     # Row 7
@@ -2407,9 +2471,12 @@ def _p_eval_broad_deps(tc: unittest.TestCase, tmp: Path):
 def _p_eval_broad_decoding_and_counts(tc: unittest.TestCase, tmp: Path):
     proto = json.loads((REPO_ROOT / "bench/results/quality_v1_5_protocol.json").read_text(encoding="utf-8"))
     with mock.patch.object(eval_broad, "langdetect", object()), mock.patch.object(eval_broad, "nltk", object()):
+        # Within 1e-6 tolerance passes
+        eval_broad.enforce_protocol(proto, mock.MagicMock(reasoning_effort="none", temperature=0.0, top_p=1.0 - 5e-7, mmlu_pro=60, gpqa=60, livecodebench=60, ifeval=60))
         for bad_kwargs, pat in (
             ({"reasoning_effort": "medium"}, r"reasoning_effort .* != protocol"),
             ({"temperature": 0.5}, r"temperature .* != protocol"),
+            ({"top_p": 1.0 - 2e-6}, r"top_p .* != protocol"),
             ({"top_p": 0.9}, r"top_p .* != protocol"),
             ({"mmlu_pro": 59}, r"requires mmlu_pro=60"),
             ({"gpqa": 59}, r"requires gpqa=60"),
@@ -2510,23 +2577,36 @@ def _p_sse_zero_visible(tc: unittest.TestCase, tmp: Path):
             muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="none")
 
 def _p_sse_missing_usage_or_fr(tc: unittest.TestCase, tmp: Path):
-    for kw, pat in (
-        ({"prompt_tokens": "__MISSING__"}, r"Missing prompt_tokens"),
-        ({"prompt_tokens": 0}, r"Expected positive prompt_tokens"),
-        ({"completion_tokens": "__MISSING__"}, r"Missing completion_tokens"),
-        ({"completion_tokens": 0}, r"Expected (?:positive|valid) completion_tokens"),
-        ({"rt": "__MISSING__"}, r"Missing reasoning_tokens"),
-        ({"rt": -1}, r"Invalid reasoning_tokens"),
-        ({"finish_reason": "__MISSING__"}, r"Missing finish_reason"),
-        ({"finish_reason": 123}, r"Missing finish_reason"),
+    # Thinking Off cases + Thinking On cases where timings carries counts while usage omits or nulls them
+    for kw, effort, mrt, pat in (
+        ({"prompt_tokens": "__MISSING__"}, "none", None, r"Missing prompt_tokens in SSE usage"),
+        ({"prompt_tokens": None, "timings_prompt_tokens": 100, "rt": 40}, "medium", 512, r"Missing prompt_tokens in SSE usage"),
+        ({"prompt_tokens": "__MISSING__", "timings_prompt_tokens": 100, "rt": 40}, "medium", 512, r"Missing prompt_tokens in SSE usage"),
+        ({"prompt_tokens": 0, "timings_prompt_tokens": 100}, "none", None, r"Expected positive prompt_tokens in SSE usage"),
+        ({"prompt_tokens": True, "timings_prompt_tokens": 100}, "none", None, r"Expected positive prompt_tokens in SSE usage"),
+        ({"completion_tokens": "__MISSING__"}, "none", None, r"Missing completion_tokens in SSE usage"),
+        ({"completion_tokens": None, "timings_completion_tokens": 300, "rt": 40}, "medium", 512, r"Missing completion_tokens in SSE usage"),
+        ({"completion_tokens": "__MISSING__", "timings_completion_tokens": 300, "rt": 40}, "medium", 512, r"Missing completion_tokens in SSE usage"),
+        ({"completion_tokens": 0, "timings_completion_tokens": 300}, "none", None, r"Expected (?:positive|valid) completion_tokens in SSE usage"),
+        ({"completion_tokens": True, "timings_completion_tokens": 300}, "none", None, r"Expected (?:positive|valid) completion_tokens in SSE usage"),
+        ({"rt": "__MISSING__"}, "none", None, r"Missing reasoning_tokens"),
+        ({"rt": -1}, "none", None, r"Invalid reasoning_tokens"),
+        ({"finish_reason": "__MISSING__"}, "none", None, r"Missing finish_reason"),
+        ({"finish_reason": ""}, "none", None, r"Missing finish_reason"),
+        ({"finish_reason": 123}, "none", None, r"Missing finish_reason"),
+        ({"finish_reason": "error"}, "none", None, r"Invalid finish_reason in SSE stream: 'error'"),
+        ({"finish_reason": "content_filter"}, "none", None, r"Invalid finish_reason in SSE stream: 'content_filter'"),
     ):
         bad = _sse_lines(**kw)
+        extra = {"reasoning_effort": effort}
+        if mrt is not None:
+            extra["max_reasoning_tokens"] = mrt
         with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
             with tc.assertRaisesRegex(RuntimeError, pat):
-                ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra={"reasoning_effort": "none"})
+                ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra=extra)
         with mock.patch.object(muse_context_sweep.urllib.request, "urlopen", return_value=_FakeSSEResp(bad)):
             with tc.assertRaisesRegex(RuntimeError, pat):
-                muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort="none")
+                muse_context_sweep.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, reasoning_effort=effort, max_reasoning_tokens=mrt)
 
 def _p_sse_none_reasoning_forbidden(tc: unittest.TestCase, tmp: Path):
     for bad, pat in (
@@ -2630,11 +2710,29 @@ def _p_prefix_full_turn2(tc: unittest.TestCase, tmp: Path):
     tc.assertEqual(seen_msgs[11][1]["role"], "assistant")
     tc.assertEqual(seen_msgs[11][1]["content"], long_reply)
 
+def _p_h2h_conc_tokens_recorded(tc: unittest.TestCase, tmp: Path):
+    for extra_args, expected_ct in (
+        ([], 128),
+        (["--conc-tokens", "64"], 64),
+    ):
+        out_p = tmp / f"conc_{expected_ct}.json"
+        def fake_http(req, timeout=None, _ct=expected_ct):
+            body = json.loads(req.data.decode("utf-8"))
+            return _FakeSSEResp(_sse_lines(completion_tokens=body["max_tokens"]))
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", NEW_REV, "--concurrency", "1", "--out", str(out_p)] + extra_args), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864)), \
+             mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=fake_http):
+            ds1214_head_to_head.main()
+        data = json.loads(out_p.read_text(encoding="utf-8"))
+        tc.assertEqual(data["conc_tokens"], expected_ct)
+
 def _p_stage4_routes_through_sse_chat(tc: unittest.TestCase, tmp: Path):
     for bad_lines, pat in (
         ([b"data: {broken\n", b"data: [DONE]\n"], r"Malformed JSON in SSE data line"),
         (_sse_lines(prompt_tokens=1024, completion_tokens=256, include_done=False), r"prematurely without \[DONE\]"),
+        (_sse_lines(prompt_tokens=1024, completion_tokens="__MISSING__", timings_completion_tokens=256), r"Missing completion_tokens in SSE usage"),
         (_sse_lines(prompt_tokens=1024, completion_tokens=256, finish_reason="__MISSING__"), r"Missing finish_reason"),
+        (_sse_lines(prompt_tokens=1024, completion_tokens=256, finish_reason="error"), r"Invalid finish_reason in SSE stream: 'error'"),
         (_sse_lines(prompt_tokens=1024, completion_tokens=256, rt="__MISSING__"), r"Missing reasoning_tokens"),
         (_sse_lines(prompt_tokens=1024, completion_tokens=256, reasoning_content="secret"), r"Unexpected reasoning_content emitted"),
         (_sse_lines(prompt_tokens=1024, completion_tokens=256, rt=2), r"Emitted reasoning_tokens=2 while reasoning_effort='none'"),
@@ -2801,30 +2899,28 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     # Row 3
     ("`eval_broad.py --protocol` stops on `harness_sha256` mismatch against the manifest", _p_eval_broad_harness_sha),
     ("`eval_broad.py --protocol` stops if `langdetect` or `nltk` is missing", _p_eval_broad_deps),
-    ("`eval_broad.py --protocol` stops on `reasoning_effort`, `temperature`, `top_p`, or `60`-item count mismatch against the manifest", _p_eval_broad_decoding_and_counts),
+    ("`eval_broad.py --protocol` stops on `reasoning_effort`, `temperature`, `top_p` (within `1e-6`), or `60`-item count mismatch against the manifest", _p_eval_broad_decoding_and_counts),
     ("`eval_broad.py --protocol` stops on runtime `task_ids_sha256` or row-count mismatch before scoring", _p_eval_broad_task_ids),
     ("`eval_broad.py` rejects empty IFEval responses", _p_eval_broad_empty_ifeval),
-    ("`eval_broad.py` grades LiveCodeBench in isolated resource-limited subprocesses", _p_eval_broad_lcb_isolated),
+    ("`eval_broad.py` grades LiveCodeBench in own isolated subprocesses with a timeout (resource limits are set where the system allows it)", _p_eval_broad_lcb_isolated),
     ("`eval_broad.py` never sends `max_reasoning_tokens` in `post_chat`", _p_eval_broad_no_mrt),
     # Row 4
     ("both Stage 3 programs hardcode `temperature = 0.0` and reject invalid `--reasoning-effort` or `--max-reasoning-tokens` (`1..16384`, forbidden for `none`)", _p_stage3_temp_and_effort_args),
     ("`sse_chat` in both Stage 3 programs stops on malformed or non-object SSE JSON", _p_sse_malformed_json),
     ("`sse_chat` in both Stage 3 programs stops on premature EOF without `[DONE]`", _p_sse_premature_eof),
     ("`sse_chat` in both Stage 3 programs stops on zero visible tokens on measured requests (never substituting stream-end for TTFT)", _p_sse_zero_visible),
-    ("`sse_chat` in both Stage 3 programs stops on missing or invalid `prompt_tokens`, `completion_tokens`, `reasoning_tokens`, or `finish_reason`", _p_sse_missing_usage_or_fr),
+    ('`sse_chat` in both Stage 3 programs reads `prompt_tokens` and `completion_tokens` only from `usage` (never falling back to `timings`) and stops on missing or invalid `usage.prompt_tokens`, `usage.completion_tokens`, `reasoning_tokens`, or `finish_reason` (only `"stop"` and `"length"` are valid)', _p_sse_missing_usage_or_fr),
     ('`sse_chat` in both Stage 3 programs stops on `reasoning_content` or non-zero `reasoning_tokens` when `reasoning_effort == "none"`', _p_sse_none_reasoning_forbidden),
     ("`sse_chat` in both Stage 3 programs stops on Thinking On over-budget totals (`completion_tokens + reasoning_tokens > max_tokens + max_reasoning_tokens`)", _p_sse_thinking_over_budget),
     ("`timings.cached_prefix_tokens` is required in workloads, prefix probe Turn 2, and every context-sweep request", _p_cached_prefix_required),
     ("`timings.prefill_ms` is required in every prefill request", _p_prefill_ms_required),
     ('Thinking On `finish_reason != "stop"` stops in workloads, prefix probe, and context-sweep trials', _p_thinking_finish_reason_stop),
     ("prefix probe Turn 2 sends the full Turn 1 answer", _p_prefix_full_turn2),
+    ("`ds1214_head_to_head.py` records the `--conc-tokens` budget it used as `conc_tokens` (diagnostic budgets are allowed, publication requires `128` in `validate.py`)", _p_h2h_conc_tokens_recorded),
     # Row 5
     ("`muse_concurrency_sweep.py` routes every request through `muse_context_sweep.sse_chat` (`temperature = 0.0`, stopping on malformed SSE JSON, premature EOF, missing/invalid usage or `finish_reason`, `reasoning_content`, or non-zero `reasoning_tokens`)", _p_stage4_routes_through_sse_chat),
-    ("`muse_concurrency_sweep.py` verifies Level 1 anchor metadata and 3-trial count", _p_stage4_anchor_meta_and_count),
-    ("`muse_concurrency_sweep.py` binds `--checkpoint` to full run and script SHA-256 metadata", _p_stage4_checkpoint_binding),
     ("`muse_concurrency_sweep.py` confirms server capacity rejections twice and stops on non-reproducible capacity rejections or non-capacity errors", _p_stage4_capacity_reproducible_and_noncap),
     ('`muse_concurrency_sweep.py` stops on invalid `completion_tokens` (must be `256`, or `64..256` + `finish_reason == "stop"` with `--allow-natural-stop`), `prompt_tokens` (`+/- 32`), or `cached_prefix_tokens` (not `0` or `68`)', _p_stage4_invalid_slot_fields),
-    ("`muse_concurrency_sweep.py` runs 3-repeat dip/tie rechecks and enforces `1, 2, 4, 8` doubling plus midpoint refinement", _p_stage4_recheck_doubling_midpoint),
     # Row 7
     ("Stage 3 and Stage 4 scripts omit generated text and `preview` from output JSON artifacts", _p_scripts_omit_text_and_preview),
 ]
@@ -2897,6 +2993,13 @@ class TestProtocolTableClaims(unittest.TestCase):
             validate.validate()
         finally:
             env.close()
+
+    def test_stage4_helper_behaviors(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            _p_stage4_anchor_meta_and_count(self, tmp)
+            _p_stage4_checkpoint_binding(self, tmp)
+            _p_stage4_recheck_doubling_midpoint(self, tmp)
 
     def test_committed_validate_cli_exits_zero(self):
         res = subprocess.run([sys.executable, str(REPO_ROOT / "bench/results/validate.py")], capture_output=True, text=True)

@@ -17,6 +17,7 @@ or dsv4-pico):
 import argparse
 import concurrent.futures
 import json
+import math
 import re
 import sys
 import time
@@ -124,17 +125,19 @@ def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
                 raise RuntimeError(f"Malformed JSON in SSE data line: {exc}") from exc
             if not isinstance(obj, dict):
                 raise RuntimeError(f"Expected JSON object in SSE data line, got {type(obj).__name__}")
-            if "usage" in obj and obj["usage"]:
+            if obj.get("usage") is not None:
                 if not isinstance(obj["usage"], dict):
                     raise RuntimeError(f"Expected JSON object for SSE usage, got {type(obj['usage']).__name__}")
-                usage = obj["usage"]
-            if "timings" in obj and obj["timings"]:
+                if obj["usage"]:
+                    usage = obj["usage"]
+            if obj.get("timings") is not None:
                 if not isinstance(obj["timings"], dict):
                     raise RuntimeError(f"Expected JSON object for SSE timings, got {type(obj['timings']).__name__}")
-                timings = obj["timings"]
+                if obj["timings"]:
+                    timings = obj["timings"]
             ch = obj.get("choices") or []
             if ch:
-                if ch[0].get("finish_reason"):
+                if ch[0].get("finish_reason") is not None:
                     finish_reason = ch[0]["finish_reason"]
                 delta = ch[0].get("delta") or {}
                 if (extra or {}).get("reasoning_effort") == "none" and delta.get("reasoning_content"):
@@ -153,27 +156,25 @@ def sse_chat(base_url, model, messages, max_tokens, extra=None, api_key=None):
     ttft_ms = (t_first - t0) * 1e3
     total_ms = (t_end - t0) * 1e3
     gen_s = max(t_end - t_first, 1e-6)
-    if "completion_tokens" in usage and usage["completion_tokens"] is not None:
-        raw_comp = usage["completion_tokens"]
-    elif "completion_tokens" in timings and timings["completion_tokens"] is not None:
-        raw_comp = timings["completion_tokens"]
-    else:
-        raise RuntimeError("Missing completion_tokens in both usage and timings")
+    if "completion_tokens" not in usage or usage["completion_tokens"] is None:
+        raise RuntimeError("Missing completion_tokens in SSE usage")
+    raw_comp = usage["completion_tokens"]
     if type(raw_comp) is not int or raw_comp <= 0:
-        raise RuntimeError(f"Expected positive completion_tokens in SSE stream, got {raw_comp!r}")
+        raise RuntimeError(f"Expected positive completion_tokens in SSE usage, got {raw_comp!r}")
     comp_toks = raw_comp
     if not isinstance(finish_reason, str) or not finish_reason:
         raise RuntimeError("Missing finish_reason in SSE stream")
-    if "prompt_tokens" in usage and usage["prompt_tokens"] is not None:
-        raw_prompt = usage["prompt_tokens"]
-    elif "prompt_tokens" in timings and timings["prompt_tokens"] is not None:
-        raw_prompt = timings["prompt_tokens"]
-    else:
-        raise RuntimeError("Missing prompt_tokens in both usage and timings")
+    if finish_reason not in ("stop", "length"):
+        raise RuntimeError(f"Invalid finish_reason in SSE stream: {finish_reason!r}")
+    if "prompt_tokens" not in usage or usage["prompt_tokens"] is None:
+        raise RuntimeError("Missing prompt_tokens in SSE usage")
+    raw_prompt = usage["prompt_tokens"]
     if type(raw_prompt) is not int or raw_prompt <= 0:
-        raise RuntimeError(f"Expected positive prompt_tokens in SSE stream, got {raw_prompt!r}")
+        raise RuntimeError(f"Expected positive prompt_tokens in SSE usage, got {raw_prompt!r}")
     prompt_toks = raw_prompt
     ctd = usage.get("completion_tokens_details")
+    if ctd is not None and not isinstance(ctd, dict):
+        raise RuntimeError(f"Expected JSON object for completion_tokens_details, got {type(ctd).__name__}")
     if isinstance(ctd, dict) and "reasoning_tokens" in ctd:
         raw_rt = ctd["reasoning_tokens"]
     elif "reasoning_tokens" in usage:
@@ -271,6 +272,7 @@ def main():
         "engine_revision": args.engine_revision,
         "max_seq": max_seq,
         "reasoning_effort": args.reasoning_effort,
+        "conc_tokens": args.conc_tokens,
         "workloads": {},
         "prefill": {},
         "prefix_cache": {},
@@ -318,7 +320,7 @@ def main():
         if ptok <= 0:
             raise RuntimeError(f"Prefill ~{target_len} missing measured prompt_tokens")
         pf_ms = (res.get("timings") or {}).get("prefill_ms")
-        if pf_ms is None or pf_ms <= 0:
+        if type(pf_ms) not in (int, float) or not math.isfinite(pf_ms) or pf_ms <= 0:
             raise RuntimeError(f"Prefill ~{target_len} missing measured timings.prefill_ms")
         pf_tps = round(ptok / max(pf_ms * 1e-3, 1e-6), 1)
         results["prefill"][str(target_len)] = {
