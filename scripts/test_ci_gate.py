@@ -469,9 +469,9 @@ class FakeServer(BaseHTTPRequestHandler):
             suffix = draft if spec else "ar"
         else:
             wrong_width = scenario == ("quality-width3" if quality else "c4-width3")
-            actual_width = 3 if (wrong_width or scenario == "contradictory-width") and width == 4 else width
+            actual_width = 3 if (wrong_width or scenario == "earlier-width4") and width == 4 else width
             accepted_width = 1 if quality and scenario == "quality-narrower-acceptance" else actual_width
-            if scenario == "contradictory-width" and width == 4:
+            if scenario == "earlier-width4" and width == 4:
                 accepted_width = 4
             mode = "bdspark" if model == self.deep_model else "dflash2-batch"
             suffix = f"{mode}{actual_width}a{accepted_width}"
@@ -867,11 +867,23 @@ class TestScript(unittest.TestCase):
         self.change()
         for scenario, width, mode in (("no-batch", 2, "tp1-dflash2"),
                                       ("c4-width3", 4, "tp1-dflash2-batch3a3"),
-                                      ("contradictory-width", 4, "tp1-dflash2-batch3a4")):
+                                      ("earlier-width4", 4, "tp1-dflash2-batch3a4")):
             with self.subTest(scenario=scenario):
                 code, out, receipt = self.run_gate(*self.serve(scenario=scenario), "--profile", "muse1", *self.speed())
                 self.assertEqual(code, 1, out)
                 self.assertIn(f"draft acceptance at speculative batch width {width}: {mode}", receipt["exact_ar_parity"])
+
+    def test_deepseek_uses_accepted_width_even_if_the_batch_has_shrunk(self):
+        self.change()
+        for scenario, expected, detail in (
+            ("earlier-width4", 0, "C=4 measured, not required: 4 of 4 texts equal"),
+            ("c4-width3", 1, "draft acceptance at speculative batch width 4: ds1214-tp4-switch-bdspark3a3"),
+        ):
+            with self.subTest(scenario=scenario):
+                code, out, receipt = self.run_gate(*self.serve(scenario=scenario, deep=True),
+                                                   "--profile", "deep4-switch", *self.speed(deep=True))
+                self.assertEqual(code, expected, out)
+                self.assertIn(detail, receipt["exact_ar_parity"])
 
     def test_deepseek_prefill_token_is_not_an_accepted_batch_draft(self):
         self.change()

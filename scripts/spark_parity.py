@@ -191,9 +191,11 @@ def batch_replies(url, model, cases, setup, *, quality=False):
              for r, (_, budget) in zip(replies, cases)]
     # `aN` is the maximum number of drafted requests in a verify round in
     # which this request accepted a draft. Request-wide ratios cannot prove it.
-    prefix = f"{setup}-" + ("bdspark" if setup.startswith("ds1214-") else "dflash2-batch")
+    deepseek = setup.startswith("ds1214-")
+    prefix = f"{setup}-" + ("bdspark" if deepseek else "dflash2-batch")
     witness = re.compile(rf"{re.escape(prefix)}([1-9][0-9]*)a{width}")
-    if not any((match := witness.fullmatch(mode)) and int(match[1]) >= width and r["timings"]["rounds"] > 0
+    # DeepSeek reports active width at completion; Muse reports a peak.
+    if not any((match := witness.fullmatch(mode)) and (deepseek or int(match[1]) >= width) and r["timings"]["rounds"] > 0
                for mode, r in zip(modes, replies)):
         raise GateError(f"server did not prove draft acceptance at speculative batch width {width}: {', '.join(modes)}")
     if not quality and max(r["interval"][0] for r in replies) >= min(r["interval"][1] for r in replies):
