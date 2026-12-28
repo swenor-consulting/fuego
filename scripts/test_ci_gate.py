@@ -466,6 +466,8 @@ class FakeServer(BaseHTTPRequestHandler):
                 text = "**1\u202f405**" if key == 405 else r"\(− 833\)"
             if scenario == "quality-tex" and quality_index >= 24 and key in (405, 833):
                 text = r"\(1\,405\)" if key == 405 else r"\(-\boxed{833}\)"
+            if scenario == "quality-number-suffix" and quality_index >= 24 and key in (405, 833):
+                text = "1,,405" if key == 405 else "1e+833"
             if scenario == "quality-partial":
                 if quality_index >= 24 and key == 433:
                     self.send_error(503)
@@ -544,6 +546,9 @@ class TestQualityScoring(unittest.TestCase):
             ("= −  405", "stop", "unusual form"),
             ("1 405", "stop", "unusual form"),
             ("1234,405", "stop", "unusual form"),
+            ("1,,405", "stop", "unusual form"),
+            ("1..405", "stop", "unusual form"),
+            ("1e+405", "stop", "unusual form"),
             ("1\u202f405", "stop", "unusual form"),
             ("1\u00a0405", "stop", "unusual form"),
             ("４05", "stop", "unusual form"),
@@ -744,6 +749,7 @@ class TestScript(unittest.TestCase):
             ("quality-two-loss", 1, "alone 24/24, four at a time 22/24"),
             ("quality-signed-grouped", 1, "alone 24/24, four at a time 22/24"),
             ("quality-tex", 1, "alone 24/24, four at a time 22/24"),
+            ("quality-number-suffix", 1, "alone 24/24, four at a time 22/24"),
             ("quality-low", 1, "alone 21/24, four at a time 21/24"),
         ):
             with self.subTest(scenario=scenario):

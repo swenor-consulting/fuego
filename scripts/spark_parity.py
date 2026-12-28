@@ -45,8 +45,8 @@ QUALITY_FLOOR = 22
 QUALITY_MAX_DROP = 1
 QUALITY_INSTRUCTION = "Show a brief calculation, then put only the final integer on its own last line."
 PLAIN_QUALITY_LINE = re.compile(r"""[a-zA-Z0-9 .,:;=+\-−×÷*/()\[\]_`'"%$#>→]*""")
-QUALITY_NUMBER = re.compile(r"(?:[0-9]+(?:,[0-9]+)*(?:\.[0-9]+)?|\.[0-9]+)")
-GROUPED_QUALITY_NUMBER = re.compile(r"[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?")
+QUALITY_NUMBER = re.compile(r"\.?[0-9]+(?:[,.]+[0-9]+)*(?:[eE][+\-−]?[0-9]+)?")
+PLAIN_QUALITY_NUMBER = re.compile(r"(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)")
 UNUSUAL_NUMBER = object()
 
 
@@ -298,7 +298,7 @@ def last_quality_number(text):
     digits = last[0]
     prefix = text[:last.start()]
     before = prefix.rstrip(" ")
-    if before[-1:].isdigit() or ("," in digits and not GROUPED_QUALITY_NUMBER.fullmatch(digits)):
+    if before[-1:].isdigit() or not PLAIN_QUALITY_NUMBER.fullmatch(digits):
         return UNUSUAL_NUMBER
     negative = before.endswith(("-", "−")) and not before[:-1].rstrip(" ").endswith(tuple("0123456789)]"))
     if negative and len(prefix) - len(before) > 1:
