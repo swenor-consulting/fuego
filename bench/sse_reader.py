@@ -14,7 +14,7 @@ If our server gets a new field one day, the reader changes in the same PR.
 Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere).
 Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309).
 Token counts come only as exact ints from usage with no fallback to timings, and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens == timings.completion_tokens for ds1214-tp<N>-<topo>-... and <= timings.completion_tokens for tp<N>-... (any other timings.mode stops), with timings.completion_tokens <= max_tokens + max_reasoning_tokens (0 if not sent)).
-Measured requests require visible content (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content in delta and non-zero reasoning_tokens, and refusal errors (including HTTPError and http.client.HTTPException in the shared HTTP wrapper) never echo server text, keys, or values.
+Measured requests require visible content except sampled cut trials (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content in delta and non-zero reasoning_tokens, and refusal errors (including HTTPError and http.client.HTTPException in the shared HTTP wrapper) never echo server text, keys, or values.
 """
 from contextlib import contextmanager
 import http.client
@@ -344,6 +344,7 @@ def read_sse_stream(
     reasoning_effort: str | None = None,
     max_reasoning_tokens: int | None = None,
     allow_empty_completion: bool = False,
+    sampled_trial: bool = False,
     t0: float | None = None,
 ) -> dict:
     if type(model) is not str or not model:
@@ -491,7 +492,7 @@ def read_sse_stream(
         raise RuntimeError(f"line {line_no}: unterminated SSE {need_blank} (missing trailing empty line)")
     if phase != "done":
         raise RuntimeError(f"event {ev_no}: SSE stream ended prematurely without [DONE]")
-    if t_first is None and not allow_empty_completion:
+    if t_first is None and not (allow_empty_completion or sampled_trial):
         raise RuntimeError(f"event {last_ev_no}: no visible content tokens received in SSE stream")
 
     prompt_toks, comp_toks, reasoning_toks, valid_timings = validate_usage_and_timings(
@@ -500,7 +501,7 @@ def read_sse_stream(
         max_tokens=max_tokens,
         reasoning_effort=reasoning_effort,
         max_reasoning_tokens=max_reasoning_tokens,
-        allow_empty_completion=allow_empty_completion,
+        allow_empty_completion=allow_empty_completion or sampled_trial,
         ctx=f"event {last_ev_no}",
     )
 
@@ -508,13 +509,18 @@ def read_sse_stream(
     total_ms = (t_end - t0) * 1e3
     gen_s = max((t_end - t_first) if t_first is not None else 0.0, 1e-6)
     decode_tps = ((comp_toks - 1) / gen_s) if comp_toks > 1 else (comp_toks / max(total_ms * 1e-3, 1e-6))
+    if sampled_trial and (t_first is None) != (comp_toks == 0):
+        raise RuntimeError(f"event {last_ev_no}: visible content disagrees with usage.completion_tokens")
     return {
         "prompt_tokens": prompt_toks,
         "completion_tokens": comp_toks,
         "reasoning_tokens": reasoning_toks,
-        "ttft_ms": round(ttft_ms, 2),
+        "ttft_ms": None if sampled_trial and t_first is None else round(ttft_ms, 2),
         "total_ms": round(total_ms, 2),
-        "decode_tps": round(decode_tps, 2) if decode_tps >= 0.01 else float(f"{decode_tps:.6g}"),
+        "decode_tps": (
+            None if sampled_trial and comp_toks <= 1
+            else round(decode_tps, 2) if decode_tps >= 0.01 else float(f"{decode_tps:.6g}")
+        ),
         "finish_reason": finish_reason,
         "timings": valid_timings,
         "_text": "".join(text_parts),
@@ -531,6 +537,7 @@ def sse_chat(
     *,
     timeout: float = 300,
     allow_empty_completion: bool = False,
+    sampled_trial: bool = False,
 ) -> dict:
     body = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0.0, "stream": True}
     if extra:
@@ -554,5 +561,6 @@ def sse_chat(
             reasoning_effort=extra_d.get("reasoning_effort"),
             max_reasoning_tokens=extra_d.get("max_reasoning_tokens"),
             allow_empty_completion=allow_empty_completion,
+            sampled_trial=sampled_trial,
             t0=t0,
         )

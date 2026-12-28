@@ -16,6 +16,8 @@ _BENCH_DIR = str(ROOT / "bench")
 if _BENCH_DIR not in sys.path:
     sys.path.insert(0, _BENCH_DIR)
 from sse_reader import loads_strict_json, mode_setup, timings_mode_family  # noqa: E402
+from stage3 import (CONTEXT_SIZES, PREFILL_SEEDS, PREFIX_SEEDS, SPEED_PROTOCOL_VERSION,
+                    WORKLOAD_SEEDS, concurrency_seed, context_seed, decoding_from_manifest, is_cut)  # noqa: E402
 
 
 def load_strict_json_file(path: Path, ctx: str):
@@ -39,7 +41,7 @@ MODEL_EFFORTS = {
 }
 CLOUD_PROVIDERS = {"OpenAI", "Anthropic", "Google"}
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9.-]*\Z")
-WORKLOADS = {"code_rust", "code_python", "chat_tech", "json_struct", "agentic_edit"}
+WORKLOADS = set(WORKLOAD_SEEDS)
 SUITES = {"gsm8k", "humaneval", "mmlu_pro", "ifeval", "gpqa", "livecodebench"}
 FIRE_SUITES = ("mmlu_pro", "gpqa", "livecodebench", "ifeval")
 ISO_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
@@ -368,6 +370,57 @@ ARTIFACT_SCHEMAS = {
     },
 }
 
+SAMPLED_TRIAL_SCHEMA = {
+    "completion_tokens": "int",
+    "reasoning_tokens": "int",
+    "finish_reason": "short_text",
+    "ttft_ms": "nullable_number",
+    "decode_tps": "nullable_number",
+    "total_ms": "number",
+    "seed": "int",
+    "generated_tokens": "int",
+    "cut": "bool",
+}
+SAMPLED_METADATA_SCHEMA = {
+    "speed_protocol_version": "int",
+    "decoding": ("schema", "stage3_decoding"),
+    "max_reasoning_tokens": "int",
+}
+ARTIFACT_SCHEMAS.update({
+    "stage3_decoding": {"temperature": "number", "top_p": "number"},
+    "sampled_workload": {**ARTIFACT_SCHEMAS["workload"], **SAMPLED_TRIAL_SCHEMA},
+    "sampled_prefill": {**ARTIFACT_SCHEMAS["prefill"], **SAMPLED_TRIAL_SCHEMA},
+    "sampled_prefix_cache": {
+        **ARTIFACT_SCHEMAS["prefix_cache"],
+        **{f"{turn}_{key}": kind for turn in PREFIX_SEEDS for key, kind in SAMPLED_TRIAL_SCHEMA.items()},
+        "speedup_x": "nullable_number",
+    },
+    "sampled_concurrency_trial": {"prompt_tokens": "int", **SAMPLED_TRIAL_SCHEMA},
+    "sampled_concurrency": {
+        **ARTIFACT_SCHEMAS["concurrency"],
+        "avg_ttft_ms": "nullable_number",
+        "per_user_tps": "nullable_number",
+        "trials": ("list_of", "sampled_concurrency_trial"),
+    },
+    "sampled_sweep_trial": {**ARTIFACT_SCHEMAS["sweep_trial"], **SAMPLED_TRIAL_SCHEMA},
+    "sampled_sweep_size": {"fresh": ("list_of", "sampled_sweep_trial"), "followup": ("list_of", "sampled_sweep_trial")},
+    "sampled_context_sweep": {
+        **ARTIFACT_SCHEMAS["context_sweep"],
+        **SAMPLED_METADATA_SCHEMA,
+        "sizes": ("dict_of", "sampled_sweep_size"),
+    },
+    "sampled_speed": {
+        **ARTIFACT_SCHEMAS["speed"],
+        **SAMPLED_METADATA_SCHEMA,
+        "workloads": ("dict_of", "sampled_workload"),
+        "avg_decode_tps": "nullable_number",
+        "prefill": ("dict_of", "sampled_prefill"),
+        "prefix_cache": ("schema", "sampled_prefix_cache"),
+        "concurrency": ("dict_of", "sampled_concurrency"),
+        "context_sweep": ("schema", "sampled_context_sweep"),
+    },
+})
+
 ARTIFACT_SCHEMAS["grader_environment"] = {
     "langdetect": "short_text",
     "langdetect_seed": "int",
@@ -429,11 +482,7 @@ CLOUD_SHARED_FIELD_EXCEPTIONS = frozenset({"measured_at"})
 
 ALLOWED_EVAL_KEYS = set(ARTIFACT_SCHEMAS["eval"])
 ALLOWED_SPEED_KEYS = set(ARTIFACT_SCHEMAS["speed"])
-ALLOWED_WORKLOAD_KEYS = set(ARTIFACT_SCHEMAS["workload"])
-ALLOWED_PREFILL_KEYS = set(ARTIFACT_SCHEMAS["prefill"])
-ALLOWED_PREFIX_CACHE_KEYS = set(ARTIFACT_SCHEMAS["prefix_cache"])
 ALLOWED_STAGE1_KEYS = set(ARTIFACT_SCHEMAS["stage1"])
-ALLOWED_CONCURRENCY_KEYS = set(ARTIFACT_SCHEMAS["concurrency"])
 ALLOWED_SWEEP_KEYS = set(ARTIFACT_SCHEMAS["context_sweep"])
 ALLOWED_SWEEP_TRIAL_KEYS = set(ARTIFACT_SCHEMAS["sweep_trial"])
 ALLOWED_TIMINGS_KEYS = set(ARTIFACT_SCHEMAS["timings"])
@@ -447,8 +496,9 @@ ALLOWED_STAGE4_REQ_KEYS = set(ARTIFACT_SCHEMAS["stage4_req"])
 def _check_prim(val, prim: str, ctx: str):
     if prim == "int":
         req(type(val) is int, f"{ctx}: expected int, got {type(val).__name__}")
-    elif prim == "number":
-        req(type(val) in (int, float) and math.isfinite(val), f"{ctx}: expected finite number, got {type(val).__name__}")
+    elif prim in ("number", "nullable_number"):
+        req((prim == "nullable_number" and val is None) or (type(val) in (int, float) and math.isfinite(val)),
+            f"{ctx}: expected finite number, got {type(val).__name__}")
     elif prim == "bool":
         req(type(val) is bool, f"{ctx}: expected bool, got {type(val).__name__}")
     elif prim == "short_text":
@@ -798,18 +848,31 @@ def check_artifact(run, key, section, ctx, effort=None):
         match(field, run.get(field), value)
 
 
-def check_speed_fields(run, ctx):
+def check_speed_fields(run, ctx, sampled=False):
     req(set(run["decode"]) == WORKLOADS, f"{ctx}: incomplete workloads")
     req(set(run["prefill"]) == {"512", "1024", "2048", "4096"}, f"{ctx}: incomplete prefill")
     req({"1", "4"} <= set(run["concurrency"]), f"{ctx}: missing concurrency levels")
     for c, sample in run["concurrency"].items():
         req(set(sample) == {"aggregate", "ttft_ms"}, f"{ctx}.concurrency.{c}: bad keys")
-        pos(sample["aggregate"], f"{ctx}.concurrency.{c}.aggregate")
-        pos(sample["ttft_ms"], f"{ctx}.concurrency.{c}.ttft_ms")
-    pos(run["prefix_ms"], f"{ctx}.prefix_ms")
-    pos(run["prefix_gain"], f"{ctx}.prefix_gain")
+        if sampled:
+            req(type(sample["aggregate"]) in (int, float) and sample["aggregate"] >= 0,
+                f"{ctx}.concurrency.{c}.aggregate: expected non-negative number")
+        else:
+            pos(sample["aggregate"], f"{ctx}.concurrency.{c}.aggregate")
+        if not sampled or sample["ttft_ms"] is not None:
+            pos(sample["ttft_ms"], f"{ctx}.concurrency.{c}.ttft_ms")
+    if sampled:
+        if run["prefix_ms"] is not None:
+            pos(run["prefix_ms"], f"{ctx}.prefix_ms")
+        gain = run["prefix_gain"]
+        req(gain is None or (type(gain) in (int, float) and gain >= 0),
+            f"{ctx}.prefix_gain: expected non-negative number or null")
+    else:
+        pos(run["prefix_ms"], f"{ctx}.prefix_ms")
+        pos(run["prefix_gain"], f"{ctx}.prefix_gain")
     for wk, rate in run["decode"].items():
-        pos(rate, f"{ctx}.decode.{wk}")
+        if not sampled or rate is not None:
+            pos(rate, f"{ctx}.decode.{wk}")
     for pl, pf in run.get("prefill", {}).items():
         req(pl in {"512", "1024", "2048", "4096"} and set(pf) == {"tokens", "tps"}, f"{ctx}.prefill.{pl}")
         pos_int(pf["tokens"], f"{ctx}.prefill.{pl}.tokens")
@@ -829,6 +892,40 @@ def check_decode_timing(total_ms, ttft_ms, completion_tokens: int, decode_tps, c
     )
 
 
+def check_sampled_speed_schema(speed, effort, ctx):
+    check_artifact_schema(speed, "sampled_speed", ctx)
+    expected = decoding_from_manifest(load_local_protocol_manifest("quality_v1_6", effort))
+    for obj, loc in ((speed, ctx), (speed["context_sweep"], f"{ctx}.context_sweep")):
+        req_int(obj["speed_protocol_version"], f"{loc}.speed_protocol_version", eq=SPEED_PROTOCOL_VERSION)
+        req(obj["decoding"] == expected, f"{loc}: decoding must match the pinned quality manifest for {effort}")
+
+
+def check_sampled_trial(row, budget, seed, model_k, ctx, min_visible=1):
+    req_int(row["seed"], f"{ctx}.seed", eq=seed)
+    ct, rt, generated = (row[k] for k in ("completion_tokens", "reasoning_tokens", "generated_tokens"))
+    req(ct >= 0 and rt >= 0, f"{ctx}: completion_tokens and reasoning_tokens must be non-negative")
+    req(ct + rt <= generated <= budget and (model_k != "deep" or ct + rt == generated),
+        f"{ctx}: generated_tokens must reconcile with completion_tokens + reasoning_tokens and fit budget {budget}")
+    reason = row["finish_reason"]
+    req(reason in {"length", "stop"}, f"{ctx}: invalid finish_reason {reason!r}")
+    cut = is_cut(reason, generated, budget)
+    req(row["cut"] == cut, f"{ctx}: cut disagrees with finish_reason or token budget")
+    if not cut:
+        req(min_visible <= ct <= 16384, f"{ctx}: thinking completion_tokens must be in {min_visible}..16384")
+    total, ttft, rate = (row[k] for k in ("total_ms", "ttft_ms", "decode_tps"))
+    pos(total, f"{ctx}.total_ms")
+    if ct == 0:
+        req(ttft is None, f"{ctx}: ttft_ms must be null when no visible token arrived")
+    else:
+        pos(ttft, f"{ctx}.ttft_ms")
+        req(ttft <= total, f"{ctx}: ttft_ms cannot exceed total_ms")
+    if ct <= 1:
+        req(rate is None, f"{ctx}: decode_tps must be null with fewer than two visible tokens")
+    else:
+        pos(rate, f"{ctx}.decode_tps")
+        check_decode_timing(total, ttft, ct, rate, ctx)
+
+
 def check_context_sweep_fresh_trials(trials, sz: int, ctx: str, is_ready: bool, eff=None, model_k=None, cs_mrt=None, seen_pids=None):
     """Validate the 3 fresh context-sweep trials for one size. Shared by Stage 3 and Stage 4 anchor checks."""
     req(isinstance(trials, list) and len(trials) == 3, f"{ctx}: expected 3 trials")
@@ -837,20 +934,20 @@ def check_context_sweep_fresh_trials(trials, sz: int, ctx: str, is_ready: bool, 
     for ti, tr in enumerate(trials):
         tctx = f"{ctx}[{ti}]"
         req(isinstance(tr, dict), f"{tctx}: trial must be object")
+        sampled = eff not in (None, "none")
         if is_ready:
-            check_artifact_schema(tr, "sweep_trial", tctx)
-        ct_out = tr.get("completion_tokens")
-        if eff == "none" or eff is None:
-            req(type(ct_out) is int and ct_out == 256, f"{tctx}: completion_tokens must be 256")
+            check_artifact_schema(tr, "sampled_sweep_trial" if sampled else "sweep_trial", tctx)
+        if sampled:
+            check_sampled_trial(tr, 256 + cs_mrt, context_seed(sz, False, ti + 1), model_k, tctx, min_visible=80)
         else:
-            # Thinking-on sweeps supply max_reasoning_tokens so the model finishes thinking and emits
-            # a full visible response (>=80 visible tokens, matching cloud Thinking speed validation).
-            req(type(ct_out) is int and 80 <= ct_out <= 16384, f"{tctx}: thinking completion_tokens must be in 80..16384, got {ct_out!r}")
-        pos(tr.get("ttft_ms"), f"{tctx}.ttft_ms")
-        pos(tr.get("decode_tps"), f"{tctx}.decode_tps")
-        pos(tr.get("total_ms"), f"{tctx}.total_ms")
+            ct_out = tr.get("completion_tokens")
+            req(type(ct_out) is int and ct_out == 256, f"{tctx}: completion_tokens must be 256")
+            pos(tr.get("ttft_ms"), f"{tctx}.ttft_ms")
+            pos(tr.get("decode_tps"), f"{tctx}.decode_tps")
+            pos(tr.get("total_ms"), f"{tctx}.total_ms")
+            if is_ready:
+                check_decode_timing(tr["total_ms"], tr["ttft_ms"], ct_out, tr["decode_tps"], tctx)
         if is_ready:
-            check_decode_timing(tr["total_ms"], tr["ttft_ms"], ct_out, tr["decode_tps"], tctx)
             pid = tr.get("prompt_id")
             req(isinstance(pid, str) and len(pid) > 0 and pid not in seen_pids, f"{tctx}: missing or duplicate prompt_id {pid!r}")
             seen_pids.add(pid)
@@ -861,16 +958,11 @@ def check_context_sweep_fresh_trials(trials, sz: int, ctx: str, is_ready: bool, 
             req(abs(pt - sz) <= 32, f"{tctx}: fresh prompt_tokens {pt} outside {sz}+/-32")
             req(ct == 0 or (model_k != "deep" and ct == 68),
                 f"{tctx}: fresh cached_prefix_tokens must be {'0' if model_k == 'deep' else '0 or 68'}, got {ct!r}")
-            if eff == "none":
+            if not sampled:
                 req(tr.get("finish_reason") in {"length", "stop"}, f"{tctx}: invalid finish_reason {tr.get('finish_reason')!r}")
-            else:
-                req(tr.get("finish_reason") == "stop", f"{tctx}: thinking trial must end with finish_reason='stop', got {tr.get('finish_reason')!r}")
-            rt = tr.get("reasoning_tokens")
-            req(type(rt) is int and rt >= 0, f"{tctx}: missing reasoning_tokens")
-            if eff == "none":
+                rt = tr.get("reasoning_tokens")
+                req(type(rt) is int and rt >= 0, f"{tctx}: missing reasoning_tokens")
                 req(rt == 0, f"{tctx}: effort=none requires reasoning_tokens=0")
-            else:
-                req(ct_out + rt <= 256 + cs_mrt, f"{tctx}: completion_tokens ({ct_out}) + reasoning_tokens ({rt}) exceeds 256 + max_reasoning_tokens ({256 + cs_mrt})")
 
 
 def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=None, expected_revision=None, expected_max_reasoning_tokens=None, require_mode=False, expected_max_seq=None, is_legacy=False):
@@ -881,17 +973,18 @@ def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=Non
             f"{ctx}: context_sweep reasoning_effort mismatch (expected {expected_effort!r}, got {cs.get('reasoning_effort')!r})",
         )
     eff = expected_effort if expected_effort is not None else cs.get("reasoning_effort")
+    sampled = eff not in (None, "none")
     cs_mrt = cs.get("max_reasoning_tokens")
+    if sampled:
+        req(type(cs_mrt) is int and 1 <= cs_mrt <= 16384, f"{ctx}: context_sweep requires max_reasoning_tokens in 1..16384, got {cs_mrt!r}")
     if is_ready:
         if not is_legacy:
-            check_artifact_schema(cs, "context_sweep", f"{ctx}.context_sweep")
+            check_artifact_schema(cs, "sampled_context_sweep" if sampled else "context_sweep", f"{ctx}.context_sweep")
         req_int(cs.get("output_budget"), f"{ctx}.context_sweep.output_budget", eq=256)
-        if eff == "none":
+        if not sampled:
             req("max_reasoning_tokens" not in cs, f"{ctx}: context_sweep must not set max_reasoning_tokens when effort='none'")
-        else:
-            req(type(cs_mrt) is int and 1 <= cs_mrt <= 16384, f"{ctx}: context_sweep requires max_reasoning_tokens in 1..16384, got {cs_mrt!r}")
-            if expected_max_reasoning_tokens is not None:
-                req(cs_mrt == expected_max_reasoning_tokens, f"{ctx}: context_sweep max_reasoning_tokens ({cs_mrt}) != speed artifact ({expected_max_reasoning_tokens})")
+        elif expected_max_reasoning_tokens is not None:
+            req(cs_mrt == expected_max_reasoning_tokens, f"{ctx}: context_sweep max_reasoning_tokens ({cs_mrt}) != speed artifact ({expected_max_reasoning_tokens})")
         if profile_key is not None:
             model_k, _, topo_k = PROFILES[profile_key]
             expected_model = {"muse": "muse-glimmer-1.5-30b-nvfp4", "deep": "deepseek-v4.1-flash"}[model_k]
@@ -911,11 +1004,11 @@ def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=Non
     sz_map = cs.get("sizes") if isinstance(cs.get("sizes"), dict) else {
         k: cs[k] for k in ("1024", "8192", "32768") if k in cs
     }
-    req(set(sz_map) == {"1024", "8192", "32768"}, f"{ctx}: context_sweep must contain 1024, 8192, 32768 (got {sorted(sz_map)})")
+    req(set(sz_map) == {str(sz) for sz in CONTEXT_SIZES}, f"{ctx}: context_sweep must contain 1024, 8192, 32768 (got {sorted(sz_map)})")
     model_k = PROFILES[profile_key][0] if profile_key is not None else None
     seen_pids = set()
-    for sz_k in ("1024", "8192", "32768"):
-        sz = int(sz_k)
+    for sz in CONTEXT_SIZES:
+        sz_k = str(sz)
         entry = sz_map[sz_k]
         req(isinstance(entry, dict), f"{ctx}.context_sweep.{sz_k}: must be object")
         if is_ready:
@@ -932,17 +1025,18 @@ def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=Non
             tctx = f"{ctx}.context_sweep.{sz_k}.followup[{ti}]"
             req(isinstance(tr, dict), f"{tctx}: trial must be object")
             if is_ready:
-                check_artifact_schema(tr, "sweep_trial", tctx)
-            ct_out = tr.get("completion_tokens")
-            if eff == "none" or eff is None:
-                req(type(ct_out) is int and ct_out == 256, f"{tctx}: completion_tokens must be 256")
+                check_artifact_schema(tr, "sampled_sweep_trial" if sampled else "sweep_trial", tctx)
+            if sampled:
+                check_sampled_trial(tr, 256 + cs_mrt, context_seed(sz, True, ti + 1), model_k, tctx, min_visible=80)
             else:
-                req(type(ct_out) is int and 80 <= ct_out <= 16384, f"{tctx}: thinking completion_tokens must be in 80..16384, got {ct_out!r}")
-            pos(tr.get("ttft_ms"), f"{tctx}.ttft_ms")
-            pos(tr.get("decode_tps"), f"{tctx}.decode_tps")
-            pos(tr.get("total_ms"), f"{tctx}.total_ms")
+                ct_out = tr.get("completion_tokens")
+                req(type(ct_out) is int and ct_out == 256, f"{tctx}: completion_tokens must be 256")
+                pos(tr.get("ttft_ms"), f"{tctx}.ttft_ms")
+                pos(tr.get("decode_tps"), f"{tctx}.decode_tps")
+                pos(tr.get("total_ms"), f"{tctx}.total_ms")
+                if is_ready:
+                    check_decode_timing(tr["total_ms"], tr["ttft_ms"], ct_out, tr["decode_tps"], tctx)
             if is_ready:
-                check_decode_timing(tr["total_ms"], tr["ttft_ms"], ct_out, tr["decode_tps"], tctx)
                 pid = tr.get("prompt_id")
                 req(isinstance(pid, str) and len(pid) > 0 and pid not in seen_pids, f"{tctx}: missing or duplicate prompt_id {pid!r}")
                 seen_pids.add(pid)
@@ -961,16 +1055,11 @@ def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=Non
                 max_earlier = prev_pt + prev_out + prev_rt + 8
                 req(ct <= max_earlier,
                     f"{tctx}: followup cached_prefix_tokens ({ct}) exceeds earlier conversation ({max_earlier})")
-                if eff == "none":
+                if not sampled:
                     req(tr.get("finish_reason") in {"length", "stop"}, f"{tctx}: invalid finish_reason {tr.get('finish_reason')!r}")
-                else:
-                    req(tr.get("finish_reason") == "stop", f"{tctx}: thinking trial must end with finish_reason='stop', got {tr.get('finish_reason')!r}")
-                rt = tr.get("reasoning_tokens")
-                req(type(rt) is int and rt >= 0, f"{tctx}: missing reasoning_tokens")
-                if eff == "none":
+                    rt = tr.get("reasoning_tokens")
+                    req(type(rt) is int and rt >= 0, f"{tctx}: missing reasoning_tokens")
                     req(rt == 0, f"{tctx}: effort=none requires reasoning_tokens=0")
-                else:
-                    req(ct_out + rt <= 256 + cs_mrt, f"{tctx}: completion_tokens ({ct_out}) + reasoning_tokens ({rt}) exceeds 256 + max_reasoning_tokens ({256 + cs_mrt})")
 
 
 def check_v16_evidence(ev_art: dict, manifest: dict, ctx: str):
@@ -1014,9 +1103,13 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     sp_art_rel = sp_entry["source"].get("artifact")
     req(bool(sp_art_rel), f"{ctx}: requires speed artifact")
     sp_art = load_strict_json_file(ROOT / sp_art_rel, f"{ctx}.speed")
+    sampled = effort != "none"
     if not is_legacy_pair:
+        if sampled:
+            check_sampled_speed_schema(sp_art, effort, f"{ctx}.speed")
+        else:
+            check_artifact_schema(sp_art, "speed", f"{ctx}.speed")
         check_local_eval_schema(ev_art, f"{ctx}.eval")
-        check_artifact_schema(sp_art, "speed", f"{ctx}.speed")
 
     # Quality entry fields, artifact consistency, 5/5 parity, 4x60 suites, task digests, reasoning_usage, truncated_count, and solve_time
     q_fields = set(q_entry) - {"model", "sparks", "topology", "source"}
@@ -1158,11 +1251,17 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
         req(ev_sha in V15_ACCEPTED_EVALS,
             f"{ctx}: unlisted quality_v1_5 eval artifact SHA-256; new results require quality_v1_6")
 
-    # Speed entry fields, artifact consistency, effort match, and full 18-trial context_sweep
+    check_speed_run(sp_entry, sp_art, profile_key, effort, rev, ctx, is_legacy_pair)
+
+
+def check_speed_run(sp_entry, sp_art, profile_key, effort, rev, ctx, is_legacy_pair=False):
+    model_k, _, topo_k = PROFILES[profile_key]
+    sampled = effort != "none"
+    expected_model = {"muse": "muse-glimmer-1.5-30b-nvfp4", "deep": "deepseek-v4.1-flash"}[model_k]
     sp_fields = set(sp_entry) - {"model", "sparks", "topology", "source"}
     req(sp_fields == {"decode", "prefill", "concurrency", "prefix_ms", "prefix_gain"},
         f"{ctx}.speed: incomplete sse fields")
-    check_speed_fields(sp_entry, f"{ctx}.speed")
+    check_speed_fields(sp_entry, f"{ctx}.speed", sampled=sampled)
     check_artifact(sp_entry, profile_key, "speed", f"{ctx}.speed", effort=effort)
     req(sp_art.get("model") == expected_model, f"{ctx}.speed: artifact missing or mismatched model")
     req(sp_art.get("topology") == topo_k, f"{ctx}.speed: artifact missing or mismatched topology")
@@ -1184,24 +1283,21 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
         req("max_reasoning_tokens" not in sp_art, f"{ctx}.speed: artifact must not set max_reasoning_tokens when effort='none'")
     else:
         req(type(sp_mrt) is int and 1 <= sp_mrt <= 16384, f"{ctx}.speed: artifact requires max_reasoning_tokens in 1..16384, got {sp_mrt!r}")
+    req(set(sp_art["workloads"]) == WORKLOADS, f"{ctx}.speed: incomplete workloads")
     for wk, sample in sp_art["workloads"].items():
-        if not is_legacy_pair:
-            req(set(sample) <= ALLOWED_WORKLOAD_KEYS,
-                f"{ctx}.speed.workloads.{wk}: unexpected keys {sorted(set(sample) - ALLOWED_WORKLOAD_KEYS)}")
         pos_int(sample.get("prompt_tokens"), f"{ctx}.speed.workloads.{wk}.prompt_tokens")
         wct = sample.get("completion_tokens")
         wrt = sample.get("reasoning_tokens")
         req(type(wrt) is int and wrt >= 0, f"{ctx}.speed.workloads.{wk}: missing reasoning_tokens")
-        if effort == "none":
+        if sampled:
+            check_sampled_trial(sample, 256 + sp_mrt, WORKLOAD_SEEDS[wk], model_k,
+                                f"{ctx}.speed.workloads.{wk}", min_visible=80)
+        else:
             req(is_exact_int(wct) and wct == 256, f"{ctx}.speed.workloads.{wk}: completion_tokens must be 256, got {wct!r}")
             req(wrt == 0, f"{ctx}.speed.workloads.{wk}: effort=none requires reasoning_tokens=0, got {wrt!r}")
             if "finish_reason" in sample or not is_legacy_pair:
                 req(sample.get("finish_reason") in {"length", "stop"},
                     f"{ctx}.speed.workloads.{wk}: invalid finish_reason {sample.get('finish_reason')!r}")
-        else:
-            req(sample.get("finish_reason") == "stop", f"{ctx}.speed.workloads.{wk}: thinking workload must end with finish_reason='stop', got {sample.get('finish_reason')!r}")
-            req(type(wct) is int and 80 <= wct <= 16384, f"{ctx}.speed.workloads.{wk}: thinking completion_tokens must be in 80..16384, got {wct!r}")
-            req(wct + wrt <= 256 + sp_mrt, f"{ctx}.speed.workloads.{wk}: completion_tokens ({wct}) + reasoning_tokens ({wrt}) exceeds 256 + max_reasoning_tokens ({256 + sp_mrt})")
         tm = sample.get("timings")
         req(isinstance(tm, dict), f"{ctx}.speed.workloads.{wk}: missing timings")
         if not is_legacy_pair:
@@ -1227,16 +1323,22 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
                 type(tm_ct) is int and wct + wrt <= tm_ct <= cap,
                 f"{ctx}.speed.workloads.{wk}: timings.completion_tokens ({tm_ct}) disagrees with bounds {wct + wrt}..{cap}",
             )
+        if sampled:
+            req(tm_ct == sample["generated_tokens"],
+                f"{ctx}.speed.workloads.{wk}: timings.completion_tokens must match generated_tokens")
         if not is_legacy_pair or "cached_prefix_tokens" in tm:
             req("cached_prefix_tokens" in tm,
                 f"{ctx}.speed.workloads.{wk}: timings missing cached_prefix_tokens")
             tm_cached = tm["cached_prefix_tokens"]
             req(type(tm_cached) is int and 0 <= tm_cached < sample["prompt_tokens"],
                 f"{ctx}.speed.workloads.{wk}: invalid timings.cached_prefix_tokens ({tm_cached!r})")
-        pos(sample.get("ttft_ms"), f"{ctx}.speed.workloads.{wk}.ttft_ms")
-        pos(sample.get("total_ms"), f"{ctx}.speed.workloads.{wk}.total_ms")
-        check_decode_timing(sample["total_ms"], sample["ttft_ms"], wct, sample["decode_tps"], f"{ctx}.speed.workloads.{wk}")
-    if not is_legacy_pair or "avg_decode_tps" in sp_art:
+        if not sampled:
+            pos(sample.get("ttft_ms"), f"{ctx}.speed.workloads.{wk}.ttft_ms")
+            pos(sample.get("total_ms"), f"{ctx}.speed.workloads.{wk}.total_ms")
+            check_decode_timing(sample["total_ms"], sample["ttft_ms"], wct, sample["decode_tps"], f"{ctx}.speed.workloads.{wk}")
+    if sampled and any(w["cut"] for w in sp_art["workloads"].values()):
+        req(sp_art["avg_decode_tps"] is None, f"{ctx}.speed: avg_decode_tps must be null when a workload was cut")
+    elif not is_legacy_pair or "avg_decode_tps" in sp_art:
         req("avg_decode_tps" in sp_art, f"{ctx}.speed: artifact missing avg_decode_tps")
         pos(sp_art["avg_decode_tps"], f"{ctx}.speed.avg_decode_tps")
         mean_dec = sum(w["decode_tps"] for w in sp_art["workloads"].values()) / len(sp_art["workloads"])
@@ -1245,7 +1347,6 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     allowed_pf_cached = (0, 68) if model_k == "muse" else (0,)
     for pl, pf in sp_art["prefill"].items():
         if not is_legacy_pair:
-            req(set(pf) <= ALLOWED_PREFILL_KEYS, f"{ctx}.speed.prefill.{pl}: unexpected keys")
             pf_cached = pf.get("cached_prefix_tokens")
             req(
                 type(pf_cached) is int and pf_cached in allowed_pf_cached,
@@ -1255,18 +1356,21 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
                 pf_cached < pf["prompt_tokens"],
                 f"{ctx}.speed.prefill.{pl}: cached_prefix_tokens ({pf_cached}) must be less than prompt_tokens ({pf['prompt_tokens']})",
             )
-            pos_int(pf.get("completion_tokens"), f"{ctx}.speed.prefill.{pl}.completion_tokens")
-            pf_cap = 4 if effort == "none" else 4 + sp_mrt
-            req(pf["completion_tokens"] <= pf_cap,
-                f"{ctx}.speed.prefill.{pl}: completion_tokens ({pf['completion_tokens']}) exceeds budget ({pf_cap})")
-            req(pf.get("finish_reason") in {"length", "stop"},
-                f"{ctx}.speed.prefill.{pl}: invalid finish_reason {pf.get('finish_reason')!r}")
+            if sampled:
+                check_sampled_trial(pf, 4 + sp_mrt, PREFILL_SEEDS[int(pl)], model_k, f"{ctx}.speed.prefill.{pl}")
+            else:
+                pos_int(pf.get("completion_tokens"), f"{ctx}.speed.prefill.{pl}.completion_tokens")
+                req(pf["completion_tokens"] <= 4,
+                    f"{ctx}.speed.prefill.{pl}: completion_tokens ({pf['completion_tokens']}) exceeds budget (4)")
+                req(pf.get("finish_reason") in {"length", "stop"},
+                    f"{ctx}.speed.prefill.{pl}: invalid finish_reason {pf.get('finish_reason')!r}")
         else:
             pf_cached = 0
         pos(pf.get("prefill_ms"), f"{ctx}.speed.prefill.{pl}.prefill_ms")
-        pos(pf.get("ttft_ms"), f"{ctx}.speed.prefill.{pl}.ttft_ms")
-        req(float(pf["ttft_ms"]) >= float(pf["prefill_ms"]) - 0.02,
-            f"{ctx}.speed.prefill.{pl}: ttft_ms ({pf['ttft_ms']}) cannot be less than prefill_ms ({pf['prefill_ms']})")
+        if not sampled or pf["ttft_ms"] is not None:
+            pos(pf.get("ttft_ms"), f"{ctx}.speed.prefill.{pl}.ttft_ms")
+            req(float(pf["ttft_ms"]) >= float(pf["prefill_ms"]) - 0.02,
+                f"{ctx}.speed.prefill.{pl}: ttft_ms ({pf['ttft_ms']}) cannot be less than prefill_ms ({pf['prefill_ms']})")
         pf_computed = pf["prompt_tokens"] - pf_cached
         req(
             abs(float(pf["prefill_ms"]) * float(pf["prefill_tps"]) - 1000.0 * pf_computed)
@@ -1274,47 +1378,60 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
             f"{ctx}.speed.prefill.{pl}: prefill_tps disagrees with {'prompt_tokens/prefill_ms' if is_legacy_pair else '(prompt_tokens - cached_prefix_tokens)/prefill_ms'}",
         )
     pc = sp_art["prefix_cache"]
-    if not is_legacy_pair:
-        req(set(pc) <= ALLOWED_PREFIX_CACHE_KEYS, f"{ctx}.speed.prefix_cache: unexpected keys")
-        for turn in ("turn1", "turn2"):
+    if sampled:
+        for turn, seed in PREFIX_SEEDS.items():
+            row = {k: pc[f"{turn}_{k}"] for k in SAMPLED_TRIAL_SCHEMA}
+            check_sampled_trial(row, 32 + sp_mrt, seed, model_k, f"{ctx}.speed.prefix_cache.{turn}")
+    elif not is_legacy_pair:
+        for turn in PREFIX_SEEDS:
             pos_int(pc.get(f"{turn}_completion_tokens"), f"{ctx}.speed.prefix_cache.{turn}_completion_tokens")
             fr = pc.get(f"{turn}_finish_reason")
-            if effort == "none":
-                req(pc[f"{turn}_completion_tokens"] <= 32,
-                    f"{ctx}.speed.prefix_cache.{turn}_completion_tokens ({pc[f'{turn}_completion_tokens']}) exceeds 32")
-                req(fr in {"length", "stop"}, f"{ctx}.speed.prefix_cache.{turn}_finish_reason: invalid {fr!r}")
-                trt = pc.get(f"{turn}_reasoning_tokens")
-                req(type(trt) is int and trt == 0,
-                    f"{ctx}.speed.prefix_cache.{turn}_reasoning_tokens must be present and 0")
-            else:
-                req(fr == "stop", f"{ctx}.speed.prefix_cache.{turn}_finish_reason must be 'stop' for thinking runs, got {fr!r}")
-                trt = pc.get(f"{turn}_reasoning_tokens")
-                req(type(trt) is int and trt >= 0, f"{ctx}.speed.prefix_cache.{turn}_reasoning_tokens missing")
-                req(pc[f"{turn}_completion_tokens"] + trt <= 32 + sp_mrt,
-                    f"{ctx}.speed.prefix_cache.{turn}: completion+reasoning exceeds 32 + max_reasoning_tokens")
-    pos(pc.get("turn1_ttft_ms"), f"{ctx}.speed.prefix_cache.turn1_ttft_ms")
-    pos(pc.get("turn2_ttft_ms"), f"{ctx}.speed.prefix_cache.turn2_ttft_ms")
+            req(pc[f"{turn}_completion_tokens"] <= 32,
+                f"{ctx}.speed.prefix_cache.{turn}_completion_tokens ({pc[f'{turn}_completion_tokens']}) exceeds 32")
+            req(fr in {"length", "stop"}, f"{ctx}.speed.prefix_cache.{turn}_finish_reason: invalid {fr!r}")
+            trt = pc.get(f"{turn}_reasoning_tokens")
+            req(type(trt) is int and trt == 0,
+                f"{ctx}.speed.prefix_cache.{turn}_reasoning_tokens must be present and 0")
+    if not sampled:
+        pos(pc.get("turn1_ttft_ms"), f"{ctx}.speed.prefix_cache.turn1_ttft_ms")
+        pos(pc.get("turn2_ttft_ms"), f"{ctx}.speed.prefix_cache.turn2_ttft_ms")
     pos_int(pc.get("turn1_prompt_tokens"), f"{ctx}.speed.prefix_cache.turn1_prompt_tokens")
     pos_int(pc.get("turn2_prompt_tokens"), f"{ctx}.speed.prefix_cache.turn2_prompt_tokens")
     req(pc["turn2_prompt_tokens"] > pc["turn1_prompt_tokens"], f"{ctx}.speed.prefix_cache: turn2_prompt_tokens must exceed turn1")
     t2c = pc.get("turn2_cached_tokens")
     req(type(t2c) is int and 0 <= t2c < pc["turn2_prompt_tokens"],
         f"{ctx}.speed.prefix_cache: invalid turn2_cached_tokens ({t2c!r})")
-    req(abs(float(pc["turn1_ttft_ms"]) / max(float(pc["turn2_ttft_ms"]), 0.1) - float(pc["speedup_x"])) <= 0.02,
-        f"{ctx}.speed.prefix_cache: speedup_x disagrees with turn1/turn2 ttft")
+    if sampled and (pc["turn1_cut"] or pc["turn2_cut"]):
+        req(pc["speedup_x"] is None, f"{ctx}.speed.prefix_cache: speedup_x must be null when a turn was cut")
+    else:
+        req(pc["speedup_x"] is not None and pc["speedup_x"] >= 0, f"{ctx}.speed.prefix_cache: expected measured speedup_x")
+        req(abs(float(pc["turn1_ttft_ms"]) / max(float(pc["turn2_ttft_ms"]), 0.1) - float(pc["speedup_x"])) <= 0.02,
+            f"{ctx}.speed.prefix_cache: speedup_x disagrees with turn1/turn2 ttft")
     for c_str, cv in sp_art["concurrency"].items():
-        if not is_legacy_pair:
-            req(set(cv) <= ALLOWED_CONCURRENCY_KEYS, f"{ctx}.speed.concurrency.{c_str}: unexpected keys")
-        req(is_exact_int(cv.get("users")) and cv.get("users") == int(c_str), f"{ctx}.speed.concurrency.{c_str}: users must match level {c_str}")
-        pos_int(cv.get("total_tokens"), f"{ctx}.speed.concurrency.{c_str}.total_tokens")
-        conc_per_user_cap = 128 if effort == "none" else 128 + sp_mrt
-        req(cv["users"] <= cv["total_tokens"] <= cv["users"] * conc_per_user_cap,
-            f"{ctx}.speed.concurrency.{c_str}: total_tokens ({cv['total_tokens']}) outside {cv['users']}..{cv['users'] * conc_per_user_cap}")
-        pos(cv.get("wall_s"), f"{ctx}.speed.concurrency.{c_str}.wall_s")
-        pos(cv.get("per_user_tps"), f"{ctx}.speed.concurrency.{c_str}.per_user_tps")
-        pos(cv.get("avg_ttft_ms"), f"{ctx}.speed.concurrency.{c_str}.avg_ttft_ms")
-        req(float(cv["avg_ttft_ms"]) <= float(cv["wall_s"]) * 1000.0 + 1.0,
-            f"{ctx}.speed.concurrency.{c_str}: avg_ttft_ms ({cv['avg_ttft_ms']}) exceeds wall_s ({cv['wall_s']}s)")
+        cctx = f"{ctx}.speed.concurrency.{c_str}"
+        req(is_exact_int(cv.get("users")) and cv["users"] > 0 and str(cv["users"]) == c_str,
+            f"{cctx}: users must match level {c_str}")
+        pos(cv.get("wall_s"), f"{cctx}.wall_s")
+        if sampled:
+            trials = cv["trials"]
+            req(len(trials) == cv["users"], f"{cctx}: expected one trial per user")
+            for slot, trial in enumerate(trials):
+                check_sampled_trial(trial, 128 + sp_mrt, concurrency_seed(cv["users"], slot), model_k, f"{cctx}.trials[{slot}]")
+                pos_int(trial["prompt_tokens"], f"{cctx}.trials[{slot}].prompt_tokens")
+                req(trial["total_ms"] <= cv["wall_s"] * 1000 + 1, f"{cctx}: trial exceeds wall_s")
+            req(cv["total_tokens"] == sum(t["completion_tokens"] for t in trials), f"{cctx}: total_tokens must match trials")
+            for aggregate, field, digits in (("per_user_tps", "decode_tps", 2), ("avg_ttft_ms", "ttft_ms", 1)):
+                values = [t[field] for t in trials]
+                expected = None if None in values else round(sum(values) / len(values), digits)
+                req(cv[aggregate] == expected, f"{cctx}: {aggregate} disagrees with trials")
+        else:
+            pos_int(cv.get("total_tokens"), f"{cctx}.total_tokens")
+            req(cv["users"] <= cv["total_tokens"] <= cv["users"] * 128,
+                f"{cctx}: total_tokens ({cv['total_tokens']}) outside {cv['users']}..{cv['users'] * 128}")
+            pos(cv.get("per_user_tps"), f"{cctx}.per_user_tps")
+            pos(cv.get("avg_ttft_ms"), f"{cctx}.avg_ttft_ms")
+            req(float(cv["avg_ttft_ms"]) <= float(cv["wall_s"]) * 1000.0 + 1.0,
+                f"{cctx}: avg_ttft_ms ({cv['avg_ttft_ms']}) exceeds wall_s ({cv['wall_s']}s)")
         req(
             abs(float(cv["wall_s"]) * float(cv["agg_tps"]) - cv["total_tokens"])
             <= 0.0006 * float(cv["agg_tps"]) + 0.006 * float(cv["wall_s"]),
@@ -1348,6 +1465,8 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
                 for tr in cs_sizes[sz_k][kind]
             ]
         )
+        if sampled:
+            all_prompts.extend(t["prompt_tokens"] for level in sp_art["concurrency"].values() for t in level["trials"])
         max_prompt = max(all_prompts)
         whole_budget = 256 if effort == "none" else 256 + sp_mrt
         req(
@@ -1661,14 +1780,16 @@ def validate():
                             else:
                                 req(sec[hw_k] == hw_exp, f"variants.{slug}.{section}: hardware/model mismatch")
                     check_source(sec.get("source"), {"sse" if section == "speed" else "eval"}, f"variants.{slug}.{section}")
-                    if vst == "ready":
-                        ctx = f"variants.{slug}.{section}"
-                        artifact = load_strict_json_file(ROOT / sec["source"]["artifact"], ctx)
-                        if section == "quality":
-                            check_local_eval_schema(artifact, ctx)
+                    ctx = f"variants.{slug}.{section}"
+                    if vst != "ready":
+                        if section == "speed" and eff != "none":
+                            source = sec["source"]
+                            artifact = load_strict_json_file(ROOT / source["artifact"], ctx)
+                            check_sampled_speed_schema(artifact, eff, ctx)
+                            req("revision" in source, f"{ctx}: requires source.revision")
+                            check_speed_run(sec, artifact, prof, eff, source["revision"], f"variants.{slug}")
                         else:
-                            check_artifact_schema(artifact, "speed", ctx)
-                    check_artifact(sec, prof, section, f"variants.{slug}.{section}", effort=eff)
+                            check_artifact(sec, prof, section, ctx, effort=eff)
                     if section == "quality" and "scores" in sec:
                         check_score_map(sec["scores"], f"variants.{slug}.quality.scores", allow_pct=False)
             if vst == "ready":

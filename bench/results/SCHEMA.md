@@ -47,6 +47,32 @@ v1.6 pins the exact bytes of all four existing JSONL files under each suite's `q
 
 `exact_match_ar` (boolean) records verified token-for-token greedy parity against standard autoregressive decoding and is kept distinct from task quality scores. Optional `reference_scores` record published upstream model-card numbers for the same suites.
 
+## Local Stage 3 speed, protocol v1.1
+
+Thinking Off retains the greedy format and existing checks. This includes the historical `deep4-ring` artifact, which has no effort field. No local Thinking On speed artifact was committed under the previous protocol, so there is no grandfathered Thinking On digest. Cloud and Stage 4 artifacts do not use this version.
+
+A local sampled `speed.json` and its embedded `context_sweep` each carry integer `speed_protocol_version: 2` and `decoding: {"temperature": 1.0, "top_p": 0.95}`, validated against the current pinned quality manifest for the effort. Keep all existing fields and add:
+
+| Object | Sampled evidence |
+| --- | --- |
+| `workloads.<name>` | `seed`, `generated_tokens`, `cut` |
+| `prefill.<size>` | `seed`, `generated_tokens`, `cut`, `reasoning_tokens`, `total_ms`, `decode_tps` |
+| `prefix_cache` | `turn1_` and `turn2_` versions of `seed`, `generated_tokens`, `cut`, `total_ms`, `decode_tps` |
+| `concurrency.<users>.trials[]` | Ordered by zero-based slot. Each row has `seed`, `generated_tokens`, `cut`, `prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `finish_reason`, `ttft_ms`, `total_ms`, `decode_tps`. |
+| `context_sweep.sizes.<size>.{fresh,followup}[]` | `seed`, `generated_tokens`, `cut` on each existing trial record. Each arm has three trials in repeat order. |
+
+`generated_tokens` is the server's `timings.completion_tokens` (includes reasoning), not the displayed answer length. The validator reconciles it with usage and checks it against the request budget. `cut` is true exactly when the finish reason is `length` or the server count reached the budget. The raw finish reason is not changed. Fields that can be unavailable remain present with JSON `null`. No request or response text, credentials, or operator logs belong in `speed.json`.
+
+The registry keeps its existing keys. Copy workload rates to `decode`, prefill tokens and rates to `prefill`, per-level `agg_tps` and `avg_ttft_ms` to `concurrency`, and `turn2_ttft_ms` and `speedup_x` to `prefix_ms` and `prefix_gain` respectively, preserving nulls. The version and decoding metadata are read from the referenced artifact, not invented from registry averages.
+
+### Stage 3 site renderer contract
+
+- Label unversioned local Thinking Off results **“Greedy (Thinking Off)”** and sampled results **“Sampled (temperature 1.0, top-p 0.95; fixed seeds)”**, interpolating values from `decoding`. A preserved historical greedy Thinking On measurement, if mentioned in prose, is **“Greedy (legacy Stage 3)”**, never displayed as a sampled result. Do not mix the two methods without labels. Do not relabel cloud references.
+- Per size and arm, show all three measured rows beside the median: seed, first visible token latency (including thinking), writing rate, elapsed time, visible and reasoning token counts, and whether the answer was **“Cut — token limit”**. Show the cut count as **“1 of 3 trials cut”**, etc. A null first-token or writing value is **“Not reached”**; a partial answer with a measured value keeps it, visibly flagged as cut.
+- Use the existing end-to-end visible rate formula on complete trials. For each per-arm median, rank every cut after every complete trial regardless of the cut's measured partial rate (higher rates and lower times are better). One cut yields the worse of the two complete values, not their average. At two or more cuts show **“Not measurable — fewer than two trials completed”**. No score, estimate, or Best Value entry for an unmeasurable fresh 8K arm; other fresh sizes still show if measurable. An unmeasurable follow-up arm does not suppress the fresh score. If displaying a derived standardized time, only compute it from a completed trial with the requisite measured inputs.
+- Show all five workloads, but no five-workload mean if any was cut (`avg_decode_tps: null`). Preserve cold prefill throughput. Do not display a prefix speedup when either turn was cut (`speedup_x: null`). Baseline 3a concurrency sanity is diagnostic: show observed aggregate throughput, not a standardized score, and report missing timing if any slot lacked that metric.
+- Muse low/medium replacement disclosure (fill both means from the original accepted artifacts at publication): “We first measured Muse low and medium with greedy decoding. We changed the protocol after DeepSeek 1214 kept thinking until the token limit under greedy decoding, before repeating Muse's speed tests. The original greedy five-workload means were [low] and [medium] tok/s, respectively. We repeated only the speed stages on the same engine; the quality measurements are unchanged.”
+
 ## References
 
 Top-level `references` maps each model key (`muse`, `deep`) to the common reference. Prefer `references.deep4-ring` for the historical ring profile: it measured the 1017 checkpoint, not the current 1214 checkpoint. Each reference has:

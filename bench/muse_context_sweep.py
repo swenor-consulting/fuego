@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Long-context (1K / 8K / 32K) SSE streaming speed & TTFT sweep for released Fuego Muse setups.
 
-Measures identical single-user streaming requests (max_tokens=256, temperature=0.0, reasoning_effort="none")
-at 1024, 8192, and 32768 input tokens (including chat template), separating fresh cold prompts from
+Measures single-user streaming requests (256 visible-token budget, greedy for Thinking Off,
+quality-manifest sampling for Thinking On) at 1024, 8192, and 32768 input tokens, separating fresh cold prompts from
 follow-ups (where the request can use the prefix cache; hits are measured, not demanded) with 3 repetitions per size.
 """
 import argparse
@@ -12,6 +12,8 @@ import time
 import urllib.request
 
 from sse_reader import detect_model_info, mode_setup, sse_chat as _sse_chat
+from stage3 import (CONTEXT_SIZES, SAMPLED_TRIAL_FIELDS, TRIAL_FIELDS, context_seed,
+                    metric, sampled_chat, sampled_metadata, summarize_arm)
 
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
 ZERO_SHA = "0" * 40
@@ -48,19 +50,19 @@ def sse_chat(
     reasoning_effort: str = "none",
     max_reasoning_tokens: int | None = None,
     allow_empty_completion: bool = False,
+    *,
+    decoding: dict | None = None,
+    seed: int | None = None,
 ):
     extra = {"reasoning_effort": reasoning_effort}
     if max_reasoning_tokens is not None:
         extra["max_reasoning_tokens"] = max_reasoning_tokens
-    rec = _sse_chat(
-        url,
-        model,
-        messages,
-        max_tokens,
-        extra=extra,
-        timeout=600,
-        allow_empty_completion=allow_empty_completion,
-    )
+    if decoding is None:
+        rec = _sse_chat(url, model, messages, max_tokens, extra=extra, timeout=600,
+                        allow_empty_completion=allow_empty_completion)
+    else:
+        rec = sampled_chat(url, model, messages, max_tokens, extra=extra, decoding=decoding,
+                           seed=seed, timeout=600)
     timings = rec["timings"]
     return {
         "prompt_tokens": rec["prompt_tokens"],
@@ -73,7 +75,28 @@ def sse_chat(
         "finish_reason": rec["finish_reason"],
         "mode": timings.get("mode", ""),
         "_text": rec["_text"],
+        **({k: rec[k] for k in SAMPLED_TRIAL_FIELDS} if decoding is not None else {}),
     }
+
+
+def trial_record(result, pid):
+    return {
+        "prompt_id": pid,
+        "prompt_tokens": result["prompt_tokens"],
+        "cached_prefix_tokens": result["cached_prefix_tokens"],
+        **{k: result[k] for k in TRIAL_FIELDS},
+        **{k: result[k] for k in SAMPLED_TRIAL_FIELDS if k in result},
+    }
+
+
+def print_trial(setup, size, kind, repeat, row):
+    print(
+        f"[{setup} ctx={size} {kind} r{repeat}] ptok={row['prompt_tokens']} cached={row['cached_prefix_tokens']} "
+        f"ctok={row['completion_tokens']} rtok={row['reasoning_tokens']} TTFT={metric(row['ttft_ms'], '.1f')}ms "
+        f"decode={metric(row['decode_tps'], '.2f')} tok/s total={row['total_ms']:.1f}ms"
+        + (" | CUT" if row.get("cut") else ""),
+        flush=True,
+    )
 
 
 def build_prompt_for_target(
@@ -131,6 +154,18 @@ def main():
     model, max_seq, supported_efforts = detect_model_info(args.url)
     if args.reasoning_effort not in supported_efforts:
         raise ValueError(f"--reasoning-effort {args.reasoning_effort!r} is not supported by the server")
+
+    sizes = [int(s.strip()) for s in args.sizes.split(",") if s.strip()]
+    sampling = sampled_metadata(args.reasoning_effort)
+    if sampling and (args.reps != 3 or args.max_tokens != 256 or set(sizes) != set(CONTEXT_SIZES) or len(sizes) != len(CONTEXT_SIZES)):
+        ap.error("Thinking On requires all three Stage 3 sizes, three repetitions, and a 256-token output budget")
+
+    def trial(messages, size, followup, repeat):
+        sampling_kwargs = {"decoding": sampling["decoding"], "seed": context_seed(size, followup, repeat)} if sampling else {}
+        return sse_chat(args.url, model, messages, max_tokens=args.max_tokens,
+                        reasoning_effort=args.reasoning_effort, max_reasoning_tokens=max_reasoning_tokens,
+                        **sampling_kwargs)
+
     # Warmup (unmeasured; may end without visible text)
     _ = sse_chat(
         args.url, model, [{"role": "user", "content": "Say ready in one word."}],
@@ -149,11 +184,11 @@ def main():
     }
     if max_reasoning_tokens is not None:
         sweep["max_reasoning_tokens"] = max_reasoning_tokens
+    sweep.update(sampling)
     observed_setups = set()
     first_mode = None
 
-    for sz_str in [s.strip() for s in args.sizes.split(",") if s.strip()]:
-        sz = int(sz_str)
+    for sz in sizes:
         fresh_trials = []
         followup_trials = []
         # Calibrate paragraph count once per size
@@ -165,14 +200,7 @@ def main():
             cold_prompt = f"[FRESH_TRIAL_{args.setup}_{sz}_R{rep}_{int(time.time())}_{rep*137}]\n{cal_body}"
             # Reset prefix cache with a tiny 6-tok request before each fresh trial
             _ = sse_chat(args.url, model, [{"role": "user", "content": f"Reset {sz} {rep}."}], max_tokens=2, reasoning_effort="none", allow_empty_completion=True)
-            res = sse_chat(
-                args.url,
-                model,
-                [{"role": "user", "content": cold_prompt}],
-                max_tokens=args.max_tokens,
-                reasoning_effort=args.reasoning_effort,
-                max_reasoning_tokens=max_reasoning_tokens,
-            )
+            res = trial([{"role": "user", "content": cold_prompt}], sz, False, rep)
             mode_val = res.get("mode") or ""
             if not mode_val:
                 raise RuntimeError(f"Trial {pid} missing timings.mode")
@@ -185,41 +213,19 @@ def main():
             if len(observed_setups) > 1:
                 raise RuntimeError("Inconsistent timings.mode across sweep trials")
             assistant_txt = res.pop("_text", "")
-            rec = {
-                "prompt_id": pid,
-                "prompt_tokens": res["prompt_tokens"],
-                "cached_prefix_tokens": res["cached_prefix_tokens"],
-                "completion_tokens": res["completion_tokens"],
-                "reasoning_tokens": res["reasoning_tokens"],
-                "ttft_ms": res["ttft_ms"],
-                "decode_tps": res["decode_tps"],
-                "total_ms": res["total_ms"],
-                "finish_reason": res["finish_reason"],
-            }
-            if max_reasoning_tokens is not None and rec["finish_reason"] != "stop":
-                raise RuntimeError(
-                    f"Trial {pid} ended with finish_reason={rec['finish_reason']!r} (must be 'stop' for thinking runs; budget reached)"
-                )
+            rec = trial_record(res, pid)
             fresh_trials.append(rec)
-            print(
-                f"[{args.setup} ctx={sz} fresh r{rep}] ptok={rec['prompt_tokens']} cached={rec['cached_prefix_tokens']} "
-                f"ctok={rec['completion_tokens']} rtok={rec.get('reasoning_tokens')} TTFT={rec['ttft_ms']:.1f}ms decode={rec['decode_tps']:.2f} tok/s total={rec['total_ms']:.1f}ms",
-                flush=True,
-            )
+            print_trial(args.setup, sz, "fresh", rep, rec)
 
-            # Immediate follow-up reusing the exact same prefix!
+            # The paired turn uses the actual visible text, even when the first turn was cut.
             fpid = f"ctx{sz}_followup_r{rep}"
-            fres = sse_chat(
-                args.url,
-                model,
+            fres = trial(
                 [
                     {"role": "user", "content": cold_prompt},
                     {"role": "assistant", "content": assistant_txt},
                     {"role": "user", "content": FOLLOWUP_Q},
                 ],
-                max_tokens=args.max_tokens,
-                reasoning_effort=args.reasoning_effort,
-                max_reasoning_tokens=max_reasoning_tokens,
+                sz, True, rep,
             )
             fmode_val = fres.get("mode") or ""
             if not fmode_val:
@@ -233,29 +239,17 @@ def main():
             if len(observed_setups) > 1:
                 raise RuntimeError("Inconsistent timings.mode across sweep trials")
             fres.pop("_text", None)
-            frec = {
-                "prompt_id": fpid,
-                "prompt_tokens": fres["prompt_tokens"],
-                "cached_prefix_tokens": fres["cached_prefix_tokens"],
-                "completion_tokens": fres["completion_tokens"],
-                "reasoning_tokens": fres["reasoning_tokens"],
-                "ttft_ms": fres["ttft_ms"],
-                "decode_tps": fres["decode_tps"],
-                "total_ms": fres["total_ms"],
-                "finish_reason": fres["finish_reason"],
-            }
-            if max_reasoning_tokens is not None and frec["finish_reason"] != "stop":
-                raise RuntimeError(
-                    f"Trial {fpid} ended with finish_reason={frec['finish_reason']!r} (must be 'stop' for thinking runs; budget reached)"
-                )
+            frec = trial_record(fres, fpid)
             followup_trials.append(frec)
-            print(
-                f"[{args.setup} ctx={sz} fup   r{rep}] ptok={frec['prompt_tokens']} cached={frec['cached_prefix_tokens']} "
-                f"ctok={frec['completion_tokens']} rtok={frec.get('reasoning_tokens')} TTFT={frec['ttft_ms']:.1f}ms decode={frec['decode_tps']:.2f} tok/s total={frec['total_ms']:.1f}ms",
-                flush=True,
-            )
+            print_trial(args.setup, sz, "fup  ", rep, frec)
 
         sweep["sizes"][str(sz)] = {"fresh": fresh_trials, "followup": followup_trials}
+        if sampling:
+            for kind, trials in sweep["sizes"][str(sz)].items():
+                stats = summarize_arm(trials)
+                rate = stats["effective_tps"]
+                headline = f"{rate:.2f} tok/s" if rate is not None else "not measurable"
+                print(f"[{args.setup} ctx={sz} {kind}] median effective rate: {headline} ({stats['cut_count']}/3 cut)", flush=True)
 
     if first_mode is not None:
         sweep["mode"] = first_mode
