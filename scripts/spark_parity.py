@@ -3,7 +3,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from itertools import zip_longest
 import json
 from pathlib import Path
@@ -44,13 +44,10 @@ QUALITY_BUDGET = 256
 QUALITY_FLOOR = 22
 QUALITY_MAX_DROP = 1
 QUALITY_INSTRUCTION = "Show a brief calculation, then put only the final integer on its own last line."
-NUMBER_TYPOGRAPHY = re.compile(r"(?<=[0-9])[\u00a0\u2009\u202f](?=[0-9]{3}(?![0-9]))|[−–—﹣－]")
-QUALITY_NUMBER = re.compile(
-    r"(?P<sign>[+\-][^\S\r\n]*)?"
-    r"(?P<magnitude>(?:(?:[0-9]{1,3}(?:[, ][0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)"
-    r"(?:[eE][+\-]?[0-9]+)?)"
-)
-AMBIGUOUS_NUMBER = object()
+PLAIN_QUALITY_LINE = re.compile(r"""[a-zA-Z0-9 .,:;=+\-−×÷*/()\[\]_`'"%$#>→]*""")
+QUALITY_NUMBER = re.compile(r"(?:[0-9]+(?:,[0-9]+)*(?:\.[0-9]+)?|\.[0-9]+)")
+GROUPED_QUALITY_NUMBER = re.compile(r"[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?")
+UNUSUAL_NUMBER = object()
 
 
 def tokenize(url, text):
@@ -291,36 +288,37 @@ def quality_tasks():
 
 
 def last_quality_number(text):
-    text = NUMBER_TYPOGRAPHY.sub(lambda m: "," if m[0].isspace() else "-", text)
+    if not PLAIN_QUALITY_LINE.fullmatch(text):
+        return UNUSUAL_NUMBER
     last = None
     for match in QUALITY_NUMBER.finditer(text):
         last = match
     if last is None:
         return None
-    sign, magnitude = last.groups()
-    # An unmarked space could separate two numbers; a sign immediately
-    # after another number is an operator, not part of a final answer.
-    if " " in magnitude or (sign and text[:last.start()].rstrip()[-1:].isdigit()):
-        return AMBIGUOUS_NUMBER
-    try:
-        return Decimal((sign[0] if sign else "") + magnitude.replace(",", ""))
-    except InvalidOperation:
-        return AMBIGUOUS_NUMBER
+    digits = last[0]
+    prefix = text[:last.start()]
+    before = prefix.rstrip(" ")
+    if before[-1:].isdigit() or ("," in digits and not GROUPED_QUALITY_NUMBER.fullmatch(digits)):
+        return UNUSUAL_NUMBER
+    negative = before.endswith(("-", "−")) and not before[:-1].rstrip(" ").endswith(tuple("0123456789)]"))
+    if negative and len(prefix) - len(before) > 1:
+        return UNUSUAL_NUMBER
+    return Decimal(("-" if negative else "") + digits.replace(",", ""))
 
 
 def quality_miss(result, answer):
-    prior, _, last = result["_text"].rstrip().rpartition("\n")
-    last = last.lstrip()
+    prior, _, last = result["_text"].rstrip(" \r\n").rpartition("\n")
+    last = last.strip(" ")
     finish = result["finish_reason"]
     number = last_quality_number(last)
     if finish == "stop" and number == answer:
         return None
     if finish == "length":
         kind = "cut off at the budget"
-    elif number == answer or (number is None and last_quality_number(prior) == answer):
+    elif number is UNUSUAL_NUMBER:
+        kind = "unusual form"
+    elif number == answer or (number is None and last_quality_number(prior.rstrip(" \r\n").rpartition("\n")[2]) == answer):
         kind = "right number, other form"
-    elif number is AMBIGUOUS_NUMBER:
-        kind = "ambiguous number"
     elif number is None:
         kind = "no number"
     else:

@@ -464,6 +464,8 @@ class FakeServer(BaseHTTPRequestHandler):
                 text = f"The answer is {key}. Check 2."
             if scenario == "quality-signed-grouped" and quality_index >= 24 and key in (405, 833):
                 text = "**1\u202f405**" if key == 405 else r"\(− 833\)"
+            if scenario == "quality-tex" and quality_index >= 24 and key in (405, 833):
+                text = r"\(1\,405\)" if key == 405 else r"\(-\boxed{833}\)"
             if scenario == "quality-partial":
                 if quality_index >= 24 and key == 433:
                     self.send_error(503)
@@ -524,9 +526,9 @@ class TestQualityScoring(unittest.TestCase):
             ("Median is the 4th value: 34", 34),
             ("62 + 17 - 24 + 8 - 13 = 50", 50),
             ("Step 1\n**1,240**\n\n", 1240),
-            ("**1\u202f240**", 1240),
-            ("**1\u2009240**", 1240),
-            ("**1\u00a0240**", 1240),
+            ("= − 405", -405),
+            ("95 + 22 - 34", 34),
+            ("(95 + 22) − 34", 34),
             ("95 + 22 - 34 = 83", 83),
         ):
             with self.subTest(text=text):
@@ -537,12 +539,16 @@ class TestQualityScoring(unittest.TestCase):
             ("405 then 2", "stop", "other number"),
             ("405.5", "stop", "other number"),
             ("-405", "stop", "other number"),
-            (r"\(− 405\)", "stop", "other number"),
             ("= - 405", "stop", "other number"),
-            ("= － 405", "stop", "other number"),
-            ("95 + 22 - 405", "stop", "ambiguous number"),
-            ("1 405", "stop", "ambiguous number"),
-            ("1\u202f405", "stop", "other number"),
+            ("= － 405", "stop", "unusual form"),
+            ("= −  405", "stop", "unusual form"),
+            ("1 405", "stop", "unusual form"),
+            ("1234,405", "stop", "unusual form"),
+            ("1\u202f405", "stop", "unusual form"),
+            ("1\u00a0405", "stop", "unusual form"),
+            ("４05", "stop", "unusual form"),
+            (r"1\,405", "stop", "unusual form"),
+            (r"-\boxed{405}", "stop", "unusual form"),
             ("", "stop", "no number"),
             ("405", "length", "cut off at the budget"),
         ):
@@ -737,6 +743,7 @@ class TestScript(unittest.TestCase):
             ("quality-prefill-stop", 0, "alone 23/24, four at a time 24/24"),
             ("quality-two-loss", 1, "alone 24/24, four at a time 22/24"),
             ("quality-signed-grouped", 1, "alone 24/24, four at a time 22/24"),
+            ("quality-tex", 1, "alone 24/24, four at a time 22/24"),
             ("quality-low", 1, "alone 21/24, four at a time 21/24"),
         ):
             with self.subTest(scenario=scenario):
