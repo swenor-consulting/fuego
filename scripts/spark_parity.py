@@ -3,7 +3,6 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from decimal import Decimal
 from itertools import zip_longest
 import json
 from pathlib import Path
@@ -44,10 +43,7 @@ QUALITY_BUDGET = 256
 QUALITY_FLOOR = 22
 QUALITY_MAX_DROP = 1
 QUALITY_INSTRUCTION = "Show a brief calculation, then put only the final integer on its own last line."
-PLAIN_QUALITY_LINE = re.compile(r"""[a-zA-Z0-9 .,:;=+\-−×÷*/()\[\]_`'"%$#>→]*""")
-QUALITY_NUMBER = re.compile(r"\.?[0-9]+(?:[,.]+[0-9]+)*(?:[eE][+\-−]?[0-9]+)?")
-PLAIN_QUALITY_NUMBER = re.compile(r"(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)")
-UNUSUAL_NUMBER = object()
+QUALITY_ANSWER = re.compile(r"(?:.*[=:] )?([0-9]+)")
 
 
 def tokenize(url, text):
@@ -287,44 +283,18 @@ def quality_tasks():
     return short, long
 
 
-def last_quality_number(text):
-    if not PLAIN_QUALITY_LINE.fullmatch(text):
-        return UNUSUAL_NUMBER
-    last = None
-    for match in QUALITY_NUMBER.finditer(text):
-        last = match
-    if last is None:
-        return None
-    digits = last[0]
-    prefix = text[:last.start()]
-    before = prefix.rstrip(" ")
-    if before[-1:].isdigit() or not PLAIN_QUALITY_NUMBER.fullmatch(digits):
-        return UNUSUAL_NUMBER
-    negative = before.endswith(("-", "−")) and not before[:-1].rstrip(" ").endswith(tuple("0123456789)]"))
-    if negative and len(prefix) - len(before) > 1:
-        return UNUSUAL_NUMBER
-    return Decimal(("-" if negative else "") + digits.replace(",", ""))
-
-
 def quality_miss(result, answer):
-    prior, _, last = result["_text"].rstrip(" \r\n").rpartition("\n")
-    last = last.strip(" ")
+    last = result["_text"].rstrip(" \r\n").rpartition("\n")[2]
     finish = result["finish_reason"]
     # A speculative block may find EOS after it has already filled the
     # output budget. Use generated tokens, not visible streamed tokens.
     if finish == "length" or result["timings"]["completion_tokens"] >= QUALITY_BUDGET:
         kind = "cut off at the budget"
     else:
-        number = last_quality_number(last)
-        previous = prior.rstrip(" \r\n").rpartition("\n")[2]
-        if finish == "stop" and number == answer:
+        match = QUALITY_ANSWER.fullmatch(last)
+        if finish == "stop" and match and match[1] == str(answer):
             return None
-        if number is UNUSUAL_NUMBER:
-            kind = "unusual form"
-        elif number == answer or (number is None and last_quality_number(previous) == answer):
-            kind = "right number, other form"
-        else:
-            kind = "no number" if number is None else "other number"
+        kind = "other form or number"
     return f"{kind}; last line {json.dumps(last[-80:])}"
 
 

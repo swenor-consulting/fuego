@@ -462,12 +462,8 @@ class FakeServer(BaseHTTPRequestHandler):
                 finish, ct = "length", 256
             if scenario == "quality-two-loss" and quality_index >= 24 and key == 833:
                 text = f"The answer is {key}. Check 2."
-            if scenario == "quality-signed-grouped" and quality_index >= 24 and key in (405, 833):
-                text = "**1\u202f405**" if key == 405 else r"\(− 833\)"
-            if scenario == "quality-tex" and quality_index >= 24 and key in (405, 833):
-                text = r"\(1\,405\)" if key == 405 else r"\(-\boxed{833}\)"
-            if scenario == "quality-number-suffix" and quality_index >= 24 and key in (405, 833):
-                text = "1,,405" if key == 405 else "1e+833"
+            if scenario == "quality-unsupported-form" and quality_index >= 24 and key in (405, 833):
+                text = f"= -**{key}**" if key == 405 else f": −**{key}**"
             if scenario == "quality-partial":
                 if quality_index >= 24 and key == 433:
                     self.send_error(503)
@@ -525,47 +521,44 @@ class FakeServer(BaseHTTPRequestHandler):
 
 
 class TestQualityScoring(unittest.TestCase):
-    def test_only_the_last_number_of_the_last_line_counts(self):
-        for text, answer in (
-            ("137 + 268 = 405", 405),
-            ("Third entry: 9", 9),
-            ("Median is the 4th value: 34", 34),
-            ("62 + 17 - 24 + 8 - 13 = 50", 50),
-            ("Step 1\n**1,240**\n\n", 1240),
-            ("= − 405", -405),
-            ("95 + 22 - 34", 34),
-            ("(95 + 22) − 34", 34),
-            ("95 + 22 - 34 = 83", 83),
-        ):
-            with self.subTest(text=text):
-                result = {"_text": text, "finish_reason": "stop", "timings": {"completion_tokens": 255}}
-                self.assertIsNone(spark_parity.quality_miss(result, answer))
+    def test_last_line_requires_a_bare_answer_or_explicit_assignment(self):
+        other = "other form or number"
         for text, finish, kind in (
-            ("405\nNo final answer.", "stop", "right number, other form"),
-            ("405\n3", "stop", "other number"),
-            ("405 then 2", "stop", "other number"),
-            ("405.5", "stop", "other number"),
-            ("-405", "stop", "other number"),
-            ("= - 405", "stop", "other number"),
-            ("= － 405", "stop", "unusual form"),
-            ("= −  405", "stop", "unusual form"),
-            ("1 405", "stop", "unusual form"),
-            ("1234,405", "stop", "unusual form"),
-            ("1,,405", "stop", "unusual form"),
-            ("1..405", "stop", "unusual form"),
-            ("1e+405", "stop", "unusual form"),
-            ("1\u202f405", "stop", "unusual form"),
-            ("1\u00a0405", "stop", "unusual form"),
-            ("４05", "stop", "unusual form"),
-            (r"1\,405", "stop", "unusual form"),
-            (r"-\boxed{405}", "stop", "unusual form"),
-            ("", "stop", "no number"),
+            ("405", "stop", None),
+            ("137 + 268 = 405\r\n \r\n", "stop", None),
+            ("Workings.\nResult: 405", "stop", None),
+            ("405\nNo final answer.", "stop", other),
+            ("405\n3", "stop", other),
+            ("405 then 2", "stop", other),
+            ("-405", "stop", other),
+            ("- 405", "stop", other),
+            ("= -405", "stop", other),
+            ("x = - 405", "stop", other),
+            ("-**405**", "stop", other),
+            ("**405**", "stop", other),
+            ("1,405", "stop", other),
+            (r"1\,405", "stop", other),
+            ("1e+405", "stop", other),
+            ("405.5", "stop", other),
+            (".405", "stop", other),
+            ("405.", "stop", other),
+            ("The result is 405", "stop", other),
+            ("= 0405", "stop", other),
+            ("1 405", "stop", other),
+            ("x = 1 405", "stop", other),
+            (r"-\boxed{405}", "stop", other),
+            ("٤٠٥", "stop", other),
+            ("４05", "stop", other),
+            ("1\u00a0405", "stop", other),
+            (" 405", "stop", other),
+            ("405\t", "stop", other),
+            ("", "stop", other),
             ("405", "length", "cut off at the budget"),
         ):
             with self.subTest(text=text, finish=finish):
-                result = {"_text": text, "finish_reason": finish, "timings": {"completion_tokens": 12}}
+                result = {"_text": text, "finish_reason": finish, "timings": {"completion_tokens": 255}}
                 miss = spark_parity.quality_miss(result, 405)
-                self.assertEqual(miss.split("; last line ")[0], kind)
+                self.assertEqual(miss.split("; last line ")[0] if miss else None, kind)
 
     def test_miss_preview_is_bounded_and_escaped(self):
         text = "discard this line\n" + ("x" * 100) + "\t3"
@@ -755,9 +748,7 @@ class TestScript(unittest.TestCase):
             ("quality-prefill-stop", 0, "alone 23/24, four at a time 24/24"),
             ("quality-two-loss", 1, "alone 24/24, four at a time 22/24"),
             ("quality-stop-at-budget", 1, "alone 24/24, four at a time 22/24"),
-            ("quality-signed-grouped", 1, "alone 24/24, four at a time 22/24"),
-            ("quality-tex", 1, "alone 24/24, four at a time 22/24"),
-            ("quality-number-suffix", 1, "alone 24/24, four at a time 22/24"),
+            ("quality-unsupported-form", 1, "alone 24/24, four at a time 22/24"),
             ("quality-low", 1, "alone 21/24, four at a time 21/24"),
         ):
             with self.subTest(scenario=scenario):
@@ -765,13 +756,13 @@ class TestScript(unittest.TestCase):
                 self.assertEqual(code, expected, out)
                 self.assertIn(scores, receipt["exact_ar_parity"])
                 if scenario == "quality-one-loss":
-                    self.assertIn('task 1 C=4 expected 405: no number; last line ""', receipt["exact_ar_parity"])
+                    self.assertIn('task 1 C=4 expected 405: other form or number; last line ""', receipt["exact_ar_parity"])
                 if scenario == "quality-stop-at-budget":
                     for task in ("task 1 C=4 expected 405", "task 2 C=4 expected 833"):
                         self.assertIn(f"{task}: cut off at the budget", receipt["exact_ar_parity"])
                 if scenario == "quality-two-loss":
                     self.assertIn("task 1 C=4 expected 405: cut off at the budget", receipt["exact_ar_parity"])
-                    self.assertIn('task 2 C=4 expected 833: other number; last line "The answer is 833. Check 2."',
+                    self.assertIn('task 2 C=4 expected 833: other form or number; last line "The answer is 833. Check 2."',
                                   receipt["exact_ar_parity"])
 
     def test_quality_sentinel_requires_server_success_and_verified_c4(self):
@@ -794,8 +785,8 @@ class TestScript(unittest.TestCase):
         self.assertEqual(receipt["overall_status"], "INCOMPLETE")
         detail = receipt["exact_ar_parity"]
         self.assertIn("C=4 quality group 2 incomplete: /v1/chat/completions: HTTP 503", detail)
-        self.assertIn('task 1 C=1 expected 405: other number; last line "1"', detail)
-        self.assertIn('task 2 C=4 expected 833: other number; last line "1"', detail)
+        self.assertIn('task 1 C=1 expected 405: other form or number; last line "1"', detail)
+        self.assertIn('task 2 C=4 expected 833: other form or number; last line "1"', detail)
 
     def test_quality_requires_acceptance_at_width_not_just_any_round(self):
         self.change()
