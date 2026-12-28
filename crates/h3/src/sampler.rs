@@ -61,6 +61,24 @@ impl Schedule {
         Ok(schedule)
     }
 
+    pub fn check_captured_grid(&self, pairs: &[[f32; 2]]) -> Result<(), String> {
+        if pairs.len() != self.levels().len() {
+            return Err("H3 captured schedule has a different pass count".into());
+        }
+        for (i, (&[video, audio], expected)) in pairs.iter().zip(self.levels()).enumerate() {
+            // The original maps video to audio in FP32, not from the unshifted
+            // schedule in FP64. The video bits and terminal zero must match.
+            if video != expected.video
+                || !audio.is_finite()
+                || (audio - expected.audio).abs() > 5e-7
+                || (expected.audio == 0.0 && audio != 0.0)
+            {
+                return Err(format!("sampler noise level mismatch at index {i}"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn levels(&self) -> &[NoiseLevels] {
         let end = match self.passes {
             Passes::Four => 5,
@@ -98,7 +116,25 @@ pub fn sample<S: Step>(
     step: &mut S,
     conditioning: &S::Conditioning,
     schedule: &Schedule,
+    state: Streams<Vec<f32>>,
+) -> Result<Streams<Vec<f32>>, String> {
+    sample_observed(step, conditioning, schedule, state, |_, _, _, _| Ok(()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SampleTap {
+    Velocity,
+    Latent,
+}
+
+/// Observe the rounded sampler velocity before it is reused for history, and
+/// the FP32 carried state after the update. Final audio is in original coordinates.
+pub fn sample_observed<S: Step>(
+    step: &mut S,
+    conditioning: &S::Conditioning,
+    schedule: &Schedule,
     mut state: Streams<Vec<f32>>,
+    mut observe: impl FnMut(usize, NoiseLevels, SampleTap, Streams<&[f32]>) -> Result<(), String>,
 ) -> Result<Streams<Vec<f32>>, String> {
     if state.video.is_empty() || state.audio.is_empty() {
         return Err("H3 sampling requires nonempty video and audio latents".into());

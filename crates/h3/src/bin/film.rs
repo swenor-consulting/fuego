@@ -6,7 +6,7 @@ use fuego_h3::{
     fixture::{Fixture, FIXTURE_HEADER_BUDGET, MAX_ROWS},
     latent_rows,
     layout::{bf16, Conditioning, Reference, Source, TextKind, Video},
-    sampler::{sample, Schedule, Streams},
+    sampler::{sample_observed, SampleTap, Schedule, Streams},
 };
 use std::{
     collections::BTreeMap,
@@ -14,10 +14,13 @@ use std::{
     ffi::OsString,
     fs::{self, OpenOptions},
     io::{BufWriter, Cursor, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
     process::{self, ExitCode},
 };
+
+#[path = "film/diagnostic.rs"]
+mod diagnostic;
 
 type Input = Fixture<Cursor<Vec<u8>>>;
 const TEXT_DIM: usize = 5120;
@@ -196,7 +199,8 @@ fn pack_reference(
 fn write_output(
     path: &Path,
     shape: &Streams<&[usize]>,
-    state: Streams<Vec<f32>>,
+    state: Streams<&[f32]>,
+    tap: SampleTap,
 ) -> Result<(), String> {
     let mut temporary = path.as_os_str().to_os_string();
     temporary.push(format!(".fuego-part-{}", process::id()));
@@ -211,9 +215,13 @@ fn write_output(
     let publish = || -> Result<(), String> {
         let nv = state.video.len() * 4;
         let na = state.audio.len() * 4;
+        let (video, audio) = match tap {
+            SampleTap::Velocity => ("video_velocity", "audio_velocity"),
+            SampleTap::Latent => ("video_latent", "audio_latent"),
+        };
         let mut header = serde_json::to_vec(&serde_json::json!({
-            "video_latent": { "dtype": "F32", "shape": shape.video, "data_offsets": [0, nv] },
-            "audio_latent": { "dtype": "F32", "shape": shape.audio, "data_offsets": [nv, nv + na] },
+            (video): { "dtype": "F32", "shape": shape.video, "data_offsets": [0, nv] },
+            (audio): { "dtype": "F32", "shape": shape.audio, "data_offsets": [nv, nv + na] },
         }))
         .map_err(|_| "cannot encode H3 film output header")?;
         header.resize(header.len().next_multiple_of(8), b' ');
@@ -222,7 +230,7 @@ fn write_output(
             .write_all(&(header.len() as u64).to_le_bytes())
             .map_err(err)?;
         writer.write_all(&header).map_err(err)?;
-        for value in state.video.into_iter().chain(state.audio) {
+        for value in state.video.iter().chain(state.audio) {
             writer.write_all(&value.to_le_bytes()).map_err(err)?;
         }
         writer.flush().map_err(err)?;
@@ -235,8 +243,17 @@ fn write_output(
 }
 
 fn run(args: &[OsString]) -> Result<(), String> {
-    let [root, root_sha, input, input_sha, output, budget_mib, tags, anchors] = args else {
-        return Err("usage: h3-film STEP_ROOT STEP_SHA256 INPUT SHA256 OUTPUT BUDGET_MIB TEXT_KINDS KEYFRAME_PIXELS".into());
+    let [root, root_sha, input, input_sha, output, budget_mib, tags, anchors, options @ ..] = args
+    else {
+        return Err(diagnostic::USAGE.into());
+    };
+    let (trace, replay) = match options {
+        [] => (None, None),
+        [flag, dir] if flag == "--trace" => (Some(Path::new(dir)), None),
+        [flag, file, sha] if flag == "--replay-model-input" => {
+            (None, Some((Path::new(file), argument(sha)?)))
+        }
+        _ => return Err(diagnostic::USAGE.into()),
     };
     let budget = argument(budget_mib)?
         .parse::<u64>()
@@ -320,11 +337,47 @@ fn run(args: &[OsString]) -> Result<(), String> {
     {
         return Err("nonfinite H3 film conditioning".into());
     }
-    let state = Streams {
-        video: read_f32(&input, "video_noise", &dims_v)?,
-        audio: read_f32(&input, "audio_noise", &dims_a)?,
+    let shape = Streams {
+        video: &dims_v[..],
+        audio: &dims_a[..],
+    };
+    let output = Path::new(output);
+    let diagnostic_bytes = if let Some((path, _)) = replay {
+        let model_bytes = input.tensor("video_noise", "F32", &dims_v)?.len()
+            + input.tensor("audio_noise", "F32", &dims_a)?.len();
+        diagnostic::replay_budget(path, model_bytes, &schedule)?
+    } else {
+        0
+    };
+    let host = host + diagnostic_bytes;
+    budget.admit(Reservation {
+        load_peak_bytes: host,
+        peak_bytes: host,
+    })?;
+    let replay = replay
+        .map(|(path, sha)| diagnostic::Replay::open(path, sha, diagnostic_bytes, &shape, &schedule))
+        .transpose()?;
+    let state = if let Some(replay) = &replay {
+        let start = replay.model_input(1, &shape)?;
+        if start.video != input.tensor("video_noise", "F32", &dims_v)?
+            || start.audio != input.tensor("audio_noise", "F32", &dims_a)?
+        {
+            return Err("H3 replay pass 1 does not match the pinned film noise".into());
+        }
+        None
+    } else {
+        Some(Streams {
+            video: read_f32(&input, "video_noise", &dims_v)?,
+            audio: read_f32(&input, "audio_noise", &dims_a)?,
+        })
     };
     drop(input);
+    if let Some(dir) = trace.or(replay.as_ref().map(|_| output)) {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("private H3 diagnostic directory: {}", e.kind()))?;
+    }
     let mut denoiser = Denoiser::load(
         StepSpec {
             video,
@@ -338,14 +391,34 @@ fn run(args: &[OsString]) -> Result<(), String> {
         budget,
         host,
     )?;
-    let state = sample(&mut denoiser, &(), &schedule, state)?;
-    write_output(
-        Path::new(output),
-        &Streams {
-            video: &dims_v,
-            audio: &dims_a,
+    if trace.is_some() || replay.is_some() {
+        let (layout, _) = denoiser.geometry();
+        println!("film_diag video={dims_v:?} audio={dims_a:?} rows={} segments={:?} keyframes={anchors:?}",
+            layout.positions().len(), layout.segments());
+    }
+    if let Some(replay) = replay {
+        return replay.run(&mut denoiser, &shape, output);
+    }
+    let state = sample_observed(
+        &mut denoiser,
+        &(),
+        &schedule,
+        state.unwrap(),
+        |pass, noise, tap, streams| {
+            if let Some(dir) = trace {
+                diagnostic::write_pass(dir, &shape, pass, noise, tap, streams)?;
+            }
+            Ok(())
         },
-        state,
+    )?;
+    write_output(
+        output,
+        &shape,
+        Streams {
+            video: &state.video,
+            audio: &state.audio,
+        },
+        SampleTap::Latent,
     )
 }
 
@@ -389,14 +462,30 @@ mod tests {
             video: &[1, 24, 1, 2, 2][..],
             audio: &[1, 32, 2, 1][..],
         };
-        let state = |v, a| Streams {
-            video: vec![v; 96],
-            audio: vec![a; 64],
-        };
-        write_output(&path, &shape, state(0.75, -0.5)).unwrap();
+        let video = [0.75; 96];
+        let audio = [-0.5; 64];
+        write_output(
+            &path,
+            &shape,
+            Streams {
+                video: &video,
+                audio: &audio,
+            },
+            SampleTap::Latent,
+        )
+        .unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         let first = fs::read(&path).unwrap();
-        assert!(write_output(&path, &shape, state(0.0, 0.0)).is_err());
+        assert!(write_output(
+            &path,
+            &shape,
+            Streams {
+                video: &[0.0; 96],
+                audio: &[0.0; 64]
+            },
+            SampleTap::Latent
+        )
+        .is_err());
         let last = fs::read(&path).unwrap();
         fs::remove_dir_all(&directory).unwrap();
         assert_eq!(mode & 0o777, 0o600);

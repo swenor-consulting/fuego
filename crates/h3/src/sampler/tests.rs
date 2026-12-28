@@ -144,13 +144,18 @@ impl Step for Varying {
 
 #[test]
 fn consecutive_updates_use_separate_previous_estimates() {
-    let output = sample(
+    let mut trace = Vec::new();
+    let output = sample_observed(
         &mut Varying(0),
         &(),
         &Schedule::new(Passes::Four),
         Streams {
             video: vec![1.25],
             audio: vec![-0.625],
+        },
+        |pass, _, tap, v| {
+            trace.push((pass, tap, v.video[0], v.audio[0]));
+            Ok(())
         },
     )
     .unwrap();
