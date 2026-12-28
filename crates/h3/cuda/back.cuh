@@ -102,7 +102,7 @@ __global__ void stream_bias(float* output, const float* bias, int cols) {
 
 int final_stream(const FinalStream& stream, const bf16* hidden, const bf16* norm,
                  const unsigned char* tags, bool fl2va, const HeadScratch& s,
-                 const ProjectHandle& handle) {
+                 const ProjectHandle& handle, float* post_mod, const float* replay) {
     const int chunk = min(stream.rows, slab), tail = stream.rows % chunk;
     AttentionGemm gemm[2];
     auto init = [&](AttentionGemm& g, int n) {
@@ -114,11 +114,19 @@ int final_stream(const FinalStream& stream, const bf16* hidden, const bf16* norm
     if (tail && (status = init(gemm[1], tail)) != CUBLAS_STATUS_SUCCESS) return status;
     for (int r = 0; r < stream.rows; r += chunk) {
         const int n = min(chunk, stream.rows - r), start = stream.start + r;
-        const auto src = hidden + size_t(start) * width;
+        const size_t offset = size_t(r) * width;
         auto dst = stream.output + size_t(r) * stream.cols;
-        if (fl2va) head_norm<<<n, 256>>>(s.normalized, src, norm, s.coeff, tags + start);
-        else head_norm<<<n, 256>>>(s.normalized, src, norm, s.rounded_coeff, tags + start);
-        status = gemm[n != chunk].multiply(handle.handle, stream.weight, s.normalized, dst, s.gemm, 1.0f, 0.0f);
+        const float* input;
+        if (replay) {
+            input = replay + offset;
+        } else {
+            const auto src = hidden + size_t(start) * width;
+            auto* normalized = post_mod ? post_mod + offset : s.normalized;
+            if (fl2va) head_norm<<<n, 256>>>(normalized, src, norm, s.coeff, tags + start);
+            else head_norm<<<n, 256>>>(normalized, src, norm, s.rounded_coeff, tags + start);
+            input = normalized;
+        }
+        status = gemm[n != chunk].multiply(handle.handle, stream.weight, input, dst, s.gemm, 1.0f, 0.0f);
         if (status != CUBLAS_STATUS_SUCCESS) return status;
         stream_bias<<<n, stream.cols>>>(dst, stream.bias, stream.cols);
     }
@@ -165,9 +173,15 @@ extern "C" size_t h3_heads_workspace_bytes(int rows, int levels, int fl2va) {
 extern "C" int h3_heads(const h3::bf16* hidden, const unsigned char* tags, const void* time,
                           int levels, int fl2va, const h3::bf16* norm, const void* weight,
                           const void* bias, const h3::FinalStream* video,
-                          const h3::FinalStream* audio, void* work) {
+                          const h3::FinalStream* audio, void* work,
+                          float* post_mod_audio, const float* replay_audio) {
     using namespace h3;
-    HeadScratch s(work, max(video->rows, audio->rows), levels, fl2va);
+    HeadScratch s(work, video ? max(video->rows, audio->rows) : audio->rows, levels, fl2va);
+    if (replay_audio) {
+        ProjectHandle handle;
+        if (auto status = handle.init(); status != CUBLAS_STATUS_SUCCESS) return status;
+        return final_stream(*audio, nullptr, nullptr, nullptr, fl2va, s, handle, nullptr, replay_audio);
+    }
     if (fl2va) {
         head_table<<<dim3(levels, (final_affine + 255) / 256), 256>>>(s.coeff,
             static_cast<const float*>(time), static_cast<const __half*>(weight), static_cast<const __half*>(bias));
@@ -180,6 +194,8 @@ extern "C" int h3_heads(const h3::bf16* hidden, const unsigned char* tags, const
     }
     ProjectHandle handle;
     if (auto status = handle.init(); status != CUBLAS_STATUS_SUCCESS) return status;
-    if (int status = final_stream(*video, hidden, norm, tags, fl2va, s, handle)) return status;
-    return final_stream(*audio, hidden, norm, tags, fl2va, s, handle);
+    if (video) {
+        if (int status = final_stream(*video, hidden, norm, tags, fl2va, s, handle, nullptr, nullptr)) return status;
+    }
+    return final_stream(*audio, hidden, norm, tags, fl2va, s, handle, post_mod_audio, nullptr);
 }

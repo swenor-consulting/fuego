@@ -241,6 +241,24 @@ impl<R: Read + Seek> Fixture<R> {
 
     pub fn read(&mut self, name: &str, dtype: &str, shape: &[usize]) -> Result<Vec<u8>, String> {
         let (offset, len) = self.range(name, dtype, shape)?;
+        self.read_bytes(offset, len)
+    }
+
+    pub fn read_slice(
+        &mut self,
+        name: &str,
+        dtype: &str,
+        shape: &[usize],
+        bytes: std::ops::Range<usize>,
+    ) -> Result<Vec<u8>, String> {
+        let (offset, len) = self.range(name, dtype, shape)?;
+        if bytes.end > len || bytes.start > bytes.end {
+            return Err(format!("fixture tensor {name} slice is out of bounds"));
+        }
+        self.read_bytes(offset + bytes.start as u64, bytes.len())
+    }
+
+    fn read_bytes(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
         let mut data = vec![0; len];
         self.reader
             .seek(SeekFrom::Start(offset))

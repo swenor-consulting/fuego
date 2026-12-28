@@ -47,6 +47,8 @@ extern "C" {
         video: *const FinalStream,
         audio: *const FinalStream,
         work: *mut c_void,
+        post_mod_audio: *mut c_void,
+        replay_audio: *const c_void,
     ) -> i32;
 }
 
@@ -68,6 +70,7 @@ pub enum Capture {
     Block(usize),
     VideoVelocity,
     AudioVelocity,
+    AudioPostMod,
 }
 
 /// A transient view of a model stage. The observer must copy any data it
@@ -210,6 +213,17 @@ impl Denoiser<'_> {
         latents: Streams<&[f32]>,
         times: Times,
         velocities: Streams<&mut [f32]>,
+        observe: impl FnMut(Capture, CaptureView<'_>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.predict_with_taps(latents, times, velocities, false, observe)
+    }
+
+    pub fn predict_with_taps(
+        &mut self,
+        latents: Streams<&[f32]>,
+        times: Times,
+        velocities: Streams<&mut [f32]>,
+        tap_audio_post_mod: bool,
         mut observe: impl FnMut(Capture, CaptureView<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
         if velocities.video.len() != latents.video.len()
@@ -278,6 +292,10 @@ impl Denoiser<'_> {
         let hidden = slots[packed.weights.blocks.len() % 2];
         let video = backend.allocate(self.packed_video.len() * 4)?;
         let audio = backend.allocate(self.packed_audio.len() * 4)?;
+        let post_bytes = self.target_audio.len() * WIDTH * 4;
+        let post = tap_audio_post_mod
+            .then(|| backend.allocate(post_bytes))
+            .transpose()?;
         let video_rows = final_stream(w, &video, self.target_video.clone(), true);
         let audio_rows = final_stream(w, &audio, self.target_audio.clone(), false);
         check(
@@ -294,6 +312,9 @@ impl Denoiser<'_> {
                     &video_rows,
                     &audio_rows,
                     stack.work.as_device_ptr(),
+                    post.as_ref()
+                        .map_or(ptr::null_mut(), CudaWeight::as_device_ptr),
+                    ptr::null(),
                 )
             },
             "H3 final layer",
@@ -302,6 +323,15 @@ impl Denoiser<'_> {
             unsafe { spark_cuda_sync() },
             "H3 final layer synchronization",
         )?;
+        if let Some(weight) = &post {
+            observe(
+                Capture::AudioPostMod,
+                CaptureView {
+                    weight,
+                    bytes: post_bytes,
+                },
+            )?;
+        }
         observe(
             Capture::VideoVelocity,
             CaptureView {
@@ -323,6 +353,83 @@ impl Denoiser<'_> {
         latent_rows::round_model_boundary(&mut self.packed_video, &mut self.packed_audio);
         latent_rows::unpatch_video(self.video, &self.packed_video, velocities.video)?;
         latent_rows::unpack_audio(self.audio_frames, &self.packed_audio, velocities.audio)
+    }
+
+    /// Replay the same final norm/affine and strict FP32 audio linear on stock
+    /// target-audio rows only; no attention or sampler runs here.
+    pub fn replay_audio_head(
+        &self,
+        times: Times,
+        hidden: &[u8],
+        post_mod: &[f32],
+        post_replayed: &mut [f32],
+        raw_from_hidden: &mut [f32],
+        raw_from_post: &mut [f32],
+        linear_weight: &mut [f32],
+        linear_bias: &mut [f32],
+    ) -> Result<(), String> {
+        let n = self.target_audio.len();
+        if hidden.len() != n * WIDTH * 2
+            || post_mod.len() != n * WIDTH
+            || post_replayed.len() != n * WIDTH
+            || raw_from_hidden.len() != n * AUDIO_ROW
+            || raw_from_post.len() != n * AUDIO_ROW
+            || linear_weight.len() != AUDIO_ROW * WIDTH
+            || linear_bias.len() != AUDIO_ROW
+        {
+            return Err("H3 audio head replay shape mismatch".into());
+        }
+        let routing = self.layout.routing(times)?;
+        let mut backend = CudaUpload;
+        let w = &self.front.weights.ends;
+        let recipe = self.front.weights.recipe;
+        let levels = routing.levels.len() as i32;
+        let fl2va = i32::from(recipe == Recipe::Fl2va);
+        let work_bytes = unsafe {
+            h3_time_workspace_bytes(levels, fl2va)
+                .max(h3_heads_workspace_bytes(n as i32, levels, fl2va))
+        };
+        let work = backend.allocate(work_bytes)?;
+        let time = encode_time(&mut backend, w, recipe, &routing.levels, &work)?;
+        let tags = upload(&mut backend, &routing.tags[self.target_audio.clone()])?;
+        let hidden = upload(&mut backend, hidden)?;
+        let original_post = upload_f32(&mut backend, post_mod)?;
+        let replayed_post = backend.allocate(post_replayed.len() * 4)?;
+        let raw = backend.allocate(raw_from_post.len() * 4)?;
+        let audio = final_stream(w, &raw, 0..n, false);
+        read_f32(audio.weight, linear_weight)?;
+        read_f32(audio.bias, linear_bias)?;
+        let run = |post_out, post_in| {
+            check(
+                unsafe {
+                    h3_heads(
+                        hidden.as_device_ptr(),
+                        tags.as_device_ptr(),
+                        time.as_device_ptr(),
+                        levels,
+                        fl2va,
+                        device(w, "final_layer.norm.weight"),
+                        device(w, "final_layer.adaln_proj.linear.weight"),
+                        device(w, "final_layer.adaln_proj.linear.bias"),
+                        ptr::null(),
+                        &audio,
+                        work.as_device_ptr(),
+                        post_out,
+                        post_in,
+                    )
+                },
+                "H3 audio head replay",
+            )?;
+            check(
+                unsafe { spark_cuda_sync() },
+                "H3 audio head replay synchronization",
+            )
+        };
+        run(replayed_post.as_device_ptr(), ptr::null())?;
+        read_f32(replayed_post.as_device_ptr(), post_replayed)?;
+        read_f32(raw.as_device_ptr(), raw_from_hidden)?;
+        run(ptr::null_mut(), original_post.as_device_ptr())?;
+        read_f32(raw.as_device_ptr(), raw_from_post)
     }
 }
 
@@ -500,6 +607,7 @@ mod tests {
         let head_bias = upload_f32(&mut backend, &[0.25; VIDEO_ROW]).unwrap();
         let video = backend.allocate(VIDEO_ROW * 4).unwrap();
         let audio = backend.allocate(AUDIO_ROW * 4).unwrap();
+        let post = backend.allocate(WIDTH * 4).unwrap();
         let v = FinalStream {
             weight: v_weight.as_device_ptr(),
             bias: head_bias.as_device_ptr(),
@@ -530,17 +638,51 @@ mod tests {
                     &v,
                     &a,
                     work.as_device_ptr(),
+                    post.as_device_ptr(),
+                    ptr::null(),
                 )
             },
             "H3 synthetic final heads",
         )
         .unwrap();
-        let mut v = [0.0; VIDEO_ROW];
-        let mut a = [0.0; AUDIO_ROW];
-        read_f32(video.as_device_ptr(), &mut v).unwrap();
-        read_f32(audio.as_device_ptr(), &mut a).unwrap();
-        assert_eq!(v[0], 3.25);
-        assert_eq!(a[0], 10.25);
-        assert!(v[1..].iter().chain(&a[1..]).all(|x| *x == 0.25));
+        let mut video_values = [0.0; VIDEO_ROW];
+        let mut audio_values = [0.0; AUDIO_ROW];
+        read_f32(video.as_device_ptr(), &mut video_values).unwrap();
+        read_f32(audio.as_device_ptr(), &mut audio_values).unwrap();
+        assert_eq!(video_values[0], 3.25);
+        assert_eq!(audio_values[0], 10.25);
+        assert!(video_values[1..]
+            .iter()
+            .chain(&audio_values[1..])
+            .all(|x| *x == 0.25));
+        let mut tapped = [0.0; WIDTH];
+        read_f32(post.as_device_ptr(), &mut tapped).unwrap();
+        assert_eq!(tapped[0], 2.0);
+        tapped[0] = 4.0;
+        let stock_post = upload_f32(&mut backend, &tapped).unwrap();
+        check(
+            unsafe {
+                h3_heads(
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    2,
+                    1,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    &a,
+                    work.as_device_ptr(),
+                    ptr::null_mut(),
+                    stock_post.as_device_ptr(),
+                )
+            },
+            "H3 synthetic same-input audio projection",
+        )
+        .unwrap();
+        read_f32(audio.as_device_ptr(), &mut audio_values).unwrap();
+        assert_eq!(audio_values[0], 20.25);
+        assert!(audio_values[1..].iter().all(|x| *x == 0.25));
     }
 }

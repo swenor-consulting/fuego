@@ -12,6 +12,9 @@ use fuego_h3::{
 };
 use std::{env, ffi::OsString, path::Path, process::ExitCode};
 
+#[path = "latent_check/audio_diag.rs"]
+mod audio_diag;
+
 const WIDTH: usize = 5376;
 
 struct Geometry {
@@ -118,9 +121,13 @@ fn open_captures(
 }
 
 fn run(args: &[OsString]) -> Result<(), String> {
+    let (args, diagnose_audio) = match args.split_last() {
+        Some((arg, rest)) if arg == "--audio-diag" => (rest, true),
+        _ => (args, false),
+    };
     let [root, case_file, case_sha, original_file, fp32_file, mib] = args else {
         return Err(
-            "usage: h3-latent-check STEP_ROOT CASE_JSON CASE_SHA256 ORIGINAL_BF16 FP32 BUDGET_MIB"
+            "usage: h3-latent-check STEP_ROOT CASE_JSON CASE_SHA256 ORIGINAL_BF16 FP32 BUDGET_MIB [--audio-diag]"
                 .into(),
         );
     };
@@ -142,7 +149,12 @@ fn run(args: &[OsString]) -> Result<(), String> {
         return Err("H3 latent case recipe does not match the step bundle".into());
     }
     // Two parsed headers, reference witnesses, typed arrays and readback.
-    let host = 2 * FIXTURE_HEADER_BUDGET + geo.rows as u64 * WIDTH as u64 * 24;
+    let diag_bytes = if diagnose_audio {
+        (2 * geo.audio * WIDTH * 32) as u64
+    } else {
+        0
+    };
+    let host = 2 * FIXTURE_HEADER_BUDGET + geo.rows as u64 * WIDTH as u64 * 24 + diag_bytes;
     budget.admit(Reservation {
         load_peak_bytes: host,
         peak_bytes: host,
@@ -261,14 +273,39 @@ fn run(args: &[OsString]) -> Result<(), String> {
         "positions exact; rotary relative_l2 {:.8} max_abs {:.8}",
         captured_rope.relative_l2, captured_rope.max_absolute
     );
-    let nlevels = layout.routing(times)?.levels.len();
+    let routing = layout.routing(times)?;
+    let nlevels = routing.levels.len();
+    let audio_range = layout
+        .segments()
+        .iter()
+        .find(|s| s.source == Source::TargetAudio)
+        .ok_or("missing H3 target audio segment")?
+        .rows
+        .clone();
+    if diagnose_audio {
+        let tags = &routing.tags[audio_range.clone()];
+        let tag = tags[0];
+        if tags.iter().any(|&observed| observed != tag)
+            || tag % 3 != 2
+            || routing.levels[usize::from(tag / 3)] != times.audio
+        {
+            return Err("target audio routing differs from the case's audio time/modality".into());
+        }
+        println!(
+            "audio_diag rows={audio_range:?} rows_per_side={} tag={tag} levels={:?}",
+            geo.audio, routing.levels
+        );
+    }
     let (timedtype, timedim) = recipe.modulation_input();
     let (video_rows, audio_rows) = (video.len() / VIDEO_ROW, audio.len() / AUDIO_ROW);
     let mut video_result = vec![0.0; video.len()];
     let mut audio_result = vec![0.0; audio.len()];
+    let diagnostic = diagnose_audio
+        .then(|| audio_diag::StockAudio::load(&mut original, geo.rows, &audio_range))
+        .transpose()?;
     let mut pass = true;
     let mut readback = Vec::new();
-    denoiser.predict_observed(
+    denoiser.predict_with_taps(
         Streams {
             video: &video,
             audio: &audio,
@@ -278,13 +315,55 @@ fn run(args: &[OsString]) -> Result<(), String> {
             video: &mut video_result,
             audio: &mut audio_result,
         },
+        diagnose_audio,
         |tap, view: CaptureView<'_>| {
+            if let Some(stock) = &diagnostic {
+                match tap {
+                    Capture::Front | Capture::Block(0 | 25 | 49) => {
+                        let name = match tap {
+                            Capture::Front => "state.b0.in",
+                            Capture::Block(0) => "state.b0.out",
+                            Capture::Block(25) => "state.b25.out",
+                            _ => "state.b49.out",
+                        };
+                        let bytes = audio_diag::audio_bytes(&audio_range, 2);
+                        readback.resize(bytes.len(), 0);
+                        view.read(bytes.start, &mut readback)?;
+                        let original_bytes = if matches!(tap, Capture::Block(49)) {
+                            &stock.hidden
+                        } else {
+                            &original.read_slice(name, "BF16", &[geo.rows, WIDTH], bytes)?
+                        };
+                        audio_diag::report_audio(
+                            name,
+                            &values(&readback, Dtype::BF16),
+                            &values(original_bytes, Dtype::BF16),
+                            WIDTH,
+                        )?;
+                    }
+                    Capture::AudioPostMod | Capture::AudioVelocity => {
+                        let (name, reference, cols) = if matches!(tap, Capture::AudioPostMod) {
+                            ("state.final.post_mod_audio", &stock.post, WIDTH)
+                        } else {
+                            ("output.audio_vel", &stock.raw, AUDIO_ROW)
+                        };
+                        readback.resize(view.len(), 0);
+                        view.read(0, &mut readback)?;
+                        let actual = values(&readback, Dtype::F32);
+                        audio_diag::report_audio(name, &actual, reference, cols)?;
+                        if matches!(tap, Capture::AudioVelocity) {
+                            audio_diag::compare_rounded(&actual, reference)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let mut shape = [geo.rows, WIDTH];
             let (name, dtype, limit) = match tap {
                 Capture::Front => ("state.b0.in", Dtype::BF16, None),
                 Capture::Block(0) => ("state.b0.out", Dtype::BF16, None),
                 Capture::Block(25) => ("state.b25.out", Dtype::BF16, None),
-                Capture::Block(_) => return Ok(()),
+                Capture::Block(_) | Capture::AudioPostMod => return Ok(()),
                 Capture::Time => {
                     shape = [nlevels, timedim];
                     ("proof.t_emb", timedtype, None)
@@ -326,6 +405,9 @@ fn run(args: &[OsString]) -> Result<(), String> {
         .all(|x| x.is_finite())
     {
         return Err("nonfinite H3 model-exit velocity".into());
+    }
+    if let Some(stock) = &diagnostic {
+        stock.replay(&denoiser, times)?;
     }
     if !pass {
         return Err("H3 capture parity exceeds fixed acceptance bounds".into());
