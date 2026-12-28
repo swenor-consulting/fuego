@@ -104,18 +104,20 @@ __global__ void pack_qkv(bf16* q, bf16* k, bf16* v, const bf16* projected,
     for (int component = 0; component < 2; ++component) {
         float x = __bfloat162float(projected[src + component * qkv]);
         float inv = norm_scale<128>(x * x, head_dim);
-        normed[d] = x * inv * __bfloat162float((component ? nk : nq)[d]);
-        __syncthreads();
-        float out = normed[d];
-        if (Rotary && d < 2 * rope) {
-            int j = d % rope;
-            const bf16* pair = coeff + (size_t(r) * rope + j) * 2;
-            float c = __bfloat162float(pair[0]), s = __bfloat162float(pair[1]);
-            float a = normed[j], b = normed[j + rope];
-            out = d < rope ? c * a - s * b : s * a + c * b;
+        const float normalized = x * inv * __bfloat162float((component ? nk : nq)[d]);
+        bf16 out = __float2bfloat16(normalized);
+        if constexpr (Rotary) {
+            normed[d] = __bfloat162float(out);
+            __syncthreads();
+            if (d < 2 * rope) {
+                int j = d % rope;
+                const bf16* pair = coeff + (size_t(r) * rope + j) * 2;
+                float c = __bfloat162float(pair[0]), s = __bfloat162float(pair[1]);
+                float a = normed[j], b = normed[j + rope];
+                out = __float2bfloat16(d < rope ? c * a - s * b : s * a + c * b);
+            }
         }
-        // Round Q and K exactly once, after normalization and RoPE.
-        (component ? k : q)[offset] = __float2bfloat16(out);
+        (component ? k : q)[offset] = out;
         __syncthreads();
     }
 }

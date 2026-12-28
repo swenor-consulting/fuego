@@ -53,8 +53,9 @@ cargo run --locked --release -p fuego-h3 --features cuda --bin h3-block-check --
   boundary before SiLU; Diffusers applies SiLU to its FP32 embedding and rounds
   afterwards. Embedding generation and that rounding choice are not part of this check.
   Attention processes every pair of rows in one unmasked, noncausal document, up
-  to 55,730 rows. It normalizes and rotates Q and K in FP32, rounds them once to
-  BF16, and computes FP32 scores. The value product uses BF16 exponentials and
+  to 55,730 rows. It normalizes Q and K in FP32 and rounds to BF16, then rotates
+  in FP32 and rounds the rotated channels back to BF16. Scores are computed in
+  FP32. The value product uses BF16 exponentials and
   BF16 values with FP32 sums; online softmax tracks an FP32 normalizer over
   the same rounded exponentials. The FP32 value-product comparison and the
   materialized FP32-score witness are test-only; the latter stops at 4,096 rows.
