@@ -80,11 +80,14 @@ __global__ void norm_affine(bf16* out, const bf16* x, const bf16* weight,
     }
     float inv = norm_scale<256>(sum, width);
     for (int i = threadIdx.x; i < width; i += blockDim.x) {
-        // Norm and affine stay FP32 until the next BF16 projection.
-        float n = __bfloat162float(x[i]) * inv * __bfloat162float(weight[i]);
-        if constexpr (Modulated)
-            n = n * (1.0f + __bfloat162float(mod[width + i])) + __bfloat162float(mod[i]);
-        out[i] = __float2bfloat16(n);
+        const bf16 normed = __float2bfloat16(__bfloat162float(x[i]) * inv * __bfloat162float(weight[i]));
+        if constexpr (Modulated) {
+            const bf16 scale = __hadd(__float2bfloat16(1.0f), mod[width + i]);
+            // Keep the BF16 product rounding before the shift.
+            out[i] = __hadd(__hmul_rn(normed, scale), mod[i]);
+        } else {
+            out[i] = normed;
+        }
     }
 }
 
