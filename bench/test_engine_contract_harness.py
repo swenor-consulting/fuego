@@ -14,6 +14,18 @@ CHUNK = 320
 HEALTH = {"status": "ok", "model": MODEL, "max_model_len": 4096}
 
 
+class MixedStopContentTest(unittest.TestCase):
+    def test_batch_format_is_independent_of_greedy_solo_prefix(self):
+        runs = {"speculative": {"content": "391\nmore"}, "plain": {"content": "391\nmore"}}
+        slots = [{"content": "\n391 more"}] * 4
+        self.assertTrue(contract.valid_mixed_stop_content(runs, slots, {"content": "\n391 \n"}, "391"))
+        self.assertFalse(contract.valid_mixed_stop_content(runs, slots, {"content": "3912"}, "391"))
+        self.assertFalse(contract.valid_mixed_stop_content(runs, [*slots[:3], {"content": " "}],
+                                                           {"content": "391"}, "391"))
+        wrong_solo = runs | {"plain": {"content": "392"}}
+        self.assertFalse(contract.valid_mixed_stop_content(wrong_solo, slots, {"content": "391"}, "391"))
+
+
 class DeepSeekContractTest(unittest.TestCase):
     def run_cli(self, reply, *args):
         output = io.StringIO()

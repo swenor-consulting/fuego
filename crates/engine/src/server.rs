@@ -2495,6 +2495,7 @@ struct ActiveSeq {
     rounds: usize,
     total_acc: usize,
     peak_spec_batch_width: usize,
+    peak_accept_width: usize,
     draft_ms: f64,
     verify_ms: f64,
     waited_steps: usize,
@@ -2507,7 +2508,7 @@ struct ActiveSeq {
 impl ActiveSeq {
     fn finish(mut self, tp_size: usize, path: &str) {
         let mode = if self.peak_spec_batch_width > 1 {
-            format!("tp{tp_size}-dflash2-batch{}", self.peak_spec_batch_width)
+            format!("tp{tp_size}-dflash2-batch{}a{}", self.peak_spec_batch_width, self.peak_accept_width)
         } else {
             format!("tp{tp_size}-{path}")
         };
@@ -2790,6 +2791,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                         rounds: 0,
                         total_acc: 0,
                         peak_spec_batch_width: 0,
+                        peak_accept_width: 0,
                         draft_ms: 0.0,
                         verify_ms: 0.0,
                         waited_steps: 0,
@@ -3012,7 +3014,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 .decode_batch_greedy(&tok_ids, &pos_ids, &seq_ids, &seq_pfxs, &seq_locs, true);
             let ver_dt = tv0.elapsed().as_secs_f64() * 1000.0;
 
-            let spec_batch_width = drafted_blks.len();
+            let spec_batch_width = u_blocks.iter().filter(|(_, _, blk, _)| blk.len() > 1).count();
             let mut ingest_items: Vec<(usize, usize, usize)> = Vec::with_capacity(total_t);
             for (idx, base, blk, dt) in u_blocks {
                 let seq = &mut active[idx];
@@ -3031,6 +3033,9 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     } else {
                         break;
                     }
+                }
+                if n_match > 0 {
+                    seq.peak_accept_width = seq.peak_accept_width.max(spec_batch_width);
                 }
                 let n_commit = n_match + 1;
                 for j in 0..n_commit {

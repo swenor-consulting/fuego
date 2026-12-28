@@ -180,14 +180,11 @@ def batch_replies(url, model, cases, setup, *, quality=False):
         replies = [f.result() for f in futures]
     modes = [checked(r, setup, budget, spec=True, batch=True, force_length=not quality, allow_empty=quality)
              for r, (_, budget) in zip(replies, cases)]
-    if setup.startswith("ds1214-"):
-        # DeepSeek reports width on the finishing step, before peers peel off.
-        covered = any(m == f"{setup}-bdspark{width}" and accepted_draft(r) for m, r in zip(modes, replies))
-    else:
-        # Muse reports each request's peak speculative width, even if it finishes alone.
-        covered = all(m == f"{setup}-dflash2-batch{width}" for m in modes) and any(map(accepted_draft, replies))
-    if not covered:
-        raise GateError(f"server did not prove speculative batch width {width}: {', '.join(modes)}")
+    # `aN` is the maximum number of drafted requests in a verify round in
+    # which this request accepted a draft. Request-wide ratios cannot prove it.
+    prefix = f"{setup}-" + ("bdspark" if setup.startswith("ds1214-") else "dflash2-batch")
+    if not any(re.fullmatch(rf"{re.escape(prefix)}[1-9][0-9]*a{width}", mode) for mode in modes):
+        raise GateError(f"server did not prove draft acceptance at speculative batch width {width}: {', '.join(modes)}")
     if not quality and max(r["interval"][0] for r in replies) >= min(r["interval"][1] for r in replies):
         raise GateError("decode streams did not all overlap")
     # Natural EOS can yield no visible token interval; use the server's numbered

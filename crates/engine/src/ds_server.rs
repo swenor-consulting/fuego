@@ -343,6 +343,7 @@ struct BatchReq {
     prefill_ms: f64,
     t_dec: Instant,
     rounds: usize,
+    peak_accept_width: usize,
     draft_ms: f64,
     verify_ms: f64,
     stream_tx: Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
@@ -1223,6 +1224,7 @@ fn run_ds1214_worker_loop(
                     prefill_ms,
                     t_dec: Instant::now(),
                     rounds: 0,
+                    peak_accept_width: 0,
                     draft_ms: 0.0,
                     verify_ms: 0.0,
                     stream_tx,
@@ -1498,6 +1500,7 @@ fn run_ds1214_worker_loop(
                                     prefill_ms: apf_ms,
                                     t_dec: Instant::now(),
                                     rounds: 0,
+                                    peak_accept_width: 0,
                                     draft_ms: 0.0,
                                     verify_ms: 0.0,
                                     stream_tx: job.stream_tx,
@@ -1703,7 +1706,8 @@ fn run_ds1214_worker_loop(
                             runner.reset_profile();
                         }
 
-                        let mut accepted_all: Vec<(usize, Vec<u32>, bool)> = Vec::with_capacity(b);
+                        let spec_batch_width = k_user.iter().filter(|&&k| k > 0).count();
+                        let mut accepted_all: Vec<(usize, Vec<u32>, bool, bool)> = Vec::with_capacity(b);
                         for i in 0..b {
                             let ignore_eos = batch_ignores_eos(i);
                             let base = u_base[i];
@@ -1740,16 +1744,19 @@ fn run_ds1214_worker_loop(
                                 slot_seqs[sid].push(tk);
                             }
                             runner.commit_batch_verify_slot(slot_refs[i], poss[i], n_commit, base);
-                            accepted_all.push((n_commit, emitted, hit_eos));
+                            accepted_all.push((n_commit, emitted, hit_eos, n_match > 0));
                         }
                         drop(slot_refs);
 
                         if rank == 0 {
                             let mut keep: Vec<BatchReq> = Vec::with_capacity(active.len());
                             for (i, mut req) in active.into_iter().enumerate() {
-                                let (n_commit, emitted, hit_eos) = std::mem::take(&mut accepted_all[i]);
+                                let (n_commit, emitted, hit_eos, matched_draft) = std::mem::take(&mut accepted_all[i]);
                                 req.kv_len += n_commit;
                                 req.rounds += 1;
+                                if matched_draft {
+                                    req.peak_accept_width = req.peak_accept_width.max(spec_batch_width);
+                                }
                                 req.draft_ms += this_draft_ms;
                                 req.verify_ms += this_ver_ms;
                                 for tk in emitted {
@@ -1762,7 +1769,8 @@ fn run_ds1214_worker_loop(
                                 let done_len = req.out_ids.len() >= req.max_tokens || req.kv_len + bs + 2 >= BATCH_MAX_SEQ;
                                 if hit_eos || done_len {
                                     free_slots.push(req.slot_id);
-                                    req.finish(hit_eos, format!("ds1214-tp4-{}-bdspark{}", topo_label, b), true);
+                                    let mode = format!("ds1214-tp4-{topo_label}-bdspark{b}a{}", req.peak_accept_width);
+                                    req.finish(hit_eos, mode, true);
                                 } else {
                                     keep.push(req);
                                 }
@@ -3005,6 +3013,7 @@ mod tests {
                 prefill_ms: 0.0,
                 t_dec: Instant::now(),
                 rounds: 1,
+                peak_accept_width: 0,
                 draft_ms: 0.0,
                 verify_ms: 0.0,
                 stream_tx,

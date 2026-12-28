@@ -4007,7 +4007,7 @@ def _p_h2h_conc_tokens_recorded(tc: unittest.TestCase, tmp: Path):
 def _p_stage4_mode_setup_check(tc: unittest.TestCase, tmp: Path):
     # Stage 4 checks mode_setup(timings.mode) against --setup and --topology on every reply.
     # The strict SSE reader and stage 4 accept different batch widths within the same setup.
-    batch_modes = iter(("tp1-dflash2-batch2", "tp1-dflash2-batch4", "tp1-dflash2-batch16", "tp1-specsched-batch"))
+    batch_modes = iter(("tp1-dflash2-batch2", "tp1-dflash2-batch4a4", "tp1-dflash2-batch16a8", "tp1-specsched-batch"))
     def ok_http(req, timeout=None):
         if json.loads(req.data)["max_tokens"] == 2:
             return _FakeSSEResp(_sse_lines(prompt_tokens=10, completion_tokens=2, mode="tp1-specsched"))
