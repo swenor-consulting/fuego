@@ -85,40 +85,41 @@ def measure(url, build, commit):
         "tp_size": health.get("tp_size"),
         "samples": [],
     }
-    # A plain AR request drops the prefix cache. Otherwise its values, and with them the tokens per round,
-    # would depend on what this server did before.
-    sse_chat(
-        url, model, [{"role": "user", "content": "Say hello."}], 1,
-        extra={"reasoning_effort": "none", "use_spec": False}, allow_empty_completion=True,
-    )
     warmup = build == "warmup"
     started = time.monotonic()
     if warmup:
         session["warmup_workloads"] = []
-    for i, (name, prompt, max_tokens) in enumerate(WORKLOADS * (WARMUP_ROUNDS if warmup else ROUNDS)):
-        r = sse_chat(
-            url, model, [{"role": "user", "content": prompt}], max_tokens,
-            extra={"reasoning_effort": "none"},
+    for pass_no in range(1, (WARMUP_ROUNDS if warmup else ROUNDS) + 1):
+        # A plain AR request clears the prefix cache. Start each pass the
+        # same way: pass 1 must not be colder in cache state than pass 2.
+        sse_chat(
+            url, model, [{"role": "user", "content": "Say hello."}], 1,
+            extra={"reasoning_effort": "none", "use_spec": False}, allow_empty_completion=True,
         )
-        if server_pid() != pid:
-            raise GateError("the server changed during the measurement")
-        if warmup:
-            session["warmup_workloads"].append(name)
-            continue
-        rounds = r["timings"].get("rounds") or 0
-        sample = {
-            "workload": name,
-            "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
-            "prompt_tokens": r["prompt_tokens"],
-            "completion_tokens": r["completion_tokens"],
-            "cached_prefix_tokens": r["timings"].get("cached_prefix_tokens"),
-            "rounds": rounds,
-            "decode_tps": r["decode_tps"],
-            "rounds_per_s": round(1e3 * rounds / max(r["total_ms"] - r["ttft_ms"], 1e-3), 4),
-        }
-        session["samples"].append(sample)
-        print(f"  [{build} pass {i // len(WORKLOADS) + 1} {name:12s}] "
-              f"{sample['decode_tps']:6.2f} tok/s | {rounds} rounds at {sample['rounds_per_s']:.3f}/s", flush=True)
+        for name, prompt, max_tokens in WORKLOADS:
+            r = sse_chat(
+                url, model, [{"role": "user", "content": prompt}], max_tokens,
+                extra={"reasoning_effort": "none"},
+            )
+            if server_pid() != pid:
+                raise GateError("the server changed during the measurement")
+            if warmup:
+                session["warmup_workloads"].append(name)
+                continue
+            rounds = r["timings"].get("rounds") or 0
+            sample = {
+                "workload": name,
+                "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+                "prompt_tokens": r["prompt_tokens"],
+                "completion_tokens": r["completion_tokens"],
+                "cached_prefix_tokens": r["timings"].get("cached_prefix_tokens"),
+                "rounds": rounds,
+                "decode_tps": r["decode_tps"],
+                "rounds_per_s": round(1e3 * rounds / max(r["total_ms"] - r["ttft_ms"], 1e-3), 4),
+            }
+            session["samples"].append(sample)
+            print(f"  [{build} pass {pass_no} {name:12s}] {sample['decode_tps']:6.2f} tok/s"
+                  f" | {rounds} rounds at {sample['rounds_per_s']:.3f}/s", flush=True)
     if warmup:
         print(f"  [base warmup] {WARMUP_ROUNDS} unmeasured passes: {time.monotonic() - started:.1f}s", flush=True)
     return pid, session

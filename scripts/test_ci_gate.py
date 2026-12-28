@@ -255,7 +255,7 @@ class TestSpeed(unittest.TestCase):
             def __exit__(self, *a):
                 return False
 
-        def make_stream(empty: bool, max_tok: int, cold=False):
+        def make_stream(empty: bool, max_tok: int, cold=False, cached=0):
             ct = 0 if empty else max_tok
             lines = []
             if not empty:
@@ -273,11 +273,11 @@ class TestSpeed(unittest.TestCase):
                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                 "usage": {
                     "prompt_tokens": 16, "completion_tokens": ct, "total_tokens": 16 + ct,
-                    "prompt_tokens_details": {"cached_tokens": 0},
+                    "prompt_tokens_details": {"cached_tokens": cached},
                     "completion_tokens_details": {"reasoning_tokens": 0},
                 },
                 "timings": {
-                    "mode": "tp1-dflash2", "prompt_tokens": 16, "cached_prefix_tokens": 0,
+                    "mode": "tp1-dflash2", "prompt_tokens": 16, "cached_prefix_tokens": cached,
                     "completion_tokens": ct + (1 if empty else 0),
                     "prefill_ms": 5.0, "decode_ms": 100.0 if not empty else 0.0,
                     "tok_per_sec": 50.0 if not empty else 0.0,
@@ -291,13 +291,20 @@ class TestSpeed(unittest.TestCase):
             return lines
 
         seen = set()
+        has_prefix = False
+
         def fake_urlopen(req, timeout=None):
+            nonlocal has_prefix
             body = json.loads(req.data.decode("utf-8"))
+            if body.get("use_spec") is False:
+                has_prefix = False
+                return _FakeSSEResp(make_stream(empty=True, max_tok=1))
             prompt = body["messages"][0]["content"]
             cold = prompt not in seen
             seen.add(prompt)
-            return _FakeSSEResp(make_stream(empty=(body.get("use_spec") is False),
-                                            max_tok=body["max_tokens"], cold=cold))
+            cached = 8 if has_prefix else 0
+            has_prefix = True
+            return _FakeSSEResp(make_stream(empty=False, max_tok=body["max_tokens"], cold=cold, cached=cached))
 
         with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
              mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
@@ -310,8 +317,8 @@ class TestSpeed(unittest.TestCase):
         names = [name for name, _, _ in spark_speed.WORKLOADS]
         self.assertEqual(warmup["warmup_workloads"], names * spark_speed.WARMUP_ROUNDS)
         self.assertEqual(
-            [(s["workload"], s["rounds"]) for s in sess["samples"]],
-            [(name, rounds) for rounds in (99, 10) for name in names],
+            [(s["workload"], s["rounds"], s["cached_prefix_tokens"]) for s in sess["samples"]],
+            [(name, rounds, 8 if i else 0) for rounds in (99, 10) for i, name in enumerate(names)],
         )
         # A measured workload returning empty completion must still fail.
         calls = [0]
@@ -455,6 +462,14 @@ class FakeServer(BaseHTTPRequestHandler):
                 finish, ct = "length", 256
             if scenario == "quality-two-loss" and quality_index >= 24 and key == 833:
                 text = f"The answer is {key}. Check 2."
+            if scenario == "quality-signed-grouped" and quality_index >= 24 and key in (405, 833):
+                text = "**1\u202f405**" if key == 405 else r"\(− 833\)"
+            if scenario == "quality-partial":
+                if quality_index >= 24 and key == 433:
+                    self.send_error(503)
+                    return
+                if (quality_index < 24 and key == 405) or (quality_index >= 24 and key == 833):
+                    text = "1"
             if scenario == "quality-low" and quality_index % 24 < 3:
                 text = f"{key + 1}"
         else:
@@ -509,6 +524,10 @@ class TestQualityScoring(unittest.TestCase):
             ("Median is the 4th value: 34", 34),
             ("62 + 17 - 24 + 8 - 13 = 50", 50),
             ("Step 1\n**1,240**\n\n", 1240),
+            ("**1\u202f240**", 1240),
+            ("**1\u2009240**", 1240),
+            ("**1\u00a0240**", 1240),
+            ("95 + 22 - 34 = 83", 83),
         ):
             with self.subTest(text=text):
                 self.assertIsNone(spark_parity.quality_miss({"_text": text, "finish_reason": "stop"}, answer))
@@ -518,6 +537,12 @@ class TestQualityScoring(unittest.TestCase):
             ("405 then 2", "stop", "other number"),
             ("405.5", "stop", "other number"),
             ("-405", "stop", "other number"),
+            (r"\(− 405\)", "stop", "other number"),
+            ("= - 405", "stop", "other number"),
+            ("= － 405", "stop", "other number"),
+            ("95 + 22 - 405", "stop", "ambiguous number"),
+            ("1 405", "stop", "ambiguous number"),
+            ("1\u202f405", "stop", "other number"),
             ("", "stop", "no number"),
             ("405", "length", "cut off at the budget"),
         ):
@@ -711,6 +736,7 @@ class TestScript(unittest.TestCase):
             ("quality-one-loss", 0, "alone 24/24, four at a time 23/24"),
             ("quality-prefill-stop", 0, "alone 23/24, four at a time 24/24"),
             ("quality-two-loss", 1, "alone 24/24, four at a time 22/24"),
+            ("quality-signed-grouped", 1, "alone 24/24, four at a time 22/24"),
             ("quality-low", 1, "alone 21/24, four at a time 21/24"),
         ):
             with self.subTest(scenario=scenario):
@@ -736,6 +762,16 @@ class TestScript(unittest.TestCase):
                 self.assertEqual(code, 1, out)
                 self.assertEqual(receipt["overall_status"], "INCOMPLETE")
                 self.assertIn(detail, receipt["exact_ar_parity"])
+
+    def test_quality_incomplete_group_keeps_previously_scored_misses(self):
+        self.change()
+        code, out, receipt = self.run_gate(*self.serve(scenario="quality-partial"), "--profile", "muse1", *self.speed())
+        self.assertEqual(code, 1, out)
+        self.assertEqual(receipt["overall_status"], "INCOMPLETE")
+        detail = receipt["exact_ar_parity"]
+        self.assertIn("C=4 quality group 2 incomplete: /v1/chat/completions: HTTP 503", detail)
+        self.assertIn('task 1 C=1 expected 405: other number; last line "1"', detail)
+        self.assertIn('task 2 C=4 expected 833: other number; last line "1"', detail)
 
     def test_quality_requires_acceptance_at_width_not_just_any_round(self):
         self.change()

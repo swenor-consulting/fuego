@@ -44,8 +44,13 @@ QUALITY_BUDGET = 256
 QUALITY_FLOOR = 22
 QUALITY_MAX_DROP = 1
 QUALITY_INSTRUCTION = "Show a brief calculation, then put only the final integer on its own last line."
-QUALITY_NUMBER = re.compile(r"[+\-−]?(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)"
-                            r"(?:[eE][+\-−]?[0-9]+)?")
+NUMBER_TYPOGRAPHY = re.compile(r"(?<=[0-9])[\u00a0\u2009\u202f](?=[0-9]{3}(?![0-9]))|[−–—﹣－]")
+QUALITY_NUMBER = re.compile(
+    r"(?P<sign>[+\-][^\S\r\n]*)?"
+    r"(?P<magnitude>(?:(?:[0-9]{1,3}(?:[, ][0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)"
+    r"(?:[eE][+\-]?[0-9]+)?)"
+)
+AMBIGUOUS_NUMBER = object()
 
 
 def tokenize(url, text):
@@ -286,15 +291,21 @@ def quality_tasks():
 
 
 def last_quality_number(text):
-    number = None
+    text = NUMBER_TYPOGRAPHY.sub(lambda m: "," if m[0].isspace() else "-", text)
+    last = None
     for match in QUALITY_NUMBER.finditer(text):
-        number = match.group()
-    if number is not None:
-        try:
-            return Decimal(number.replace(",", "").replace("−", "-"))
-        except InvalidOperation:
-            return None
-    return None
+        last = match
+    if last is None:
+        return None
+    sign, magnitude = last.groups()
+    # An unmarked space could separate two numbers; a sign immediately
+    # after another number is an operator, not part of a final answer.
+    if " " in magnitude or (sign and text[:last.start()].rstrip()[-1:].isdigit()):
+        return AMBIGUOUS_NUMBER
+    try:
+        return Decimal((sign[0] if sign else "") + magnitude.replace(",", ""))
+    except InvalidOperation:
+        return AMBIGUOUS_NUMBER
 
 
 def quality_miss(result, answer):
@@ -308,11 +319,29 @@ def quality_miss(result, answer):
         kind = "cut off at the budget"
     elif number == answer or (number is None and last_quality_number(prior) == answer):
         kind = "right number, other form"
+    elif number is AMBIGUOUS_NUMBER:
+        kind = "ambiguous number"
     elif number is None:
         kind = "no number"
     else:
         kind = "other number"
     return f"{kind}; last line {json.dumps(last[-80:])}"
+
+
+def quality_scores(answers, alone, together):
+    scores = []
+    misses = []
+    for arm, replies in (("C=1", alone), ("C=4", together)):
+        score = 0
+        # An incomplete run may have only a prefix of either arm.
+        for i, (reply, key) in enumerate(zip(replies, answers), 1):
+            miss = quality_miss(reply, key)
+            if miss is None:
+                score += 1
+            else:
+                misses.append(f"task {i} {arm} expected {key}: {miss}")
+        scores.append(score)
+    return scores, "; missed tasks: " + "; ".join(misses) if misses else ""
 
 
 def quality_sentinel(url, model, setup, cutoff):
@@ -335,42 +364,35 @@ def quality_sentinel(url, model, setup, cutoff):
     else:
         warmup = "warm-up covered by parity"
     solo_start = time.monotonic()
-    alone = [generate(url, model, case, True, force_length=False, allow_empty=True) for case in cases]
-    for r in alone:
-        checked(r, setup, QUALITY_BUDGET, spec=True, force_length=False, allow_empty=True)
+    alone, together = [], []
+    answers = [answer for _, answer in short + long]
+    for i, case in enumerate(cases, 1):
+        try:
+            reply = generate(url, model, case, True, force_length=False, allow_empty=True)
+            checked(reply, setup, QUALITY_BUDGET, spec=True, force_length=False, allow_empty=True)
+        except (GateError, RuntimeError, OSError) as exc:
+            _, misses = quality_scores(answers, alone, together)
+            raise GateError(f"C=1 quality task {i} incomplete: {exc}{misses}") from exc
+        alone.append(reply)
     solo_end = time.monotonic()
-    together = []
     for i in range(0, count, 4):
         try:
             together.extend(batch_replies(url, model, cases[i:i + 4], setup, quality=True))
         except (GateError, RuntimeError, OSError) as exc:
-            raise GateError(f"C=4 quality group {i // 4 + 1} incomplete: {exc}") from exc
+            _, misses = quality_scores(answers, alone, together)
+            raise GateError(f"C=4 quality group {i // 4 + 1} incomplete: {exc}{misses}") from exc
     solo_lengths, batch_lengths = ([r["prompt_tokens"] for r in arm] for arm in (alone, together))
+    (solo_score, batch_score), misses = quality_scores(answers, alone, together)
     if solo_lengths != batch_lengths or min(solo_lengths[len(short):]) <= cutoff:
         raise GateError(f"sentinel did not prove matching prompt lengths beyond context {cutoff}: "
-                        f"C=1 {solo_lengths}; C=4 {batch_lengths}")
-    answers = [answer for _, answer in short + long]
-    misses = []
-    scores = []
-    for arm, replies in (("C=1", alone), ("C=4", together)):
-        score = 0
-        for i, (reply, key) in enumerate(zip(replies, answers, strict=True), 1):
-            miss = quality_miss(reply, key)
-            if miss is None:
-                score += 1
-            else:
-                misses.append(f"task {i} {arm} expected {key}: {miss}")
-        scores.append(score)
-    solo_score, batch_score = scores
+                        f"C=1 {solo_lengths}; C=4 {batch_lengths}{misses}")
     ok = min(solo_score, batch_score) >= QUALITY_FLOOR and solo_score - batch_score <= QUALITY_MAX_DROP
     detail = (f"quality sentinel, {count} short tasks: alone {solo_score}/{count}, four at a time {batch_score}/{count}"
               f" (need both ≥{QUALITY_FLOOR}/{count}, C=4 at most {QUALITY_MAX_DROP} below C=1); "
               f"C=1 and C=4 prompt lengths {solo_lengths}; six speculative C=4 groups; "
               f"{warmup}; quality planning {planned - start:.1f}s, "
               f"C=1 {solo_end - solo_start:.1f}s, C=4 {time.monotonic() - solo_end:.1f}s")
-    if misses:
-        detail += "; missed tasks: " + "; ".join(misses)
-    return ok, detail
+    return ok, detail + misses
 
 
 def run(url, model):
