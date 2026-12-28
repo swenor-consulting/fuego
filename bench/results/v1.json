@@ -554,10 +554,10 @@
         "topology": "local",
         "source": {
           "kind": "sse",
-          "sha256": "830b5771a241390159ef9323f20f4162dce9f7090a8aa7f50c1fb876e85bd184",
+          "sha256": "c2e8300d423bdad9daaf4b70971a62a3566acc500b63241bf337e48d1474510b",
           "revision": "cf561d3332ee9adbac5552023c09247365f4e9bf",
           "artifact": "bench/results/runs/muse1-low/speed.json",
-          "measured_at": "2026-12-28T01:02:24Z"
+          "measured_at": "2026-12-28T02:00:00Z"
         },
         "decode": {
           "code_python": 58.38,
@@ -664,10 +664,10 @@
         "topology": "local",
         "source": {
           "kind": "sse",
-          "sha256": "fbe114653ef8b39ecd53d3ad5885353ee51e312d8f2f5d1901dfe557ed5ba815",
+          "sha256": "77aa47de9c9c6081e5be17d9d45abe5751bf2de5d23668c17feea1e7f6a7cdd1",
           "revision": "cf561d3332ee9adbac5552023c09247365f4e9bf",
           "artifact": "bench/results/runs/muse1-medium/speed.json",
-          "measured_at": "2026-12-28T01:35:54Z"
+          "measured_at": "2026-12-28T02:19:56Z"
         },
         "decode": {
           "code_python": 71.81,
