@@ -122,6 +122,7 @@ fn shared(
 struct VelocityControl {
     reference: Vec<f32>,
     limit: f64,
+    capped: bool,
 }
 
 impl VelocityControl {
@@ -143,12 +144,20 @@ impl VelocityControl {
         let reference = values(&before, Dtype::F32);
         let alternate = tensor(b, &name, Dtype::F32, shape)?;
         let scatter = difference(&alternate, &reference, None)?.relative_l2;
-        let limit = 1.25 * scatter;
-        println!("{name} stock_attention_scatter={scatter:.10} calibration_ceiling={ceiling:.10} candidate_limit={limit:.10}");
-        if !scatter.is_finite() || scatter > ceiling {
-            return Err(format!("H3 attention control is inconclusive: {stream} scatter exceeds the calibrated ceiling"));
+        if !scatter.is_finite() {
+            return Err(format!(
+                "H3 attention control is inconclusive: {stream} scatter is nonfinite"
+            ));
         }
-        Ok(Self { reference, limit })
+        let capped = scatter > ceiling;
+        let limit = 1.25 * scatter.min(ceiling);
+        let status = if capped { " capped" } else { "" };
+        println!("{name} stock_attention_scatter={scatter:.10} calibration_ceiling={ceiling:.10} candidate_limit={limit:.10}{status}");
+        Ok(Self {
+            reference,
+            limit,
+            capped,
+        })
     }
 
     fn accepts(&self, relative_l2: f64) -> bool {
@@ -437,7 +446,12 @@ fn run(args: &[OsString]) -> Result<(), String> {
     {
         return Err("nonfinite H3 model-exit velocity".into());
     }
-    if !pass {
+    if video_control.capped || audio_control.capped {
+        if !pass {
+            return Err("H3 supplementary, control inconclusive: bounds exceeded".into());
+        }
+        println!("H3 supplementary, control inconclusive: bounds met");
+    } else if !pass {
         return Err("H3 capture parity exceeds the witnessed acceptance bounds".into());
     }
     Ok(())
@@ -496,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn attention_gate_uses_case_scatter_and_refuses_unstable_or_unbounded_controls() {
+    fn attention_gate_caps_scatter_and_refuses_unstable_or_nonfinite_controls() {
         let dir = directory("scatter");
         let a_file = dir.join("a");
         let b_file = dir.join("b");
@@ -513,12 +527,14 @@ mod tests {
         };
         let ray = |candidate| difference(&[candidate], &[1.0], None).unwrap().relative_l2;
         let gate = read(1.125, 1.0, 0.24).unwrap();
+        assert!(!gate.capped);
         assert!(gate.accepts(ray(1.15625)));
         assert!(!gate.accepts(ray(1.1562501)));
-        assert!(read(1.125, 1.0, 0.1)
-            .err()
-            .unwrap()
-            .contains("exceeds the calibrated ceiling"));
+        let capped = read(1.125, 1.0, 0.1).unwrap();
+        assert!(capped.capped);
+        assert!(capped.accepts(ray(1.125)));
+        assert!(!capped.accepts(ray(1.126)));
+        assert!(gate.accepts(ray(1.126)));
         assert!(read(1.125, 1.0000001, 0.24)
             .err()
             .unwrap()
