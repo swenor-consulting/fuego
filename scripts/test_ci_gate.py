@@ -413,7 +413,7 @@ class FakeServer(BaseHTTPRequestHandler):
                     or (scenario == "spec-only" and forced and spec and width == 1)
                     or (scenario == "c4-only" and width == 4))
         finish = "length"
-        if scenario == "eos-only" and not forced and not spec and n == 17:
+        if not forced and (n == 17 or (n == 18 and scenario != "eos-only")):
             ct -= 1
             finish = "stop"
         if quality:
@@ -599,6 +599,8 @@ class TestScript(unittest.TestCase):
         self.assertIn("decode boundaries 2048; shared prefill chunk 1024; draft-history prefill cutoff 2048", parity)
         self.assertIn("C=2 measured, not required: 4 of 4 texts equal; C=4 measured, not required: 4 of 4 texts equal",
                       parity)
+        self.assertIn("default EOS 5/5 equal (up to 64 tokens); matching pairs: 1 stopped naturally, 4 reached the cap",
+                      parity)
         self.assertIn("quality sentinel, 24 short tasks: alone 24/24, four at a time 24/24", parity)
         self.assertIn("passed (head against base, 5 workloads", receipt["decode_speed_check"])
         self.assertNotIn("max_drop_pct", receipt)
@@ -678,7 +680,8 @@ class TestScript(unittest.TestCase):
         self.change()
         code, out, receipt = self.run_gate(*self.serve(scenario="eos-only"), "--profile", "muse1", *self.speed())
         self.assertEqual(code, 1, out)
-        self.assertIn("default EOS 4/5 equal (up to 64 tokens): prompt 1: first difference",
+        self.assertIn("default EOS 4/5 equal (up to 64 tokens); matching pairs: 0 stopped naturally, "
+                      "4 reached the cap: prompt 1: first difference",
                       receipt["exact_ar_parity"])
 
     def test_overlapping_muse_requests_do_not_prove_speculative_batch_width(self):

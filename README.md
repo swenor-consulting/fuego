@@ -21,7 +21,7 @@ Live Quality Score (FIRE) and Speed Score comparisons against frontier cloud mod
 
 | Cluster | Recommended Setup | Notes |
 | --- | --- | --- |
-| **1 Spark** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP1) | Single-node desktop cluster, 36K verified context, lossless speculative decode |
+| **1 Spark** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP1) | Single-node desktop cluster, 36K verified context, exact greedy speculative decoding for a request running alone |
 | **2 Sparks** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP2, 200GbE RoCEv2) | Faster solo replies and higher shared throughput over dual-rail RDMA |
 | **4 Sparks** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP4, Switch 1-Hop) | Fastest overall Muse setup; `DeepSeek-V4.1-Flash` (FP8+MXFP4 + DSpark) also supported on 4 Sparks |
 | **8 Sparks** | Coming next | Single-switch `TP = 8` lane in development |
@@ -248,7 +248,7 @@ The live contract suite checks `/health` and `/v1/models` capabilities, thinking
 - **Zero-NCCL dual-rail 200GbE RoCEv2 (`fuego-rdma`):**
   - Direct `libibverbs` UMA RDMA with dual-rail striping, Switch 1-Hop Direct collectives (`TP = 1, 2, 4`), and zero GPU idle spin on worker ranks
 - **Speculative decoding, scheduling, and OpenAI API (`fuego-spec` + `fuego`):**
-  - Lossless DFlash-2 (Muse) and DSpark (DeepSeek) block-diffusion speculative decoding (`EXACT_MATCH_AR=true`). For single-request greedy decoding, DSpark chooses the length of its linear draft by expected throughput and can extend it by copying a matching suffix.
+  - DFlash-2 (Muse) and DSpark (DeepSeek) block-diffusion speculative decoding match autoregressive greedy output for a request running alone. The Spark gate measures concurrent text equality without requiring it and checks answer quality. For single-request greedy decoding, DSpark chooses the length of its linear draft by expected throughput and can extend it by copying a matching suffix.
   - Continuous multi-user batching, multi-turn prefix KV cache reuse, channel-isolated SSE streaming (`reasoning_content` + `completion_tokens_details.reasoning_tokens`), and native tool-call parsing
 
 ## Workspace Layout

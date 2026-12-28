@@ -227,18 +227,28 @@ def batches(url, model, cases, plain, setup):
 def eos_controls(url, model, setup):
     # Forced length suppresses the stops we need to check in ordinary greedy requests.
     failures = []
+    stopped = capped = 0
+    budget = 64
     for i, prompt in enumerate(EOS_PROMPTS, 1):
         try:
-            ar, spec = [generate(url, model, (prompt, 64), draft, force_length=False)
+            ar, spec = [generate(url, model, (prompt, budget), draft, force_length=False)
                         for draft in (False, True)]
             for result, draft in ((ar, False), (spec, True)):
-                checked(result, setup, 64, spec=draft, force_length=False)
+                checked(result, setup, budget, spec=draft, force_length=False)
             diff = difference(url, ar, spec)
             if diff is not None:
                 failures.append(f"prompt {i}: {diff}")
+            elif ar["finish_reason"] == "stop":
+                stopped += 1
+            elif ar["finish_reason"] == "length" and ar["completion_tokens"] == budget:
+                capped += 1
         except (GateError, RuntimeError, OSError) as exc:
             failures.append(f"prompt {i}: {exc}")
-    return failures
+    detail = (f"default EOS {len(EOS_PROMPTS) - len(failures)}/{len(EOS_PROMPTS)} equal (up to {budget} tokens)"
+              f"; matching pairs: {stopped} stopped naturally, {capped} reached the cap")
+    if failures:
+        detail += ": " + ", ".join(failures)
+    return bool(failures), detail
 
 
 def quality_tasks():
@@ -353,18 +363,16 @@ def run(url, model):
     batch_failed, outcomes = batches(url, model, cases, plain, setup)
     summary += "; " + "; ".join(outcomes)
     batch_end = time.monotonic()
-    eos_failures = eos_controls(url, model, setup)
+    eos_failed, eos_detail = eos_controls(url, model, setup)
     eos_end = time.monotonic()
-    summary += f"; default EOS {len(EOS_PROMPTS) - len(eos_failures)}/{len(EOS_PROMPTS)} equal (up to 64 tokens)"
-    if eos_failures:
-        summary += ": " + ", ".join(eos_failures)
+    summary += f"; {eos_detail}"
     summary += (f"; parity C=1 long incl. planning {solo_end - start:.1f}s, "
                 f"C=2/C=4 text {batch_end - solo_end:.1f}s, solo EOS {eos_end - batch_end:.1f}s")
     try:
         quality_ok, detail = quality_sentinel(url, model, setup, max(boundaries))
     except (GateError, RuntimeError, OSError, TypeError, KeyError, ValueError) as exc:
         quality_ok, detail = False, f"quality sentinel incomplete after {time.monotonic() - eos_end:.1f}s: {exc}"
-    failed = single or batch_failed or eos_failures or not quality_ok
+    failed = single or batch_failed or eos_failed or not quality_ok
     return ("failed" if failed else "passed"), f"{summary}; {detail}; elapsed {time.monotonic() - start:.1f}s"
 
 
