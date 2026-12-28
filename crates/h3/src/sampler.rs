@@ -176,6 +176,15 @@ pub fn sample_observed<S: Step>(
             },
         )
         .map_err(|e| format!("H3 denoiser pass {}: {e}", i + 1))?;
+        observe(
+            i + 1,
+            now,
+            SampleTap::Velocity,
+            Streams {
+                video: &velocity.video,
+                audio: &velocity.audio,
+            },
+        )?;
         let prior = i.checked_sub(1).map(|p| levels[p].video);
         let update = Update::new(prior, now.video, next.video);
         if !advance(
@@ -198,6 +207,15 @@ pub fn sample_observed<S: Step>(
         ) {
             return Err(format!("nonfinite H3 audio estimate in pass {}", i + 1));
         }
+        observe(
+            i + 1,
+            now,
+            SampleTap::Latent,
+            Streams {
+                video: &state.video,
+                audio: &state.audio,
+            },
+        )?;
         // Only estimates survive into the next iteration. Recycle the two
         // allocations rather than copying the previous denoised tensors.
         if next.video != 0.0 {

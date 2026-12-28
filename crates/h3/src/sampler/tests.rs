@@ -159,8 +159,24 @@ fn consecutive_updates_use_separate_previous_estimates() {
         },
     )
     .unwrap();
-    assert!((f64::from(output.video[0]) - 1.410382168855).abs() < 2e-6);
-    assert!((f64::from(output.audio[0]) - -1.011675886351).abs() < 2e-6);
+    let expected = [
+        ((0.2, 0.7), (1.255405405405, -0.6)),
+        ((0.3, -0.5), (1.275209729808, -0.990081234251)),
+        ((-1.0, 0.125), (0.930382168855, -1.018681418962)),
+        ((0.6, -0.75), (1.410382168855, -1.011675886351)),
+    ];
+    assert_eq!(trace.len(), expected.len() * 2);
+    for (i, (points, (velocity, latent))) in trace.chunks_exact(2).zip(expected).enumerate() {
+        let [(v_pass, v_tap, v, a), (x_pass, x_tap, x, y)] = points else {
+            unreachable!()
+        };
+        assert!((*v_pass, *v_tap, *v, *a) == (i + 1, SampleTap::Velocity, velocity.0, velocity.1));
+        assert!((*x_pass, *x_tap) == (i + 1, SampleTap::Latent));
+        assert!((f64::from(*x) - latent.0).abs() < 2e-6);
+        assert!((f64::from(*y) - latent.1).abs() < 2e-6);
+    }
+    assert_eq!(trace.last().unwrap().2, output.video[0]);
+    assert_eq!(trace.last().unwrap().3, output.audio[0]);
 }
 
 struct Broken;
