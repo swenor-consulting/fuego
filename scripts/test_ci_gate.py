@@ -131,6 +131,7 @@ def sessions(commits=None, slow=1.0, order=spark_speed.ORDER):
             for name, _, _ in spark_speed.WORKLOADS:
                 samples.append({
                     "workload": name, "prompt_sha256": name, "prompt_tokens": 95, "completion_tokens": 256,
+                    "generated_tokens": 256, "finish_reason": "length",
                     "cached_prefix_tokens": 68, "rounds": 44, "decode_tps": 50.0 * speed, "rounds_per_s": 9.4 * speed,
                 })
         out.append({
@@ -216,6 +217,26 @@ class TestSpeed(unittest.TestCase):
         data[2]["samples"].pop()
         self.check("inconclusive", "every workload", data)
 
+    def test_speed_receipt_rejects_unproven_or_mismatched_generated_lengths(self):
+        for generated, finish, detail in (
+            (None, "length", "generated None/256"),
+            (255, "length", "generated 255/256"),
+            (257, "stop", "generated 257/256"),
+            (255, "stop", "requests differ in generated_tokens"),
+        ):
+            with self.subTest(generated=generated, finish=finish):
+                data = sessions()
+                data[1]["samples"][0].update(generated_tokens=generated, finish_reason=finish)
+                for s in data[1:]:
+                    for sample in s["samples"]:
+                        sample["completion_tokens"] = 255
+                self.check("inconclusive", detail, data)
+        data = sessions()
+        for s in data[1:]:
+            for sample in s["samples"]:
+                sample["completion_tokens"] = 257
+        self.check("inconclusive", "visible count exceeds generated work", data)
+
     def test_spread(self):
         for field, label in (("decode_tps", "tok/s"), ("rounds_per_s", "rounds/s")):
             data = sessions()
@@ -255,8 +276,9 @@ class TestSpeed(unittest.TestCase):
             def __exit__(self, *a):
                 return False
 
-        def make_stream(empty: bool, max_tok: int, cold=False, cached=0):
-            ct = 0 if empty else max_tok
+        def make_stream(empty: bool, max_tok: int, cold=False, cached=0, short=False):
+            generated = max_tok - short
+            ct = 0 if empty else generated - 1
             lines = []
             if not empty:
                 text_ev = {
@@ -270,7 +292,7 @@ class TestSpeed(unittest.TestCase):
                 "id": "spark-stream",
                 "object": "chat.completion.chunk",
                 "model": "muse",
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop" if empty else "length"}],
                 "usage": {
                     "prompt_tokens": 16, "completion_tokens": ct, "total_tokens": 16 + ct,
                     "prompt_tokens_details": {"cached_tokens": cached},
@@ -278,7 +300,7 @@ class TestSpeed(unittest.TestCase):
                 },
                 "timings": {
                     "mode": "tp1-dflash2", "prompt_tokens": 16, "cached_prefix_tokens": cached,
-                    "completion_tokens": ct + (1 if empty else 0),
+                    "completion_tokens": generated,
                     "prefill_ms": 5.0, "decode_ms": 100.0 if not empty else 0.0,
                     "tok_per_sec": 50.0 if not empty else 0.0,
                     "rounds": (99 if cold else 10) if not empty else 0,
@@ -317,21 +339,31 @@ class TestSpeed(unittest.TestCase):
         names = [name for name, _, _ in spark_speed.WORKLOADS]
         self.assertEqual(warmup["warmup_workloads"], names * spark_speed.WARMUP_ROUNDS)
         self.assertEqual(
-            [(s["workload"], s["rounds"], s["cached_prefix_tokens"]) for s in sess["samples"]],
-            [(name, rounds, 8 if i else 0) for rounds in (99, 10) for i, name in enumerate(names)],
+            [(s["workload"], s["rounds"], s["cached_prefix_tokens"], s["completion_tokens"], s["generated_tokens"])
+             for s in sess["samples"]],
+            [(name, rounds, 8 if i else 0, 255, 256) for rounds in (99, 10) for i, name in enumerate(names)],
         )
         # A measured workload returning empty completion must still fail.
-        calls = [0]
-        def empty_measured_urlopen(req, timeout=None):
-            calls[0] += 1
-            body = json.loads(req.data.decode("utf-8"))
-            return _FakeSSEResp(make_stream(empty=(calls[0] in (1, 2)), max_tok=body["max_tokens"]))
+        def invalid_workload(kind):
+            def fake(req, timeout=None):
+                body = json.loads(req.data.decode("utf-8"))
+                reset = body.get("use_spec") is False
+                return _FakeSSEResp(make_stream(empty=reset or kind == "empty", max_tok=body["max_tokens"],
+                                                short=not reset and kind == "short"))
+            return fake
         with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
              mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
              mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])), \
-             mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=empty_measured_urlopen):
+             mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=invalid_workload("empty")):
             with self.assertRaisesRegex(RuntimeError, "no visible content tokens received"):
                 spark_speed.measure("http://127.0.0.1:18080", "head", "a" * 40)
+        with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
+             mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
+             mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])), \
+             mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=invalid_workload("short")):
+            for build in ("warmup", "head"):
+                with self.subTest(build=build), self.assertRaisesRegex(ci_gate.GateError, "generated 255/256"):
+                    spark_speed.measure("http://127.0.0.1:18080", build, "a" * 40)
 
     def test_spark_speed_strict_health_and_detect_model_info(self):
         import sse_reader  # noqa: E402
@@ -437,8 +469,10 @@ class FakeServer(BaseHTTPRequestHandler):
             suffix = draft if spec else "ar"
         else:
             wrong_width = scenario == ("quality-width3" if quality else "c4-width3")
-            actual_width = 3 if wrong_width and width == 4 else width
+            actual_width = 3 if (wrong_width or scenario == "contradictory-width") and width == 4 else width
             accepted_width = 1 if quality and scenario == "quality-narrower-acceptance" else actual_width
+            if scenario == "contradictory-width" and width == 4:
+                accepted_width = 4
             mode = "bdspark" if model == self.deep_model else "dflash2-batch"
             suffix = f"{mode}{actual_width}a{accepted_width}"
         mismatch = ((scenario == "late-repeat" and n == 1)
@@ -448,6 +482,7 @@ class FakeServer(BaseHTTPRequestHandler):
         if not forced and (n == 17 or (n == 18 and scenario != "eos-only")):
             ct -= 1
             finish = "stop"
+        eos_pair = not forced and ct == 64 and n in (19, 20)
         if quality:
             question = prompt.splitlines()[-2]
             key = self.quality_keys[question]
@@ -473,8 +508,15 @@ class FakeServer(BaseHTTPRequestHandler):
             if scenario == "quality-low" and quality_index % 24 < 3:
                 text = f"{key + 1}"
         else:
+            if eos_pair and scenario in ("eos-short-cap", "eos-hidden-cap", "eos-stop-at-cap", "eos-generated-difference"):
+                ct = 63
+                if scenario in ("eos-stop-at-cap", "eos-generated-difference"):
+                    finish = "stop"
             text = "word " * (ct - 1) + ("other" if mismatch else "word")
         generated = ct
+        if eos_pair and (scenario in ("eos-hidden-cap", "eos-stop-at-cap")
+                         or (scenario == "eos-generated-difference" and spec)):
+            generated = 64
         if quality and scenario == "quality-stop-at-budget" and quality_index >= 24 and key in (405, 833):
             generated = 256
             ct = 255 if key == 405 else generated  # Muse can hide a generated control token.
@@ -808,10 +850,24 @@ class TestScript(unittest.TestCase):
                       "4 reached the cap: prompt 1: first difference",
                       receipt["exact_ar_parity"])
 
+    def test_short_eos_uses_generated_budget_and_stop_counts(self):
+        self.change()
+        for scenario, expected, detail in (
+            ("eos-short-cap", 1, "3 reached the cap: prompt 2: incomplete comparison: generated 63/64"),
+            ("eos-hidden-cap", 0, "1 stopped naturally, 4 reached the cap"),
+            ("eos-stop-at-cap", 0, "1 stopped naturally, 4 reached the cap"),
+            ("eos-generated-difference", 1, "3 reached the cap: prompt 2: stop or token count differs"),
+        ):
+            with self.subTest(scenario=scenario):
+                code, out, receipt = self.run_gate(*self.serve(scenario=scenario), "--profile", "muse1", *self.speed())
+                self.assertEqual(code, expected, out)
+                self.assertIn(detail, receipt["exact_ar_parity"])
+
     def test_overlapping_muse_requests_do_not_prove_speculative_batch_width(self):
         self.change()
         for scenario, width, mode in (("no-batch", 2, "tp1-dflash2"),
-                                      ("c4-width3", 4, "tp1-dflash2-batch3a3")):
+                                      ("c4-width3", 4, "tp1-dflash2-batch3a3"),
+                                      ("contradictory-width", 4, "tp1-dflash2-batch3a4")):
             with self.subTest(scenario=scenario):
                 code, out, receipt = self.run_gate(*self.serve(scenario=scenario), "--profile", "muse1", *self.speed())
                 self.assertEqual(code, 1, out)

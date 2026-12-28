@@ -13,7 +13,7 @@ import time
 import urllib.request
 import uuid
 
-from ci_gate import GateError, get_json, model_family
+from ci_gate import GateError, check_generation, get_json, model_family
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 from sse_reader import http_open, mode_setup, sse_chat  # noqa: E402
@@ -146,18 +146,17 @@ def checked(result, setup, budget, *, spec, batch=False, force_length=True, allo
         prefill_path = suffix == "specsched"
     # A quality reply may stop in prefill, before there is a decode mode.
     # It counts as a wrong answer and cannot supply the C4 width witness.
+    finish, generated = result["finish_reason"], t["completion_tokens"]
     prefill_stop = (spec and allow_empty and not force_length and prefill_path
-                    and result["finish_reason"] == "stop" and not result["_text"]
-                    and result["completion_tokens"] == t["completion_tokens"] == t["rounds"] == 0)
+                    and finish == "stop" and not result["_text"] and generated == t["rounds"] == 0)
     if not (right_path or prefill_stop):
         raise GateError(f"unexpected decode mode {mode}")
     if t["cached_prefix_tokens"] != 0:
         raise GateError("a cold comparison reused cached prompt tokens")
+    check_generation(finish, generated, budget)
     if (result["prompt_tokens"] <= 0 or (not allow_empty and not result["_text"].strip())
-            or (force_length and (result["finish_reason"] != "length"
-                                  or result["completion_tokens"] != budget
-                                  or t["completion_tokens"] != budget))):
-        raise GateError(f"incomplete comparison: generated {result['completion_tokens']}/{budget} tokens")
+            or (force_length and finish != "length")):
+        raise GateError(f"incomplete comparison: generated {generated}/{budget} tokens with finish_reason={finish!r}")
     if spec and force_length and not accepted_draft(result):
         raise GateError("speculative request did not prove draft acceptance")
     return mode
@@ -168,8 +167,10 @@ def difference(url, ref, reply):
         raise GateError("comparison arms reported different prompt lengths")
     x, y = ref["_text"], reply["_text"]
     if x == y:
-        if ref["finish_reason"] != reply["finish_reason"] or ref["completion_tokens"] != reply["completion_tokens"]:
-            position = ref["prompt_tokens"] + min(ref["completion_tokens"], reply["completion_tokens"])
+        ref_generated = ref["timings"]["completion_tokens"]
+        generated = reply["timings"]["completion_tokens"]
+        if ref["finish_reason"] != reply["finish_reason"] or ref_generated != generated:
+            position = ref["prompt_tokens"] + min(ref_generated, generated)
             return f"stop or token count differs at context ~{position}"
         return None
     at = next(i for i, (a, b) in enumerate(zip_longest(x, y)) if a != b)
@@ -191,7 +192,9 @@ def batch_replies(url, model, cases, setup, *, quality=False):
     # `aN` is the maximum number of drafted requests in a verify round in
     # which this request accepted a draft. Request-wide ratios cannot prove it.
     prefix = f"{setup}-" + ("bdspark" if setup.startswith("ds1214-") else "dflash2-batch")
-    if not any(re.fullmatch(rf"{re.escape(prefix)}[1-9][0-9]*a{width}", mode) for mode in modes):
+    witness = re.compile(rf"{re.escape(prefix)}([1-9][0-9]*)a{width}")
+    if not any((match := witness.fullmatch(mode)) and int(match[1]) >= width and r["timings"]["rounds"] > 0
+               for mode, r in zip(modes, replies)):
         raise GateError(f"server did not prove draft acceptance at speculative batch width {width}: {', '.join(modes)}")
     if not quality and max(r["interval"][0] for r in replies) >= min(r["interval"][1] for r in replies):
         raise GateError("decode streams did not all overlap")
@@ -239,10 +242,10 @@ def eos_controls(url, model, setup):
             diff = difference(url, ar, spec)
             if diff is not None:
                 failures.append(f"prompt {i}: {diff}")
-            elif ar["finish_reason"] == "stop":
-                stopped += 1
-            elif ar["finish_reason"] == "length" and ar["completion_tokens"] == budget:
+            elif ar["timings"]["completion_tokens"] == budget:
                 capped += 1
+            else:
+                stopped += 1
         except (GateError, RuntimeError, OSError) as exc:
             failures.append(f"prompt {i}: {exc}")
     detail = (f"default EOS {len(EOS_PROMPTS) - len(failures)}/{len(EOS_PROMPTS)} equal (up to {budget} tokens)"
@@ -379,7 +382,7 @@ def run(url, model):
         for result, draft in ((ar, False), (repeat, False), (spec, True)):
             checked(result, setup, case[1], spec=draft)
         begin = ar["prompt_tokens"]
-        coverage.append((begin, begin + case[1] - 1))
+        coverage.append((begin, begin + ar["timings"]["completion_tokens"] - 1))
         for name, result in (("repeat AR", repeat), ("spec vs AR", spec)):
             diff = difference(url, ar, result)
             if diff is not None:

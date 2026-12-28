@@ -58,6 +58,13 @@ class GateError(Exception):
     """The run cannot start or continue: bad arguments, base ref or server."""
 
 
+def check_generation(finish, generated, budget):
+    """A cap claim needs a full generated count, not the visible SSE count."""
+    if (finish not in ("stop", "length") or type(generated) is not int or not 0 <= generated <= budget
+            or (finish == "length" and generated != budget)):
+        raise GateError(f"incomplete comparison: generated {generated}/{budget} tokens with finish_reason={finish!r}")
+
+
 def classify(files):
     muse = any(f in MUSE_ONLY for f in files)
     deepseek = any(f in DEEPSEEK_ONLY for f in files)

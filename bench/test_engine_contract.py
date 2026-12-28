@@ -34,6 +34,17 @@ def valid_mixed_stop_content(runs: dict, forced_slots: list[dict], natural: dict
             and natural["content"].strip() == "391")
 
 
+def valid_mixed_stop_budget(runs: dict, forced_slots: list[dict], natural: dict | None, budget: int) -> bool:
+    def stopped(r, finish, minimum, maximum):
+        generated = r["timings"].get("completion_tokens")
+        return (r["saw_done"] and r["finish_reason"] == finish
+                and type(generated) is int and minimum <= generated <= maximum)
+
+    return (all(stopped(r, "length", budget, budget) for r in runs.values())
+            and all(stopped(r, "length", budget + i, budget + i) for i, r in enumerate(forced_slots))
+            and natural is not None and stopped(natural, "stop", 1, budget + len(forced_slots) - 1))
+
+
 def http_json(url: str, path: str, payload: dict | None = None, timeout: float = 180.0):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(
@@ -1134,15 +1145,13 @@ def run_suite(url: str, skip_batch: bool = False, *, no_engram: bool = False):
 
         with ThreadPoolExecutor(max_workers=5) as pool:
             *slots, natural = pool.map(mixed_worker, range(5))
-        counts = {k: r["usage"].get("completion_tokens") for k, r in runs.items()}
-        counts["batched"] = [r["usage"].get("completion_tokens") for r in slots]
+        counts = {k: r["timings"].get("completion_tokens") for k, r in runs.items()}
+        counts["batched"] = [r["timings"].get("completion_tokens") for r in slots]
         check(
             "ignore_eos_runs_to_max_tokens",
-            counts == {"speculative": want, "plain": want, "sampled": want, "batched": [want + i for i in range(4)]}
-            and all(r["finish_reason"] == "length" and r["saw_done"] for r in [*runs.values(), *slots])
-            and status == 200 and buffered["usage"]["completion_tokens"] == want
+            valid_mixed_stop_budget(runs, slots, natural, want)
+            and status == 200 and buffered["timings"]["completion_tokens"] == want
             and buffered["choices"][0]["finish_reason"] == "length"
-            and natural is not None and natural["saw_done"] and natural["finish_reason"] == "stop"
             and valid_mixed_stop_content(runs, slots, natural, plain["content"])
             and (not deepseek or (in_ds_batch(natural) and any(in_ds_batch(r) for r in slots))),
             f"counts={counts} forced_modes={[r['timings'].get('mode') for r in slots]} "

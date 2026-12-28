@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "bench"), str(ROOT / "scripts")]
-from ci_gate import DEFAULT_MAX_DROP_PCT, GateError, check_server, git, load_profiles  # noqa: E402
+from ci_gate import DEFAULT_MAX_DROP_PCT, GateError, check_generation, check_server, git, load_profiles  # noqa: E402
 from ds1214_head_to_head import WORKLOADS, sse_chat  # noqa: E402
 from sse_reader import detect_model_info, http_open, loads_strict_json, strict_json_error_kind  # noqa: E402
 
@@ -92,27 +92,32 @@ def measure(url, build, commit):
     for pass_no in range(1, (WARMUP_ROUNDS if warmup else ROUNDS) + 1):
         # A plain AR request clears the prefix cache. Start each pass the
         # same way: pass 1 must not be colder in cache state than pass 2.
-        sse_chat(
+        reset = sse_chat(
             url, model, [{"role": "user", "content": "Say hello."}], 1,
             extra={"reasoning_effort": "none", "use_spec": False}, allow_empty_completion=True,
         )
+        check_generation(reset["finish_reason"], reset["timings"]["completion_tokens"], 1)
         for name, prompt, max_tokens in WORKLOADS:
             r = sse_chat(
                 url, model, [{"role": "user", "content": prompt}], max_tokens,
                 extra={"reasoning_effort": "none"},
             )
+            t = r["timings"]
+            check_generation(r["finish_reason"], t["completion_tokens"], max_tokens)
             if server_pid() != pid:
                 raise GateError("the server changed during the measurement")
             if warmup:
                 session["warmup_workloads"].append(name)
                 continue
-            rounds = r["timings"].get("rounds") or 0
+            rounds = t["rounds"]
             sample = {
                 "workload": name,
                 "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                 "prompt_tokens": r["prompt_tokens"],
                 "completion_tokens": r["completion_tokens"],
-                "cached_prefix_tokens": r["timings"].get("cached_prefix_tokens"),
+                "generated_tokens": t["completion_tokens"],
+                "finish_reason": r["finish_reason"],
+                "cached_prefix_tokens": t["cached_prefix_tokens"],
                 "rounds": rounds,
                 "decode_tps": r["decode_tps"],
                 "rounds_per_s": round(1e3 * rounds / max(r["total_ms"] - r["ttft_ms"], 1e-3), 4),
@@ -172,13 +177,24 @@ def problem(sessions, max_drop_pct, expected=None, same_binary_ok=True):
     for s in sessions:
         if s is not warmup and [x["workload"] for x in s["samples"]] != names * ROUNDS:
             return "a session does not hold every workload"
-    for name in names:
+    for name, _, budget in WORKLOADS:
         samples = [x for s in sessions for x in s["samples"] if x["workload"] == name]
-        for key in ("prompt_sha256", "prompt_tokens", "completion_tokens", "cached_prefix_tokens"):
+        for x in samples:
+            try:
+                check_generation(x.get("finish_reason"), x.get("generated_tokens"), budget)
+            except GateError as exc:
+                return f"{name}: {exc}"
+        # The visible count is the numerator of client-observed tokens/s;
+        # independently match generated work even if some tokens were hidden.
+        for key in ("prompt_sha256", "prompt_tokens", "generated_tokens", "completion_tokens", "cached_prefix_tokens"):
             seen = {x[key] for x in samples}
             if len(seen) != 1 or None in seen:
                 return f"{name}: requests differ in {key}: {', '.join(sorted(map(str, seen)))}"
-        if any(not (math.isfinite(x[f]) and x[f] > 0) for x in samples for f in METRICS.values()):
+        if any(type(x["completion_tokens"]) is not int or not 0 < x["completion_tokens"] <= x["generated_tokens"]
+               for x in samples):
+            return f"{name}: visible count exceeds generated work or is not a positive integer"
+        if any(x["rounds"] <= 0 or any(not (math.isfinite(x[f]) and x[f] > 0) for f in METRICS.values())
+               for x in samples):
             return f"{name}: a request has no usable timing"
         for build in ("base", "head"):
             for label, field in METRICS.items():

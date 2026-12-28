@@ -25,6 +25,20 @@ class MixedStopContentTest(unittest.TestCase):
         wrong_solo = runs | {"plain": {"content": "392"}}
         self.assertFalse(contract.valid_mixed_stop_content(wrong_solo, slots, {"content": "391"}, "391"))
 
+    def test_budget_counts_generated_tokens_and_requires_a_natural_stop(self):
+        def reply(generated, finish):
+            return {"timings": {"completion_tokens": generated}, "usage": {"completion_tokens": generated - 1},
+                    "finish_reason": finish, "saw_done": True}
+
+        runs = {arm: reply(64, "length") for arm in ("speculative", "plain", "sampled")}
+        slots = [reply(n, "length") for n in range(64, 68)]
+        self.assertTrue(contract.valid_mixed_stop_budget(runs, slots, reply(67, "stop"), 64))
+        self.assertFalse(contract.valid_mixed_stop_budget(runs, slots, reply(68, "stop"), 64))
+        self.assertFalse(contract.valid_mixed_stop_budget(runs | {"plain": reply(63, "length")}, slots,
+                                                         reply(67, "stop"), 64))
+        self.assertFalse(contract.valid_mixed_stop_budget(runs | {"plain": reply(64.0, "length")}, slots,
+                                                         reply(67, "stop"), 64))
+
 
 class DeepSeekContractTest(unittest.TestCase):
     def run_cli(self, reply, *args):
