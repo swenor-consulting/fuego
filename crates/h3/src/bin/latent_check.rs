@@ -19,16 +19,6 @@ struct Geometry {
     frames: usize,
     audio: usize,
     rows: usize,
-    video_limit: VelocityLimit,
-    audio_limit: VelocityLimit,
-}
-
-struct VelocityLimit(f64);
-
-impl VelocityLimit {
-    fn accepts(&self, relative_l2: f64) -> bool {
-        relative_l2 <= self.0
-    }
 }
 
 impl Geometry {
@@ -39,29 +29,21 @@ impl Geometry {
         };
         let schedule = Schedule::new(passes);
         let levels = schedule.levels();
-        let early = if sigma == levels[1].video {
-            true
-        } else if sigma == levels[late].video {
-            false
-        } else {
+        if sigma != levels[1].video && sigma != levels[late].video {
             return Err(
                 "H3 capture video sigma is not an exact pinned early or late level for this recipe"
                     .into(),
             );
-        };
-        let (text, frames, audio, rows, video_limit, audio_limit) = match (recipe, early) {
-            (Recipe::Fl2va, true) => (335, 17, 93, 2649, 0.052, 0.035),
-            (Recipe::Fl2va, false) => (335, 17, 93, 2649, 0.031, 0.034),
-            (Recipe::Singularity, true) => (844, 12, 65, 2654, 0.145, 0.069),
-            (Recipe::Singularity, false) => (844, 12, 65, 2654, 0.067, 0.045),
+        }
+        let (text, frames, audio, rows) = match recipe {
+            Recipe::Fl2va => (335, 17, 93, 2649),
+            Recipe::Singularity => (844, 12, 65, 2654),
         };
         Ok(Self {
             text,
             frames,
             audio,
             rows,
-            video_limit: VelocityLimit(video_limit),
-            audio_limit: VelocityLimit(audio_limit),
         })
     }
 }
@@ -109,22 +91,82 @@ fn report(name: &str, against_original: Difference, against_fp32: Difference) {
 fn open_captures(
     case: &LatentCase,
     original: &Path,
+    attention: &Path,
     fp32: &Path,
-) -> Result<(Fixture, Fixture), String> {
+) -> Result<(Fixture, Fixture, Fixture), String> {
     Ok((
         Fixture::open(original, &case.bf16_sha256, "H3 original BF16 capture")?,
+        Fixture::open(
+            attention,
+            &case.attention_sha256,
+            "H3 attention control capture",
+        )?,
         Fixture::open(fp32, &case.fp32_sha256, "H3 FP32 capture")?,
     ))
 }
 
+fn shared(
+    a: &mut Fixture,
+    b: &mut Fixture,
+    name: &str,
+    dtype: &str,
+    shape: &[usize],
+) -> Result<Vec<u8>, String> {
+    let input = a.read(name, dtype, shape)?;
+    if input != b.read(name, dtype, shape)? {
+        return Err(format!("H3 attention control has different {name}"));
+    }
+    Ok(input)
+}
+
+struct VelocityControl {
+    reference: Vec<f32>,
+    limit: f64,
+}
+
+impl VelocityControl {
+    fn load(
+        a: &mut Fixture,
+        b: &mut Fixture,
+        stream: &str,
+        shape: &[usize],
+        ceiling: f64,
+    ) -> Result<Self, String> {
+        let name = format!("output.{stream}_vel");
+        let before = a.read(&name, "F32", shape)?;
+        let after = b.read(&format!("repeat_a.{stream}_vel"), "F32", shape)?;
+        if before != after {
+            return Err(format!(
+                "H3 attention control is inconclusive: {stream} A before and after differ"
+            ));
+        }
+        let reference = values(&before, Dtype::F32);
+        let alternate = tensor(b, &name, Dtype::F32, shape)?;
+        let scatter = difference(&alternate, &reference, None)?.relative_l2;
+        let limit = 1.25 * scatter;
+        println!("{name} stock_attention_scatter={scatter:.10} calibration_ceiling={ceiling:.10} candidate_limit={limit:.10}");
+        if !scatter.is_finite() || scatter > ceiling {
+            return Err(format!("H3 attention control is inconclusive: {stream} scatter exceeds the calibrated ceiling"));
+        }
+        Ok(Self { reference, limit })
+    }
+
+    fn accepts(&self, relative_l2: f64) -> bool {
+        relative_l2 <= self.limit
+    }
+}
+
 fn run(args: &[OsString]) -> Result<(), String> {
-    let [root, case_file, case_sha, original_file, fp32_file, mib] = args else {
+    let [root, case_file, case_sha, calibration, original_file, attention_file, fp32_file, mib] =
+        args
+    else {
         return Err(
-            "usage: h3-latent-check STEP_ROOT CASE_JSON CASE_SHA256 ORIGINAL_BF16 FP32 BUDGET_MIB"
+            "usage: h3-latent-check STEP_ROOT CASE_JSON CASE_SHA256 CALIBRATION_JSON ORIGINAL_BF16 ATTENTION_CONTROL FP32 BUDGET_MIB"
                 .into(),
         );
     };
     let case = LatentCase::open(Path::new(case_file), text(case_sha)?)?;
+    let [video_ceiling, audio_ceiling] = case.scatter_ceilings(Path::new(calibration))?;
     let geo = Geometry::real(case.recipe, case.video_sigma)?;
     let times = Times::from_noise(NoiseLevels {
         video: case.video_sigma,
@@ -141,41 +183,73 @@ fn run(args: &[OsString]) -> Result<(), String> {
     if recipe != case.recipe {
         return Err("H3 latent case recipe does not match the step bundle".into());
     }
-    // Two parsed headers, reference witnesses, typed arrays and readback.
-    let host = 2 * FIXTURE_HEADER_BUDGET + geo.rows as u64 * WIDTH as u64 * 24;
+    // Three parsed headers, reference witnesses, typed arrays and readback.
+    let host = 3 * FIXTURE_HEADER_BUDGET + geo.rows as u64 * WIDTH as u64 * 24;
     budget.admit(Reservation {
         load_peak_bytes: host,
         peak_bytes: host,
     })?;
-    let (mut original, mut fp32) =
-        open_captures(&case, Path::new(original_file), Path::new(fp32_file))?;
+    let (mut original, mut attention, mut fp32) = open_captures(
+        &case,
+        Path::new(original_file),
+        Path::new(attention_file),
+        Path::new(fp32_file),
+    )?;
     println!(
-        "{recipe:?} video_sigma={} audio_sigma={} velocity_relative_l2_limit video={:.4} audio={:.4}",
-        case.video_sigma, case.audio_sigma, geo.video_limit.0, geo.audio_limit.0,
+        "{recipe:?} seed={} video_sigma={} audio_sigma={}",
+        case.seed, case.video_sigma, case.audio_sigma,
     );
+    let sigmas = shared(&mut original, &mut attention, "input.sigmas", "F32", &[2])?;
+    if sigmas
+        .chunks_exact(4)
+        .map(|p| u32::from_le_bytes(p.try_into().unwrap()))
+        .ne([case.video_sigma.to_bits(), case.audio_sigma.to_bits()])
+    {
+        return Err("H3 capture sigma bits differ from the pinned case".into());
+    }
     let video_shape = Video {
         frames: geo.frames,
         height: 28,
         width: 16,
     };
-    let video = tensor(
-        &mut original,
-        "input.video_latent",
+    let video = values(
+        &shared(
+            &mut original,
+            &mut attention,
+            "input.video_latent",
+            "BF16",
+            &[1, 24, geo.frames, 28, 16],
+        )?,
         Dtype::BF16,
-        &[1, 24, geo.frames, 28, 16],
-    )?;
-    let audio = tensor(
-        &mut original,
-        "input.audio_latent",
+    );
+    let audio = values(
+        &shared(
+            &mut original,
+            &mut attention,
+            "input.audio_latent",
+            "BF16",
+            &[1, 32, 2, geo.audio],
+        )?,
         Dtype::BF16,
-        &[1, 32, 2, geo.audio],
+    );
+    let text_input = shared(
+        &mut original,
+        &mut attention,
+        "input.text_raw",
+        "BF16",
+        &[1, geo.text, 5120],
     )?;
-    let text_input = original.read("input.text_raw", "BF16", &[1, geo.text, 5120])?;
     let text_input: Vec<_> = text_input
         .chunks_exact(2)
         .map(|p| u16::from_le_bytes([p[0], p[1]]))
         .collect();
-    let tags = original.read("input.text_token_tags", "I64", &[geo.text])?;
+    let tags = shared(
+        &mut original,
+        &mut attention,
+        "input.text_token_tags",
+        "I64",
+        &[geo.text],
+    )?;
     let kinds = tags
         .chunks_exact(8)
         .map(|x| match i64::from_le_bytes(x.try_into().unwrap()) {
@@ -206,12 +280,16 @@ fn run(args: &[OsString]) -> Result<(), String> {
         ..video_shape
     };
     for i in 0..nrefs {
-        let input = tensor(
-            &mut original,
-            &format!("{prefix}{i}"),
+        let input = values(
+            &shared(
+                &mut original,
+                &mut attention,
+                &format!("{prefix}{i}"),
+                "F32",
+                &[1, 24, 1, 28, 16],
+            )?,
             Dtype::F32,
-            &[1, 24, 1, 28, 16],
-        )?;
+        );
         let mut packed = vec![0.0; input.len()];
         latent_rows::video(ref_shape, &input, &mut packed)?;
         prepared.push(packed);
@@ -228,6 +306,36 @@ fn run(args: &[OsString]) -> Result<(), String> {
             data: FrontData::Video(data),
         })
         .collect();
+    let (video_rows, audio_rows) = (video.len() / VIDEO_ROW, audio.len() / AUDIO_ROW);
+    let captured = shared(
+        &mut original,
+        &mut attention,
+        "input.position_ids",
+        "F64",
+        &[geo.rows, 3],
+    )?;
+    let captured_rope = rope_pairs(shared(
+        &mut original,
+        &mut attention,
+        "input.rope_freqs",
+        "BF16",
+        &[1, geo.rows, 1, 48, 2, 2],
+    )?)?;
+    let video_control = VelocityControl::load(
+        &mut original,
+        &mut attention,
+        "video",
+        &[video_rows, VIDEO_ROW],
+        video_ceiling,
+    )?;
+    let audio_control = VelocityControl::load(
+        &mut original,
+        &mut attention,
+        "audio",
+        &[audio_rows, AUDIO_ROW],
+        audio_ceiling,
+    )?;
+    drop(attention);
     let mut denoiser = Denoiser::load(
         StepSpec {
             video: video_shape,
@@ -242,7 +350,6 @@ fn run(args: &[OsString]) -> Result<(), String> {
         host,
     )?;
     let (layout, rope) = denoiser.geometry();
-    let captured = original.read("input.position_ids", "F64", &[geo.rows, 3])?;
     if captured
         .chunks_exact(8)
         .map(|x| u64::from_le_bytes(x.try_into().unwrap()))
@@ -250,8 +357,6 @@ fn run(args: &[OsString]) -> Result<(), String> {
     {
         return Err("H3 capture FP64 positions differ".into());
     }
-    let captured_rope =
-        rope_pairs(original.read("input.rope_freqs", "BF16", &[1, geo.rows, 1, 48, 2, 2])?)?;
     let captured_rope = difference(
         &values(rope, Dtype::BF16),
         &values(&captured_rope, Dtype::BF16),
@@ -263,7 +368,6 @@ fn run(args: &[OsString]) -> Result<(), String> {
     );
     let nlevels = layout.routing(times)?.levels.len();
     let (timedtype, timedim) = recipe.modulation_input();
-    let (video_rows, audio_rows) = (video.len() / VIDEO_ROW, audio.len() / AUDIO_ROW);
     let mut video_result = vec![0.0; video.len()];
     let mut audio_result = vec![0.0; audio.len()];
     let mut pass = true;
@@ -291,31 +395,37 @@ fn run(args: &[OsString]) -> Result<(), String> {
                 }
                 Capture::VideoVelocity => {
                     shape = [video_rows, VIDEO_ROW];
-                    ("output.video_vel", Dtype::F32, Some(&geo.video_limit))
+                    ("output.video_vel", Dtype::F32, Some(&video_control))
                 }
                 Capture::AudioVelocity => {
                     shape = [audio_rows, AUDIO_ROW];
-                    ("output.audio_vel", Dtype::F32, Some(&geo.audio_limit))
+                    ("output.audio_vel", Dtype::F32, Some(&audio_control))
                 }
             };
             readback.resize(view.len(), 0);
             view.read(0, &mut readback)?;
             let actual = values(&readback, dtype);
-            let reference_bf16 = tensor(&mut original, name, dtype, &shape)?;
+            let loaded;
+            let reference_bf16 = if let Some(control) = limit {
+                &control.reference
+            } else {
+                loaded = tensor(&mut original, name, dtype, &shape)?;
+                &loaded
+            };
             let reference_fp32 = tensor(&mut fp32, name, Dtype::F32, &shape)?;
-            let a = difference(&actual, &reference_bf16, None)?;
+            let a = difference(&actual, reference_bf16, None)?;
             let b = difference(&actual, &reference_fp32, None)?;
             report(name, a, b);
             if matches!(tap, Capture::Block(0 | 25)) {
-                let baseline = difference(&reference_bf16, &reference_fp32, None)?;
+                let baseline = difference(reference_bf16, &reference_fp32, None)?;
                 pass &= b.passes_output(1.10 * baseline.relative_l2, -1.0);
                 println!(
                     "{name} original_fp32_relative_l2 {:.8}",
                     baseline.relative_l2
                 );
             }
-            if let Some(limit) = limit {
-                pass &= limit.accepts(a.relative_l2);
+            if let Some(control) = limit {
+                pass &= control.accepts(a.relative_l2);
             }
             Ok(())
         },
@@ -328,7 +438,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
         return Err("nonfinite H3 model-exit velocity".into());
     }
     if !pass {
-        return Err("H3 capture parity exceeds fixed acceptance bounds".into());
+        return Err("H3 capture parity exceeds the witnessed acceptance bounds".into());
     }
     Ok(())
 }
@@ -352,13 +462,75 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
+    fn digest(bytes: &[u8]) -> String {
+        String::from_utf8(fuego_bundle::digest_hex(Sha256::digest(bytes).as_ref()).to_vec())
+            .unwrap()
+    }
+
+    fn directory(label: &str) -> std::path::PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = env::temp_dir().join(format!(
+            "fuego-h3-latent-check-{label}-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    fn snapshot(tensors: &[(&str, f32)]) -> Vec<u8> {
+        let mut header = serde_json::Map::new();
+        for (i, (name, _)) in tensors.iter().enumerate() {
+            header.insert(
+                (*name).into(),
+                serde_json::json!({"dtype":"F32", "shape":[1], "data_offsets":[4*i,4*(i+1)]}),
+            );
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend(header);
+        file.extend(tensors.iter().flat_map(|(_, x)| x.to_le_bytes()));
+        file
+    }
+
     #[test]
-    fn four_percent_video_error_passes_only_the_early_fl2va_limit() {
-        let late = Geometry::real(Recipe::Fl2va, 0.63157895).unwrap();
-        let early = Geometry::real(Recipe::Fl2va, 0.98823529).unwrap();
-        let error = difference(&[1.04], &[1.0], None).unwrap().relative_l2;
-        assert!(!late.video_limit.accepts(error));
-        assert!(early.video_limit.accepts(error));
+    fn attention_gate_uses_case_scatter_and_refuses_unstable_or_unbounded_controls() {
+        let dir = directory("scatter");
+        let a_file = dir.join("a");
+        let b_file = dir.join("b");
+        let name = "output.video_vel";
+        let repeat = "repeat_a.video_vel";
+        let a = snapshot(&[(name, 1.0)]);
+        fs::write(&a_file, &a).unwrap();
+        let read = |b_val, repeated, ceiling| {
+            let b = snapshot(&[(name, b_val), (repeat, repeated)]);
+            fs::write(&b_file, &b).unwrap();
+            let mut a = Fixture::open(&a_file, &digest(&a), "a").unwrap();
+            let mut b = Fixture::open(&b_file, &digest(&b), "b").unwrap();
+            VelocityControl::load(&mut a, &mut b, "video", &[1], ceiling)
+        };
+        let ray = |candidate| difference(&[candidate], &[1.0], None).unwrap().relative_l2;
+        let gate = read(1.125, 1.0, 0.24).unwrap();
+        assert!(gate.accepts(ray(1.15625)));
+        assert!(!gate.accepts(ray(1.1562501)));
+        assert!(read(1.125, 1.0, 0.1)
+            .err()
+            .unwrap()
+            .contains("exceeds the calibrated ceiling"));
+        assert!(read(1.125, 1.0000001, 0.24)
+            .err()
+            .unwrap()
+            .contains("A before and after differ"));
+        assert!(read(f32::NAN, 1.0, 0.24)
+            .err()
+            .unwrap()
+            .contains("nonfinite"));
+        let zero = read(1.0, 1.0, 0.1).unwrap();
+        assert!(zero.accepts(ray(1.0)));
+        assert!(!zero.accepts(ray(1.0000001)));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -382,48 +554,66 @@ mod tests {
     }
 
     #[test]
-    fn case_rejects_exchanged_bf16_and_fp32_files() {
-        let digest = |bytes| {
-            String::from_utf8(fuego_bundle::digest_hex(Sha256::digest(bytes).as_ref()).to_vec())
-                .unwrap()
+    fn holdout_pins_capture_roles_and_independent_calibration() {
+        let dir = directory("roles");
+        let a = snapshot(&[("input.audio_latent", 1.0)]);
+        let b = snapshot(&[("input.audio_latent", 1.01)]);
+        let fp32 = snapshot(&[("input.audio_latent", 3.0)]);
+        let mut calibration = serde_json::json!({
+            "recipe": "fl2va", "step_sha256": "a".repeat(64), "video_sigma": 0.63157895,
+            "holdout_seed": 63, "samples": [
+                {"seed": 61, "video": 0.04, "audio": 0.02},
+                {"seed": 62, "video": 0.03, "audio": 0.05},
+            ],
+        });
+        let calibration_file = dir.join("cal");
+        let case_file = dir.join("case");
+        let original = dir.join("a");
+        let attention = dir.join("b");
+        let comparator = dir.join("fp32");
+        let pin = |cal: &serde_json::Value| {
+            let bytes = serde_json::to_vec(cal).unwrap();
+            fs::write(&calibration_file, &bytes).unwrap();
+            let json = serde_json::to_vec(&serde_json::json!({
+                "recipe": "fl2va", "step_sha256": "a".repeat(64),
+                "bf16_sha256": digest(&a), "attention_sha256": digest(&b), "fp32_sha256": digest(&fp32),
+                "calibration_sha256": digest(&bytes), "seed": 63, "video_sigma": 0.63157895, "audio_sigma": 0.3,
+            })).unwrap();
+            fs::write(&case_file, &json).unwrap();
+            LatentCase::open(&case_file, &digest(&json)).unwrap()
         };
-        let snapshot = |label| {
-            let header = format!(r#"{{"__metadata__":{{"precision":"{label}"}}}}"#);
-            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
-            bytes.extend_from_slice(header.as_bytes());
-            bytes
-        };
-        let bf16 = snapshot("BF16");
-        let fp32 = snapshot("FP32");
-        let json = serde_json::to_vec(&serde_json::json!({
-            "recipe": "fl2va", "step_sha256": "a".repeat(64),
-            "bf16_sha256": digest(&bf16), "fp32_sha256": digest(&fp32),
-            "video_sigma": 0.63157895, "audio_sigma": 0.3,
-        }))
-        .unwrap();
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = env::temp_dir().join(format!(
-            "fuego-h3-latent-check-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir(&directory).unwrap();
-        let original = directory.join("original.safetensors");
-        let comparator = directory.join("fp32.safetensors");
-        let case_file = directory.join("case.json");
-        fs::write(&original, &bf16).unwrap();
-        fs::write(&comparator, &fp32).unwrap();
-        fs::write(&case_file, &json).unwrap();
-        let case = LatentCase::open(&case_file, &digest(&json)).unwrap();
-        let correct = open_captures(&case, &original, &comparator);
-        let exchanged = open_captures(&case, &comparator, &original);
-        fs::remove_dir_all(&directory).unwrap();
-        assert!(correct.is_ok());
+        for (path, content) in [(&original, &a), (&attention, &b), (&comparator, &fp32)] {
+            fs::write(path, content).unwrap();
+        }
+        let case = pin(&calibration);
+        let [v, a] = case.scatter_ceilings(&calibration_file).unwrap();
+        assert!((v - 0.08).abs() < 1e-14);
+        assert!((a - 0.10).abs() < 1e-14);
+        let (mut original_f, mut attention_f, _) =
+            open_captures(&case, &original, &attention, &comparator).unwrap();
         assert_eq!(
-            exchanged.err().as_deref(),
-            Some("H3 original BF16 capture: safetensors file: SHA-256 mismatch")
+            shared(
+                &mut original_f,
+                &mut attention_f,
+                "input.audio_latent",
+                "F32",
+                &[1]
+            )
+            .unwrap_err(),
+            "H3 attention control has different input.audio_latent"
         );
+        assert!(open_captures(&case, &original, &comparator, &attention).is_err());
+        assert!(open_captures(&case, &attention, &original, &comparator).is_err());
+        calibration["samples"][0]["seed"] = serde_json::json!(63);
+        let changed_case = pin(&calibration);
+        assert!(case
+            .scatter_ceilings(&calibration_file)
+            .unwrap_err()
+            .contains("SHA-256 mismatch"));
+        assert!(changed_case
+            .scatter_ceilings(&calibration_file)
+            .unwrap_err()
+            .contains("distinct seeds"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

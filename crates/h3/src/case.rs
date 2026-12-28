@@ -54,14 +54,17 @@ fn check_case(bytes: &[u8], sha256: &str) -> Result<(), String> {
     check_digest(hash, sha256, "H3 case")
 }
 
-/// A maintainer-pinned record binds the two precision roles to one step.
+/// A maintainer-pinned record binds the three capture roles to one holdout step.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LatentCase {
     pub recipe: Recipe,
     pub step_sha256: String,
     pub bf16_sha256: String,
+    pub attention_sha256: String,
     pub fp32_sha256: String,
+    pub calibration_sha256: String,
+    pub seed: u64,
     pub video_sigma: f32,
     pub audio_sigma: f32,
 }
@@ -75,7 +78,9 @@ impl LatentCase {
         for (sha, name) in [
             (&case.step_sha256, "step_sha256"),
             (&case.bf16_sha256, "bf16_sha256"),
+            (&case.attention_sha256, "attention_sha256"),
             (&case.fp32_sha256, "fp32_sha256"),
+            (&case.calibration_sha256, "calibration_sha256"),
         ] {
             if !lower_hex(sha, 64) {
                 return Err(format!(
@@ -83,11 +88,62 @@ impl LatentCase {
                 ));
             }
         }
-        if case.bf16_sha256 == case.fp32_sha256 {
-            return Err("H3 latent case requires distinct BF16 and FP32 captures".into());
+        if case.bf16_sha256 == case.fp32_sha256
+            || case.bf16_sha256 == case.attention_sha256
+            || case.fp32_sha256 == case.attention_sha256
+        {
+            return Err(
+                "H3 latent case requires distinct BF16, attention control and FP32 captures".into(),
+            );
         }
         Ok(case)
     }
+
+    pub fn scatter_ceilings(&self, path: &Path) -> Result<[f64; 2], String> {
+        let bytes = read_case(path)?;
+        check_case(&bytes, &self.calibration_sha256)?;
+        let calibration: ScatterCalibration =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid H3 scatter calibration record")?;
+        let [a, b] = calibration.samples;
+        if calibration.recipe != self.recipe
+            || calibration.step_sha256 != self.step_sha256
+            || calibration.video_sigma.to_bits() != self.video_sigma.to_bits()
+            || calibration.holdout_seed != self.seed
+            || a.seed == b.seed
+            || a.seed == self.seed
+            || b.seed == self.seed
+            || [a.video, b.video, a.audio, b.audio]
+                .into_iter()
+                .any(|s| !s.is_finite() || s < 0.0)
+        {
+            return Err("H3 scatter calibration does not bind distinct seeds and finite scatter for this case".into());
+        }
+        // Single-seed variation can exceed both calibration draws. The ceiling
+        // screens out anomalous controls; it never sets the candidate limit.
+        let ceilings = [2.0 * a.video.max(b.video), 2.0 * a.audio.max(b.audio)];
+        if ceilings.iter().any(|ceiling| !ceiling.is_finite()) {
+            return Err("H3 scatter calibration ceiling is nonfinite".into());
+        }
+        Ok(ceilings)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScatterCalibration {
+    recipe: Recipe,
+    step_sha256: String,
+    video_sigma: f32,
+    holdout_seed: u64,
+    samples: [ScatterSample; 2],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScatterSample {
+    seed: u64,
+    video: f64,
+    audio: f64,
 }
 
 impl Case {

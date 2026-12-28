@@ -3,6 +3,14 @@
 const VIDEO_SHIFT: f64 = 12.0;
 const AUDIO_SHIFT: f64 = 3.0;
 const AUDIO_CARRY: f32 = (VIDEO_SHIFT / AUDIO_SHIFT) as f32;
+// Captured FP32 four-pass audio grid paired with the pinned video grid.
+// Pass 2 differs by one ULP from recomputing shift 3 in FP64.
+const FOUR_AUDIO: [f32; 4] = [
+    f32::from_bits(0x3f800000),
+    f32::from_bits(0x3f666667),
+    f32::from_bits(0x3f400000),
+    f32::from_bits(0x3f000000),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NoiseLevels {
@@ -36,7 +44,10 @@ impl Schedule {
             let shift = |s: f64| (s * base / (1.0 + (s - 1.0) * base)) as f32;
             *level = NoiseLevels {
                 video: shift(VIDEO_SHIFT),
-                audio: shift(AUDIO_SHIFT),
+                audio: match passes {
+                    Passes::Four => FOUR_AUDIO[i],
+                    Passes::Eight => shift(AUDIO_SHIFT),
+                },
             };
         }
         Self { passes, levels }
@@ -59,6 +70,17 @@ impl Schedule {
             }
         }
         Ok(schedule)
+    }
+
+    pub fn matches_capture_level(&self, index: usize, actual: NoiseLevels) -> bool {
+        let expected = self.levels()[index];
+        let exact_audio = matches!(self.passes, Passes::Four) || expected.audio == 0.0;
+        actual.video.to_bits() == expected.video.to_bits()
+            && if exact_audio {
+                actual.audio.to_bits() == expected.audio.to_bits()
+            } else {
+                actual.audio.is_finite() && (actual.audio - expected.audio).abs() <= 5e-7
+            }
     }
 
     pub fn levels(&self) -> &[NoiseLevels] {

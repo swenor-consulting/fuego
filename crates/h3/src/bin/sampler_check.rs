@@ -139,14 +139,14 @@ fn run(args: &[OsString]) -> Result<(), String> {
     )
     .map_err(|e| format!("private H3 sampler trace: {e}"))?;
     let captured = floats(&fixture, "schedule", &[levels.len(), 2])?;
-    for (i, (actual, expected)) in captured.chunks_exact(2).zip(levels).enumerate() {
-        // The reference maps video to audio in FP32; the live recipe maps both
-        // from the unshifted sigma in FP64 before rounding once.
-        if actual[0] != expected.video
-            || !actual[1].is_finite()
-            || (actual[1] - expected.audio).abs() > 5e-7
-            || (expected.audio == 0.0 && actual[1] != 0.0)
-        {
+    for (i, actual) in captured.chunks_exact(2).enumerate() {
+        if !schedule.matches_capture_level(
+            i,
+            NoiseLevels {
+                video: actual[0],
+                audio: actual[1],
+            },
+        ) {
             return Err(format!("sampler noise level mismatch at index {i}"));
         }
     }

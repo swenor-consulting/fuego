@@ -5,7 +5,13 @@ fn pinned_video_and_audio_grids_round_once_and_reject_wrong_input() {
     for (video, audio) in [
         (
             &[1.0, 0.97297297, 0.92307692, 0.8, 0.0][..],
-            &[1.0, 0.9, 0.75, 0.5, 0.0][..],
+            &[
+                f32::from_bits(0x3f800000),
+                f32::from_bits(0x3f666667),
+                f32::from_bits(0x3f400000),
+                f32::from_bits(0x3f000000),
+                f32::from_bits(0x00000000),
+            ][..],
         ),
         (
             &[
@@ -18,11 +24,19 @@ fn pinned_video_and_audio_grids_round_once_and_reject_wrong_input() {
         ),
     ] {
         let schedule = Schedule::from_video_sigmas(video).unwrap();
-        assert!(schedule
-            .levels()
-            .iter()
-            .map(|x| x.audio)
-            .eq(audio.iter().copied()));
+        for (i, (&v, &a)) in video.iter().zip(audio).enumerate() {
+            assert_eq!(schedule.levels()[i].audio.to_bits(), a.to_bits());
+            assert!(schedule.matches_capture_level(i, NoiseLevels { video: v, audio: a }));
+        }
+        if video.len() == 5 {
+            assert!(!schedule.matches_capture_level(
+                1,
+                NoiseLevels {
+                    video: video[1],
+                    audio: f32::from_bits(0x3f666666),
+                }
+            ));
+        }
     }
     let bad_grids = [
         [0.9, 0.97297297, 0.92307692, 0.8, 0.0],

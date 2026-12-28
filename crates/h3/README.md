@@ -184,22 +184,35 @@ prepared text and reference latents and runs all 50 blocks. The heads produce
 raw FP32 `x0 - noise`; at model exit, the velocity rounds once to BF16 and
 returns in original latent order as FP32 with its sign unchanged.
 
-`h3-latent-check STEP_ROOT CASE_JSON CASE_SHA256 ORIGINAL_BF16 FP32 BUDGET_MIB`
-checks one of the four pinned real-input cases. The maintainer independently
-pins the case JSON with `recipe` (`fl2va` or `singularity`), `step_sha256`
-(for `step.json`), `bf16_sha256`, `fp32_sha256`, `video_sigma`, and
-`audio_sigma`. Supply the exact FP32 video schedule value and the actual
-FP32 audio sigma from the capture, not rounded labels. The recipe and
-video sigma select the tolerance; there is no separate phase argument.
-Keep the case record and both captures private and unmodified while replaying.
-The BF16 capture contains the target latents, BF16 text, text tags, FP64
-positions and BF16 rotary matrices. Supply **prepared** FP32 conditioning as
-`input.prepared_cond_video_0` and `_1` for FL2VA or
-`input.prepared_ref_img_0` through `_2` for Singularity; do not substitute
-the pre-augmentation references. Both captures carry `proof.t_emb`,
-`state.b0.in`, `state.b0.out`, `state.b25.out`, and the two raw FP32
-`output.*_vel` tensors. The check reports scalar distances only and fails
-if block or velocity parity exceeds the predeclared bounds.
+`h3-latent-check STEP_ROOT CASE_JSON CASE_SHA256 CALIBRATION_JSON ORIGINAL_BF16 ATTENTION_CONTROL FP32 BUDGET_MIB`
+checks one held-out step. The maintainer independently pins the case JSON:
+`recipe` (`fl2va` or `singularity`), `step_sha256` (for `step.json`), `seed`,
+`video_sigma`, `audio_sigma`, `bf16_sha256`, `attention_sha256`,
+`fp32_sha256`, and `calibration_sha256`. Keep the records and captures
+private and unmodified. The recipe and video sigma identify the supported
+geometry and phase, not a velocity threshold.
+
+Capture stock BF16 A, alternate exact BF16 attention B and stock A again
+in one process on the same input. A and B files carry identical target
+latents, BF16 text, text tags, FP64 positions, BF16 rotary matrices and
+`input.sigmas` (F32 `[2]`, video then audio). Supply **prepared** FP32
+conditioning as `input.prepared_cond_video_0` and `_1` for FL2VA or
+`input.prepared_ref_img_0` through `_2` for Singularity, not the
+pre-augmentation references. A and the FP32 witness carry `proof.t_emb`,
+`state.b0.in`, `state.b0.out` and `state.b25.out`. All three captures
+carry raw packed FP32 `output.video_vel` and `output.audio_vel`.
+`ATTENTION_CONTROL` also carries the repeated A velocities as
+`repeat_a.video_vel` and `repeat_a.audio_vel`; they must match A byte for byte.
+
+Before opening the holdout, pin the calibration JSON with `recipe`,
+`step_sha256`, `video_sigma`, `holdout_seed`, and two `samples`, each with
+a different calibration `seed` and stock A-to-B relative L2 `video` and
+`audio` distances. For each stream, a held-out control whose relative L2 `s`
+exceeds twice the larger calibration distance is inconclusive. Use A as
+the denominator for both comparisons. The candidate must be within
+`1.25*s` of A for each stream; this limit uses the held-out control, not
+the ceiling. The FP32 block check is independent. The checker prints
+scalar results only and does not gate free-running films.
 
 ### Exact film exchange
 
@@ -252,7 +265,8 @@ flattened in original latent order:
 The checker verifies and replays one bounded in-memory snapshot of the file.
 Each tensor must occupy its own data range. The checker verifies the exit
 rounding, feeds `velocity` into the production sampler, and checks both
-states at every pass, including the final output. It requires exact
-video sigmas, allows up to `5e-7` absolute error for nonterminal audio sigmas
-(reference rounding), and checks latents with `1e-5 + 2e-5 * |expected|`.
+states at every pass, including the final output. It requires exact video
+sigmas, exact four-pass audio sigmas, and exact terminal zeros. For the
+eight-pass nonterminal audio grid it allows up to `5e-7` absolute error.
+The latent check uses `1e-5 + 2e-5 * |expected|`.
 It reports the worst fraction of that tolerance, not latent contents.
