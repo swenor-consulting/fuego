@@ -239,6 +239,50 @@ impl<R: Read + Seek> Fixture<R> {
         Ok((self.data + start, len))
     }
 
+    /// Require the same named `input.*` tensors, metadata, and payload bytes.
+    pub fn require_matching_inputs(&mut self, witness: &mut Self) -> Result<(), String> {
+        let inputs = |(name, _): &(&String, &Entry)| name.starts_with("input.");
+        let mut a_entries = self.entries.iter().filter(inputs);
+        let mut w_entries = witness.entries.iter().filter(inputs);
+        let (mut a_buf, mut w_buf) = ([0; 8192], [0; 8192]);
+        loop {
+            let (name, entry) = match (a_entries.next(), w_entries.next()) {
+                (Some((a, _)), Some((w, _))) if a > w => {
+                    return Err(format!("has extra tensor {w}"));
+                }
+                (Some((a, entry)), Some((w, _))) if a == w => (a, entry),
+                (Some((a, _)), _) => return Err(format!("is missing tensor {a}")),
+                (None, Some((w, _))) => return Err(format!("has extra tensor {w}")),
+                (None, None) => return Ok(()),
+            };
+            let (a_start, len) = self
+                .range(name, &entry.dtype, &entry.shape)
+                .map_err(|e| format!("cannot compare {name}: {e}"))?;
+            let (w_start, _) = witness
+                .range(name, &entry.dtype, &entry.shape)
+                .map_err(|e| format!("cannot compare {name}: {e}"))?;
+            let mut remaining = len;
+            let equal = (|| {
+                self.reader.seek(SeekFrom::Start(a_start))?;
+                witness.reader.seek(SeekFrom::Start(w_start))?;
+                while remaining != 0 {
+                    let count = remaining.min(a_buf.len());
+                    self.reader.read_exact(&mut a_buf[..count])?;
+                    witness.reader.read_exact(&mut w_buf[..count])?;
+                    if a_buf[..count] != w_buf[..count] {
+                        return Ok(false);
+                    }
+                    remaining -= count;
+                }
+                Ok::<_, std::io::Error>(true)
+            })()
+            .map_err(|e| format!("cannot read tensor {name}: {e}"))?;
+            if !equal {
+                return Err(format!("has different tensor {name}"));
+            }
+        }
+    }
+
     pub fn read(&mut self, name: &str, dtype: &str, shape: &[usize]) -> Result<Vec<u8>, String> {
         let (offset, len) = self.range(name, dtype, shape)?;
         let mut data = vec![0; len];
