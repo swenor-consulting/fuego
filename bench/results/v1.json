@@ -554,60 +554,60 @@
         "topology": "local",
         "source": {
           "kind": "sse",
-          "sha256": "202e6e144fb1cec52bc0fc73362386314f95a980307f8fd0a38a52456073fa5d",
+          "sha256": "830b5771a241390159ef9323f20f4162dce9f7090a8aa7f50c1fb876e85bd184",
           "revision": "cf561d3332ee9adbac5552023c09247365f4e9bf",
           "artifact": "bench/results/runs/muse1-low/speed.json",
-          "measured_at": "2026-12-27T13:05:29Z"
+          "measured_at": "2026-12-28T01:02:24Z"
         },
         "decode": {
-          "code_python": 57.69,
-          "code_rust": 49.49,
-          "chat_tech": 23.91,
-          "json_struct": 73.18,
-          "agentic_edit": 37.35
+          "code_python": 58.38,
+          "code_rust": 49.99,
+          "chat_tech": 24.14,
+          "json_struct": 73.92,
+          "agentic_edit": 37.7
         },
         "prefill": {
           "512": {
             "tokens": 609,
-            "tps": 2838.7
+            "tps": 2829.1
           },
           "1024": {
             "tokens": 1115,
-            "tps": 1693.6
+            "tps": 1704.0
           },
           "2048": {
             "tokens": 2123,
-            "tps": 1893.0
+            "tps": 1896.9
           },
           "4096": {
             "tokens": 4139,
-            "tps": 1955.9
+            "tps": 1959.2
           }
         },
         "concurrency": {
           "1": {
-            "aggregate": 84.59,
-            "ttft_ms": 449.1
+            "aggregate": 85.56,
+            "ttft_ms": 442.2
           },
           "4": {
-            "aggregate": 80.58,
-            "ttft_ms": 1894.0
+            "aggregate": 83.08,
+            "ttft_ms": 1107.7
           },
           "8": {
-            "aggregate": 105.27,
-            "ttft_ms": 4360.1
+            "aggregate": 138.0,
+            "ttft_ms": 4123.9
           },
           "12": {
-            "aggregate": 164.34,
-            "ttft_ms": 4424.2
+            "aggregate": 190.66,
+            "ttft_ms": 4205.8
           },
           "16": {
-            "aggregate": 203.0,
-            "ttft_ms": 6210.1
+            "aggregate": 197.11,
+            "ttft_ms": 5760.1
           }
         },
-        "prefix_ms": 2120.23,
-        "prefix_gain": 1.28
+        "prefix_ms": 1655.54,
+        "prefix_gain": 2.09
       },
       "quality": {
         "model": "muse",
@@ -615,7 +615,7 @@
         "topology": "local",
         "source": {
           "kind": "eval",
-          "sha256": "bdb4dfe2227d8e9c0da0e07a8cccd40faf76d2bb5c4eadf11bb8373609c60f97",
+          "sha256": "8ca59d53d5e70ee2bbfa2e9f26039a27289a9fd8f3e3192ad92b5e9b02401708",
           "revision": "cf561d3332ee9adbac5552023c09247365f4e9bf",
           "artifact": "bench/results/runs/muse1-low/eval.json",
           "measured_at": "2026-12-26T16:05:00Z"
@@ -664,60 +664,60 @@
         "topology": "local",
         "source": {
           "kind": "sse",
-          "sha256": "e74e4d57b87e70826ec082f65059c84062afb82c673d6538398481848b631fda",
+          "sha256": "fbe114653ef8b39ecd53d3ad5885353ee51e312d8f2f5d1901dfe557ed5ba815",
           "revision": "cf561d3332ee9adbac5552023c09247365f4e9bf",
           "artifact": "bench/results/runs/muse1-medium/speed.json",
-          "measured_at": "2026-12-27T12:43:03Z"
+          "measured_at": "2026-12-28T01:35:54Z"
         },
         "decode": {
-          "code_python": 70.55,
-          "code_rust": 66.2,
-          "chat_tech": 25.28,
-          "json_struct": 98.27,
-          "agentic_edit": 40.68
+          "code_python": 71.81,
+          "code_rust": 67.36,
+          "chat_tech": 25.68,
+          "json_struct": 99.92,
+          "agentic_edit": 41.35
         },
         "prefill": {
           "512": {
             "tokens": 609,
-            "tps": 2822.4
+            "tps": 2859.7
           },
           "1024": {
             "tokens": 1115,
-            "tps": 1694.0
+            "tps": 1705.4
           },
           "2048": {
             "tokens": 2123,
-            "tps": 1884.2
+            "tps": 1906.5
           },
           "4096": {
             "tokens": 4139,
-            "tps": 1946.1
+            "tps": 1957.9
           }
         },
         "concurrency": {
           "1": {
-            "aggregate": 12.11,
-            "ttft_ms": 15405.9
+            "aggregate": 14.68,
+            "ttft_ms": 12481.4
           },
           "4": {
-            "aggregate": 50.45,
-            "ttft_ms": 22085.8
+            "aggregate": 54.41,
+            "ttft_ms": 21229.6
           },
           "8": {
-            "aggregate": 77.38,
-            "ttft_ms": 35796.1
+            "aggregate": 86.08,
+            "ttft_ms": 34958.6
           },
           "12": {
-            "aggregate": 101.89,
-            "ttft_ms": 38427.7
+            "aggregate": 110.06,
+            "ttft_ms": 36982.6
           },
           "16": {
-            "aggregate": 128.21,
-            "ttft_ms": 44795.5
+            "aggregate": 122.01,
+            "ttft_ms": 45260.0
           }
         },
-        "prefix_ms": 5781.0,
-        "prefix_gain": 1.04
+        "prefix_ms": 11881.85,
+        "prefix_gain": 0.49
       },
       "quality": {
         "model": "muse",
@@ -725,7 +725,7 @@
         "topology": "local",
         "source": {
           "kind": "eval",
-          "sha256": "b5d1ba79f657f4fcfbc147d8da88cfd0c5fca89b5d8f47833e9e7893b0ac192d",
+          "sha256": "24eb4d8e54a107b19c5f70c711bc770d507841244e419fc515a009d927c22119",
           "revision": "cf561d3332ee9adbac5552023c09247365f4e9bf",
           "artifact": "bench/results/runs/muse1-medium/eval.json",
           "measured_at": "2026-12-26T18:21:00Z"

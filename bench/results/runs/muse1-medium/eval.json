@@ -87,6 +87,6 @@
   "engine_revision": "cf561d3332ee9adbac5552023c09247365f4e9bf",
   "stage1": {
     "artifact": "bench/results/runs/muse1/stage1_cf561d33.json",
-    "sha256": "ea9e04a927e0e592cd54d373f2c5eb604d0a61ea8f7c659493c14cc34af740b3"
+    "sha256": "d6acf157b0fb160ed4c48b9f55083f363a0969c249236c814aa7f23daed8dd70"
   }
 }
