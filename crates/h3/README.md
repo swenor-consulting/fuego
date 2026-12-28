@@ -119,11 +119,17 @@ Keep one recipe per root. `stack.json` is version `1` and contains `recipe`,
 `mode` (only `"merged"` is accepted), `upstream_repository`, `upstream_revision`,
 `adapter_sha256`, and `blocks`. `blocks` holds exactly 50 entries in ordinal
 order, each with integer `block` and the lowercase `bundle_sha256` of that
-block's `bundle.json`. `b00/` through `b49/` use the standalone block-bundle
-format above, with the corresponding ordinal in `block.json`. Export the same
-effective weights as the original (add the adapter, round once); loading
-never merges or casts weights. Use stable local files and pin the SHA-256 of
-the regular `stack.json` file independently.
+block's `bundle.json`. `b00/` through `b49/` use the block-bundle format above.
+When exporting a stack, write `block`, `mode: "merged"`, and `adapter_sha256`
+to each digest-checked `block.json`. The adapter digest must come from the
+adapter used to produce that block, not from an existing stack index. Each
+child must match the stack's declared adapter, base repository, and revision
+before upload. Re-export a stack whose blocks lack these fields; do not
+retrofit the declaration onto old weights. Standalone block cases can still
+use ordinal-only `block.json` pinned by the case. Export the same effective
+weights as the original (add the adapter, round once); loading never merges
+or casts weights. Use stable local files and pin the SHA-256 of the regular
+`stack.json` file independently.
 
 ```sh
 cargo run --locked --release -p fuego-h3 --bin h3-stack-check -- \

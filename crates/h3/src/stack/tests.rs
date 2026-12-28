@@ -18,6 +18,10 @@ struct Inventory {
 
 impl Inventory {
     fn new(recipe: Recipe) -> Self {
+        Self::with_last_block_adapter(recipe, Some(&"b".repeat(64)))
+    }
+
+    fn with_last_block_adapter(recipe: Recipe, last_adapter: Option<&str>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "fuego-h3-stack-{}-{}",
@@ -46,7 +50,16 @@ impl Inventory {
         let blocks: Vec<_> = (0..BLOCKS).map(|i| {
             let dir = root.join(format!("b{i:02}"));
             fs::create_dir(&dir).unwrap();
-            let config = format!("{{\"block\":{i}}}");
+            let mut config = json!({"block":i,"mode":"merged"});
+            let declared_adapter = if i == BLOCKS - 1 {
+                last_adapter
+            } else {
+                Some(adapter.as_str())
+            };
+            if let Some(digest) = declared_adapter {
+                config["adapter_sha256"] = json!(digest);
+            }
+            let config = config.to_string();
             fs::write(dir.join("LICENSE"), b"x").unwrap();
             fs::write(dir.join("block.json"), &config).unwrap();
             File::create(dir.join("weights.bin")).unwrap().set_len(size).unwrap();
@@ -86,7 +99,11 @@ fn preflights_the_last_block_and_refuses_one_byte_short_before_upload() {
     let sha256 = inventory.write_index();
     let stack = Stack::open(&inventory.root, &sha256).unwrap();
     let configs: u64 = (0..BLOCKS)
-        .map(|i| format!("{{\"block\":{i}}}").len() as u64)
+        .map(|i| {
+            fs::metadata(inventory.root.join(format!("b{i:02}/block.json")))
+                .unwrap()
+                .len()
+        })
         .sum();
     assert_eq!(stack.resident_bytes(), 64_557_184_000 + configs);
     let run_bytes = 4_528_653_106;
@@ -128,6 +145,34 @@ fn refuses_base_mode_and_wrong_ordinal_even_when_index_is_pinned() {
     assert_eq!(
         parse(&index),
         "H3 stack b49: wrong ordinal or invalid bundle digest"
+    );
+}
+
+#[test]
+fn rejects_a_different_adapter_in_a_pinned_block_at_the_correct_ordinal() {
+    let other = "c".repeat(64);
+    let inventory = Inventory::with_last_block_adapter(Recipe::Fl2va, Some(&other));
+    let err = Stack::open(&inventory.root, &inventory.write_index())
+        .err()
+        .unwrap();
+    assert_eq!(
+        err,
+        format!(
+            "H3 stack b49: expected mode \"merged\" and adapter {}, found mode \"merged\" and adapter {other:?}",
+            "b".repeat(64)
+        )
+    );
+}
+
+#[test]
+fn rejects_a_pinned_stack_block_without_exported_adapter_provenance() {
+    let inventory = Inventory::with_last_block_adapter(Recipe::Fl2va, None);
+    let err = Stack::open(&inventory.root, &inventory.write_index())
+        .err()
+        .unwrap();
+    assert_eq!(
+        err,
+        "H3 stack b49: block.json lacks mode or adapter_sha256; export the stack anew"
     );
 }
 

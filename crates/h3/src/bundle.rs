@@ -110,6 +110,8 @@ fn check_tensors<'a>(
 #[serde(deny_unknown_fields)]
 struct Config {
     block: u8,
+    mode: Option<String>,
+    adapter_sha256: Option<String>,
 }
 
 pub struct LoadedBlock<W> {
@@ -129,7 +131,7 @@ pub fn load<U: Upload>(
     run_bytes: u64,
 ) -> Result<LoadedBlock<U::Weight>, String> {
     let recipe = case.recipe;
-    let prepared = prepare_block(root, recipe, case.block, &case.bundle_sha256)?;
+    let prepared = prepare_block(root, recipe, case.block, &case.bundle_sha256, None)?;
     if prepared.identity().upstream_revision != case.source_revision {
         return Err("bundle upstream revision does not match H3 case".into());
     }
@@ -155,9 +157,21 @@ pub(crate) fn prepare_block(
     recipe: Recipe,
     index: u8,
     digest: &str,
+    stack_adapter: Option<&str>,
 ) -> Result<PreparedBundle, String> {
     let prepared = PreparedBundle::open_pinned(root, "h3", recipe.variant(), digest)?;
-    check_block(prepared.config("block.json")?, index)?;
+    let config: Config = prepared.config("block.json")?;
+    check_block(&config, index)?;
+    if let Some(expected) = stack_adapter {
+        let (Some(mode), Some(found)) = (config.mode, config.adapter_sha256) else {
+            return Err("block.json lacks mode or adapter_sha256; export the stack anew".into());
+        };
+        if mode != "merged" || found != expected {
+            return Err(format!(
+                "expected mode \"merged\" and adapter {expected}, found mode {mode:?} and adapter {found:?}"
+            ));
+        }
+    }
     check_tensors(recipe, prepared.tensors())?;
     Ok(prepared)
 }
@@ -173,7 +187,7 @@ pub(crate) fn load_prepared<U: Upload>(
     Ok(schema(recipe).map(|(name, _, _)| verified.weights.remove(name).unwrap().1))
 }
 
-fn check_block(config: Config, expected_index: u8) -> Result<(), String> {
+fn check_block(config: &Config, expected_index: u8) -> Result<(), String> {
     if config.block != expected_index {
         return Err(format!(
             "H3 case requests block {expected_index}, bundle contains block {}",
@@ -204,7 +218,7 @@ mod tests {
     fn refuses_a_bundle_config_for_another_block() {
         let config = serde_json::from_str(r#"{"block":1}"#).unwrap();
         assert_eq!(
-            check_block(config, 0).unwrap_err(),
+            check_block(&config, 0).unwrap_err(),
             "H3 case requests block 0, bundle contains block 1"
         );
     }

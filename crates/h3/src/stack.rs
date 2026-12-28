@@ -164,13 +164,25 @@ impl Stack {
     fn prepare(&self, pin: &BlockPin) -> Result<PreparedBundle, String> {
         let ordinal = pin.block;
         let path = self.root.join(format!("b{ordinal:02}"));
-        let block = prepare_block(&path, self.index.recipe, ordinal, &pin.bundle_sha256)
-            .map_err(|e| format!("H3 stack b{ordinal:02}: {e}"))?;
+        let block = prepare_block(
+            &path,
+            self.index.recipe,
+            ordinal,
+            &pin.bundle_sha256,
+            Some(&self.index.adapter_sha256),
+        )
+        .map_err(|e| format!("H3 stack b{ordinal:02}: {e}"))?;
         let identity = block.identity();
         if identity.upstream_repository != self.index.upstream_repository
             || identity.upstream_revision != self.index.upstream_revision
         {
-            return Err(format!("H3 stack b{ordinal:02}: model identity mismatch"));
+            return Err(format!(
+                "H3 stack b{ordinal:02}: expected base {}@{}, found {}@{}",
+                self.index.upstream_repository,
+                self.index.upstream_revision,
+                identity.upstream_repository,
+                identity.upstream_revision
+            ));
         }
         Ok(block)
     }
