@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "bench"), str(ROOT / "scripts")]
-from ci_gate import DEFAULT_MAX_DROP_PCT, GateError, check_generation, check_server, git, load_profiles  # noqa: E402
+from ci_gate import DEFAULT_MAX_DROP_PCT, GateError, check_generation, check_reply, check_server, git, load_profiles  # noqa: E402
 from ds1214_head_to_head import WORKLOADS, sse_chat  # noqa: E402
 from sse_reader import detect_model_info, http_open, loads_strict_json, strict_json_error_kind  # noqa: E402
 
@@ -96,14 +96,14 @@ def measure(url, build, commit):
             url, model, [{"role": "user", "content": "Say hello."}], 1,
             extra={"reasoning_effort": "none", "use_spec": False}, allow_empty_completion=True,
         )
-        check_generation(reset["finish_reason"], reset["timings"]["completion_tokens"], 1)
+        check_reply(reset, 1)
         for name, prompt, max_tokens in WORKLOADS:
             r = sse_chat(
                 url, model, [{"role": "user", "content": prompt}], max_tokens,
                 extra={"reasoning_effort": "none"},
             )
             t = r["timings"]
-            check_generation(r["finish_reason"], t["completion_tokens"], max_tokens)
+            check_reply(r, max_tokens)
             if server_pid() != pid:
                 raise GateError("the server changed during the measurement")
             if warmup:
@@ -181,7 +181,8 @@ def problem(sessions, max_drop_pct, expected=None, same_binary_ok=True):
         samples = [x for s in sessions for x in s["samples"] if x["workload"] == name]
         for x in samples:
             try:
-                check_generation(x.get("finish_reason"), x.get("generated_tokens"), budget)
+                check_generation(x.get("finish_reason"), x.get("generated_tokens"), budget,
+                                 visible=x.get("completion_tokens"), rounds=x.get("rounds"), has_text=True)
             except GateError as exc:
                 return f"{name}: {exc}"
         # The visible count is the numerator of client-observed tokens/s;
@@ -190,9 +191,6 @@ def problem(sessions, max_drop_pct, expected=None, same_binary_ok=True):
             seen = {x[key] for x in samples}
             if len(seen) != 1 or None in seen:
                 return f"{name}: requests differ in {key}: {', '.join(sorted(map(str, seen)))}"
-        if any(type(x["completion_tokens"]) is not int or not 0 < x["completion_tokens"] <= x["generated_tokens"]
-               for x in samples):
-            return f"{name}: visible count exceeds generated work or is not a positive integer"
         if any(x["rounds"] <= 0 or any(not (math.isfinite(x[f]) and x[f] > 0) for f in METRICS.values())
                for x in samples):
             return f"{name}: a request has no usable timing"

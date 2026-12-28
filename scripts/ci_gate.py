@@ -58,11 +58,21 @@ class GateError(Exception):
     """The run cannot start or continue: bad arguments, base ref or server."""
 
 
-def check_generation(finish, generated, budget):
-    """A cap claim needs a full generated count, not the visible SSE count."""
+def check_generation(finish, generated, budget, *, visible, rounds, has_text):
+    """Validate the budget and cross-check visible output against generated work."""
     if (finish not in ("stop", "length") or type(generated) is not int or not 0 <= generated <= budget
             or (finish == "length" and generated != budget)):
         raise GateError(f"incomplete comparison: generated {generated}/{budget} tokens with finish_reason={finish!r}")
+    if type(visible) is not int or not int(has_text) <= visible <= generated:
+        raise GateError(f"inconsistent completion: visible count {visible!r}, generated {generated}, text present {has_text}")
+    if generated == 0 and (rounds != 0 or finish != "stop"):
+        raise GateError(f"inconsistent completion: zero generated tokens with {rounds} rounds and finish_reason={finish!r}")
+
+
+def check_reply(reply, budget):
+    timings = reply["timings"]
+    check_generation(reply["finish_reason"], timings["completion_tokens"], budget,
+                     visible=reply["completion_tokens"], rounds=timings["rounds"], has_text=bool(reply["_text"]))
 
 
 def classify(files):

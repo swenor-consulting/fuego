@@ -206,7 +206,7 @@ class TestSpeed(unittest.TestCase):
 
     def test_requests_must_match(self):
         for key in ("prompt_sha256", "prompt_tokens", "completion_tokens", "cached_prefix_tokens"):
-            for value in (7, None):
+            for value in ((7,) if key == "completion_tokens" else (7, None)):
                 data = sessions()
                 for s in data:
                     if s["build"] == "head":
@@ -235,7 +235,7 @@ class TestSpeed(unittest.TestCase):
         for s in data[1:]:
             for sample in s["samples"]:
                 sample["completion_tokens"] = 257
-        self.check("inconclusive", "visible count exceeds generated work", data)
+        self.check("inconclusive", "inconsistent completion: visible count 257, generated 256", data)
 
     def test_spread(self):
         for field, label in (("decode_tps", "tok/s"), ("rounds_per_s", "rounds/s")):
@@ -489,8 +489,10 @@ class FakeServer(BaseHTTPRequestHandler):
             finish, text, ct = "stop", f"Calculation.\n{key}\n", 12
             if scenario == "quality-one-loss" and quality_index >= 24 and key == 405:
                 text = " "
-            if scenario in ("quality-prefill-stop", "quality-invalid-prefill-stop") and quality_index == 0:
-                suffix, ct, text = "specsched", 0, ""
+            if scenario in ("quality-prefill-stop", "quality-invalid-prefill-stop") and (
+                (width == 4 and key == 405) if model == self.deep_model else quality_index == 0
+            ):
+                suffix, ct, text = ("batch" if model == self.deep_model else "specsched"), 0, ""
                 if scenario == "quality-invalid-prefill-stop":
                     finish = "length"
             if scenario == "quality-two-loss" and quality_index >= 24 and key == 405:
@@ -514,6 +516,12 @@ class FakeServer(BaseHTTPRequestHandler):
                     finish = "stop"
             text = "word " * (ct - 1) + ("other" if mismatch else "word")
         generated = ct
+        if quality and scenario == "quality-zero-count" and quality_index >= 24 and key == 405:
+            generated = ct = 0
+        if quality and scenario == "quality-zero-visible" and quality_index == 0:
+            ct = 0
+        if quality and scenario == "quality-zero-rounds" and quality_index == 0:
+            generated, ct, text = 0, 0, ""
         if eos_pair and (scenario in ("eos-hidden-cap", "eos-stop-at-cap")
                          or (scenario == "eos-generated-difference" and spec)):
             generated = 64
@@ -521,6 +529,8 @@ class FakeServer(BaseHTTPRequestHandler):
             generated = 256
             ct = 255 if key == 405 else generated  # Muse can hide a generated control token.
         rounds = ct // 2 if spec else ct
+        if quality and scenario == "quality-zero-rounds" and quality_index == 0:
+            rounds = 1
         avg = (2.0 if spec else 1.0) if ct else 0.0
         if suffix == "specsched":
             avg = 1.0
@@ -811,7 +821,9 @@ class TestScript(unittest.TestCase):
         self.change()
         for scenario, detail in (
             ("quality-http-error", "HTTP 503"),
-            ("quality-invalid-prefill-stop", "unexpected decode mode tp1-specsched"),
+            ("quality-zero-visible", "C=1 quality task 1 incomplete: inconsistent completion: visible count 0, generated 12"),
+            ("quality-zero-rounds", "C=1 quality task 1 incomplete: inconsistent completion: zero generated tokens with 1 rounds"),
+            ("quality-invalid-prefill-stop", "incomplete comparison: generated 0/256 tokens with finish_reason='length'"),
             ("quality-width3", "C=4 quality group 1 incomplete: server did not prove draft acceptance at speculative batch width 4"),
         ):
             with self.subTest(scenario=scenario):
@@ -819,6 +831,20 @@ class TestScript(unittest.TestCase):
                 self.assertEqual(code, 1, out)
                 self.assertEqual(receipt["overall_status"], "INCOMPLETE")
                 self.assertIn(detail, receipt["exact_ar_parity"])
+
+    def test_quality_requires_generated_evidence_for_visible_answers_but_allows_empty_stops(self):
+        self.change()
+        for deep, profile in ((False, "muse1"), (True, "deep4-switch")):
+            with self.subTest(profile=profile):
+                code, out, receipt = self.run_gate(*self.serve(scenario="quality-zero-count", deep=deep),
+                                                   "--profile", profile, *self.speed(deep=deep))
+                self.assertEqual(code, 1, out)
+                self.assertIn("C=4 quality group 1 incomplete: inconsistent completion: visible count 0, generated 0",
+                              receipt["exact_ar_parity"])
+        code, out, receipt = self.run_gate(*self.serve(scenario="quality-prefill-stop", deep=True),
+                                           "--profile", "deep4-switch", *self.speed(deep=True))
+        self.assertEqual(code, 0, out)
+        self.assertIn("alone 24/24, four at a time 23/24", receipt["exact_ar_parity"])
 
     def test_quality_incomplete_group_keeps_previously_scored_misses(self):
         self.change()

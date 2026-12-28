@@ -13,7 +13,7 @@ import time
 import urllib.request
 import uuid
 
-from ci_gate import GateError, check_generation, get_json, model_family
+from ci_gate import GateError, check_reply, get_json, model_family
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 from sse_reader import http_open, mode_setup, sse_chat  # noqa: E402
@@ -147,13 +147,13 @@ def checked(result, setup, budget, *, spec, batch=False, force_length=True, allo
     # A quality reply may stop in prefill, before there is a decode mode.
     # It counts as a wrong answer and cannot supply the C4 width witness.
     finish, generated = result["finish_reason"], t["completion_tokens"]
+    check_reply(result, budget)
     prefill_stop = (spec and allow_empty and not force_length and prefill_path
                     and finish == "stop" and not result["_text"] and generated == t["rounds"] == 0)
     if not (right_path or prefill_stop):
         raise GateError(f"unexpected decode mode {mode}")
     if t["cached_prefix_tokens"] != 0:
         raise GateError("a cold comparison reused cached prompt tokens")
-    check_generation(finish, generated, budget)
     if (result["prompt_tokens"] <= 0 or (not allow_empty and not result["_text"].strip())
             or (force_length and finish != "length")):
         raise GateError(f"incomplete comparison: generated {generated}/{budget} tokens with finish_reason={finish!r}")
