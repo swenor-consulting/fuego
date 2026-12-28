@@ -31,6 +31,16 @@
         "speed": "bench/ds1214_head_to_head.py",
         "quality": "scripts/eval_fuego.py"
       }
+    },
+    "deep4-ring": {
+      "model_card": {
+        "label": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/08c8657f02291e11b6f6b63e0e16014f8e748518"
+      },
+      "harness": {
+        "speed": "bench/ds1214_head_to_head.py",
+        "quality": "scripts/eval_fuego.py"
+      }
     }
   },
   "speed": {

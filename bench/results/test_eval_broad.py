@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import stat
 import sys
 import tempfile
 import unittest
@@ -98,19 +99,182 @@ class TestRequestTimeoutAndManifests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         eval_broad.main()
 
-    def test_quality_v1_5_manifests_match_harness_and_validator(self):
+    def test_v16_manifests_pin_current_harness_without_changing_scoring(self):
         harness_sha = hashlib.sha256((ROOT / "scripts/eval_broad.py").read_bytes()).hexdigest()
-        efforts = ("none", "low", "medium", "high", "xhigh", "max", "adaptive", "enabled")
-        for eff in efforts:
-            fname = "quality_v1_5_protocol.json" if eff == "none" else f"quality_v1_5_protocol_{eff}.json"
-            p = ROOT / "bench/results" / fname
-            self.assertTrue(p.is_file(), f"missing {fname}")
-            data = json.loads(p.read_text(encoding="utf-8"))
-            self.assertEqual(data["protocol"], "quality_v1_5")
-            self.assertEqual(data["harness_sha256"], harness_sha)
-            self.assertEqual(data["decoding"]["reasoning_effort"], eff)
-            digest = hashlib.sha256(p.read_bytes()).hexdigest()
-            self.assertIn(digest, validate.allowed_protocol_shas_for_effort(eff))
+        for effort in validate.EFFORTS:
+            with self.subTest(effort=effort):
+                v15 = validate.load_local_protocol_manifest("quality_v1_5", effort)
+                v16 = validate.load_local_protocol_manifest("quality_v1_6", effort)
+                self.assertEqual(v16["harness_sha256"], harness_sha)
+                for key in ("version", "protocol", "protocol_id", "harness_sha256"):
+                    v16[key] = v15[key]
+                for suite, spec in v16["suites"].items():
+                    self.assertRegex(spec.pop("question_file_sha256"), r"\A[0-9a-f]{64}\Z")
+                gpqa = v16["suites"]["gpqa"]
+                self.assertEqual(gpqa["dataset"], "hendrydong/gpqa_diamond_mc")
+                self.assertEqual(gpqa["dataset_revision"], "284143babc24a94fbac45d143333b2307e64ff80")
+                for key in ("dataset", "dataset_url", "dataset_revision"):
+                    gpqa[key] = v15["suites"]["gpqa"][key]
+                self.assertEqual(v16, v15)
+
+
+class TestProtocolCLI(unittest.TestCase):
+    def setUp(self):
+        td = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(td)
+        self.answers = self.root / "private.jsonl"
+        self.summary = self.root / "eval.json"
+        manifest_path = self.root / "protocol.json"
+        manifest = validate.load_local_protocol_manifest("quality_v1_6", "enabled")
+        self.argv = [
+            "eval_broad.py", "--protocol", str(manifest_path), "--evaldata", td,
+            "--out", str(self.summary), "--reasoning-effort", "enabled",
+            "--temperature", "1.0", "--top-p", "0.95",
+        ]
+        rows_and_ids = {
+            "gpqa": ({"problem": "Synthetic choice", "solution": r"\boxed{A}"},
+                     hashlib.sha256(b"Synthetic choice").hexdigest()[:16]),
+            "mmlu_pro": ({"question_id": 1, "question": "Synthetic knowledge", "options": ["x", "y"], "answer": "A"}, "1"),
+            "ifeval": ({"key": 2, "prompt": "Synthetic instruction", "instruction_id_list": ["punctuation:no_comma"], "kwargs": [{}]}, "2"),
+            "livecodebench": ({"question_id": "code1", "question_content": "Synthetic code", "public_test_cases": "[]", "private_test_cases": "[]"}, "code1"),
+        }
+        for suite, (row, task_id) in rows_and_ids.items():
+            raw = (json.dumps(row) + "\n").encode()
+            (self.root / f"{suite}_v1_60.jsonl").write_bytes(raw)
+            manifest["suites"][suite].update(
+                total=1,
+                question_file_sha256=hashlib.sha256(raw).hexdigest(),
+                task_ids_sha256=hashlib.sha256(json.dumps([task_id]).encode()).hexdigest(),
+            )
+            self.argv.extend([f"--{suite.replace('_', '-')}", "1"])
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.enterContext(mock.patch.object(eval_broad, "langdetect", object()))
+        self.enterContext(mock.patch.object(eval_broad, "nltk", object()))
+        self.tokenize = self.enterContext(mock.patch.object(eval_broad, "_nltk_sent_tokenize"))
+        self.versions = {"langdetect": "1.0.9", "nltk": "3.9.1"}
+        self.enterContext(mock.patch.object(eval_broad, "version", side_effect=self.versions.__getitem__))
+        self.stdout = self.enterContext(mock.patch("sys.stdout", new=io.StringIO()))
+        self.http = self.enterContext(mock.patch("urllib.request.urlopen"))
+
+    def run_cli(self, *args, with_capture=True):
+        capture = ["--raw-answers-out", str(self.answers)] if with_capture else []
+        with mock.patch.object(sys, "argv", self.argv + capture + list(args)):
+            eval_broad.main()
+
+    def test_one_changed_byte_in_last_question_file_prevents_all_http_requests(self):
+        path = self.root / "livecodebench_v1_60.jsonl"
+        path.write_bytes(path.read_bytes().replace(b"Synthetic code", b"Synthetic Code"))
+        with self.assertRaisesRegex(RuntimeError, r"livecodebench_v1_60\.jsonl: question_file_sha256"):
+            self.run_cli()
+        self.http.assert_not_called()
+        self.assertFalse(self.summary.exists())
+
+    def test_wrong_nltk_version_stops_before_request(self):
+        self.versions["nltk"] = "3.10.4"
+        with self.assertRaisesRegex(RuntimeError, r"requires nltk==3\.9\.1; found 3\.10\.4"):
+            self.run_cli()
+        self.http.assert_not_called()
+
+    def test_missing_punkt_tab_stops_before_request(self):
+        self.tokenize.side_effect = LookupError("missing test resource")
+        with self.assertRaisesRegex(RuntimeError, "requires NLTK's English punkt_tab tokenizer data"):
+            self.run_cli()
+        self.http.assert_not_called()
+
+    def test_missing_capture_path_stops_before_request(self):
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", new=stderr), self.assertRaises(SystemExit) as exc:
+            self.run_cli(with_capture=False)
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("--protocol requires --raw-answers-out", stderr.getvalue())
+        self.http.assert_not_called()
+
+    def test_existing_capture_is_not_overwritten(self):
+        self.answers.write_bytes(b"keep")
+        with self.assertRaises(FileExistsError):
+            self.run_cli()
+        self.assertEqual(self.answers.read_bytes(), b"keep")
+        self.http.assert_not_called()
+
+    def fake_replies(self, advance):
+        bodies = []
+        requests = []
+
+        def urlopen(request, **_):
+            i = len(requests)
+            requests.append(json.loads(request.data))
+            reply = {
+                "choices": [{"message": {"content": r"\boxed{A}", "reasoning_content": "private fixture reasoning"},
+                             "finish_reason": "length" if i == 2 else "stop"}],
+                "timings": {"mode": "tp1-dflash2"},
+                "usage": {"prompt_tokens": 10, "completion_tokens": 3, "reasoning_tokens": 5},
+            }
+            body = json.dumps(reply) + "\n"
+            bodies.append(body)
+            advance(0.125)
+            return io.BytesIO(body.encode())
+
+        self.http.side_effect = urlopen
+        return requests, bodies
+
+    def test_capture_is_private_complete_and_outside_solve_clock(self):
+        clock = 0.0
+
+        def advance(seconds):
+            nonlocal clock
+            clock += seconds
+
+        requests, bodies = self.fake_replies(advance)
+        open_capture = eval_broad.open_private_answers
+
+        def slow_open(*args):
+            file = open_capture(*args)
+            write_line = file.write
+
+            def slow_write(data):
+                advance(0.5)
+                return write_line(data)
+
+            file.write = slow_write
+            return file
+
+        with mock.patch.object(eval_broad.time, "monotonic", side_effect=lambda: clock), \
+             mock.patch.object(eval_broad, "open_private_answers", side_effect=slow_open):
+            self.run_cli("--model", "m")
+        self.assertEqual(clock, 2.5)  # Four 125ms replies and four 500ms writes.
+        summary_text = self.summary.read_text()
+        summary = json.loads(summary_text)
+        self.assertEqual(summary["solve_time"]["total_ms"], 500.0)
+        self.assertEqual(summary["solve_time"]["by_suite_mean_ms"], dict.fromkeys(eval_broad.SUITES, 125.0))
+        self.assertEqual(summary["grader_environment"], {**self.versions, "langdetect_seed": 0, "nltk_tokenizer": "punkt_tab"})
+        self.assertEqual(summary["reply_tallies"], {
+            "modes": {"tp1-dflash2": 4}, "finish_reasons": {"stop": 3, "length": 1}, "seeded_requests": 4,
+        })
+        raw = self.answers.read_bytes()
+        self.assertEqual(stat.S_IMODE(self.answers.stat().st_mode), 0o600)
+        self.assertEqual([json.loads(line) for line in raw.splitlines()], [
+            {"index": i, "request": request, "reply": body}
+            for i, (request, body) in enumerate(zip(requests, bodies, strict=True))
+        ])
+        self.assertEqual(summary["raw_answers"], {"count": 4, "sha256": hashlib.sha256(raw).hexdigest()})
+        for private in ("Synthetic", "private fixture reasoning", str(self.answers)):
+            self.assertNotIn(private, summary_text + self.stdout.getvalue())
+
+    def test_capture_write_failure_aborts_without_summary(self):
+        self.fake_replies(lambda _: None)
+        open_capture = eval_broad.open_private_answers
+
+        def full_disk(*args):
+            file = open_capture(*args)
+            file.write = mock.Mock(side_effect=OSError("test disk full"))
+            return file
+
+        with mock.patch.object(eval_broad, "open_private_answers", side_effect=full_disk), \
+             self.assertRaisesRegex(OSError, "test disk full"):
+            self.run_cli("--model", "m")
+        self.assertEqual(self.http.call_count, 1)
+        self.assertFalse(self.summary.exists())
+        self.assertNotIn("SUMMARY_JSON:", self.stdout.getvalue())
 
 
 if __name__ == "__main__":

@@ -521,6 +521,52 @@ class TestArtifactClaims(unittest.TestCase):
         validate.REPORT.write_text(json.dumps(self.data))
         validate.validate()
 
+    def test_v16_requires_closed_evidence_and_consistent_reply_tallies(self):
+        sp, q, _, ev = self._build_v15_pair("none", "v16")
+        sha = validate.V16_MANIFEST_SHAS["none"]
+        ev["protocol_sha256"] = sha
+        ev["index_v1"]["protocol_sha256"] = sha
+        q["index_v1"]["protocol_sha256"] = sha
+        ev["grader_environment"] = copy.deepcopy(validate.load_local_protocol_manifest("quality_v1_6", "none")["dependencies"])
+        ev["raw_answers"] = {"count": 240, "sha256": "a" * 64}
+        truncated = sum(ev["truncated_count"].values())
+        ev["reply_tallies"] = {
+            "modes": {ev["mode"]: 240}, "finish_reasons": {"stop": 240 - truncated}, "seeded_requests": 0,
+        }
+        if truncated:
+            ev["reply_tallies"]["finish_reasons"]["length"] = truncated
+
+        def install(artifact):
+            self._rewrite_section(q, artifact, "bench/results/runs/muse1/eval_v16.json")
+            self.data["speed"]["muse1"] = sp
+            self.data["quality"]["muse1"] = q
+
+        install(ev)
+        validate.REPORT.write_text(json.dumps(self.data))
+        validate.validate()
+
+        for key in ("grader_environment", "raw_answers", "reply_tallies"):
+            with self.subTest(missing=key):
+                bad = dict(ev)
+                bad.pop(key)
+                install(bad)
+                self.reject(rf"missing required keys \['{key}'\]")
+        for key, update, error in (
+            ("grader_environment", {"nltk": "3.10.4"}, "grader_environment must match"),
+            ("raw_answers", {"count": 239}, "raw_answers must record 240 replies"),
+            ("raw_answers", {"sha256": "invalid"}, "raw_answers must record 240 replies"),
+            ("raw_answers", {"path": "private.jsonl"}, r"raw_answers: unexpected keys \['path'\]"),
+            ("reply_tallies", {"modes": {ev["mode"]: 239, "tp1-ar": 1}}, "modes must report the eval mode"),
+            ("reply_tallies", {"modes": {"tp1-ar": 240}}, "modes must report the eval mode"),
+            ("reply_tallies", {"finish_reasons": {"stop": 239}}, "finish_reasons must total 240 replies"),
+            ("reply_tallies", {"finish_reasons": {"length": 240}}, "length count must match truncated_count"),
+            ("reply_tallies", {"seeded_requests": 1}, "seeded_requests must be 0"),
+        ):
+            with self.subTest(update=update):
+                bad = {**ev, key: {**ev[key], **update}}
+                install(bad)
+                self.reject(error)
+
     def test_v15_wrong_effort_digest_rejected(self):
         low_sha = hashlib.sha256((validate.ROOT / "bench/results/quality_v1_5_protocol_low.json").read_bytes()).hexdigest()
         med_sha = hashlib.sha256((validate.ROOT / "bench/results/quality_v1_5_protocol_medium.json").read_bytes()).hexdigest()
@@ -534,7 +580,7 @@ class TestArtifactClaims(unittest.TestCase):
         self.data["variants"] = {
             "muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp_med, "quality": q_med}
         }
-        self.reject("variants.muse1-medium: protocol_sha256 must match quality_v1_5 for effort medium")
+        self.reject("variants.muse1-medium: protocol_sha256 must match quality_v1_5 or quality_v1_6 for effort medium")
 
         # Profile: none profile using v1_5 medium digest is refused.
         self.data.pop("variants", None)
@@ -545,7 +591,7 @@ class TestArtifactClaims(unittest.TestCase):
         self._rewrite_section(q_none, ev_none, "bench/results/runs/muse1/eval_wrong_eff_prof.json")
         self.data["speed"]["muse1"] = sp_none
         self.data["quality"]["muse1"] = q_none
-        self.reject("ready profile muse1: protocol_sha256 must match quality_v1_5 for effort none")
+        self.reject("ready profile muse1: protocol_sha256 must match quality_v1_5 or quality_v1_6 for effort none")
 
     def test_ready_variant_and_profile_quality_rules(self):
         # Missing quality artifact

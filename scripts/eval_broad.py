@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """Fuego Quality v1 (FIRE Score) evaluator for OpenAI-compatible HTTP servers.
 
-Evaluates deterministic, stratified 60-item suites pinned by bench/results/quality_v1_protocol.json:
+Evaluates deterministic, stratified 60-item suites pinned by bench/results/quality_v1_6_protocol.json:
   - Knowledge:             MMLU-Pro (60 items across all 14 categories, accuracy)
   - Reasoning:             GPQA Diamond (60 items, accuracy)
   - Coding:                LiveCodeBench v6 (30 AtCoder stdin + 30 LeetCode functional, all tests, pass@1)
   - Instruction Following: IFEval (60 items across all 25 instruction types, strict prompt accuracy)
 
-In --protocol mode, enforces exact harness_sha256, pinned langdetect/nltk dependencies, decoding settings,
-and runtime task_ids_sha256 verification before scoring.
+Protocol mode verifies the harness, grader environment, decoding and question
+files before inference, and keeps request/reply records outside the checkout.
 """
 import argparse
 import base64
 import hashlib
+import io
 import json
 import math
+import os
 import pickle
 import re
 import subprocess
@@ -23,6 +25,9 @@ import tempfile
 import time
 import urllib.request
 import zlib
+from collections import Counter
+from importlib.metadata import PackageNotFoundError, version
+from itertools import islice
 from pathlib import Path
 
 try:
@@ -42,6 +47,11 @@ except Exception:
     _nltk_sent_tokenize = None
 
 
+SUITES = ("gpqa", "mmlu_pro", "ifeval", "livecodebench")
+LANGDETECT_SEED = 0
+NLTK_TOKENIZER = "punkt_tab"
+
+
 def detect_model(base_url: str) -> str:
     req = urllib.request.Request(f"{base_url.rstrip('/')}/v1/models")
     with urllib.request.urlopen(req, timeout=15) as r:
@@ -52,7 +62,7 @@ def detect_model(base_url: str) -> str:
 def post_chat(base_url: str, model: str, messages, max_tokens: int = 4096,
               temperature: float = 0.0, top_p: float = 1.0, use_spec: bool = True,
               reasoning_effort: str = "none", seed: int | None = None,
-              timeout: float = 1800.0):
+              timeout: float = 1800.0, capture=None):
     if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError(f"timeout must be finite > 0, got {timeout!r}")
     payload = {
@@ -76,7 +86,10 @@ def post_chat(base_url: str, model: str, messages, max_tokens: int = 4096,
     with urllib.request.urlopen(req, timeout=timeout) as r:
         raw = r.read()
     elapsed_ms = (time.monotonic() - t0) * 1000.0
-    return json.loads(raw.decode("utf-8")), elapsed_ms
+    reply = raw.decode("utf-8")
+    if capture is not None:
+        capture(payload, reply)
+    return json.loads(reply), elapsed_ms
 
 
 def extract_choice(text: str, valid_letters: str) -> str:
@@ -160,7 +173,7 @@ def check_response_language(text: str, lang: str) -> bool:
     if _langdetect_detect is None or DetectorFactory is None:
         raise RuntimeError("langdetect is required for strict IFEval language grading")
     # Re-seed deterministically before each call so grading is order-independent.
-    DetectorFactory.seed = 0
+    DetectorFactory.seed = LANGDETECT_SEED
     try:
         got = _langdetect_detect(t).lower()
         target = lang.lower()
@@ -432,16 +445,63 @@ def verify_task_ids_digest(suite_name: str, rows: list, protocol: dict) -> str:
     return digest
 
 
+def load_suite(evaldata: Path, suite: str, count: int, protocol: dict | None) -> list:
+    path = evaldata / f"{suite}_v1_60.jsonl"
+    if protocol is None:
+        with path.open(encoding="utf-8") as lines:
+            return [json.loads(line) for line in islice(lines, count)]
+
+    raw = path.read_bytes()
+    expected = protocol["suites"][suite]["question_file_sha256"]
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != expected:
+        raise RuntimeError(f"{path.name}: question_file_sha256 {digest} != protocol {expected}")
+    with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8") as lines:
+        return [json.loads(line) for line in lines]
+
+
+def verify_grader(dependencies: dict) -> dict:
+    observed = {}
+    for package, module in (("langdetect", langdetect), ("nltk", nltk)):
+        try:
+            actual = version(package) if module is not None else "not importable"
+        except PackageNotFoundError:
+            actual = "distribution metadata not installed"
+        expected = dependencies[package]
+        if actual != expected:
+            raise RuntimeError(f"Protocol requires {package}=={expected}; found {actual}.")
+        observed[package] = actual
+    observed.update(langdetect_seed=LANGDETECT_SEED, nltk_tokenizer=NLTK_TOKENIZER)
+    for key in ("langdetect_seed", "nltk_tokenizer"):
+        if observed[key] != dependencies[key]:
+            raise RuntimeError(f"Protocol requires {key}={dependencies[key]!r}; harness uses {observed[key]!r}.")
+    try:
+        # Exercise the tokenizer's actual resource lookup and loading before inference.
+        _nltk_sent_tokenize("Tokenizer preflight.")
+    except (LookupError, OSError):
+        raise RuntimeError(f"Protocol requires NLTK's English {NLTK_TOKENIZER} tokenizer data.") from None
+    return observed
+
+
+def open_private_answers(path_arg: str, summary_path: str | None):
+    path = Path(path_arg)
+    directory = path.parent.resolve()
+    repo = Path(__file__).resolve().parents[1]
+    if directory.is_relative_to(repo) or any((p / ".git").exists() for p in (directory, *directory.parents)):
+        raise ValueError("--raw-answers-out must be outside Git worktrees")
+    path = directory / path.name
+    if summary_path and path == Path(summary_path).resolve():
+        raise ValueError("--raw-answers-out and --out must be different files")
+    # Exclusive creation refuses existing files, including symbolic links.
+    return open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600))
+
+
 def enforce_protocol(protocol: dict, args):
-    # 1. Verify exact harness digest
     self_sha = hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()
     expected_sha = protocol.get("harness_sha256", "")
     if self_sha != expected_sha:
         raise RuntimeError(f"harness_sha256 mismatch: got {self_sha}, protocol requires {expected_sha}")
-    # 2. Verify pinned grading dependencies
-    if langdetect is None or nltk is None:
-        raise RuntimeError("Protocol mode requires pinned langdetect and nltk packages")
-    # 3. Enforce decoding parameters
+    # Enforce decoding parameters.
     dec = protocol["decoding"]
     if args.reasoning_effort != dec["reasoning_effort"]:
         raise RuntimeError(f"reasoning_effort {args.reasoning_effort!r} != protocol {dec['reasoning_effort']!r}")
@@ -449,15 +509,11 @@ def enforce_protocol(protocol: dict, args):
         raise RuntimeError(f"temperature {args.temperature} != protocol {dec['temperature']}")
     if abs(args.top_p - float(dec.get("top_p", 1.0))) > 1e-6:
         raise RuntimeError(f"top_p {args.top_p} != protocol {dec.get('top_p', 1.0)}")
-    # 4. Enforce full suite counts when all suites are required
-    for s_key, flag_val in [
-        ("mmlu_pro", args.mmlu_pro),
-        ("gpqa", args.gpqa),
-        ("livecodebench", args.livecodebench),
-        ("ifeval", args.ifeval),
-    ]:
-        if flag_val != protocol["suites"][s_key]["total"]:
-            raise RuntimeError(f"Protocol mode requires {s_key}={protocol['suites'][s_key]['total']}, got {flag_val}")
+    for suite in SUITES:
+        actual = getattr(args, suite)
+        expected = protocol["suites"][suite]["total"]
+        if actual != expected:
+            raise RuntimeError(f"Protocol mode requires {suite}={expected}, got {actual}")
 
 
 def main():
@@ -465,7 +521,8 @@ def main():
     ap.add_argument("--url", default="http://127.0.0.1:18080")
     ap.add_argument("--model", default=None)
     ap.add_argument("--evaldata", default="/tmp/evaldata")
-    ap.add_argument("--protocol", default=None, help="Path to bench/results/quality_v1_protocol.json")
+    ap.add_argument("--protocol", default=None, help="Path to a matching quality protocol manifest")
+    ap.add_argument("--raw-answers-out", help="Required with --protocol: new private JSONL file outside Git")
     ap.add_argument("--gpqa", type=int, default=0)
     ap.add_argument("--mmlu-pro", type=int, default=0)
     ap.add_argument("--ifeval", type=int, default=0)
@@ -486,15 +543,41 @@ def main():
     if not math.isfinite(args.request_timeout) or args.request_timeout <= 0:
         raise ValueError(f"--request-timeout must be finite > 0, got {args.request_timeout!r}")
 
-    protocol = None
-    protocol_sha256 = None
-    if args.protocol:
-        p = Path(args.protocol)
-        raw_p = p.read_bytes()
-        protocol_sha256 = hashlib.sha256(raw_p).hexdigest()
-        protocol = json.loads(raw_p.decode("utf-8"))
-        enforce_protocol(protocol, args)
+    if args.protocol and not args.raw_answers_out:
+        ap.error("--protocol requires --raw-answers-out")
+    if args.raw_answers_out and not args.protocol:
+        ap.error("--raw-answers-out requires --protocol")
 
+    if args.protocol:
+        raw_p = Path(args.protocol).read_bytes()
+        protocol = json.loads(raw_p)
+        enforce_protocol(protocol, args)
+        grader = verify_grader(protocol["dependencies"])
+        with open_private_answers(args.raw_answers_out, args.out) as raw_answers:
+            os.fchmod(raw_answers.fileno(), 0o600)
+            summary = evaluate(args, protocol, raw_answers)
+            raw_answers.flush()
+            os.fsync(raw_answers.fileno())
+        summary["grader_environment"] = grader
+        protocol_sha256 = hashlib.sha256(raw_p).hexdigest()
+        summary["protocol_sha256"] = protocol_sha256
+        if args.weights_revision and args.quantization:
+            summary["index_v1"] = {
+                "protocol_sha256": protocol_sha256,
+                "weights_revision": args.weights_revision,
+                "quantization": args.quantization,
+            }
+    else:
+        summary = evaluate(args, None, None)
+
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2)
+            f.write("\n")
+    print("\nSUMMARY_JSON:" + json.dumps(summary), flush=True)
+
+
+def evaluate(args, protocol, raw_answers):
     max_tok_map = protocol["decoding"]["max_tokens"] if protocol else {
         "mmlu_pro": args.max_tokens,
         "gpqa": args.max_tokens,
@@ -502,22 +585,59 @@ def main():
         "ifeval": args.max_tokens,
     }
 
+    suites = {}
+    digests = {}
+    for suite in SUITES:
+        count = getattr(args, suite)
+        if count > 0:
+            rows = load_suite(Path(args.evaldata), suite, count, protocol)
+            suites[suite] = rows
+            digests[suite] = verify_task_ids_digest(suite, rows, protocol)
+
     model = args.model or detect_model(args.url)
     mode_name = ""
     scores = {}
-    digests = {}
-    truncated_count = {}
+    truncated_count = dict.fromkeys(suites, 0)
+    modes = Counter()
+    finish_reasons = Counter()
+    seeded_requests = answer_count = 0
+    answer_digest = hashlib.sha256() if raw_answers is not None else None
     rsn_stats = {"requests": 0, "reported": 0, "nonzero": 0, "total_tokens": 0, "max_tokens": 0}
     tok_stats = {"requests": 0, "reported": 0, "input_tokens": 0, "output_tokens": 0, "max_input_tokens": 0}
     solve_ms_by_suite: dict[str, list[float]] = {}
 
-    def record_telemetry(resp: dict, suite_key: str, elapsed_ms: float):
+    def capture(request, reply):
+        nonlocal seeded_requests, answer_count
+        line = (json.dumps({"index": answer_count, "request": request, "reply": reply}) + "\n").encode("utf-8")
+        raw_answers.write(line)
+        raw_answers.flush()
+        answer_digest.update(line)
+        answer_count += 1
+        seeded_requests += "seed" in request
+
+    def ask_question(suite_key, messages, seed):
         nonlocal mode_name
+        resp, elapsed_ms = post_chat(
+            args.url, model, messages, max_tokens=max_tok_map[suite_key], temperature=args.temperature,
+            top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed, timeout=args.request_timeout,
+            capture=capture if raw_answers is not None else None,
+        )
         solve_ms_by_suite.setdefault(suite_key, []).append(float(elapsed_ms))
-        mode_name = resp.get("timings", {}).get("mode", mode_name)
-        ch0 = (resp.get("choices") or [{}])[0]
-        if ch0.get("finish_reason") == "length":
-            truncated_count[suite_key] = truncated_count.get(suite_key, 0) + 1
+        mode = (resp.get("timings") or {}).get("mode")
+        finish_reason = (resp.get("choices") or [{}])[0].get("finish_reason")
+        if protocol is not None:
+            if not isinstance(mode, str) or not mode:
+                raise RuntimeError("Protocol requires timings.mode on every reply.")
+            if mode_name and mode != mode_name:
+                raise RuntimeError("Protocol requires one server mode throughout the run.")
+            if finish_reason not in ("stop", "length"):
+                raise RuntimeError("Protocol requires finish_reason stop or length on every reply.")
+            modes[mode] += 1
+            finish_reasons[finish_reason] += 1
+        if mode is not None:
+            mode_name = mode
+        if finish_reason == "length":
+            truncated_count[suite_key] += 1
         u = resp.get("usage") or {}
         rsn_stats["requests"] += 1
         tok_stats["requests"] += 1
@@ -539,12 +659,10 @@ def main():
             tok_stats["output_tokens"] += ct
             if pt > tok_stats["max_input_tokens"]:
                 tok_stats["max_input_tokens"] = pt
+        return resp
 
-    if args.gpqa > 0:
-        path = f"{args.evaldata}/gpqa_v1_60.jsonl"
-        rows = [json.loads(l) for _, l in zip(range(args.gpqa), open(path, encoding="utf-8"))]
-        digests["gpqa"] = verify_task_ids_digest("gpqa", rows, protocol)
-        truncated_count["gpqa"] = 0
+    if "gpqa" in suites:
+        rows = suites["gpqa"]
         ok = 0
         for i, r in enumerate(rows):
             msgs = [
@@ -552,8 +670,7 @@ def main():
                 {"role": "user", "content": r["problem"]},
             ]
             seed = (1000 + i) if args.temperature > 0.0 else None
-            resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["gpqa"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed, timeout=args.request_timeout)
-            record_telemetry(resp, "gpqa", elapsed_ms)
+            resp = ask_question("gpqa", msgs, seed)
             ans = resp["choices"][0]["message"].get("content") or ""
             gold = extract_choice(r["solution"], "ABCD")
             pred = extract_choice(ans, "ABCD")
@@ -563,11 +680,8 @@ def main():
                 print(f"[{args.label}] GPQA {i+1}/{len(rows)}: acc={ok}/{i+1} trunc={truncated_count['gpqa']}", flush=True)
         scores["gpqa"] = [ok, len(rows)]
 
-    if args.mmlu_pro > 0:
-        path = f"{args.evaldata}/mmlu_pro_v1_60.jsonl"
-        rows = [json.loads(l) for _, l in zip(range(args.mmlu_pro), open(path, encoding="utf-8"))]
-        digests["mmlu_pro"] = verify_task_ids_digest("mmlu_pro", rows, protocol)
-        truncated_count["mmlu_pro"] = 0
+    if "mmlu_pro" in suites:
+        rows = suites["mmlu_pro"]
         letters = "ABCDEFGHIJ"
         ok = 0
         for i, r in enumerate(rows):
@@ -577,8 +691,7 @@ def main():
                 {"role": "user", "content": f"{r['question']}\n\n{opts}"},
             ]
             seed = (2000 + i) if args.temperature > 0.0 else None
-            resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["mmlu_pro"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed, timeout=args.request_timeout)
-            record_telemetry(resp, "mmlu_pro", elapsed_ms)
+            resp = ask_question("mmlu_pro", msgs, seed)
             ans = resp["choices"][0]["message"].get("content") or ""
             gold = str(r["answer"]).strip().upper()
             pred = extract_choice(ans, letters[: len(r["options"])])
@@ -588,17 +701,13 @@ def main():
                 print(f"[{args.label}] MMLU-Pro {i+1}/{len(rows)}: acc={ok}/{i+1} trunc={truncated_count['mmlu_pro']}", flush=True)
         scores["mmlu_pro"] = [ok, len(rows)]
 
-    if args.ifeval > 0:
-        path = f"{args.evaldata}/ifeval_v1_60.jsonl"
-        rows = [json.loads(l) for _, l in zip(range(args.ifeval), open(path, encoding="utf-8"))]
-        digests["ifeval"] = verify_task_ids_digest("ifeval", rows, protocol)
-        truncated_count["ifeval"] = 0
+    if "ifeval" in suites:
+        rows = suites["ifeval"]
         ok = 0
         for i, r in enumerate(rows):
             msgs = [{"role": "user", "content": r["prompt"]}]
             seed = (3000 + i) if args.temperature > 0.0 else None
-            resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["ifeval"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed, timeout=args.request_timeout)
-            record_telemetry(resp, "ifeval", elapsed_ms)
+            resp = ask_question("ifeval", msgs, seed)
             ans = resp["choices"][0]["message"].get("content") or ""
             all_ok = True
             for iid, kw in zip(r["instruction_id_list"], r["kwargs"]):
@@ -611,11 +720,8 @@ def main():
                 print(f"[{args.label}] IFEval {i+1}/{len(rows)}: strict_prompt={ok}/{i+1} trunc={truncated_count['ifeval']}", flush=True)
         scores["ifeval"] = [ok, len(rows)]
 
-    if args.livecodebench > 0:
-        path = f"{args.evaldata}/livecodebench_v1_60.jsonl"
-        rows = [json.loads(l) for _, l in zip(range(args.livecodebench), open(path, encoding="utf-8"))]
-        digests["livecodebench"] = verify_task_ids_digest("livecodebench", rows, protocol)
-        truncated_count["livecodebench"] = 0
+    if "livecodebench" in suites:
+        rows = suites["livecodebench"]
         ok = 0
         for i, r in enumerate(rows):
             starter = (r.get("starter_code") or "").strip()
@@ -627,8 +733,7 @@ def main():
                 user_msg = r["question_content"]
             msgs = [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}]
             seed = (4000 + i) if args.temperature > 0.0 else None
-            resp, elapsed_ms = post_chat(args.url, model, msgs, max_tokens=max_tok_map["livecodebench"], temperature=args.temperature, top_p=args.top_p, reasoning_effort=args.reasoning_effort, seed=seed, timeout=args.request_timeout)
-            record_telemetry(resp, "livecodebench", elapsed_ms)
+            resp = ask_question("livecodebench", msgs, seed)
             ans = resp["choices"][0]["message"].get("content") or ""
             code = extract_python_block(ans)
             if check_livecodebench(r, code):
@@ -637,7 +742,7 @@ def main():
                 print(f"[{args.label}] LiveCodeBench {i+1}/{len(rows)}: pass@1={ok}/{i+1} trunc={truncated_count['livecodebench']}", flush=True)
         scores["livecodebench"] = [ok, len(rows)]
 
-    all_solve_ms = [ms for s in ("gpqa", "mmlu_pro", "ifeval", "livecodebench") for ms in solve_ms_by_suite.get(s, [])]
+    all_solve_ms = [ms for values in solve_ms_by_suite.values() for ms in values]
     solve_time = None
     if all_solve_ms:
         sorted_ms = sorted(all_solve_ms)
@@ -659,8 +764,7 @@ def main():
             "p90_ms": round(sorted_ms[p90_idx], 3),
             "by_suite_mean_ms": {
                 s: round(sum(solve_ms_by_suite[s]) / len(solve_ms_by_suite[s]), 3)
-                for s in ("gpqa", "mmlu_pro", "ifeval", "livecodebench")
-                if solve_ms_by_suite.get(s)
+                for s in solve_ms_by_suite
             },
         }
 
@@ -677,8 +781,13 @@ def main():
     }
     if solve_time is not None:
         summary["solve_time"] = solve_time
-    if protocol_sha256:
-        summary["protocol_sha256"] = protocol_sha256
+    if raw_answers is not None:
+        summary["raw_answers"] = {"count": answer_count, "sha256": answer_digest.hexdigest()}
+        summary["reply_tallies"] = {
+            "modes": dict(modes),
+            "finish_reasons": dict(finish_reasons),
+            "seeded_requests": seeded_requests,
+        }
     if args.topology:
         summary["topology"] = args.topology
     if args.merge_diagnostic:
@@ -693,17 +802,7 @@ def main():
             summary["scores"]["gsm8k"] = [diag["gsm8k_correct"], diag["gsm8k_total"]]
         if "humaneval_pass" in diag and "humaneval_total" in diag:
             summary["scores"]["humaneval"] = [diag["humaneval_pass"], diag["humaneval_total"]]
-    if protocol_sha256 and args.weights_revision and args.quantization:
-        summary["index_v1"] = {
-            "protocol_sha256": protocol_sha256,
-            "weights_revision": args.weights_revision,
-            "quantization": args.quantization,
-        }
-    if args.out:
-        with open(args.out, "w", encoding="utf-8") as f:
-            json.dump(summary, f, indent=2)
-            f.write("\n")
-    print("\nSUMMARY_JSON:" + json.dumps(summary), flush=True)
+    return summary
 
 
 if __name__ == "__main__":

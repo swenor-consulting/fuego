@@ -32,13 +32,24 @@ Quality records use exact `[passed, total]` integer pairs across the six standar
 - `gpqa`: Graduate-level science reasoning (GPQA Diamond)
 - `livecodebench`: Competitive coding (LiveCodeBench)
 
-**GPQA source correction.** The frozen `quality_v1_*_protocol*.json` manifests name `fingertap/GPQA-Diamond` in `dataset`, `dataset_url`, and `dataset_revision`. The actual source was [`hendrydong/gpqa_diamond_mc` at `284143babc24a94fbac45d143333b2307e64ff80`](https://huggingface.co/datasets/hendrydong/gpqa_diamond_mc/tree/284143babc24a94fbac45d143333b2307e64ff80): the same question stems, options, and correct answers, with a different option order and prompt layout. The 60-row file was reproduced byte for byte: sort the 198 source rows by ascending SHA-256 of `fuego-quality-v1:` followed by the 64-character lowercase SHA-256 of the UTF-8 `problem` text, take the first 60, and write `solution`, `problem`, and `domain` in that order using Python's default `json.dumps` with a newline after every row. The file SHA-256 is `0fdf5c9ccd2283778103f96783354e731721be5466103d5e302daa11eb0c9d2b`. This corrects attribution only; the inputs, scores, and frozen manifest bytes are unchanged. The next protocol version will name the correct source and verify the full digest of each question file.
+**GPQA source correction.** Manifests through v1.5 named `fingertap/GPQA-Diamond`, which has the same question stems, options, and correct answers but a different option order and prompt layout. v1.6 names the actual source, `hendrydong/gpqa_diamond_mc`. The questions, scores, and frozen manifest bytes are unchanged.
+
+### Stage 2 question files
+
+v1.6 pins the exact bytes of all four existing JSONL files under each suite's `question_file_sha256`. The selection key in the reproduced recipes is ascending SHA-256 of the UTF-8 string `fuego-quality-v1:` followed by the identifier. Write one JSON object per line, including a final LF.
+
+| File | Pinned source and split | Selection, order and writing |
+| --- | --- | --- |
+| `gpqa_v1_60.jsonl` | [`hendrydong/gpqa_diamond_mc@284143b`](https://huggingface.co/datasets/hendrydong/gpqa_diamond_mc/tree/284143babc24a94fbac45d143333b2307e64ff80), `test` | Identifier: the 64 lowercase hex characters of SHA-256 of the UTF-8 `problem`. First 60 of 198 by selection key; write `solution`, `problem`, `domain` in that order with Python's default `json.dumps`. Reproduced byte for byte. |
+| `mmlu_pro_v1_60.jsonl` | [`TIGER-Lab/MMLU-Pro@b189ec7`](https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro/tree/b189ec765aa7ed75c8acfea42df31fdae71f97be), `test` | Identifier: `question_id`. Five questions each for math, physics, chemistry and law; four from each of the other ten categories. The selected fields were verified against the source, including option order and answer keys, but the exact historical selection/order and serialization were not independently reproduced. Use the existing pinned file, not a resample. |
+| `ifeval_v1_60.jsonl` | [`google/IFEval@966cd89`](https://huggingface.co/datasets/google/IFEval/tree/966cd89545d6b6acfd7638bc708b98261ca58e84), `train` | Identifier: `key`. First 60 of 541 by selection key; retain upstream fields and field order, using Python's default `json.dumps`. Reproduced byte for byte. |
+| `livecodebench_v1_60.jsonl` | [`livecodebench/code_generation_lite@0fe84c3`](https://huggingface.co/datasets/livecodebench/code_generation_lite/tree/0fe84c3912ea0c4d4a78037083943e8f0c4dd505), `test6` | Identifier: `question_id`. AtCoder then LeetCode; within each platform, easy then medium then hard. First 10 per group by selection key; retain upstream fields and field order, using Python's default `json.dumps`. Reproduced byte for byte. |
 
 `exact_match_ar` (boolean) records verified token-for-token greedy parity against standard autoregressive decoding and is kept distinct from task quality scores. Optional `reference_scores` record published upstream model-card numbers for the same suites.
 
 ## References
 
-Top-level `references` maps each model key (`muse`, `deep`) to:
+Top-level `references` maps each model key (`muse`, `deep`) to the common reference. Prefer `references.deep4-ring` for the historical ring profile: it measured the 1017 checkpoint, not the current 1214 checkpoint. Each reference has:
 
 - `model_card`: Official upstream Hugging Face or release page (`label`, `url`), plus optional `drafter_card` when a separate draft checkpoint is required.
 - `harness`: Exact repository paths to the speed and quality harnesses (`speed`, `quality`).

@@ -467,8 +467,8 @@ class FixtureEnv:
         model_k, sparks, topo = validate.PROFILES[profile]
         model_id = {"muse": "muse-glimmer-1.5-30b-nvfp4", "deep": "deepseek-v4.1-flash"}[model_k]
         mode = f"tp{sparks}-dflash2" if model_k == "muse" else f"ds1214-tp4-{topo}-dspark"
-        proto_sha, proto_path = validate.v15_protocol_manifest_for_effort(effort)
-        proto = json.loads(proto_path.read_text(encoding="utf-8"))
+        proto_sha = validate.V15_MANIFEST_SHAS[effort]
+        proto = validate.load_local_protocol_manifest("quality_v1_5", effort)
         task_ids = {sk: proto["suites"][sk]["task_ids_sha256"] for sk in validate.FIRE_SUITES}
         is_think = effort != "none"
         return {
@@ -1233,7 +1233,7 @@ def _mut_proto_non_v15(f: FixtureEnv):
     f.sync_all()
 
 def _mut_proto_wrong_effort_v15(f: FixtureEnv):
-    none_sha, _ = validate.v15_protocol_manifest_for_effort("none")
+    none_sha = validate.V15_MANIFEST_SHAS["none"]
     f.eval_med_art["protocol_sha256"] = none_sha
     f.eval_med_art["index_v1"]["protocol_sha256"] = none_sha
     f.sync_all()
@@ -2043,8 +2043,8 @@ def _mut_stage4_bad_version(f: FixtureEnv):
     f.stage4_art["version"] = 2
     f.sync_all()
 
-def _mut_v15_unused_manifest_drifted(f: FixtureEnv):
-    p = f.root / "bench/results/quality_v1_5_protocol_enabled.json"
+def _mut_v16_unused_manifest_drifted(f: FixtureEnv):
+    p = f.root / "bench/results/quality_v1_6_protocol_enabled.json"
     p.write_bytes(p.read_bytes() + b"\n")
 
 def _mut_cloud_eval_wrong_provider_clock(f: FixtureEnv):
@@ -2449,11 +2449,11 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
     ),
     # Row 3
     (
-        "all eight `quality_v1_5` manifests verified against `V15_MANIFEST_SHAS` on every `validate.py` run, and `protocol_sha256` in `v1.json` `index_v1` and `eval.json` matches the pinned `quality_v1_5` manifest for the entry's `reasoning_effort`",
+        "the eight manifests for each local revision (`quality_v1_5` and `quality_v1_6`) verified against their pinned digests on every `validate.py` run, and `protocol_sha256` in `v1.json` `index_v1` and `eval.json` matches a pinned local manifest for the entry's `reasoning_effort`",
         [
-            ("unused on-disk quality_v1_5 manifest drifted", _mut_v15_unused_manifest_drifted, r"manifest SHA-256 drifted"),
-            ("non-v1.5 protocol_sha256", _mut_proto_non_v15, r"protocol_sha256 must match quality_v1_5"),
-            ("wrong-effort v1.5 protocol_sha256", _mut_proto_wrong_effort_v15, r"protocol_sha256 must match quality_v1_5"),
+            ("unused on-disk quality_v1_6 manifest drifted", _mut_v16_unused_manifest_drifted, r"manifest SHA-256 drifted"),
+            ("unsupported local protocol SHA-256", _mut_proto_non_v15, r"protocol_sha256 must match quality_v1_5 or quality_v1_6"),
+            ("wrong-effort v1.5 protocol_sha256", _mut_proto_wrong_effort_v15, r"protocol_sha256 must match quality_v1_5 or quality_v1_6"),
             ("eval.json vs index_v1 protocol_sha256 mismatch", _mut_proto_eval_vs_index_mismatch, r"artifact mismatch protocol_sha256"),
             ("on-disk quality_v1_5 manifest drifted", _mut_v15_manifest_drifted, r"manifest SHA-256 drifted"),
         ],
@@ -3157,39 +3157,39 @@ def _p_eval_fuego_short_dataset(tc: unittest.TestCase, tmp: Path):
             eval_fuego.main()
 
 def _p_eval_broad_harness_sha(tc: unittest.TestCase, tmp: Path):
-    proto = json.loads((REPO_ROOT / "bench/results/quality_v1_5_protocol.json").read_text(encoding="utf-8"))
+    proto = validate.load_local_protocol_manifest("quality_v1_6", "none")
     proto["harness_sha256"] = "0" * 64
     args = mock.MagicMock(reasoning_effort="none", temperature=0.0, top_p=1.0, mmlu_pro=60, gpqa=60, livecodebench=60, ifeval=60)
     with tc.assertRaisesRegex(RuntimeError, r"harness_sha256 mismatch"):
         eval_broad.enforce_protocol(proto, args)
 
 def _p_eval_broad_deps(tc: unittest.TestCase, tmp: Path):
-    proto = json.loads((REPO_ROOT / "bench/results/quality_v1_5_protocol.json").read_text(encoding="utf-8"))
-    args = mock.MagicMock(reasoning_effort="none", temperature=0.0, top_p=1.0, mmlu_pro=60, gpqa=60, livecodebench=60, ifeval=60)
-    for dep in ("langdetect", "nltk"):
-        with mock.patch.object(eval_broad, dep, None):
-            with tc.assertRaisesRegex(RuntimeError, r"langdetect and nltk"):
-                eval_broad.enforce_protocol(proto, args)
+    deps = validate.load_local_protocol_manifest("quality_v1_6", "none")["dependencies"]
+    for missing in ("langdetect", "nltk"):
+        modules = {dep: None if dep == missing else object() for dep in ("langdetect", "nltk")}
+        with mock.patch.multiple(eval_broad, **modules), \
+             mock.patch.object(eval_broad, "version", side_effect=deps.__getitem__), \
+             tc.assertRaisesRegex(RuntimeError, rf"requires {missing}==.*; found not importable"):
+            eval_broad.verify_grader(deps)
 
 def _p_eval_broad_decoding_and_counts(tc: unittest.TestCase, tmp: Path):
-    proto = json.loads((REPO_ROOT / "bench/results/quality_v1_5_protocol.json").read_text(encoding="utf-8"))
-    with mock.patch.object(eval_broad, "langdetect", object()), mock.patch.object(eval_broad, "nltk", object()):
-        for bad_kwargs, pat in (
-            ({"reasoning_effort": "medium"}, r"reasoning_effort .* != protocol"),
-            ({"temperature": 0.5}, r"temperature .* != protocol"),
-            ({"temperature": float("nan")}, r"temperature .* != protocol"),
-            ({"mmlu_pro": 59}, r"requires mmlu_pro=60"),
-            ({"gpqa": 59}, r"requires gpqa=60"),
-            ({"livecodebench": 59}, r"requires livecodebench=60"),
-            ({"ifeval": 59}, r"requires ifeval=60"),
-        ):
-            base = dict(reasoning_effort="none", temperature=0.0, top_p=1.0, mmlu_pro=60, gpqa=60, livecodebench=60, ifeval=60)
-            base.update(bad_kwargs)
-            with tc.assertRaisesRegex(RuntimeError, pat):
-                eval_broad.enforce_protocol(proto, mock.MagicMock(**base))
+    proto = validate.load_local_protocol_manifest("quality_v1_6", "none")
+    for bad_kwargs, pat in (
+        ({"reasoning_effort": "medium"}, r"reasoning_effort .* != protocol"),
+        ({"temperature": 0.5}, r"temperature .* != protocol"),
+        ({"temperature": float("nan")}, r"temperature .* != protocol"),
+        ({"mmlu_pro": 59}, r"requires mmlu_pro=60"),
+        ({"gpqa": 59}, r"requires gpqa=60"),
+        ({"livecodebench": 59}, r"requires livecodebench=60"),
+        ({"ifeval": 59}, r"requires ifeval=60"),
+    ):
+        base = dict(reasoning_effort="none", temperature=0.0, top_p=1.0, mmlu_pro=60, gpqa=60, livecodebench=60, ifeval=60)
+        base.update(bad_kwargs)
+        with tc.assertRaisesRegex(RuntimeError, pat):
+            eval_broad.enforce_protocol(proto, mock.MagicMock(**base))
 
 def _p_eval_broad_task_ids(tc: unittest.TestCase, tmp: Path):
-    proto = json.loads((REPO_ROOT / "bench/results/quality_v1_5_protocol.json").read_text(encoding="utf-8"))
+    proto = validate.load_local_protocol_manifest("quality_v1_6", "none")
     bad_rows = [{"question_id": str(i)} for i in range(60)]
     with tc.assertRaisesRegex(RuntimeError, r"task_ids_sha256 .* != protocol"):
         eval_broad.verify_task_ids_digest("mmlu_pro", bad_rows, proto)
@@ -3198,7 +3198,7 @@ def _p_eval_broad_task_ids(tc: unittest.TestCase, tmp: Path):
 
 def _p_eval_broad_post_chat_fields(tc: unittest.TestCase, tmp: Path):
     # Verify --protocol sends each suite's manifest max_tokens, use_spec=True, and never max_reasoning_tokens.
-    proto = json.loads((REPO_ROOT / "bench/results/quality_v1_5_protocol.json").read_text(encoding="utf-8"))
+    mini_proto = validate.load_local_protocol_manifest("quality_v1_6", "none")
     ed = tmp / "eb_evaldata"
     ed.mkdir(exist_ok=True)
     suite_rows = {
@@ -3207,11 +3207,12 @@ def _p_eval_broad_post_chat_fields(tc: unittest.TestCase, tmp: Path):
         "ifeval": ([{"key": "1", "prompt": "Say ok", "instruction_id_list": ["punctuation:no_comma"], "kwargs": [{}]}], "ifeval_v1_60.jsonl"),
         "livecodebench": ([{"question_id": "1", "question_content": "print 1", "public_test_cases": "[]", "private_test_cases": "[]"}], "livecodebench_v1_60.jsonl"),
     }
-    mini_proto = copy.deepcopy(proto)
     mini_proto["decoding"]["max_tokens"] = {"gpqa": 1111, "mmlu_pro": 2222, "ifeval": 3333, "livecodebench": 4444}
     for sk, (rows, fname) in suite_rows.items():
-        (ed / fname).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        raw = ("\n".join(json.dumps(r) for r in rows) + "\n").encode()
+        (ed / fname).write_bytes(raw)
         mini_proto["suites"][sk]["total"] = 1
+        mini_proto["suites"][sk]["question_file_sha256"] = _sha256_bytes(raw)
         mini_proto["suites"][sk]["task_ids_sha256"] = eval_broad.verify_task_ids_digest(sk, rows, None)
     proto_p = tmp / "mini_proto.json"
     proto_p.write_text(json.dumps(mini_proto), encoding="utf-8")
@@ -3219,15 +3220,21 @@ def _p_eval_broad_post_chat_fields(tc: unittest.TestCase, tmp: Path):
     sent = []
     def fake_urlopen(req, timeout=None):
         sent.append(json.loads(req.data.decode("utf-8")))
-        return _FakeJsonResp({"choices": [{"message": {"content": "\\boxed{A}"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 10, "completion_tokens": 2, "completion_tokens_details": {"reasoning_tokens": 0}}})
+        return _FakeJsonResp({
+            "choices": [{"message": {"content": "\\boxed{A}"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "completion_tokens_details": {"reasoning_tokens": 0}},
+            "timings": {"mode": "tp1-dflash2"},
+        })
 
     with mock.patch.object(sys, "argv", [
         "eval_broad.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--evaldata", str(ed),
         "--protocol", str(proto_p), "--gpqa", "1", "--mmlu-pro", "1", "--ifeval", "1", "--livecodebench", "1",
-        "--max-tokens", "99", "--out", str(tmp / "eb_out.json"),
+        "--max-tokens", "99", "--out", str(tmp / "eb_out.json"), "--raw-answers-out", str(tmp / "replies.jsonl"),
     ]), \
          mock.patch.object(eval_broad, "langdetect", object()), \
          mock.patch.object(eval_broad, "nltk", object()), \
+         mock.patch.object(eval_broad, "version", side_effect=mini_proto["dependencies"].__getitem__), \
+         mock.patch.object(eval_broad, "_nltk_sent_tokenize"), \
          mock.patch.object(eval_broad.urllib.request, "urlopen", side_effect=fake_urlopen):
         eval_broad.main()
     tc.assertEqual([p["max_tokens"] for p in sent], [1111, 2222, 3333, 4444])
@@ -4233,7 +4240,7 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     ("`eval_broad.py --protocol` stops on `harness_sha256` mismatch against the manifest", _p_eval_broad_harness_sha),
     ("`eval_broad.py --protocol` stops if `langdetect` or `nltk` is missing", _p_eval_broad_deps),
     ("`eval_broad.py --protocol` stops on `reasoning_effort`, `temperature`, or `60`-item count mismatch against the manifest", _p_eval_broad_decoding_and_counts),
-    ("`eval_broad.py --protocol` stops on runtime `task_ids_sha256` or row-count mismatch before scoring each suite", _p_eval_broad_task_ids),
+    ("`eval_broad.py --protocol` stops on runtime `task_ids_sha256` or row-count mismatch", _p_eval_broad_task_ids),
     ("`eval_broad.py --protocol` uses each suite's manifest `max_tokens`, sends `use_spec = true`, and never sends `max_reasoning_tokens` in `post_chat`", _p_eval_broad_post_chat_fields),
     # Row 4
     ("both Stage 3 programs hardcode `temperature = 0.0` and check `--reasoning-effort` against `/v1/models` `supported_reasoning_efforts` (stopping if missing, not a list, or effort not in it) and `--max-reasoning-tokens` (`1..16384`, forbidden for `none`)", _p_stage3_temp_and_effort_args),
