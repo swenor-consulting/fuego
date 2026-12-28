@@ -29,6 +29,7 @@ These code paths are not part of any published setup:
 
 ## 3. Workspace Layout
 
+- **`crates/cuda-build`**: A shared `nvcc` step for the `build.rs` of crates with CUDA kernels. It builds and links one static library per crate, so library names must differ.
 - **`crates/kernels`**: Custom CUDA `sm_121a` kernels compiled via `nvcc` in `build.rs`:
   - `W4A16_NVFP4` and `MXFP4` / `FP8` GEMMs tuned for GB10's unified memory bandwidth and tensor cores.
   - Fused RMSNorm, SwiGLU, sliding-window RoPE and global NoPE attention, DeepSeek MLA / compressed KV attention, and logit softcapping.

@@ -1,0 +1,4 @@
+[package]
+name = "fuego-cuda-build"
+version.workspace = true
+edition.workspace = true

@@ -235,6 +235,7 @@ The live contract suite checks `/health` and `/v1/models` capabilities, thinking
 
 ## Workspace Layout
 
+- `crates/cuda-build`: A shared `nvcc` step for the `build.rs` of crates with CUDA kernels (`fuego-cuda-build`)
 - `crates/kernels`: Blackwell `sm_121a` CUDA C++ kernels and C ABI FFI (`fuego-kernels`)
 - `crates/rdma`: Zero-NCCL dual-rail 200GbE RoCEv2 transport and Switch collectives (`fuego-rdma`)
 - `crates/spec`: UniVer lossless tree verifier and SpecSched scheduler (`fuego-spec`)

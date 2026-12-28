@@ -350,6 +350,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuego-cuda-build"
+version = "0.2.0"
+
+[[package]]
 name = "fuego-h3"
 version = "0.2.0"
 dependencies = [
@@ -365,6 +369,7 @@ name = "fuego-kernels"
 version = "0.2.0"
 dependencies = [
  "fuego-bundle",
+ "fuego-cuda-build",
 ]
 
 [[package]]

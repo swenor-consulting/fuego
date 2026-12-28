@@ -8,3 +8,6 @@ bundle = ["dep:fuego-bundle"]
 
 [dependencies]
 fuego-bundle = { path = "../bundle", optional = true }
+
+[build-dependencies]
+fuego-cuda-build = { path = "../cuda-build" }
