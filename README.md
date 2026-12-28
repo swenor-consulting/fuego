@@ -101,8 +101,8 @@ Use the same snapshot for all weights, Engram tables, and the tokenizer.
 ```bash
 hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --revision 1589ebaad349c28fa53ee02584ff0b48c1728522 \
-  --include 'model-*.safetensors' 'model.safetensors.index.json' \
-    'config.json' 'tokenizer.json' 'tokenizer_config.json' \
+  --include 'model-*.safetensors' --include 'model.safetensors.index.json' \
+  --include 'config.json' --include 'tokenizer.json' --include 'tokenizer_config.json' \
   --local-dir /models/official-deepseek-1214
 
 python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek-1214 \
