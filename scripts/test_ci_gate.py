@@ -384,10 +384,14 @@ class TestScript(unittest.TestCase):
             self.write(test, "import unittest\nclass T(unittest.TestCase):\n    def test(self): pass\n")
         self.write("bench/test_engine_contract.py", "print('CONTRACT CHECKS: 15/15 passed')\n")
         self.write("crates/kernels/old.cu", "one\ntwo\nthree\n")
-        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/engine", "crates/model", "crates/h3"]\n')
-        self.write("crates/engine/Cargo.toml",
-                   '[package]\nname = "fuego"\n[dependencies]\nmodel = { path = "../model" }\n')
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/engine", "crates/model", "crates/h3",'
+                   ' "crates/kernels", "crates/cuda-build"]\n')
+        self.write("crates/engine/Cargo.toml", '[package]\nname = "fuego"\n[dependencies]\n'
+                   'model = { path = "../model" }\nkernels = { path = "../kernels" }\n')
         self.write("crates/model/Cargo.toml", '[package]\nname = "model"\n')
+        self.write("crates/kernels/Cargo.toml", '[package]\nname = "kernels"\n[build-dependencies]\n'
+                   'cuda-build = { path = "../cuda-build" }\n')
+        self.write("crates/cuda-build/Cargo.toml", '[package]\nname = "cuda-build"\n')
         self.write("crates/h3/Cargo.toml", '[package]\nname = "fuego-h3"\n')
         self.write("crates/h3/block.cu", "block\n")
         self.write(".gitignore", "__pycache__/\n")
@@ -546,7 +550,7 @@ class TestScript(unittest.TestCase):
         self.assertEqual((result["scope"], result["required_models"], result.get("required_crate_proof")),
                          (name, models, proof))
 
-    def test_h3_only_and_markdown(self):
+    def test_h3_only_and_markdown_with_unrelated_server_build_dep(self):
         self.change("crates/h3/build.rs")
         proof = "CONTRIBUTING.md#h3-isolated-crate-proof"
         self.assert_scope("h3-only", [], proof)
