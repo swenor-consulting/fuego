@@ -126,7 +126,7 @@ def sessions(commits=None, slow=1.0, order=spark_speed.ORDER):
     out = []
     for i, build in enumerate(order):
         samples = []
-        for rnd in range(spark_speed.ROUNDS):
+        for rnd in range(0 if build == "warmup" else spark_speed.ROUNDS):
             speed = (slow if build == "head" else 1.0) * (1 + 0.01 * rnd)
             for name, _, _ in spark_speed.WORKLOADS:
                 samples.append({
@@ -134,10 +134,13 @@ def sessions(commits=None, slow=1.0, order=spark_speed.ORDER):
                     "cached_prefix_tokens": 68, "rounds": 44, "decode_tps": 50.0 * speed, "rounds_per_s": 9.4 * speed,
                 })
         out.append({
-            "build": build, "commit": commits[build], "started": 1000.0 + 100 * i, "machine": "m",
-            "binary_sha256": build, "model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 1, "samples": samples,
-            "warmup_workloads": [name for name, _, _ in spark_speed.WORKLOADS],
+            "build": build, "commit": commits["base" if build == "warmup" else build],
+            "started": 1000.0 + 100 * i, "machine": "m", "server_pid": 100 + i,
+            "binary_sha256": "base" if build == "warmup" else build,
+            "model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 1, "samples": samples,
         })
+        if build == "warmup":
+            out[-1]["warmup_workloads"] = [name for name, _, _ in spark_speed.WORKLOADS] * spark_speed.WARMUP_ROUNDS
     return out
 
 
@@ -167,18 +170,38 @@ class TestSpeed(unittest.TestCase):
         self.check("failed", "tok/s (-10.0%)", data)
 
     def test_session_order(self):
-        for order in ([], ["base"] * 4, ["base", "head"], ["base", "base", "head", "head"], ["base", "head", "head"]):
+        for order in ((), ("base", "head", "head", "base"), ("warmup", "base", "head"),
+                      ("warmup", "head", "base", "base", "head")):
             self.check("inconclusive", "needs sessions in the order", sessions(order=order))
         data = sessions()
-        data[3]["started"] += 3 * 3600
+        data[-1]["started"] += 3 * 3600
         self.check("inconclusive", "within two hours", data)
-        self.check("inconclusive", "time order", sessions()[::-1])
+        data = sessions()
+        data[0]["started"] = data[-1]["started"]
+        self.check("inconclusive", "time order", data)
 
     def test_sessions_must_match(self):
         for key in ("machine", "model", "tp_size", "commit", "binary_sha256"):
             data = sessions()
             data[1][key] = "other"
             self.check("inconclusive", "", data)
+
+    def test_throwaway_session_must_warm_the_exact_base_without_samples(self):
+        for key in ("commit", "binary_sha256"):
+            data = sessions()
+            data[0][key] = "other"
+            self.check("inconclusive", "warmup did not run the measured base binary", data)
+        data = sessions()
+        data[0]["samples"].append(data[1]["samples"][0])
+        self.check("inconclusive", "unmeasured workload passes", data)
+        data[0]["samples"].clear()
+        data[0]["warmup_workloads"].pop()
+        self.check("inconclusive", "unmeasured workload passes", data)
+
+    def test_measured_base_must_restart_after_warmup(self):
+        data = sessions()
+        data[1]["server_pid"] = data[0]["server_pid"]
+        self.check("inconclusive", "separate server process", data)
 
     def test_requests_must_match(self):
         for key in ("prompt_sha256", "prompt_tokens", "completion_tokens", "cached_prefix_tokens"):
@@ -196,9 +219,9 @@ class TestSpeed(unittest.TestCase):
     def test_spread(self):
         for field, label in (("decode_tps", "tok/s"), ("rounds_per_s", "rounds/s")):
             data = sessions()
-            data[0]["samples"][0][field] *= 0.95
+            data[1]["samples"][0][field] *= 0.95
             self.check("inconclusive", f"code_python: base {label} varies by", data)
-            data[0]["samples"][0][field] = 0
+            data[1]["samples"][0][field] = 0
             self.check("inconclusive", "no usable timing", data)
 
     def test_expected_builds(self):
@@ -221,7 +244,7 @@ class TestSpeed(unittest.TestCase):
                 else:
                     self.assertRaises(ci_gate.GateError, spark_speed.server_pid)
 
-    def test_measure_excludes_each_cold_workload(self):
+    def test_only_the_throwaway_session_excludes_workload_samples(self):
         import sse_reader  # noqa: E402
 
         class _FakeSSEResp:
@@ -280,20 +303,22 @@ class TestSpeed(unittest.TestCase):
              mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
              mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])), \
              mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=fake_urlopen):
-            pid, sess = spark_speed.measure("http://127.0.0.1:18080", "head", "a" * 40)
-        self.assertEqual(pid, os.getpid())
+            _, warmup = spark_speed.measure("http://127.0.0.1:18080", "warmup", "b" * 40)
+            seen.clear()  # Fresh process for the first measured session.
+            _, sess = spark_speed.measure("http://127.0.0.1:18080", "base", "b" * 40)
+        self.assertEqual(warmup["samples"], [])
+        names = [name for name, _, _ in spark_speed.WORKLOADS]
+        self.assertEqual(warmup["warmup_workloads"], names * spark_speed.WARMUP_ROUNDS)
         self.assertEqual(
             [(s["workload"], s["rounds"]) for s in sess["samples"]],
-            [(name, 10) for name, _, _ in spark_speed.WORKLOADS] * spark_speed.ROUNDS,
+            [(name, rounds) for rounds in (99, 10) for name in names],
         )
-        self.assertEqual(sess["warmup_workloads"], [name for name, _, _ in spark_speed.WORKLOADS])
         # A measured workload returning empty completion must still fail.
         calls = [0]
         def empty_measured_urlopen(req, timeout=None):
             calls[0] += 1
             body = json.loads(req.data.decode("utf-8"))
-            first_timed = len(spark_speed.WORKLOADS) + 2
-            return _FakeSSEResp(make_stream(empty=(calls[0] in (1, 2, first_timed)), max_tok=body["max_tokens"]))
+            return _FakeSSEResp(make_stream(empty=(calls[0] in (1, 2)), max_tok=body["max_tokens"]))
         with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
              mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
              mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])), \
@@ -393,7 +418,7 @@ class FakeServer(BaseHTTPRequestHandler):
         setup, draft = ("ds1214-tp4-switch", "dspark") if model == self.deep_model else ("tp1", "dflash2")
         forced = body["ignore_eos"]
         quality = not forced and ct == 256
-        quality_index = n - 27
+        quality_index = n - (1 if scenario == "quality-only" else 27)
         if quality:
             if not (spec and body["temperature"] == 0 and body["reasoning_effort"] == "none"):
                 self.send_error(400)
@@ -420,16 +445,16 @@ class FakeServer(BaseHTTPRequestHandler):
             question = prompt.splitlines()[-2]
             key = self.quality_keys[question]
             finish, text, ct = "stop", f"Calculation.\n{key}\n", 12
-            if scenario == "quality-one-loss" and quality_index == 24:
+            if scenario == "quality-one-loss" and quality_index >= 24 and key == 405:
                 text = " "
             if scenario in ("quality-prefill-stop", "quality-invalid-prefill-stop") and quality_index == 0:
                 suffix, ct, text = "specsched", 0, ""
                 if scenario == "quality-invalid-prefill-stop":
                     finish = "length"
-            if scenario == "quality-two-loss" and quality_index == 24:
+            if scenario == "quality-two-loss" and quality_index >= 24 and key == 405:
                 finish, ct = "length", 256
-            if scenario == "quality-two-loss" and quality_index == 25:
-                text = f"The answer is {key}."
+            if scenario == "quality-two-loss" and quality_index >= 24 and key == 833:
+                text = f"The answer is {key}. Check 2."
             if scenario == "quality-low" and quality_index % 24 < 3:
                 text = f"{key + 1}"
         else:
@@ -474,6 +499,37 @@ class FakeServer(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+
+class TestQualityScoring(unittest.TestCase):
+    def test_only_the_last_number_of_the_last_line_counts(self):
+        for text, answer in (
+            ("137 + 268 = 405", 405),
+            ("Third entry: 9", 9),
+            ("Median is the 4th value: 34", 34),
+            ("62 + 17 - 24 + 8 - 13 = 50", 50),
+            ("Step 1\n**1,240**\n\n", 1240),
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(spark_parity.quality_miss({"_text": text, "finish_reason": "stop"}, answer))
+        for text, finish, kind in (
+            ("405\nNo final answer.", "stop", "right number, other form"),
+            ("405\n3", "stop", "other number"),
+            ("405 then 2", "stop", "other number"),
+            ("405.5", "stop", "other number"),
+            ("-405", "stop", "other number"),
+            ("", "stop", "no number"),
+            ("405", "length", "cut off at the budget"),
+        ):
+            with self.subTest(text=text, finish=finish):
+                miss = spark_parity.quality_miss({"_text": text, "finish_reason": finish}, 405)
+                self.assertEqual(miss.split("; last line ")[0], kind)
+
+    def test_miss_preview_is_bounded_and_escaped(self):
+        text = "discard this line\n" + ("x" * 100) + "\t3"
+        miss = spark_parity.quality_miss({"_text": text, "finish_reason": "stop"}, 405)
+        self.assertEqual(json.loads(miss.split("; last line ")[1]), ("x" * 78) + "\t3")
+        self.assertNotIn("\t", miss)
 
 
 class TestScript(unittest.TestCase):
@@ -638,6 +694,17 @@ class TestScript(unittest.TestCase):
         self.assertIn("C=4 measured, not required: 0 of 4 texts equal: group 1 prompt 1: first difference at context",
                       parity)
 
+    def test_standalone_quality_does_not_count_its_warmup_as_an_answer(self):
+        result = subprocess.run(
+            [sys.executable, "scripts/spark_parity.py", *self.serve(scenario="quality-only"),
+             "--model", FakeServer.model, "--quality-only"],
+            cwd=self.repo, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertIn("quality\tpassed\tquality sentinel, 24 short tasks: alone 24/24, four at a time 24/24",
+                      result.stdout)
+        self.assertIn("(uncounted)", result.stdout)
+
     def test_quality_limit_and_unscorable_responses(self):
         self.change()
         for scenario, expected, scores in (
@@ -650,6 +717,12 @@ class TestScript(unittest.TestCase):
                 code, out, receipt = self.run_gate(*self.serve(scenario=scenario), "--profile", "muse1", *self.speed())
                 self.assertEqual(code, expected, out)
                 self.assertIn(scores, receipt["exact_ar_parity"])
+                if scenario == "quality-one-loss":
+                    self.assertIn('task 1 C=4 expected 405: no number; last line ""', receipt["exact_ar_parity"])
+                if scenario == "quality-two-loss":
+                    self.assertIn("task 1 C=4 expected 405: cut off at the budget", receipt["exact_ar_parity"])
+                    self.assertIn('task 2 C=4 expected 833: other number; last line "The answer is 833. Check 2."',
+                                  receipt["exact_ar_parity"])
 
     def test_quality_sentinel_requires_server_success_and_verified_c4(self):
         self.change()

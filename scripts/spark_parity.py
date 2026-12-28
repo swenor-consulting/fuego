@@ -3,6 +3,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal, InvalidOperation
 from itertools import zip_longest
 import json
 from pathlib import Path
@@ -43,6 +44,8 @@ QUALITY_BUDGET = 256
 QUALITY_FLOOR = 22
 QUALITY_MAX_DROP = 1
 QUALITY_INSTRUCTION = "Show a brief calculation, then put only the final integer on its own last line."
+QUALITY_NUMBER = re.compile(r"[+\-−]?(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)"
+                            r"(?:[eE][+\-−]?[0-9]+)?")
 
 
 def tokenize(url, text):
@@ -282,11 +285,34 @@ def quality_tasks():
     return short, long
 
 
-def quality_correct(result, answer):
-    text = result["_text"].rstrip()
-    last_line = text.rsplit("\n", 1)[-1].strip()
-    return (result["finish_reason"] == "stop" and re.fullmatch(r"[0-9]+", last_line) is not None
-            and (last_line.lstrip("0") or "0") == str(answer))
+def last_quality_number(text):
+    number = None
+    for match in QUALITY_NUMBER.finditer(text):
+        number = match.group()
+    if number is not None:
+        try:
+            return Decimal(number.replace(",", "").replace("−", "-"))
+        except InvalidOperation:
+            return None
+    return None
+
+
+def quality_miss(result, answer):
+    prior, _, last = result["_text"].rstrip().rpartition("\n")
+    last = last.lstrip()
+    finish = result["finish_reason"]
+    number = last_quality_number(last)
+    if finish == "stop" and number == answer:
+        return None
+    if finish == "length":
+        kind = "cut off at the budget"
+    elif number == answer or (number is None and last_quality_number(prior) == answer):
+        kind = "right number, other form"
+    elif number is None:
+        kind = "no number"
+    else:
+        kind = "other number"
+    return f"{kind}; last line {json.dumps(last[-80:])}"
 
 
 def quality_sentinel(url, model, setup, cutoff):
@@ -298,8 +324,17 @@ def quality_sentinel(url, model, setup, cutoff):
     for problem, _ in long:
         prompt = f"Ignore the depot log above and solve only this question:\n{problem}\n{QUALITY_INSTRUCTION}"
         cases.append((pad(prompt, cutoff + MARGIN), QUALITY_BUDGET))
-    # This server session already ran the counted spec-vs-AR parity and EOS controls.
     planned = time.monotonic()
+    if setup is None:
+        warm = generate(url, model, cases[0], True, force_length=False, allow_empty=True)
+        setup = mode_setup(warm["timings"]["mode"])
+        if setup is None or setup.startswith("ds1214-") != (model_family(model) == "deepseek"):
+            raise GateError("quality warm-up decode mode does not match the served model family")
+        checked(warm, setup, QUALITY_BUDGET, spec=True, force_length=False, allow_empty=True)
+        warmup = f"standalone warm-up {time.monotonic() - planned:.1f}s (uncounted)"
+    else:
+        warmup = "warm-up covered by parity"
+    solo_start = time.monotonic()
     alone = [generate(url, model, case, True, force_length=False, allow_empty=True) for case in cases]
     for r in alone:
         checked(r, setup, QUALITY_BUDGET, spec=True, force_length=False, allow_empty=True)
@@ -315,14 +350,26 @@ def quality_sentinel(url, model, setup, cutoff):
         raise GateError(f"sentinel did not prove matching prompt lengths beyond context {cutoff}: "
                         f"C=1 {solo_lengths}; C=4 {batch_lengths}")
     answers = [answer for _, answer in short + long]
-    solo_score, batch_score = (sum(quality_correct(r, key) for r, key in zip(arm, answers))
-                               for arm in (alone, together))
+    misses = []
+    scores = []
+    for arm, replies in (("C=1", alone), ("C=4", together)):
+        score = 0
+        for i, (reply, key) in enumerate(zip(replies, answers, strict=True), 1):
+            miss = quality_miss(reply, key)
+            if miss is None:
+                score += 1
+            else:
+                misses.append(f"task {i} {arm} expected {key}: {miss}")
+        scores.append(score)
+    solo_score, batch_score = scores
     ok = min(solo_score, batch_score) >= QUALITY_FLOOR and solo_score - batch_score <= QUALITY_MAX_DROP
     detail = (f"quality sentinel, {count} short tasks: alone {solo_score}/{count}, four at a time {batch_score}/{count}"
               f" (need both ≥{QUALITY_FLOOR}/{count}, C=4 at most {QUALITY_MAX_DROP} below C=1); "
               f"C=1 and C=4 prompt lengths {solo_lengths}; six speculative C=4 groups; "
-              f"warm-up covered by parity; quality planning {planned - start:.1f}s, "
-              f"C=1 {solo_end - planned:.1f}s, C=4 {time.monotonic() - solo_end:.1f}s")
+              f"{warmup}; quality planning {planned - start:.1f}s, "
+              f"C=1 {solo_end - solo_start:.1f}s, C=4 {time.monotonic() - solo_end:.1f}s")
+    if misses:
+        detail += "; missed tasks: " + "; ".join(misses)
     return ok, detail
 
 
@@ -380,12 +427,18 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--url", required=True)
     p.add_argument("--model", required=True)
+    p.add_argument("--quality-only", action="store_true", help="run the sentinel alone, not the full gate")
     a = p.parse_args()
     try:
-        status, detail = run(a.url, a.model)
+        if a.quality_only:
+            _, boundaries, _ = plan(a.url, model_family(a.model))
+            ok, detail = quality_sentinel(a.url, a.model, None, max(boundaries))
+            status = "passed" if ok else "failed"
+        else:
+            status, detail = run(a.url, a.model)
     except (GateError, RuntimeError, OSError, TypeError, KeyError, ValueError) as exc:
         status, detail = "failed", f"could not complete comparison: {exc}"
-    print("parity", status, " ".join(detail.split()), sep="\t", flush=True)
+    print("quality" if a.quality_only else "parity", status, " ".join(detail.split()), sep="\t", flush=True)
     return int(status != "passed")
 
 

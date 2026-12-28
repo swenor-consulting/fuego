@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare the single-stream decode speed of two builds on the same Spark: merge base against PR head.
 
-  run      1 Spark: build both commits, start their servers in the order base, head, head, base, measure each.
+  run      1 Spark: run a throwaway base session, then measure separate base, head, head, base sessions.
   measure  Append one session of a server you started yourself (2 or 4 Sparks) to a measurement file.
   compare  Decide from a measurement file. scripts/ci_spark.sh --speed-file does the same for its speed gate.
 
@@ -28,9 +28,9 @@ from ci_gate import DEFAULT_MAX_DROP_PCT, GateError, check_server, git, load_pro
 from ds1214_head_to_head import WORKLOADS, sse_chat  # noqa: E402
 from sse_reader import detect_model_info, http_open, loads_strict_json, strict_json_error_kind  # noqa: E402
 
-ORDER = ("base", "head", "head", "base")
+ORDER = ("warmup", "base", "head", "head", "base")
 ROUNDS = 2
-MIN_PAIRS = 2
+WARMUP_ROUNDS = 3
 MAX_SPAN_S = 2 * 3600
 METRICS = {"tok/s": "decode_tps", "rounds/s": "rounds_per_s"}
 
@@ -79,10 +79,10 @@ def measure(url, build, commit):
         "commit": commit,
         "started": time.time(),
         "machine": hashlib.sha256(Path("/etc/machine-id").read_bytes()).hexdigest()[:12],
+        "server_pid": pid,
         "binary_sha256": hashlib.sha256(Path(f"/proc/{pid}/exe").read_bytes()).hexdigest(),
         "model": health.get("model"),
         "tp_size": health.get("tp_size"),
-        "warmup_workloads": [],
         "samples": [],
     }
     # A plain AR request drops the prefix cache. Otherwise its values, and with them the tokens per round,
@@ -91,15 +91,14 @@ def measure(url, build, commit):
         url, model, [{"role": "user", "content": "Say hello."}], 1,
         extra={"reasoning_effort": "none", "use_spec": False}, allow_empty_completion=True,
     )
-    # Warm each workload before either measured round, in the same order as measurement.
-    warmup_start = time.monotonic()
-    for i, (name, prompt, max_tokens) in enumerate(WORKLOADS * (ROUNDS + 1)):
-        warmup = i < len(WORKLOADS)
-        if i == len(WORKLOADS) - 1:
-            print(f"  [{build}] extra warmups: {time.monotonic() - warmup_start:.1f}s", flush=True)
+    warmup = build == "warmup"
+    started = time.monotonic()
+    if warmup:
+        session["warmup_workloads"] = []
+    for i, (name, prompt, max_tokens) in enumerate(WORKLOADS * (WARMUP_ROUNDS if warmup else ROUNDS)):
         r = sse_chat(
             url, model, [{"role": "user", "content": prompt}], max_tokens,
-            extra={"reasoning_effort": "none"}, allow_empty_completion=warmup,
+            extra={"reasoning_effort": "none"},
         )
         if server_pid() != pid:
             raise GateError("the server changed during the measurement")
@@ -118,7 +117,10 @@ def measure(url, build, commit):
             "rounds_per_s": round(1e3 * rounds / max(r["total_ms"] - r["ttft_ms"], 1e-3), 4),
         }
         session["samples"].append(sample)
-        print(f"  [{build} {name:12s}] {sample['decode_tps']:6.2f} tok/s | {rounds} rounds at {sample['rounds_per_s']:.3f}/s", flush=True)
+        print(f"  [{build} pass {i // len(WORKLOADS) + 1} {name:12s}] "
+              f"{sample['decode_tps']:6.2f} tok/s | {rounds} rounds at {sample['rounds_per_s']:.3f}/s", flush=True)
+    if warmup:
+        print(f"  [base warmup] {WARMUP_ROUNDS} unmeasured passes: {time.monotonic() - started:.1f}s", flush=True)
     return pid, session
 
 
@@ -137,9 +139,8 @@ def load(path):
 
 def problem(sessions, max_drop_pct, expected=None, same_binary_ok=True):
     """Why these sessions prove nothing, or None."""
-    builds = [s["build"] for s in sessions]
-    pairs = [set(builds[i : i + 2]) for i in range(0, len(builds), 2)]
-    if len(pairs) < MIN_PAIRS or any(p != {"base", "head"} for p in pairs):
+    builds = tuple(s["build"] for s in sessions)
+    if builds != ORDER:
         return f"needs sessions in the order {', '.join(ORDER)}; got {', '.join(builds) or 'none'}"
     started = [s["started"] for s in sessions]
     if started != sorted(started) or started[-1] - started[0] > MAX_SPAN_S:
@@ -147,6 +148,9 @@ def problem(sessions, max_drop_pct, expected=None, same_binary_ok=True):
     for key in ("machine", "model", "tp_size"):
         if len({s[key] for s in sessions}) != 1:
             return f"sessions differ in {key}"
+    pids = {s.get("server_pid") for s in sessions}
+    if None in pids or len(pids) != len(sessions):
+        return "each session needs a separate server process"
     binaries = {}
     for build in ("base", "head"):
         mine = [s for s in sessions if s["build"] == build]
@@ -159,10 +163,13 @@ def problem(sessions, max_drop_pct, expected=None, same_binary_ok=True):
         return "both builds are the same binary although engine code changed"
 
     names = [w[0] for w in WORKLOADS]
+    warmup, first_base = sessions[0], sessions[1]
+    if (warmup["commit"], warmup["binary_sha256"]) != (first_base["commit"], first_base["binary_sha256"]):
+        return "the throwaway warmup did not run the measured base binary"
+    if warmup["samples"] or warmup.get("warmup_workloads") != names * WARMUP_ROUNDS:
+        return "the throwaway base session did not complete all unmeasured workload passes"
     for s in sessions:
-        if s.get("warmup_workloads") != names:
-            return "a session did not warm every workload; remeasure both builds"
-        if [x["workload"] for x in s["samples"]] != names * ROUNDS:
+        if s is not warmup and [x["workload"] for x in s["samples"]] != names * ROUNDS:
             return "a session does not hold every workload"
     for name in names:
         samples = [x for s in sessions for x in s["samples"] if x["workload"] == name]
@@ -214,7 +221,8 @@ def compare(sessions, max_drop_pct, expected=None, same_binary_ok=True):
     if slow:
         return "failed", f"{'; '.join(map(show, slow))}; limit -{max_drop_pct:g}%"
     worst = min(delta, key=lambda k: delta[k][2])
-    return "passed", f"head against base, {len(WORKLOADS)} workloads, worst: {show(worst)}; limit -{max_drop_pct:g}%"
+    return ("passed", f"head against base, {len(WORKLOADS)} workloads, worst: {show(worst)};"
+            f" limit -{max_drop_pct:g}%; throwaway base excluded")
 
 
 def print_table(sessions):
@@ -240,12 +248,13 @@ def run(base, port, out, serve_args):
     binaries = {b: build_at(c, ROOT / f"target/speed-{b}") for b, c in commits.items()}
     url = f"http://127.0.0.1:{port}"
     sessions = []
-    for build in ORDER:
-        print(f"=== {build} {commits[build][:12]} ===", flush=True)
-        log = Path(f"{out}.{build}.log")
+    for index, build in enumerate(ORDER, 1):
+        revision = "base" if build == "warmup" else build
+        print(f"=== {build} {commits[revision][:12]} ===", flush=True)
+        log = Path(f"{out}.{index:02d}-{build}.log")
         with log.open("w", encoding="utf-8") as f:
             server = subprocess.Popen(
-                [binaries[build], "serve", *serve_args, "--http-bind", f"127.0.0.1:{port}"],
+                [binaries[revision], "serve", *serve_args, "--http-bind", f"127.0.0.1:{port}"],
                 stdout=f, stderr=subprocess.STDOUT,
             )
         try:
@@ -258,7 +267,7 @@ def run(base, port, out, serve_args):
                     break
                 except GateError:
                     time.sleep(1)
-            pid, session = measure(url, build, commits[build])
+            pid, session = measure(url, build, commits[revision])
             if pid != server.pid:
                 raise GateError("another process serves the model")
             sessions.append(session)
@@ -280,7 +289,8 @@ def main():
     p.add_argument("serve_args", nargs="+", metavar="-- SERVE_ARGS", help="arguments of 'fuego serve' without --http-bind")
     p = sub.add_parser("measure")
     p.add_argument("--url", required=True)
-    p.add_argument("--build", choices=("base", "head"), required=True)
+    p.add_argument("--build", choices=("warmup", "base", "head"), required=True,
+                   help="warmup runs the base binary without keeping samples")
     p.add_argument("--commit", required=True, help="the commit this server was built from")
     p.add_argument("--out", required=True)
     p = sub.add_parser("compare")
@@ -293,6 +303,9 @@ def main():
     try:
         if a.cmd == "measure":
             sessions = load(a.out) if Path(a.out).exists() else []
+            builds = tuple(s["build"] for s in sessions) + (a.build,)
+            if builds != ORDER[:len(builds)]:
+                raise GateError(f"append sessions in the order {', '.join(ORDER)}; got {', '.join(builds)}")
             commit = git("rev-parse", "--verify", "--end-of-options", f"{a.commit}^{{commit}}").strip()
             sessions.append(measure(a.url, a.build, commit)[1])
             save(a.out, sessions)
