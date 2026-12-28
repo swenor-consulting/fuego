@@ -330,7 +330,7 @@ class TestArtifactClaims(unittest.TestCase):
         self.data["speed"]["muse1"]["source"]["kind"] = "cli"
         self.reject("speed.muse1: invalid kind cli")
 
-    def _build_v15_pair(self, effort, tag, include_diagnostics=True):
+    def _build_v15_pair(self, effort, tag, include_diagnostics=True, *, admit_eval=True):
         proto_name = "quality_v1_5_protocol.json" if effort == "none" else f"quality_v1_5_protocol_{effort}.json"
         proto_sha = hashlib.sha256((validate.ROOT / "bench/results" / proto_name).read_bytes()).hexdigest()
 
@@ -463,6 +463,8 @@ class TestArtifactClaims(unittest.TestCase):
         q["index_v1"]["protocol_sha256"] = proto_sha
         q["source"]["artifact"] = ev_rel
         q["source"]["sha256"] = hashlib.sha256(ev_raw).hexdigest()
+        if admit_eval:
+            self._admit_fixture_eval(q["source"]["sha256"])
 
         sp = copy.deepcopy(base_sp)
         sp["decode"] = {k: v["decode_tps"] for k, v in sp_art["workloads"].items()}
@@ -470,22 +472,37 @@ class TestArtifactClaims(unittest.TestCase):
         sp["source"]["sha256"] = hashlib.sha256(sp_raw).hexdigest()
         return sp, q, sp_art, ev_art
 
+    def _admit_fixture_eval(self, digest):
+        # Admission is orthogonal to the validation rules exercised by these fixtures.
+        if not hasattr(self, "_fixture_evals"):
+            self._fixture_evals = set()
+            self.enterContext(patch.object(validate, "V15_ACCEPTED_EVALS",
+                                           validate.V15_ACCEPTED_EVALS.copy()))
+        self._fixture_evals.add(digest)
+        validate.V15_ACCEPTED_EVALS.add(digest)
+
     def _rewrite_section(self, section_obj, art_obj, rel_path):
+        source = section_obj["source"]
+        was_admitted_fixture = source["sha256"] in getattr(self, "_fixture_evals", ())
         raw = json.dumps(art_obj).encode()
         (self.root / rel_path).write_bytes(raw)
-        section_obj["source"]["artifact"] = rel_path
-        section_obj["source"]["sha256"] = hashlib.sha256(raw).hexdigest()
+        source["artifact"] = rel_path
+        source["sha256"] = hashlib.sha256(raw).hexdigest()
+        if was_admitted_fixture:
+            self._admit_fixture_eval(source["sha256"])
 
     def test_v15_ready_profile_and_variants_require_exact_eval_digest(self):
         # Listed v1.5 evals can still publish on a ready profile or variant.
-        sp_none, q_none, _, ev_none = self._build_v15_pair("none", "v15_prof_none", include_diagnostics=True)
+        original_speed = self.data["speed"]["muse1"]
+        original_quality = self.data["quality"]["muse1"]
+        sp_none, q_none, _, ev_none = self._build_v15_pair("none", "v15_prof_none", admit_eval=False)
         self.data["speed"]["muse1"] = sp_none
         self.data["quality"]["muse1"] = q_none
         # 2. v1_5 result without Thinking on a ready variant passes (Off requires diagnostics).
-        sp_vnone, q_vnone, _, _ = self._build_v15_pair("none", "v15_var_none", include_diagnostics=True)
+        sp_vnone, q_vnone, _, _ = self._build_v15_pair("none", "v15_var_none", admit_eval=False)
         # 3. v1_5 result with Thinking (medium) on a ready variant with real-shaped Muse follow-ups
         # (including intact prefix reuse at 1K/8K, SWA ring wrap cached=0 at 32K, and zero-reasoning fresh trial) passes.
-        sp_med, q_med, sp_med_art, ev_med = self._build_v15_pair("medium", "v15_var_med", include_diagnostics=True)
+        sp_med, q_med, sp_med_art, ev_med = self._build_v15_pair("medium", "v15_var_med", admit_eval=False)
         # Make 32768 trial 0 wrap SWA ring (prev_pt + prev_rt + prev_out + 16 > prev_pt - 2048 + 4096 -> cached=0)
         fr32 = sp_med_art["context_sweep"]["sizes"]["32768"]["fresh"][0]
         fu32 = sp_med_art["context_sweep"]["sizes"]["32768"]["followup"][0]
@@ -524,17 +541,18 @@ class TestArtifactClaims(unittest.TestCase):
             validate.REPORT.write_text(json.dumps(self.data))
             validate.validate()
 
-            for kind, quality, ev in (("profile", q_none, ev_none), ("variant", q_med, ev_med)):
-                with self.subTest(kind=kind):
-                    path = quality["source"]["artifact"]
-                    try:
-                        self._rewrite_section(quality, {**ev, "label": "changed quality run"}, path)
-                        self.reject("unlisted quality_v1_5 eval artifact SHA-256; new results require quality_v1_6")
-                    finally:
-                        self._rewrite_section(quality, ev, path)
+        # Use the production allowlist to refuse new evals, independent of the fixture admissions.
+        variants = self.data.pop("variants")
+        self._rewrite_section(q_none, {**ev_none, "label": "changed quality run"}, q_none["source"]["artifact"])
+        self.reject("muse1: unlisted quality_v1_5 eval artifact SHA-256; new results require quality_v1_6")
+        self.data["speed"]["muse1"] = original_speed
+        self.data["quality"]["muse1"] = original_quality
+        self.data["variants"] = {"muse1-medium": variants["muse1-medium"]}
+        self._rewrite_section(q_med, {**ev_med, "label": "changed quality run"}, q_med["source"]["artifact"])
+        self.reject("variants.muse1-medium: unlisted quality_v1_5 eval artifact SHA-256; new results require quality_v1_6")
 
     def test_v16_requires_closed_evidence_and_consistent_reply_tallies(self):
-        sp, q, _, ev = self._build_v15_pair("none", "v16")
+        sp, q, _, ev = self._build_v15_pair("none", "v16", admit_eval=False)
         sha = validate.V16_MANIFEST_SHAS["none"]
         ev["protocol_sha256"] = sha
         ev["index_v1"]["protocol_sha256"] = sha
