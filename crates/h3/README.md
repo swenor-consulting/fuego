@@ -189,9 +189,11 @@ independently pinned `step.json` (`version: 1`, `stack_sha256`,
 `ends_sha256`). The digests bind the exact `stack.json` and
 `ends/bundle.json` bytes. `ends` uses the indexed bundle format and matches
 the stack's variant and upstream identity. Its hashed `ends.json` records
-`mode: "merged"` and the same `adapter_sha256`. Export the eight effective
-BF16 text-refiner matrices with the adapter already merged, not side
-adapter tensors. `h3-stack-check verify-step STEP_ROOT STEP_SHA256`
+`mode: "merged"` and the same `adapter_sha256` and
+`merge_formula: "bf16_delta_then_bf16_add"` as the stack. For the eight
+adapter-target text-refiner matrices, export the effective BF16 weights
+using `w = w_base(BF16) + bf16(scale * B A)`, with the sum in BF16, not
+side adapter tensors. `h3-stack-check verify-step STEP_ROOT STEP_SHA256`
 preflights the joined inventory and hashes every component without CUDA.
 
 `latent_rows` packs FP32 video and audio into their projection rows and

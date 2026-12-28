@@ -1,7 +1,7 @@
 //! Jointly pinned H3 block stack and effective front/back weights.
 
 use crate::{
-    bundle::{Recipe, FF, HEAD_DIM, QKV, TENSOR_COUNT, WIDTH},
+    bundle::{require_merge_formula, Recipe, FF, HEAD_DIM, QKV, TENSOR_COUNT, WIDTH},
     case::{check_digest, lower_hex},
     stack::{read_index, DigestSink, Stack, BLOCKS},
 };
@@ -25,6 +25,7 @@ struct StepPin {
 struct EndsConfig {
     mode: String,
     adapter_sha256: String,
+    merge_formula: Option<serde_json::Value>,
 }
 
 pub struct StepBundle {
@@ -60,6 +61,7 @@ impl StepBundle {
             &pin.ends_sha256,
         )?;
         let config: EndsConfig = ends.config("ends.json")?;
+        require_merge_formula("H3 ends.json", config.merge_formula.as_ref())?;
         let identity = ends.identity();
         if config.mode != "merged"
             || !stack.matches_identity(

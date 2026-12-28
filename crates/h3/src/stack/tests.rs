@@ -93,10 +93,23 @@ impl Inventory {
     }
 
     fn write_step(&self, recipe: Recipe, adapter: &str, wrong_rope_dtype: bool) -> String {
+        self.write_step_with_formula(recipe, adapter, wrong_rope_dtype, Some(MERGE_FORMULA))
+    }
+
+    fn write_step_with_formula(
+        &self,
+        recipe: Recipe,
+        adapter: &str,
+        wrong_rope_dtype: bool,
+        merge_formula: Option<&str>,
+    ) -> String {
         let dir = self.root.join("ends");
         fs::create_dir_all(&dir).unwrap();
-        let config =
-            serde_json::to_vec(&json!({"mode":"merged","adapter_sha256":adapter})).unwrap();
+        let mut config = json!({"mode":"merged","adapter_sha256":adapter});
+        if let Some(formula) = merge_formula {
+            config["merge_formula"] = json!(formula);
+        }
+        let config = serde_json::to_vec(&config).unwrap();
         let mut size = 0;
         let tensors: Vec<_> = crate::ends::schema(recipe)
             .into_iter()
@@ -323,6 +336,25 @@ fn joins_exact_ends_inventory_before_admitting_any_weight_upload() {
             .err()
             .unwrap()
             .contains("rope.inv_freq"));
+    }
+}
+
+#[test]
+fn refuses_missing_or_unsupported_merge_formulas_in_pinned_ends() {
+    use crate::ends::StepBundle;
+    let recipe = Recipe::Fl2va;
+    let inventory = Inventory::new(recipe);
+    let adapter = inventory.index["adapter_sha256"].as_str().unwrap();
+    for (formula, found) in [
+        (None, "<missing>"),
+        (Some("fp32_add_then_bf16"), "\"fp32_add_then_bf16\""),
+    ] {
+        let pin = inventory.write_step_with_formula(recipe, adapter, false, formula);
+        let err = StepBundle::open(&inventory.root, &pin).err().unwrap();
+        assert_eq!(
+            err,
+            format!("H3 ends.json: expected merge_formula {MERGE_FORMULA:?}, found {found}; export the bundle anew")
+        );
     }
 }
 
