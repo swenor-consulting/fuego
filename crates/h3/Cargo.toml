@@ -34,6 +34,11 @@ path = "src/bin/latent_check.rs"
 required-features = ["cuda"]
 
 [[bin]]
+name = "h3-calibration-check"
+path = "src/bin/calibration_check.rs"
+required-features = ["cuda"]
+
+[[bin]]
 name = "h3-film"
 path = "src/bin/film.rs"
 required-features = ["cuda"]
