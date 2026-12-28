@@ -1060,12 +1060,15 @@ class TestArtifactClaims(unittest.TestCase):
         validate.REPORT.write_text(json.dumps(self.data))
         self.reject("exceeds earlier conversation")
 
-    def test_unchanged_v1_deep4_switch_ready_refused(self):
-        # Legacy exception list must contain only profiles currently ready in main (muse1, muse2, muse4).
-        ready_in_main = {k for k, v in self.data["status"].items() if v == "ready"}
-        self.assertEqual(ready_in_main, {"muse1", "muse2", "muse4"})
-        self.assertEqual({k for k, _ in validate.LEGACY_PUBLISHED_READY_PAIRS}, ready_in_main)
-        # Flipping only deep4-switch to "ready" in the unchanged v1.json must be refused without exception.
+    def test_historical_deep4_switch_artifacts_cannot_be_promoted(self):
+        # The old 1017 artifacts are retained, but do not qualify for the legacy exemption.
+        for section, name in (("speed", "speed"), ("quality", "eval")):
+            artifact = f"bench/results/runs/deep4-switch/{name}.json"
+            self.data[section]["deep4-switch"]["source"].update(
+                artifact=artifact,
+                sha256=hashlib.sha256((self.root / artifact).read_bytes()).hexdigest(),
+                revision="8c14c41285c1558466fdf0a5c516d3205dde5da1",
+            )
         self.data["status"]["deep4-switch"] = "ready"
         self.reject(r"speed\.deep4-switch: missing required keys")
 

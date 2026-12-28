@@ -125,7 +125,7 @@ Before every commit to `bench/results/`:
 
 These checks find mistakes, incomplete runs, mixed-up files, and a server that answers wrongly. They do not protect against someone who forges a result on purpose: the operator and the operator's Sparks are trusted, as in the review policy.
 
-Every rule in this document for a new `"ready"` entry belongs to one of three groups below. The four equal weights of FIRE (25% per pillar) and the Speed Scores in Stage 4 (Solve Speed, Token Speed, Team Speed Score v2) are display and ranking formulas computed downstream by `enfuego.dev` from validated artifacts rather than separate artifact gates. Legacy published `"ready"` pairs (`muse1`, `muse2`, `muse4`, the profiles currently `"ready"` in `main`) pinned by exact `(eval_sha256, speed_sha256)` in `validate.py` predate `quality_v1_5`, `stage1.json`, `max_seq`, and computed-token `prefill_tps`; replacing either artifact subjects the pair to all new-run checks below.
+Every rule in this document for a new `"ready"` entry belongs to one of three groups below. The four equal weights of FIRE (25% per pillar) and the Speed Scores in Stage 4 (Solve Speed, Token Speed, Team Speed Score v2) are display and ranking formulas computed downstream by `enfuego.dev` from validated artifacts rather than separate artifact gates. The three legacy `"ready"` artifact pairs for `muse1`, `muse2`, and `muse4` predate `quality_v1_5`, `stage1.json`, `max_seq`, and computed-token `prefill_tps`. Each exemption in `validate.py` is pinned to the exact `(eval_sha256, speed_sha256)` pair; replacing either artifact subjects it to all new-run checks below.
 
 | Area | Checked by `validate.py` | Stopped by the measuring program | Confirmed by the operator |
 | --- | --- | --- | --- |
