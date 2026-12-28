@@ -493,7 +493,22 @@ def open_private_answers(path_arg: str, summary_path: str | None):
     if summary_path and path == Path(summary_path).resolve():
         raise ValueError("--raw-answers-out and --out must be different files")
     # Exclusive creation refuses existing files, including symbolic links.
-    return open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600))
+    return open(path, "x+b", opener=lambda name, flags: os.open(name, flags, 0o600))
+
+
+def verify_private_answers(file, expected_size: int, expected_sha: str):
+    file.flush()
+    fd = file.fileno()
+    os.fsync(fd)
+    file.seek(0)
+    actual_sha = hashlib.file_digest(file, "sha256").hexdigest()
+    opened = os.fstat(fd)
+    try:
+        linked = os.stat(file.name, follow_symlinks=False)
+    except FileNotFoundError:
+        linked = None
+    if linked is None or not os.path.samestat(opened, linked) or opened.st_size != expected_size or actual_sha != expected_sha:
+        raise RuntimeError("Private raw answers changed before summary; no result was written.")
 
 
 def enforce_protocol(protocol: dict, args):
@@ -556,8 +571,6 @@ def main():
         with open_private_answers(args.raw_answers_out, args.out) as raw_answers:
             os.fchmod(raw_answers.fileno(), 0o600)
             summary = evaluate(args, protocol, raw_answers)
-            raw_answers.flush()
-            os.fsync(raw_answers.fileno())
         summary["grader_environment"] = grader
         protocol_sha256 = hashlib.sha256(raw_p).hexdigest()
         summary["protocol_sha256"] = protocol_sha256
@@ -600,18 +613,19 @@ def evaluate(args, protocol, raw_answers):
     truncated_count = dict.fromkeys(suites, 0)
     modes = Counter()
     finish_reasons = Counter()
-    seeded_requests = answer_count = 0
+    seeded_requests = answer_count = answer_bytes = 0
     answer_digest = hashlib.sha256() if raw_answers is not None else None
     rsn_stats = {"requests": 0, "reported": 0, "nonzero": 0, "total_tokens": 0, "max_tokens": 0}
     tok_stats = {"requests": 0, "reported": 0, "input_tokens": 0, "output_tokens": 0, "max_input_tokens": 0}
     solve_ms_by_suite: dict[str, list[float]] = {}
 
     def capture(request, reply):
-        nonlocal seeded_requests, answer_count
+        nonlocal seeded_requests, answer_count, answer_bytes
         line = (json.dumps({"index": answer_count, "request": request, "reply": reply}) + "\n").encode("utf-8")
         raw_answers.write(line)
         raw_answers.flush()
         answer_digest.update(line)
+        answer_bytes += len(line)
         answer_count += 1
         seeded_requests += "seed" in request
 
@@ -782,7 +796,9 @@ def evaluate(args, protocol, raw_answers):
     if solve_time is not None:
         summary["solve_time"] = solve_time
     if raw_answers is not None:
-        summary["raw_answers"] = {"count": answer_count, "sha256": answer_digest.hexdigest()}
+        answer_sha = answer_digest.hexdigest()
+        verify_private_answers(raw_answers, answer_bytes, answer_sha)
+        summary["raw_answers"] = {"count": answer_count, "sha256": answer_sha}
         summary["reply_tallies"] = {
             "modes": dict(modes),
             "finish_reasons": dict(finish_reasons),

@@ -478,6 +478,7 @@ class TestArtifactClaims(unittest.TestCase):
     def test_v15_ready_profile_and_variants_pass(self):
         # 1. v1_5 result without Thinking on a ready profile passes.
         sp_none, q_none, _, _ = self._build_v15_pair("none", "v15_prof_none", include_diagnostics=True)
+        q_none["source"]["measured_at"] = "2026-12-29T11:59:59Z"
         self.data["speed"]["muse1"] = sp_none
         self.data["quality"]["muse1"] = q_none
         # 2. v1_5 result without Thinking on a ready variant passes (Off requires diagnostics).
@@ -521,6 +522,13 @@ class TestArtifactClaims(unittest.TestCase):
         validate.REPORT.write_text(json.dumps(self.data))
         validate.validate()
 
+        for kind, quality in (("profile", q_none), ("variant", q_med)):
+            with self.subTest(kind=kind):
+                previous = quality["source"]["measured_at"]
+                quality["source"]["measured_at"] = "2026-12-29T12:00:00Z"
+                self.reject("local quality measurements at or after 2026-12-29T12:00:00Z require quality_v1_6")
+                quality["source"]["measured_at"] = previous
+
     def test_v16_requires_closed_evidence_and_consistent_reply_tallies(self):
         sp, q, _, ev = self._build_v15_pair("none", "v16")
         sha = validate.V16_MANIFEST_SHAS["none"]
@@ -542,8 +550,11 @@ class TestArtifactClaims(unittest.TestCase):
             self.data["quality"]["muse1"] = q
 
         install(ev)
-        validate.REPORT.write_text(json.dumps(self.data))
-        validate.validate()
+        for measured_at in ("2026-12-29T11:59:59Z", "2026-12-29T12:00:01Z"):
+            with self.subTest(measured_at=measured_at):
+                q["source"]["measured_at"] = measured_at
+                validate.REPORT.write_text(json.dumps(self.data))
+                validate.validate()
 
         for key in ("grader_environment", "raw_answers", "reply_tallies"):
             with self.subTest(missing=key):

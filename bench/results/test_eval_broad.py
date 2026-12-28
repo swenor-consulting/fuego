@@ -260,6 +260,29 @@ class TestProtocolCLI(unittest.TestCase):
         for private in ("Synthetic", "private fixture reasoning", str(self.answers)):
             self.assertNotIn(private, summary_text + self.stdout.getvalue())
 
+    def test_changed_capture_is_not_published(self):
+        for change in ("size", "contents", "identity"):
+            with self.subTest(change=change):
+                self.answers = self.root / f"{change}.jsonl"
+                self.fake_replies(lambda _: None)
+
+                def alter_file(*_):
+                    raw = self.answers.read_bytes()
+                    if change == "size":
+                        self.answers.write_bytes(raw[:-1])
+                    elif change == "contents":
+                        self.answers.write_bytes(b" " + raw[1:])
+                    else:
+                        self.answers.rename(self.root / "original.jsonl")
+                        self.answers.write_bytes(raw)
+                        self.answers.chmod(0o600)
+                    return False
+
+                with mock.patch.object(eval_broad, "check_livecodebench", side_effect=alter_file), \
+                     self.assertRaisesRegex(RuntimeError, "Private raw answers changed before summary"):
+                    self.run_cli("--model", "m")
+                self.assertFalse(self.summary.exists())
+
     def test_capture_write_failure_aborts_without_summary(self):
         self.fake_replies(lambda _: None)
         open_capture = eval_broad.open_private_answers

@@ -64,16 +64,18 @@ V15_MANIFEST_SHAS = {
 }
 
 V16_MANIFEST_SHAS = {
-    "none": "23fd0b4780ca9bd010c6545035eefb77ca80978d9a3d99a4e2c87b2bdc19d0c3",
-    "adaptive": "341488bf8c34bd7f0986f5a7e4ce1ab84209da4beebf8ba173827de1c63ee96f",
-    "enabled": "fa06442e0276753066eb08e826533a8e733e2c37bfb7f4456dde972d6d80c2d7",
-    "high": "8b5db242572978774b4bffccf9b32251e70da8a767ec8d1dc0614f75bb5a4a2d",
-    "low": "9a7fcfa782ef51444609c400b293669d8f877e6f40c9f53f49fdc29a32c0669a",
-    "max": "329d9139cf220bb1f0587489a53a9ada71dd4b05d76bf99ddc82bf09958f5526",
-    "medium": "a68cb7b9ac030319c5567e88b4b0778e10db1e3926ed1099543fc0274510b0bb",
-    "xhigh": "4307eca4aa55a86871d0ca5376ae76700a35338713f73340dc5e763dd1d519ea",
+    "none": "07bdb6ca49329d68eedbbf0d158c55301b8654ce741f6b3f64c421c794d84cfe",
+    "adaptive": "92c2404261bc0ca054d621da824ea3b1862ace718598a19dd8509f72053e3346",
+    "enabled": "65ffdbee41dafea26854f9e1469e2d1d217dc10d983c02de125184ef5728cbb7",
+    "high": "d1d5644ede96c2822244859a73f61b5bf152400a39d45746a40b72c7dcf4e4cd",
+    "low": "4285d544b5e6baee6fce75d4dac14f789a483a79a48727bec1185c3ca0345509",
+    "max": "78d151ecc52b98af3b5eb4a7e34f30d7d7e835590939cb69b83086ff9d7bcb93",
+    "medium": "1a54ad4942d6ee484b5fe3eb5be6717fcfa4f33d8ab062ee2c94b4ebff5c1fc1",
+    "xhigh": "30bdc60cb166d81032305e107a0bce7510373bdf0744564ba7adf00dbd77cfa8",
 }
 LOCAL_MANIFEST_SHAS = {"quality_v1_5": V15_MANIFEST_SHAS, "quality_v1_6": V16_MANIFEST_SHAS}
+# v1.5 remains publishable only for measurements before the cutover.
+LOCAL_V15_CUTOFF = "2026-12-29T12:00:00Z"
 
 MAX_SHORT_TEXT = 128
 
@@ -1064,6 +1066,9 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     if not is_legacy_pair:
         req("measured_at" in sp_entry["source"] and "measured_at" in q_entry["source"],
             f"{ctx}: new ready run requires source.measured_at on speed and quality")
+        if revision == "quality_v1_5":
+            req(q_entry["source"]["measured_at"] < LOCAL_V15_CUTOFF,
+                f"{ctx}: local quality measurements at or after {LOCAL_V15_CUTOFF} require quality_v1_6")
         req(ev_art.get("engine_revision") == rev, f"{ctx}: eval artifact requires engine_revision matching source.revision")
         st1 = ev_art.get("stage1")
         req(isinstance(st1, dict) and set(st1) == {"artifact", "sha256"},
