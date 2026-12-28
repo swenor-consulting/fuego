@@ -20,7 +20,7 @@ pub enum Recipe {
 }
 
 impl Recipe {
-    fn variant(self) -> &'static str {
+    pub(crate) fn variant(self) -> &'static str {
         match self {
             Self::Fl2va => "fl2va",
             Self::Singularity => "singularity",
@@ -43,8 +43,8 @@ impl Recipe {
 }
 
 // Order is also the CUDA ABI (see cuda/block.cu:BlockWeights).
-const TENSOR_COUNT: usize = 10;
-fn schema(recipe: Recipe) -> [(&'static str, Dtype, &'static [usize]); TENSOR_COUNT] {
+pub(crate) const TENSOR_COUNT: usize = 10;
+pub(crate) fn schema(recipe: Recipe) -> [(&'static str, Dtype, &'static [usize]); TENSOR_COUNT] {
     use Dtype::BF16;
     [
         ("norm1.weight", BF16, &[WIDTH]),
@@ -129,12 +129,10 @@ pub fn load<U: Upload>(
     run_bytes: u64,
 ) -> Result<LoadedBlock<U::Weight>, String> {
     let recipe = case.recipe;
-    let prepared = PreparedBundle::open_pinned(root, "h3", recipe.variant(), &case.bundle_sha256)?;
+    let prepared = prepare_block(root, recipe, case.block, &case.bundle_sha256)?;
     if prepared.identity().upstream_revision != case.source_revision {
         return Err("bundle upstream revision does not match H3 case".into());
     }
-    check_block(prepared.config("block.json")?, case.block)?;
-    check_tensors(recipe, prepared.tensors())?;
     let mut reservation = prepared.reservation(&[])?;
     let resident = reservation.load_peak_bytes - fuego_bundle::STAGING_BYTES as u64;
     reservation.peak_bytes = reservation.peak_bytes.max(
@@ -143,17 +141,36 @@ pub fn load<U: Upload>(
             .ok_or("H3 run reservation overflow")?,
     );
     budget.admit(reservation)?;
-    let mut verified = prepared.load(backend, budget)?;
-    let weights = schema(recipe).map(|(name, _, _)| {
-        // Preflight required every name, and load preserves the checked index.
-        verified.weights.remove(name).unwrap().1
-    });
+    let weights = load_prepared(prepared, recipe, backend, budget)?;
     Ok(LoadedBlock {
         index: case.block,
         recipe,
         resident_bytes: resident,
         weights,
     })
+}
+
+pub(crate) fn prepare_block(
+    root: &Path,
+    recipe: Recipe,
+    index: u8,
+    digest: &str,
+) -> Result<PreparedBundle, String> {
+    let prepared = PreparedBundle::open_pinned(root, "h3", recipe.variant(), digest)?;
+    check_block(prepared.config("block.json")?, index)?;
+    check_tensors(recipe, prepared.tensors())?;
+    Ok(prepared)
+}
+
+pub(crate) fn load_prepared<U: Upload>(
+    prepared: PreparedBundle,
+    recipe: Recipe,
+    backend: &mut U,
+    budget: MemoryBudget,
+) -> Result<[U::Weight; TENSOR_COUNT], String> {
+    let mut verified = prepared.load(backend, budget)?;
+    // Preflight required every name, and load preserves the checked index.
+    Ok(schema(recipe).map(|(name, _, _)| verified.weights.remove(name).unwrap().1))
 }
 
 fn check_block(config: Config, expected_index: u8) -> Result<(), String> {

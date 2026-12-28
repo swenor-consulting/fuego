@@ -19,7 +19,7 @@ pub struct Case {
     pub bf16_sha256: String,
 }
 
-fn lower_hex(s: &str, len: usize) -> bool {
+pub(crate) fn lower_hex(s: &str, len: usize) -> bool {
     s.len() == len
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))

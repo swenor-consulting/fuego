@@ -1,0 +1,160 @@
+use super::*;
+use crate::bundle::schema;
+use fuego_bundle::digest_hex;
+use serde_json::{json, Value};
+use std::{
+    fs,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+fn sha(bytes: &[u8]) -> String {
+    String::from_utf8(digest_hex(Sha256::digest(bytes).as_ref()).to_vec()).unwrap()
+}
+
+struct Inventory {
+    root: PathBuf,
+    index: Value,
+}
+
+impl Inventory {
+    fn new(recipe: Recipe) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "fuego-h3-stack-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let revision = "a".repeat(match recipe {
+            Recipe::Fl2va => 40,
+            Recipe::Singularity => 64,
+        });
+        let adapter = "b".repeat(64);
+        let repository = "local/synthetic";
+        let mut size = 0;
+        let tensors: Vec<_> = schema(recipe)
+            .iter()
+            .map(|(name, dtype, shape)| {
+                let offset = size;
+                let len = shape.iter().product::<usize>() as u64 * 2;
+                size += len;
+                json!({"file":"weights.bin","tensor":{
+                    "name": name, "dtype": format!("{dtype:?}"), "shape": shape, "offset": offset, "size":len
+                }})
+            })
+            .collect();
+        let blocks: Vec<_> = (0..BLOCKS).map(|i| {
+            let dir = root.join(format!("b{i:02}"));
+            fs::create_dir(&dir).unwrap();
+            let config = format!("{{\"block\":{i}}}");
+            fs::write(dir.join("LICENSE"), b"x").unwrap();
+            fs::write(dir.join("block.json"), &config).unwrap();
+            File::create(dir.join("weights.bin")).unwrap().set_len(size).unwrap();
+            let manifest = json!({"version":1, "identity":{
+                "recipe":"h3", "variant":recipe.variant(), "upstream_repository":repository,
+                "upstream_revision":revision, "license":{"name":"test","file":"LICENSE"}},
+                "files":[
+                    {"path":"LICENSE", "size":1, "sha256":sha(b"x")},
+                    {"path":"block.json", "size":config.len(), "sha256":sha(config.as_bytes()),"config":true},
+                    {"path":"weights.bin", "size":size, "sha256":"c".repeat(64)}
+                ], "tensors":tensors});
+            let manifest = serde_json::to_vec(&manifest).unwrap();
+            fs::write(dir.join("bundle.json"), &manifest).unwrap();
+            json!({"block":i,"bundle_sha256":sha(&manifest)})
+        }).collect();
+        let index = json!({"version":1,"recipe":recipe.variant(),"mode":"merged", "upstream_repository":repository,
+            "upstream_revision":revision,"adapter_sha256":adapter,"blocks":blocks});
+        Self { root, index }
+    }
+
+    fn write_index(&self) -> String {
+        let bytes = serde_json::to_vec(&self.index).unwrap();
+        fs::write(self.root.join("stack.json"), &bytes).unwrap();
+        sha(&bytes)
+    }
+}
+
+impl Drop for Inventory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn preflights_the_last_block_and_refuses_one_byte_short_before_upload() {
+    let inventory = Inventory::new(Recipe::Singularity);
+    let sha256 = inventory.write_index();
+    let stack = Stack::open(&inventory.root, &sha256).unwrap();
+    let configs: u64 = (0..BLOCKS)
+        .map(|i| format!("{{\"block\":{i}}}").len() as u64)
+        .sum();
+    assert_eq!(stack.resident_bytes(), 64_557_184_000 + configs);
+    let run_bytes = 4_528_653_106;
+    let peak = 64_557_184_000 + configs + run_bytes;
+    let budget = MemoryBudget {
+        capacity_bytes: peak - 1,
+        available_bytes: peak,
+    };
+    assert_eq!(
+        stack.load(&mut NoUpload, budget, run_bytes).unwrap_err(),
+        format!(
+            "bundle needs {peak} bytes, exceeds memory limit {}",
+            peak - 1
+        )
+    );
+    fs::remove_file(inventory.root.join("b49/weights.bin")).unwrap();
+    let err = Stack::open(&inventory.root, &sha256).err().unwrap();
+    assert!(err.starts_with("H3 stack b49:"), "{err}");
+    assert!(err.contains("weights.bin"), "{err}");
+}
+
+#[test]
+fn refuses_base_mode_and_wrong_ordinal_even_when_index_is_pinned() {
+    let blocks: Vec<_> = (0..BLOCKS)
+        .map(|i| json!({"block":i,"bundle_sha256":"b".repeat(64)}))
+        .collect();
+    let mut index = json!({"version":1,"recipe":"fl2va","mode":"base", "upstream_repository":"local/synthetic",
+        "upstream_revision":"a".repeat(40),"adapter_sha256":"c".repeat(64),"blocks":blocks});
+    let parse = |value: &Value| {
+        let data = serde_json::to_vec(value).unwrap();
+        Index::parse(&data, &sha(&data)).err().unwrap()
+    };
+    assert_eq!(
+        parse(&index),
+        "unsupported H3 stack weight mode \"base\"; expected merged"
+    );
+    index["mode"] = json!("merged");
+    index["blocks"][49]["block"] = json!(48);
+    assert_eq!(
+        parse(&index),
+        "H3 stack b49: wrong ordinal or invalid bundle digest"
+    );
+}
+
+#[test]
+fn dry_verification_refuses_same_size_component_tampering() {
+    let inventory = Inventory::new(Recipe::Fl2va);
+    let sha256 = inventory.write_index();
+    fs::write(inventory.root.join("b00/LICENSE"), b"y").unwrap();
+    let stack = Stack::open(&inventory.root, &sha256).unwrap();
+    assert_eq!(
+        stack.verify().unwrap_err(),
+        "H3 stack b00: \"LICENSE\": SHA-256 mismatch"
+    );
+}
+
+struct NoUpload;
+impl Upload for NoUpload {
+    type Staging = Vec<u8>;
+    type Weight = ();
+
+    fn staging(&mut self, _: usize) -> Result<Self::Staging, String> {
+        panic!("a refused stack must not begin upload")
+    }
+    fn allocate(&mut self, _: usize) -> Result<(), String> {
+        unreachable!()
+    }
+    fn copy(&mut self, _: &mut (), _: usize, _: &[u8]) -> Result<(), String> {
+        unreachable!()
+    }
+}

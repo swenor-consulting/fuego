@@ -1,6 +1,7 @@
 use crate::{
-    bundle::{self, Recipe, WIDTH},
+    bundle::{self, Recipe, TENSOR_COUNT, WIDTH},
     case::Case,
+    fixture::MAX_ROWS,
     metrics::{difference, original_differences, Difference},
 };
 use fuego_bundle::{Dtype, MemoryBudget, Upload, STAGING_BYTES};
@@ -11,18 +12,27 @@ use fuego_kernels::{
 use std::{ffi::c_void, path::Path, ptr};
 
 const ROPE_PAIRS: usize = 48;
-use crate::fixture::MAX_ROWS;
 
 extern "C" {
     fn h3_workspace_bytes(rows: i32) -> usize;
     fn fuego_cublaslt_workspace_bytes() -> usize;
-    fn h3_score_create(handle: *mut *mut c_void) -> i32;
-    fn h3_score_destroy(handle: *mut c_void);
+    fn h3_attention_create(plan: *mut *mut c_void, rows: i32, kind: AttentionKind) -> i32;
+    fn h3_attention_destroy(plan: *mut c_void);
+    #[cfg(test)]
+    fn h3_attention_workspace_bytes(plan: *const c_void) -> usize;
+    #[cfg(test)]
+    fn h3_attention(
+        plan: *const c_void,
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut c_void,
+        work: *mut c_void,
+    ) -> i32;
     fn h3_forward(
-        blas: *mut c_void,
+        plan: *const c_void,
         weights: *const *mut c_void,
         fl2va: i32,
-        rows: i32,
         input: *mut c_void,
         time: *mut c_void,
         tags: *mut c_void,
@@ -150,74 +160,80 @@ fn upload(backend: &mut CudaUpload, data: &[u8]) -> Result<CudaWeight, String> {
     Ok(dst)
 }
 
-struct ScoreBlas(*mut c_void);
+// Same discriminants as AttentionKind in cuda/attention.cuh.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i32)]
+enum AttentionKind {
+    Bf16Values = 0,
+    #[cfg(test)]
+    Fp32Values = 1,
+    #[cfg(test)]
+    DenseWitness = 2,
+}
 
-impl ScoreBlas {
-    fn new() -> Result<Self, String> {
-        let mut handle = ptr::null_mut();
+struct AttentionPlan(*mut c_void);
+
+impl AttentionPlan {
+    fn new(rows: usize, kind: AttentionKind) -> Result<Self, String> {
+        let mut plan = ptr::null_mut();
         check(
-            unsafe { h3_score_create(&mut handle) },
-            "H3 cuBLAS initialization",
+            unsafe { h3_attention_create(&mut plan, rows as i32, kind) },
+            "H3 attention GEMM plan",
         )?;
-        Ok(Self(handle))
+        Ok(Self(plan))
     }
 }
-impl Drop for ScoreBlas {
+impl Drop for AttentionPlan {
     fn drop(&mut self) {
-        unsafe { h3_score_destroy(self.0) };
+        unsafe { h3_attention_destroy(self.0) };
     }
 }
 
-struct DeviceBlock<'a> {
-    blas: ScoreBlas,
-    weights: &'a [CudaWeight; 10],
+struct DeviceSequence {
+    attention: AttentionPlan,
     recipe: Recipe,
-    rows: usize,
-    x: CudaWeight,
+    slots: [CudaWeight; 2],
     modulation: CudaWeight,
     tags: CudaWeight,
     rope: CudaWeight,
-    out: CudaWeight,
     work: CudaWeight,
 }
 
-impl<'a> DeviceBlock<'a> {
+impl DeviceSequence {
     fn new(
         backend: &mut CudaUpload,
-        weights: &'a [CudaWeight; 10],
         recipe: Recipe,
         input: &Input<'_>,
         rows: usize,
         work_bytes: usize,
     ) -> Result<Self, String> {
         Ok(Self {
-            blas: ScoreBlas::new()?,
-            weights,
+            attention: AttentionPlan::new(rows, AttentionKind::Bf16Values)?,
             recipe,
-            rows,
-            x: upload(backend, input.hidden)?,
+            slots: [
+                upload(backend, input.hidden)?,
+                backend.allocate(input.hidden.len())?,
+            ],
             modulation: upload(backend, input.modulation)?,
             tags: upload(backend, input.tags)?,
             rope: upload(backend, input.rope)?,
-            out: backend.allocate(input.hidden.len())?,
             work: backend.allocate(work_bytes)?,
         })
     }
 
-    fn forward(&self) -> Result<(), String> {
-        let weights = self.weights.each_ref().map(CudaWeight::as_device_ptr);
+    fn forward(&self, weights: &[CudaWeight; TENSOR_COUNT], source: usize) -> Result<(), String> {
+        let weights = weights.each_ref().map(CudaWeight::as_device_ptr);
         check(
             unsafe {
                 h3_forward(
-                    self.blas.0,
+                    self.attention.0,
                     weights.as_ptr(),
                     i32::from(self.recipe == Recipe::Fl2va),
-                    self.rows as i32,
-                    self.x.as_device_ptr(),
+                    self.slots[source].as_device_ptr(),
                     self.modulation.as_device_ptr(),
                     self.tags.as_device_ptr(),
                     self.rope.as_device_ptr(),
-                    self.out.as_device_ptr(),
+                    self.slots[source ^ 1].as_device_ptr(),
                     self.work.as_device_ptr(),
                 )
             },
@@ -225,18 +241,33 @@ impl<'a> DeviceBlock<'a> {
         )
     }
 
-    fn readback(&self) -> Result<Vec<f32>, String> {
-        check(unsafe { spark_cuda_sync() }, "H3 forward synchronization")?;
-        let mut raw = vec![0u8; self.rows * WIDTH * 2];
+    fn read_slot(&self, slot: usize, offset: usize, dst: &mut [u8]) -> Result<(), String> {
         check(
             unsafe {
-                spark_cuda_memcpy_d2h(raw.as_mut_ptr().cast(), self.out.as_device_ptr(), raw.len())
+                spark_cuda_memcpy_d2h(
+                    dst.as_mut_ptr().cast(),
+                    self.slots[slot]
+                        .as_device_ptr()
+                        .cast::<u8>()
+                        .add(offset)
+                        .cast(),
+                    dst.len(),
+                )
             },
             "H3 output download",
-        )?;
+        )
+    }
+
+    fn readback(&self, rows: usize) -> Result<Vec<f32>, String> {
+        check(unsafe { spark_cuda_sync() }, "H3 forward synchronization")?;
+        let mut raw = vec![0u8; rows * WIDTH * 2];
+        self.read_slot(1, 0, &mut raw)?;
         Ok(bf16_values(&raw).collect())
     }
 }
+
+mod stack_run;
+pub use stack_run::{Checkpoints, StackReport, StackRun};
 
 #[cfg(test)]
 mod spark_test;
@@ -271,6 +302,8 @@ impl Job<'_> {
         let in_bytes = self.input.hidden.len();
         let fixture_bytes =
             in_bytes + self.input.modulation.len() + self.input.tags.len() + self.input.rope.len();
+        // The layout includes the score GEMM workspace; the shared projection
+        // workspace is separate and remains live alongside it.
         let work_bytes = unsafe { h3_workspace_bytes(rows as i32) };
         let shared_bytes = unsafe { fuego_cublaslt_workspace_bytes() };
         let device_run_bytes = fixture_bytes + in_bytes + work_bytes + shared_bytes;
@@ -300,23 +333,17 @@ impl Job<'_> {
         )?;
         let peak_buffer_bytes =
             weights.resident_bytes + (device_run_bytes.max(STAGING_BYTES) + host_bytes) as u64;
-        let device = DeviceBlock::new(
-            &mut backend,
-            &weights.weights,
-            weights.recipe,
-            &self.input,
-            rows,
-            work_bytes,
-        )?;
-        device.forward()?;
-        let actual = device.readback()?;
+        let device =
+            DeviceSequence::new(&mut backend, weights.recipe, &self.input, rows, work_bytes)?;
+        device.forward(&weights.weights, 0)?;
+        let actual = device.readback(rows)?;
         let parity = Parity {
             candidate: difference(&actual, self.fp32, None)?,
             baseline,
             update: difference(&actual, self.fp32, Some(&input))?,
             baseline_update,
         };
-        if rows != 384 || !parity.passes() {
+        if !matches!(rows, 384 | 42_837 | MAX_ROWS) || !parity.passes() {
             return Ok(Report {
                 parity,
                 timing: None,
@@ -326,7 +353,7 @@ impl Job<'_> {
         drop((input, actual));
         const WARMUPS: usize = 3;
         for _ in 0..WARMUPS {
-            device.forward()?;
+            device.forward(&weights.weights, 0)?;
         }
         check(unsafe { spark_cuda_sync() }, "H3 warmups")?;
         let start = Event::new()?;
@@ -334,7 +361,7 @@ impl Job<'_> {
         let mut times = Vec::with_capacity(self.runs);
         for _ in 0..self.runs {
             start.record()?;
-            device.forward()?;
+            device.forward(&weights.weights, 0)?;
             end.record()?;
             check(unsafe { cudaEventSynchronize(end.0) }, "H3 timed forward")?;
             let mut ms = 0.0;

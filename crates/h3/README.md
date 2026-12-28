@@ -1,11 +1,12 @@
 # H3 block check
 
 Maintainer: [@cswenor](https://github.com/cswenor). This experimental crate is
-not part of the server build. It runs one BF16 transformer block on an exclusive
-DGX Spark, for FL2VA or Singularity. It does not generate video or audio. The
-operator must have a licence for the weights and comply with its territorial
-restrictions (including the USA, EU, UK and South Korea). Fuego includes no weights,
-adapters, model downloads, inputs or media. See [NOTICE](NOTICE) for code attribution.
+not part of the server build. It checks one BF16 transformer block or runs a
+packed 50-block pass on an exclusive DGX Spark for FL2VA or Singularity.
+It does not generate video or audio. The operator must have a licence for the
+weights and comply with its territorial restrictions (including the USA, EU,
+UK and South Korea). Fuego includes no weights, adapters, model downloads,
+inputs or media. See [NOTICE](NOTICE) for code attribution.
 
 ## Run on a Spark
 
@@ -52,8 +53,12 @@ cargo run --locked --release -p fuego-h3 --features cuda --bin h3-block-check --
   them from time and levels. The Singularity capture supplies BF16 at the block
   boundary before SiLU; Diffusers applies SiLU to its FP32 embedding and rounds
   afterwards. Embedding generation and that rounding choice are not part of this check.
-  It processes one unmasked, noncausal attention document.
-  Inputs over 4,096 rows are refused; this is a correctness path, not long-video attention.
+  Attention processes every pair of rows in one unmasked, noncausal document, up
+  to 55,730 rows. It normalizes and rotates Q and K in FP32, rounds them once to
+  BF16, and computes FP32 scores. The value product uses BF16 exponentials and
+  BF16 values with FP32 sums; online softmax tracks an FP32 normalizer over
+  the same rounded exponentials. The FP32 value-product comparison and the
+  materialized FP32-score witness are test-only; the latter stops at 4,096 rows.
 - `FP32` and `BF16` are separate local safetensors files, each containing `bBLOCK.out`
   with the matching shape, from the same input and effective weights. Use an
   independent no-TF32 FP32 reference and the original's BF16 SDPA path, not an INT8 output.
@@ -62,8 +67,9 @@ cargo run --locked --release -p fuego-h3 --features cuda --bin h3-block-check --
 - Case field `row_runs` is a comma-separated list of `count:tag`. The tag is `level*3+kind`
   (video 0, text 1, audio 2); all rows must be covered exactly once in packed order.
 - `BUDGET-MiB` is the available operator budget after OS and CUDA driver headroom.
-  `RUNS` is 5–1,000. The command only records times at 384 rows after the parity gate
-  passes. The numbers are isolated block measurements, not step or video speed.
+  `RUNS` is 5–1,000. The command only records times at 384, 42,837, or 55,730
+  rows after the parity gate passes. The numbers are isolated block measurements, not step
+  or video speed.
 
 Stdout starts with the verified case SHA-256. The next four lines are relative L2, largest absolute error
 and cosine for Fuego output, original BF16 output, Fuego update and original BF16
@@ -76,9 +82,11 @@ Update relative L2 must always be at most 1.25× the original. The reference
 bundle is rejected for nonfinite values, original BF16 output relative L2 or
 peak-relative largest error above 5%, or original BF16 update relative L2
 above 10%. The sixth line is the parity verdict (`1` pass or `0` fail) and
-accounted peak buffer bytes,
-including fixture and workspace buffers but not OS/driver usage. If timed, the
-seventh line is median, min and max device milliseconds, run count and warmup count.
+accounted peak buffer bytes, including fixture buffers, the 12 MiB FP32 score
+GEMM workspace and the separate BF16 projection workspace. Admission charges
+both workspaces before uploading weights; the count excludes OS and CUDA
+context overhead. If timed, the seventh line is median, min and max device
+milliseconds, run count and warmup count.
 Exit 1 is a parity failure; exit 2 is an input or runtime error (stderr). Keep these
 results private; Fuego's testing protocol does not yet cover media benchmarks.
 
@@ -94,3 +102,51 @@ cargo test --locked --release -p fuego-h3 --features cuda \
 The test allocates one model-sized synthetic block at a time, compares both
 recipes to the scalar FP64 implementation at 529 rows, and prints elapsed time
 for each recipe including synthetic weight creation and upload.
+
+The attention-only CUDA tests compare both tiled value products with the dense
+witness on identical BF16-exact operands. They also check selected queries
+against every key at 4,097 and 55,730 rows, and verify that the BF16 path
+normalizes the same weights that enter the value product:
+
+```sh
+cargo test --locked --release -p fuego-h3 --features cuda \
+  cuda::spark_test::attention_ -- --ignored --nocapture --test-threads=1
+```
+
+## Packed 50-block stack
+
+Keep one recipe per root. `stack.json` is version `1` and contains `recipe`,
+`mode` (only `"merged"` is accepted), `upstream_repository`, `upstream_revision`,
+`adapter_sha256`, and `blocks`. `blocks` holds exactly 50 entries in ordinal
+order, each with integer `block` and the lowercase `bundle_sha256` of that
+block's `bundle.json`. `b00/` through `b49/` use the standalone block-bundle
+format above, with the corresponding ordinal in `block.json`. Export the same
+effective weights as the original (add the adapter, round once); loading
+never merges or casts weights. Use stable local files and pin the SHA-256 of
+the regular `stack.json` file independently.
+
+```sh
+cargo run --locked --release -p fuego-h3 --bin h3-stack-check -- \
+  verify STACK_ROOT STACK_SHA256
+```
+
+This CPU command preflights every block, then checks every component digest
+without storing weight payloads. It prints the stack digest and the accounted
+resident bytes. A missing, wrong, corrupted or misordered block is an error.
+
+```sh
+cargo run --locked --release -p fuego-h3 --features cuda --bin h3-stack-check -- \
+  run STACK_ROOT STACK_SHA256 FIXTURE FIXTURE_SHA256 ROW_RUNS \
+  BUDGET-MiB NEW_OUTPUT_DIR none
+```
+
+The packed fixture uses `b0.in`, `positions`, `modulation`, `time`, and `levels`
+as above; `ROW_RUNS` supplies the exact packed row tags. This command admits
+the complete resident stack and workspace before upload, then runs blocks
+0–49 once with alternating BF16 states. It writes the final state to
+`b49.bf16` in the new output directory (little-endian BF16 `[rows,5376]`,
+no header), and reports its SHA-256 and accounted memory peak. Replace `none`
+with `digest` to report checkpoints from blocks 0, 25 and 49, or `files` to
+also save those states. Runs with checkpoints do not report timing. The
+`none` timing is one packed pass without file transfer, not a sampled film
+or an independent parity result.
