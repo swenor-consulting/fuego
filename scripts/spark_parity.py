@@ -139,9 +139,16 @@ def checked(result, setup, budget, *, spec, batch=False, force_length=True, allo
         right_path = suffix == "ar"
     elif setup.startswith("ds1214-"):
         right_path = suffix == "dspark" or (batch and suffix.startswith("bdspark"))
+        prefill_path = batch and suffix == "batch"
     else:
         right_path = suffix in ("dflash2", "saguaro") or (batch and suffix.startswith("dflash2-batch"))
-    if not right_path:
+        prefill_path = suffix == "specsched"
+    # A quality reply may stop in prefill, before there is a decode mode.
+    # It counts as a wrong answer and cannot supply the C4 width witness.
+    prefill_stop = (spec and allow_empty and not force_length and prefill_path
+                    and result["finish_reason"] == "stop" and not result["_text"]
+                    and result["completion_tokens"] == t["completion_tokens"] == t["rounds"] == 0)
+    if not (right_path or prefill_stop):
         raise GateError(f"unexpected decode mode {mode}")
     if t["cached_prefix_tokens"] != 0:
         raise GateError("a cold comparison reused cached prompt tokens")

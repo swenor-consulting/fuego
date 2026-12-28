@@ -421,7 +421,11 @@ class FakeServer(BaseHTTPRequestHandler):
             key = self.quality_keys[question]
             finish, text, ct = "stop", f"Calculation.\n{key}\n", 12
             if scenario == "quality-one-loss" and quality_index == 24:
-                ct, text = 0, ""
+                text = " "
+            if scenario in ("quality-prefill-stop", "quality-invalid-prefill-stop") and quality_index == 0:
+                suffix, ct, text = "specsched", 0, ""
+                if scenario == "quality-invalid-prefill-stop":
+                    finish = "length"
             if scenario == "quality-two-loss" and quality_index == 24:
                 finish, ct = "length", 256
             if scenario == "quality-two-loss" and quality_index == 25:
@@ -432,6 +436,8 @@ class FakeServer(BaseHTTPRequestHandler):
             text = "word " * (ct - 1) + ("other" if mismatch else "word")
         rounds = ct // 2 if spec else ct
         avg = (2.0 if spec else 1.0) if ct else 0.0
+        if suffix == "specsched":
+            avg = 1.0
         if scenario == "no-batch-accepts" and suffix.startswith("bdspark"):
             rounds = ct - 1
             avg = ct / rounds
@@ -448,8 +454,8 @@ class FakeServer(BaseHTTPRequestHandler):
                 "mode": f"{setup}-{suffix}", "prompt_tokens": pt, "cached_prefix_tokens": 0,
                 "completion_tokens": ct, "prefill_ms": 5.0, "decode_ms": 100.0,
                 "tok_per_sec": 50.0, "rounds": rounds,
-                "avg_tok_per_round": avg, "draft_ms_avg": 1.0 if spec else 0.0,
-                "verify_ms_avg": 2.0, "saguaro_hits": 0, "saguaro_misses": 0,
+                "avg_tok_per_round": avg, "draft_ms_avg": 1.0 if spec and rounds else 0.0,
+                "verify_ms_avg": 2.0 if rounds else 0.0, "saguaro_hits": 0, "saguaro_misses": 0,
             },
         }
         if quality and scenario == "quality-http-error" and quality_index == 0:
@@ -634,6 +640,7 @@ class TestScript(unittest.TestCase):
         self.change()
         for scenario, expected, scores in (
             ("quality-one-loss", 0, "alone 24/24, four at a time 23/24"),
+            ("quality-prefill-stop", 0, "alone 23/24, four at a time 24/24"),
             ("quality-two-loss", 1, "alone 24/24, four at a time 22/24"),
             ("quality-low", 1, "alone 21/24, four at a time 21/24"),
         ):
@@ -646,6 +653,7 @@ class TestScript(unittest.TestCase):
         self.change()
         for scenario, detail in (
             ("quality-http-error", "HTTP 503"),
+            ("quality-invalid-prefill-stop", "unexpected decode mode tp1-specsched"),
             ("quality-width3", "C=4 quality group 1 incomplete: server did not prove draft acceptance at speculative batch width 4"),
         ):
             with self.subTest(scenario=scenario):
