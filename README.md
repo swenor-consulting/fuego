@@ -92,17 +92,21 @@ export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
   --http-bind 0.0.0.0:18080
 ```
 
-### 4 Sparks (DeepSeek-V4.1-Flash, Switch 1-Hop Direct)
+### 4 Sparks (DeepSeek-V4.1-Flash-1214, Switch 1-Hop Direct)
 
-Prepare an official DeepSeek-V4.1-Flash snapshot as a TP4 pack.
-Keep the exact checkpoint revision used to build the pack: Engram tables,
-small weights, and the tokenizer used for the token map must come from that
-same checkpoint. Do not mix 1017 and 1214 tensors, even if the config and
-tokenizer match. The sharder requires Python `numpy` and `tokenizers==0.22.2`:
+Download the pinned official checkpoint with the Hugging Face CLI, then build
+a TP4 pack. The sharder requires Python `numpy` and `tokenizers==0.22.2`.
+Use the same snapshot for all weights, Engram tables, and the tokenizer.
 
 ```bash
-python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek \
-  --out-root /models/deepseek-tp4 --engram-rank 0
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  --revision 1589ebaad349c28fa53ee02584ff0b48c1728522 \
+  --include 'model-*.safetensors' 'model.safetensors.index.json' \
+    'config.json' 'tokenizer.json' 'tokenizer_config.json' \
+  --local-dir /models/official-deepseek-1214
+
+python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek-1214 \
+  --out-root /models/deepseek-1214-tp4 --engram-rank 0
 ```
 
 Use a new or empty `--out-root` for a full build; the packer will not overwrite
@@ -145,8 +149,8 @@ drop any old table references. On rank 2, repair its pack, link the tables,
 and extract the two transfer files:
 
 ```bash
-python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek \
-  --out-root /models/deepseek-tp4 --repair-engram --repair-rank 2 --engram-rank 2 \
+python3 scripts/shard_ds1214_tp4.py --src-dir /models/official-deepseek-1214 \
+  --out-root /models/deepseek-1214-tp4 --repair-engram --repair-rank 2 --engram-rank 2 \
   --link-engram-tables --export-engram-small /tmp/deepseek-engram
 ```
 
@@ -155,7 +159,7 @@ directory to `/tmp/deepseek-engram` on each non-owner. On rank 0, run:
 
 ```bash
 python3 scripts/shard_ds1214_tp4.py --engram-small-from /tmp/deepseek-engram \
-  --out-root /models/deepseek-tp4 --repair-engram --repair-rank 0 --engram-rank 2
+  --out-root /models/deepseek-1214-tp4 --repair-engram --repair-rank 0 --engram-rank 2
 ```
 
 Repeat on ranks 1 and 3 with their own `--repair-rank` and the same
@@ -170,12 +174,19 @@ one table owner. Pass `--no-engram` on **all** ranks to intentionally run withou
 ```bash
 export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
 
-# Ranks 0..3 (pass --http-bind only on rank 0):
+# Rank 0: on a trusted network only.
 ./target/release/fuego serve-ds1214 \
-  --model-dir /models/deepseek-tp4/r0 \
+  --model-dir /models/deepseek-1214-tp4/r0 \
   --rank 0 --topo switch --max-seq 36864 \
   --http-bind 0.0.0.0:18080
 ```
+
+Run the same command on ranks 1–3 with their own `--rank` and matching
+`r1`, `r2`, or `r3` directory; omit `--http-bind` on those ranks. Once all
+ranks are up, check `/health` on rank 0: `engram` should be `true` and
+`weights_checkpoint` should name `DeepSeek-V4.1-Flash-1214` and the commit
+pinned above. A launch using linked tables or unverified inputs without
+release attestation is not a verified 1214 run.
 
 ### HTTP API
 
