@@ -266,6 +266,110 @@ fn synthetic(recipe: Recipe, levels: &[f32]) {
 
 #[test]
 #[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
+fn block_affine_and_residual_rounding() {
+    // One key makes attention an identity on V. Sparse projections expose the
+    // affine lanes through both real branches, without a test-only CUDA launch.
+    const ATTENTION: usize = 10;
+    const MLP: usize = 14;
+    let mut hidden = vec![32.0; WIDTH];
+    for c in [2, 5, 6, 7, 20, 21, 22, 23] {
+        hidden[c] = 48.0;
+    }
+    for c in [10, 11, 12, 14, 15, 16, 24, 25, 26, 27] {
+        hidden[c] = 0.0;
+    }
+    // Each group replaces nine 32s with four 48s and five zeros: RMS = 32.
+    let hidden: Vec<_> = hidden.iter().flat_map(|&x| bf16(x).to_le_bytes()).collect();
+    let mut norm = vec![0.0; WIDTH];
+    norm[..3].copy_from_slice(&[129.0 / 128.0, 1.0, 129.0 / 128.0]);
+    let mut bias = vec![0.0; AFFINE];
+    for stage in [0, 3 * WIDTH] {
+        bias[stage..stage + 5].copy_from_slice(&[-1.5, -1.0, -1.5, -21.375, 32.0]);
+        bias[stage + WIDTH..stage + WIDTH + 2].copy_from_slice(&[0.5, 1.0 / 256.0]);
+        let start = if stage == 0 { ATTENTION } else { MLP };
+        bias[stage + 2 * WIDTH + start..stage + 2 * WIDTH + start + 4]
+            .copy_from_slice(&[1.0, 1.0, 1.0, 1.5]);
+    }
+    let b = Dtype::BF16;
+    for recipe in [Recipe::Fl2va, Recipe::Singularity] {
+        let mut backend = CudaUpload;
+        let (dtype, dim) = recipe.modulation_input();
+        let coefficient_dtype = if recipe == Recipe::Fl2va {
+            Dtype::F16
+        } else {
+            b
+        };
+        let weights = [
+            vector(&mut backend, &norm, b),
+            matrix(
+                &mut backend,
+                3 * QKV,
+                WIDTH,
+                (0..4).map(|c| (2 * QKV + c, c, 1.0)),
+                b,
+            ),
+            vector(&mut backend, &[1.0; HEAD_DIM], b),
+            vector(&mut backend, &[1.0; HEAD_DIM], b),
+            matrix(
+                &mut backend,
+                WIDTH,
+                QKV,
+                (0..4).map(|c| (ATTENTION + c, c, 1.0)),
+                b,
+            ),
+            vector(&mut backend, &norm, b),
+            matrix(
+                &mut backend,
+                2 * FF,
+                WIDTH,
+                (0..4).flat_map(|c| [(c, 4, 1.0), (FF + c, c, 1.0)]),
+                b,
+            ),
+            matrix(
+                &mut backend,
+                WIDTH,
+                FF,
+                (0..4).map(|c| (MLP + c, c, 1.0 / 32.0)),
+                b,
+            ),
+            matrix(
+                &mut backend,
+                AFFINE,
+                dim,
+                std::iter::empty(),
+                coefficient_dtype,
+            ),
+            vector(&mut backend, &bias, coefficient_dtype),
+        ];
+        let modulation = vec![0; dim * if dtype == Dtype::F32 { 4 } else { 2 }];
+        let rope = [0x80, 0x3f, 0, 0].repeat(ROPE_PAIRS);
+        let input = Input {
+            hidden: &hidden,
+            modulation: &modulation,
+            tags: &[0],
+            rope: &rope,
+            time: 0.0,
+            levels: &[0.0],
+        };
+        let rows = input.check(recipe).unwrap();
+        let workspace = unsafe { h3_workspace_bytes(rows as i32, 1) };
+        let device = DeviceSequence::new(&mut backend, recipe, &input, rows, workspace).unwrap();
+        device.forward(&weights, 0).unwrap();
+        let out = device.readback(rows).unwrap();
+        for start in [ATTENTION, MLP] {
+            // Product, 1+scale, and norm must round; the residual product must
+            // not: 32 + 1.5 * -21.375 = -0.0625 (BF16 product gives zero).
+            assert_eq!(
+                out[start..start + 4],
+                [1.0 / 64.0, 0.0, 1.0 / 64.0, -1.0 / 16.0],
+                "{recipe:?} rounding at branch output {start}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
 fn synthetic_block_matches_scalar_oracle() {
     for recipe in [Recipe::Fl2va, Recipe::Singularity] {
         synthetic(recipe, &[0.0, 1.0]);

@@ -535,21 +535,34 @@ mod tests {
         norm[6] = 129.0 / 128.0;
         if fl2va {
             norm[7] = 131.0 / 128.0;
+            norm[15] = 129.0 / 128.0;
         }
         let norm = upload(&mut backend, &bf16_bytes(&norm)).unwrap();
 
         // Both recipes give the routing sentinel (feature 0) shifts 1 and 2.
-        // Singularity also exercises BF16 mul then add at feature 6.
+        // Singularity exposes a BF16 multiply-add, FL2VA exposes an FP32 one.
+        let (fma_feature, separate_affine) = if fl2va {
+            (15, 3.0 / 256.0 + f32::EPSILON)
+        } else {
+            (6, 1.0 / 64.0)
+        };
         let (time, affine, bias) = if fl2va {
-            let time = [
-                1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-            ];
+            let mut time = [0.0; 16];
+            time[0] = 1.0;
+            time[8] = 2.0;
+            time[1] = 0.5 + f32::EPSILON;
+            time[9] = time[1];
             let mut affine = vec![0; 2 * WIDTH * 8 * 2];
             affine[..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // FP16 1.0
+            let scale = 2 * ((WIDTH + fma_feature) * 8 + 1);
+            affine[scale..scale + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            let mut bias = vec![0; 2 * WIDTH * 2];
+            let shift = 2 * fma_feature;
+            bias[shift..shift + 2].copy_from_slice(&0xbe00u16.to_le_bytes()); // FP16 -1.5
             (
                 upload_f32(&mut backend, &time).unwrap(),
                 upload(&mut backend, &affine).unwrap(),
-                upload(&mut backend, &vec![0; 2 * WIDTH * 2]).unwrap(),
+                upload(&mut backend, &bias).unwrap(),
             )
         } else {
             let mut time = vec![0.0; 2 * DENSE_TIME];
@@ -571,6 +584,7 @@ mod tests {
             .unwrap();
         let mut video_weight = vec![0.0; VIDEO_ROW * WIDTH];
         video_weight[0] = 1.0;
+        video_weight[WIDTH + fma_feature] = 1.0;
         let video_weight = upload_f32(&mut backend, &video_weight).unwrap();
         let stream_bias = upload_f32(&mut backend, &[0.0; VIDEO_ROW]).unwrap();
         let video = backend.allocate(VIDEO_ROW * 4).unwrap();
@@ -618,7 +632,8 @@ mod tests {
             read_f32(audio.as_device_ptr(), audio_raw.as_flattened_mut()).unwrap();
             read_f32(video.as_device_ptr(), &mut video_raw).unwrap();
             assert_eq!(video_raw[0], 1.0);
-            assert!(video_raw[1..].iter().all(|&x| x == 0.0));
+            assert_eq!(video_raw[1], separate_affine, "{recipe:?} video head FMA");
+            assert!(video_raw[2..].iter().all(|&x| x == 0.0));
             audio_raw
         };
         let mut weights = vec![0.0; AUDIO_ROW * WIDTH];
@@ -629,6 +644,9 @@ mod tests {
         weights[2 * WIDTH + 5] = 1.0;
         weights[3 * WIDTH + 6] = 1.0; // FP32 identities expose the internal casts
         weights[4 * WIDTH + 7] = 1.0;
+        if fl2va {
+            weights[5 * WIDTH + fma_feature] = 1.0;
+        }
         let actual = run(&routing.tags, &weights);
         let rounding = if fl2va {
             [194.0 / 128.0, 196.0 / 128.0]
@@ -653,7 +671,10 @@ mod tests {
                 [0.0; 2]
             };
             assert_eq!(row[1..3], sentinels);
-            assert!(row[5..].iter().all(|&x| x == 0.0));
+            if fl2va {
+                assert_eq!(row[5], separate_affine, "{recipe:?} audio head FMA");
+            }
+            assert!(row[5 + usize::from(fl2va)..].iter().all(|&x| x == 0.0));
         }
 
         let mut tags = routing.tags;
