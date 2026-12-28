@@ -40,8 +40,8 @@ fn case_record(bytes: &[u8], pinned: &str) -> Result<CalibrationCase, String> {
         return Err("H3 calibration case too large or does not match pinned SHA-256".into());
     }
     let case: CalibrationCase = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    if case.seed != 8861 {
-        return Err("H3 calibration accepts only seed 8861; no captures opened".into());
+    if !matches!(case.seed, 8861 | 8871..=8875) {
+        return Err("H3 calibration accepts only seed 8861 or 8871–8875; no captures opened".into());
     }
     if case.bf16_sha256 == case.attention_sha256 {
         return Err("H3 calibration requires distinct A and B files".into());
@@ -355,12 +355,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refuses_holdout_before_opening_any_capture() {
-        let bytes = br#"{"recipe":"fl2va","seed":8863,"step_sha256":"step","video_sigma":0.9,"audio_sigma":0.7,"bf16_sha256":"a","attention_sha256":"b"}"#;
-        let error = case_record(bytes, &digest(bytes)).err().unwrap();
-        assert_eq!(
-            error,
-            "H3 calibration accepts only seed 8861; no captures opened"
-        );
+    fn restricts_admission_to_the_pinned_calibration_seeds() {
+        for seed in 8860..=8876 {
+            let bytes = format!(
+                r#"{{"recipe":"fl2va","seed":{seed},"step_sha256":"step","video_sigma":0.9,"audio_sigma":0.7,"bf16_sha256":"a","attention_sha256":"b"}}"#
+            );
+            let bytes = bytes.as_bytes();
+            let result = case_record(bytes, &digest(bytes));
+            if [8861, 8871, 8872, 8873, 8874, 8875].contains(&seed) {
+                assert_eq!(result.unwrap().seed, seed);
+            } else {
+                assert_eq!(
+                    result.err().unwrap(),
+                    "H3 calibration accepts only seed 8861 or 8871–8875; no captures opened",
+                    "unexpected seed {seed}"
+                );
+            }
+        }
     }
 }
