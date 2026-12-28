@@ -210,9 +210,11 @@ single-user Thinking Off on the verified `DeepSeek-V4.1-Flash-1214` pack with
 Engram enabled. This does not cover Thinking On or shared use.
 
 **[DeepSeek benchmark erratum (2026-12-27)](bench/results/runs/deep4-switch/ERRATUM.md):**
-The December 24–25 runs, including the ring result that remains `tuning`,
-used `DeepSeek-V4.1-Flash-1017` without Engram even though the registry had
-linked to 1214. Their original artifacts and recorded metadata are unchanged.
+The December 24–25 runs used
+[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/08c8657f02291e11b6f6b63e0e16014f8e748518)
+without Engram. That is also the checkpoint for the historical `deep4-ring`
+result, which remains `tuning`; the 1214 model card describes the new switch
+result. The original artifacts and their recorded metadata are unchanged.
 
 Before trusting a build or publishing benchmark results, run the automated test suites:
 
