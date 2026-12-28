@@ -3,6 +3,7 @@
 import math
 import time
 from pathlib import Path
+from time import monotonic, sleep
 
 from sse_reader import loads_strict_json, sse_chat
 
@@ -13,6 +14,25 @@ PREFIX_SEEDS = {"turn1": 301, "turn2": 302}
 CONTEXT_SIZES = (1024, 8192, 32768)
 TRIAL_FIELDS = ("completion_tokens", "reasoning_tokens", "ttft_ms", "decode_tps", "total_ms", "finish_reason")
 SAMPLED_TRIAL_FIELDS = ("seed", "generated_tokens", "cut")
+
+
+class StageHold:
+    """Wait for an external clock gate only between independent counted units."""
+
+    def __init__(self, path: str | None):
+        self.path = Path(path) if path is not None else None
+        self.seconds = 0.0
+
+    def before(self, unit: str) -> None:
+        if self.path is None or not self.path.exists():
+            return
+        start = monotonic()
+        print(f"[stage3 hold unit={unit}] start_unix_ns={time.time_ns()}", flush=True)
+        while self.path.exists():
+            sleep(0.25)
+        elapsed = monotonic() - start
+        self.seconds += elapsed
+        print(f"[stage3 hold unit={unit}] end_unix_ns={time.time_ns()} held_seconds={elapsed:.6f}", flush=True)
 
 
 def context_seed(size: int, followup: bool, repeat: int) -> int:

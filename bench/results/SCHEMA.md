@@ -51,7 +51,7 @@ v1.6 pins the exact bytes of all four existing JSONL files under each suite's `q
 
 Thinking Off retains the greedy format and existing checks. This includes the historical `deep4-ring` artifact, which has no effort field. No local Thinking On speed artifact was committed under the previous protocol, so there is no grandfathered Thinking On digest. Cloud and Stage 4 artifacts do not use this version.
 
-A local sampled `speed.json` and its embedded `context_sweep` each carry integer `speed_protocol_version: 2` and `decoding: {"temperature": 1.0, "top_p": 0.95}`, validated against the current pinned quality manifest for the effort. Keep all existing fields and add:
+A local sampled `speed.json` and its embedded `context_sweep` each carry integer `speed_protocol_version: 2`, `decoding: {"temperature": 1.0, "top_p": 0.95}` (validated against the current pinned quality manifest for the effort), and finite non-negative `held_seconds` (clock-driven waiting outside timed units, zero if unused). A Thinking Off artifact omits `held_seconds` unless `--hold-file` was supplied. Keep all existing fields and add:
 
 | Object | Sampled evidence |
 | --- | --- |

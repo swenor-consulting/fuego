@@ -24,7 +24,7 @@ import urllib.request
 
 from sse_reader import detect_model_info, sse_chat
 from stage3 import (PREFILL_SEEDS, PREFIX_SEEDS, SAMPLED_TRIAL_FIELDS, TRIAL_FIELDS,
-                    WORKLOAD_SEEDS, concurrency_seed, metric, sampled_chat, sampled_metadata)
+                    WORKLOAD_SEEDS, StageHold, concurrency_seed, metric, sampled_chat, sampled_metadata)
 
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
 ZERO_SHA = "0" * 40
@@ -80,6 +80,7 @@ def main():
     ap.add_argument("--label", required=True)
     ap.add_argument("--model", default=None)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--hold-file", help="Wait while this file exists before starting each counted unit")
     ap.add_argument("--skip-ar", action="store_true")
     ap.add_argument("--concurrency", default="1,4,8", help="Comma-separated multi-user concurrency levels (e.g. 1,4,8,16)")
     ap.add_argument("--conc-tokens", type=int, default=128)
@@ -115,6 +116,7 @@ def main():
     print(f"=== Benchmarking [{args.label}] url={args.url} model={model} max_seq={max_seq} ===", flush=True)
 
     sampling = sampled_metadata(args.reasoning_effort)
+    hold = StageHold(args.hold_file)
 
     def trial(messages, budget, seed):
         if sampling:
@@ -150,6 +152,7 @@ def main():
     # 1. 5 Decode workloads
     tps_list = []
     for name, prompt, max_tok in WORKLOADS:
+        hold.before(name)
         res = trial([{"role": "user", "content": prompt}], max_tok, WORKLOAD_SEEDS[name])
         res.pop("_text", None)
         results["workloads"][name] = res
@@ -178,6 +181,7 @@ def main():
     # 2. Cold Prefill (512, 1024, 2048, 4096 approx tokens, distinct leading digit per length!)
     allowed_cold_cached = (0, 68) if model.startswith("muse") else (0,)
     for target_len in [512, 1024, 2048, 4096]:
+        hold.before(f"prefill-{target_len}")
         p_txt = f"{target_len} [COLD_RUN_{args.label}_{target_len}_{int(time.time())}]\n" + make_filler_prompt(target_len)
         res = trial([{"role": "user", "content": p_txt}], 4, PREFILL_SEEDS[target_len])
         ptok = res["prompt_tokens"]
@@ -215,6 +219,7 @@ def main():
         )
 
     # 3. Multi-turn Prefix KV Cache Reuse (~1024-tok shared doc)
+    hold.before("prefix")
     shared_doc = f"[PREFIX_TEST_{int(time.time())}]\n" + make_filler_prompt(1024)
     t1 = trial([{"role": "user", "content": shared_doc}], 32, PREFIX_SEEDS["turn1"])
     t1_text = t1.pop("_text", None)
@@ -275,6 +280,7 @@ def main():
         def run_one(i):
             prompt = f"[CONC_C{c}_U{i}_{int(time.time())}] " + conc_prompts[i % len(conc_prompts)]
             return trial([{"role": "user", "content": prompt}], args.conc_tokens, concurrency_seed(c, i))
+        hold.before(f"concurrency-{c}")
         t_c0 = time.perf_counter()
         with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
             outs = list(ex.map(run_one, range(c)))
@@ -323,6 +329,8 @@ def main():
             flush=True,
         )
 
+    if sampling or hold.path is not None:
+        results["held_seconds"] = round(hold.seconds, 6)
     with open(args.out, "w") as f:
         json.dump(results, f, indent=2)
     print(f"Saved -> {args.out}", flush=True)

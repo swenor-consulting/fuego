@@ -13,7 +13,7 @@ def add_sampled_evidence(speed):
         return {"total_ms": total, "decode_tps": round(1000 * (visible - 1) / (total - ttft), 2)}
 
     for root in (speed, speed["context_sweep"]):
-        root.update(speed_protocol_version=2, decoding={"temperature": 1.0, "top_p": 0.95})
+        root.update(speed_protocol_version=2, decoding={"temperature": 1.0, "top_p": 0.95}, held_seconds=0.0)
     for i, key in enumerate(("code_python", "code_rust", "chat_tech", "json_struct", "agentic_edit"), 101):
         row = speed["workloads"][key]
         row.update(recorded(row, i))

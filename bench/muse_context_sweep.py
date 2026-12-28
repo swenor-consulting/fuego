@@ -12,8 +12,8 @@ import time
 import urllib.request
 
 from sse_reader import detect_model_info, mode_setup, sse_chat as _sse_chat
-from stage3 import (CONTEXT_SIZES, SAMPLED_TRIAL_FIELDS, TRIAL_FIELDS, context_seed,
-                    metric, sampled_chat, sampled_metadata, summarize_arm)
+from stage3 import (CONTEXT_SIZES, SAMPLED_TRIAL_FIELDS, TRIAL_FIELDS, StageHold,
+                    context_seed, metric, sampled_chat, sampled_metadata, summarize_arm)
 
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
 ZERO_SHA = "0" * 40
@@ -139,6 +139,7 @@ def main():
     ap.add_argument("--reasoning-effort", default="none")
     ap.add_argument("--max-reasoning-tokens", type=int, default=None)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--hold-file", help="Wait while this file exists before starting each fresh/follow-up pair")
     args = ap.parse_args()
     if not HEX40.match(args.engine_revision) or args.engine_revision == ZERO_SHA:
         raise ValueError(f"--engine-revision must be a non-zero 40-char lowercase git SHA, got {args.engine_revision!r}")
@@ -157,6 +158,7 @@ def main():
 
     sizes = [int(s.strip()) for s in args.sizes.split(",") if s.strip()]
     sampling = sampled_metadata(args.reasoning_effort)
+    hold = StageHold(args.hold_file)
     if sampling and (args.reps != 3 or args.max_tokens != 256 or set(sizes) != set(CONTEXT_SIZES) or len(sizes) != len(CONTEXT_SIZES)):
         ap.error("Thinking On requires all three Stage 3 sizes, three repetitions, and a 256-token output budget")
 
@@ -196,6 +198,7 @@ def main():
         # Strip the calibration tag line so each trial gets its own unique cold prefix
         cal_body = cal_txt.split("\n", 1)[1]
         for rep in range(1, args.reps + 1):
+            hold.before(f"context-{sz}-r{rep}")
             pid = f"ctx{sz}_fresh_r{rep}"
             cold_prompt = f"[FRESH_TRIAL_{args.setup}_{sz}_R{rep}_{int(time.time())}_{rep*137}]\n{cal_body}"
             # Reset prefix cache with a tiny 6-tok request before each fresh trial
@@ -253,6 +256,8 @@ def main():
 
     if first_mode is not None:
         sweep["mode"] = first_mode
+    if sampling or hold.path is not None:
+        sweep["held_seconds"] = round(hold.seconds, 6)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(sweep, f, indent=2)
         f.write("\n")

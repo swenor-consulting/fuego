@@ -664,7 +664,7 @@ class TestScript(unittest.TestCase):
         self.assertEqual(script.count(nvcc), 1)
         self.write("scripts/ci_spark.sh", script.replace(nvcc, str(self.bin / "nvcc")))
         for name in ("scripts/ci_gate.py", "scripts/spark_speed.py", "scripts/spark_parity.py",
-                     "bench/ds1214_head_to_head.py", "bench/sse_reader.py", "bench/results/v1.json"):
+                     "bench/ds1214_head_to_head.py", "bench/sse_reader.py", "bench/stage3.py", "bench/results/v1.json"):
             self.write(name, (ROOT / name).read_text(encoding="utf-8"))
         self.write("bench/results/validate.py", "")
         for test in ("bench/results/test_validate.py", "scripts/test_ci_gate.py"):

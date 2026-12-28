@@ -263,6 +263,7 @@ ARTIFACT_SCHEMAS = {
         "reasoning_effort": "short_text",
         "max_reasoning_tokens": "int",
         "sizes": ("dict_of", "sweep_size"),
+        "held_seconds": "nonnegative_number",
     },
     "speed": {
         "label": "short_text",
@@ -280,6 +281,7 @@ ARTIFACT_SCHEMAS = {
         "prefix_cache": ("schema", "prefix_cache"),
         "concurrency": ("dict_of", "concurrency"),
         "context_sweep": ("schema", "context_sweep"),
+        "held_seconds": "nonnegative_number",
     },
     "stage4_req": {
         "slot": "int",
@@ -447,9 +449,11 @@ ARTIFACT_SCHEMAS["eval_v16"] = {
 OPTIONAL_ARTIFACT_KEYS: dict[str, dict[str, str]] = {
     "speed": {
         "max_reasoning_tokens": "needed iff reasoning_effort != 'none'",
+        "held_seconds": "present on greedy runs only with --hold-file",
     },
     "context_sweep": {
         "max_reasoning_tokens": "needed iff reasoning_effort != 'none'",
+        "held_seconds": "present on greedy runs only with --hold-file",
     },
     "stage4": {
         "stop_rule": "present only on useful_v1.1 sweeps",
@@ -496,9 +500,11 @@ ALLOWED_STAGE4_REQ_KEYS = set(ARTIFACT_SCHEMAS["stage4_req"])
 def _check_prim(val, prim: str, ctx: str):
     if prim == "int":
         req(type(val) is int, f"{ctx}: expected int, got {type(val).__name__}")
-    elif prim in ("number", "nullable_number"):
+    elif prim in ("number", "nullable_number", "nonnegative_number"):
         req((prim == "nullable_number" and val is None) or (type(val) in (int, float) and math.isfinite(val)),
             f"{ctx}: expected finite number, got {type(val).__name__}")
+        if prim == "nonnegative_number":
+            req(val >= 0, f"{ctx}: must be non-negative")
     elif prim == "bool":
         req(type(val) is bool, f"{ctx}: expected bool, got {type(val).__name__}")
     elif prim == "short_text":
@@ -1439,7 +1445,8 @@ def check_speed_run(sp_entry, sp_art, profile_key, effort, rev, ctx, is_legacy_p
         )
     req("context_sweep" in sp_art, f"{ctx}: speed artifact must include 18-trial context_sweep")
     if isinstance(sp_art["context_sweep"], dict):
-        check_shared_fields(sp_art, sp_art["context_sweep"], f"{ctx}.speed.context_sweep")
+        check_shared_fields(sp_art, sp_art["context_sweep"], f"{ctx}.speed.context_sweep",
+                        skip=frozenset({"held_seconds"}))
     check_context_sweep(
         sp_art["context_sweep"],
         f"{ctx}.speed",

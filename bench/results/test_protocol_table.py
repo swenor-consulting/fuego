@@ -1486,6 +1486,11 @@ def _mut_sampled_missing_seed(f: FixtureEnv):
     f.sync_all()
 
 
+def _mut_sampled_negative_hold(f: FixtureEnv):
+    f.speed_med_art["context_sweep"]["held_seconds"] = -0.5
+    f.sync_all()
+
+
 def _mut_wl_avg_decode_tps_mismatch(f: FixtureEnv):
     f.speed_none_art["avg_decode_tps"] = 999.0
     f.sync_all()
@@ -2692,7 +2697,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        "sampled Stage 3 version, manifest decoding and exact per-trial seeds on both artifacts",
+        "sampled Stage 3 version, manifest decoding, exact per-trial seeds and non-negative `held_seconds` on both artifacts",
         [
             ("old speed digest cannot substitute for sampled evidence", _mut_sampled_legacy_digest, r"missing required keys .*speed_protocol_version"),
             ("wrong speed protocol version", _mut_sampled_wrong_version, r"speed_protocol_version: must be 2"),
@@ -2700,6 +2705,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
             ("wrong context top_p", _mut_sampled_wrong_top_p, r"context_sweep: decoding must match the pinned quality manifest"),
             ("wrong workload seed", _mut_sampled_wrong_seed, r"seed: must be 101"),
             ("missing follow-up seed", _mut_sampled_missing_seed, r"missing required keys \['seed'\]"),
+            ("negative hold duration", _mut_sampled_negative_hold, r"held_seconds: must be non-negative"),
         ],
     ),
     # Row 5
@@ -4267,7 +4273,7 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     ('`bench/sse_reader.py` (used by both Stage 3 programs and through `muse_context_sweep.py` by Stage 4) accepts only streams matching this rule: stream = any number of TEXT events, then exactly one LAST event, then exactly one "data: [DONE]" event, then nothing. event = one "data:" line (removing at most one leading ASCII space) and one empty line behind it, with ":" comment lines (each followed by one empty line) allowed before and between events. Every JSON object has a closed set of keys (any missing or unknown key stops): TEXT = {id (non-empty str, equal in all events), object ("chat.completion.chunk"), model (requested model), choices ([choice])}. LAST = {id, object, model, choices ([choice]), usage, timings}. choice = {index (0), delta, finish_reason} (finish_reason is null in TEXT and "stop" or "length" in LAST). delta = exactly one of content or reasoning_content (str) in TEXT, and {} in LAST. usage = {prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details ({cached_tokens}), completion_tokens_details ({reasoning_tokens})}. timings = the exact 13 fields of struct Timings (validated types, mode matching [a-z0-9-]{1,40} with setup tp<N> or ds1214-tp<N>-<topo>, non-negative values). If our server gets a new field one day, the reader changes in the same PR. Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere). Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309). Token counts come only as exact ints from usage with no fallback to timings, and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens == timings.completion_tokens for ds1214-tp<N>-<topo>-... and <= timings.completion_tokens for tp<N>-... (any other timings.mode stops), with timings.completion_tokens <= max_tokens + max_reasoning_tokens (0 if not sent)). Measured requests require visible content except sampled cut trials (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content in delta and non-zero reasoning_tokens, and refusal errors (including HTTPError and http.client.HTTPException in the shared HTTP wrapper) never echo server text, keys, or values.', _p_sse_reader_contract),
     ("`timings.cached_prefix_tokens` is required in workloads, prefix probe Turn 2, and every context-sweep request", _p_cached_prefix_required),
     ("`timings.prefill_ms` and cold `timings.cached_prefix_tokens` (`0`, or `0`/`68` for Muse) are required in every prefill request, recording `cached_prefix_tokens` and `prefill_tps = 1000 * (prompt_tokens - cached_prefix_tokens) / prefill_ms`", _p_prefill_ms_required),
-    ("Thinking On sends manifest decoding and fixed seeds, preserves length and at-budget stops without retry, and keeps missing visible timing null", probe_sampled_speed),
+    ("Thinking On sends manifest decoding and fixed seeds, preserves length and at-budget stops without retry, keeps missing visible timing null, and records clock holds only between independent units", probe_sampled_speed),
     ("prefix probe Turn 2 sends the full Turn 1 answer", _p_prefix_full_turn2),
     ("`ds1214_head_to_head.py` enforces the `--conc-tokens` budget per request before summing and records it as `conc_tokens` (diagnostic budgets are allowed, publication requires `128` in `validate.py`)", _p_h2h_conc_tokens_recorded),
     # Row 5
@@ -4338,7 +4344,7 @@ class TestProtocolTableClaims(unittest.TestCase):
                     continue
                 if sp == "int":
                     out[k] = 1
-                elif sp == "number":
+                elif sp in ("number", "nonnegative_number"):
                     out[k] = 1.0
                 elif sp == "nullable_number":
                     out[k] = None
@@ -4366,7 +4372,7 @@ class TestProtocolTableClaims(unittest.TestCase):
                         if spec == "short_text":
                             with self.assertRaisesRegex(ValueError, r"expected short text"):
                                 validate.check_artifact_schema({**base, field: "x" * (validate.MAX_SHORT_TEXT + 1)}, schema_name, schema_name)
-                        elif spec in ("int", "number", "nullable_number"):
+                        elif spec in ("int", "number", "nullable_number", "nonnegative_number"):
                             with self.assertRaisesRegex(ValueError, r"expected .*, got bool"):
                                 validate.check_artifact_schema({**base, field: True}, schema_name, schema_name)
 
