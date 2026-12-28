@@ -15,6 +15,22 @@ use std::{
 pub const BLOCKS: usize = 50;
 const MAX_INDEX_BYTES: u64 = 16 * 1024;
 
+pub(crate) fn read_index(root: &Path, name: &str) -> Result<Vec<u8>, String> {
+    let path = root.join(name);
+    let meta = fs::symlink_metadata(&path).map_err(|e| format!("H3 {name}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("H3 {name}: expected a regular file"));
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|f| f.take(MAX_INDEX_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("H3 {name}: {e}"))?;
+    if bytes.len() as u64 > MAX_INDEX_BYTES {
+        return Err(format!("H3 {name} exceeds 16 KiB"));
+    }
+    Ok(bytes)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BlockPin {
@@ -84,21 +100,9 @@ impl Stack {
     /// Validate every block index and component size before any weight upload.
     /// Full file hashes are checked during `verify` or `load`, not preflight.
     pub fn open(root: &Path, sha256: &str) -> Result<Self, String> {
-        let mut bytes = Vec::new();
-        let index_path = root.join("stack.json");
-        let meta = fs::symlink_metadata(&index_path).map_err(|e| format!("H3 stack.json: {e}"))?;
-        if !meta.is_file() {
-            return Err("H3 stack.json: expected a regular file".into());
-        }
-        File::open(index_path)
-            .and_then(|f| f.take(MAX_INDEX_BYTES + 1).read_to_end(&mut bytes))
-            .map_err(|e| format!("H3 stack.json: {e}"))?;
-        if bytes.len() as u64 > MAX_INDEX_BYTES {
-            return Err("H3 stack.json exceeds 16 KiB".into());
-        }
         let mut stack = Self {
             root: root.into(),
-            index: Index::parse(&bytes, sha256)?,
+            index: Index::parse(&read_index(root, "stack.json")?, sha256)?,
             resident_bytes: 0,
         };
         for pin in &stack.index.blocks {
@@ -120,6 +124,12 @@ impl Stack {
 
     pub fn resident_bytes(&self) -> u64 {
         self.resident_bytes
+    }
+
+    pub(crate) fn matches_identity(&self, repository: &str, revision: &str, adapter: &str) -> bool {
+        self.index.upstream_repository == repository
+            && self.index.upstream_revision == revision
+            && self.index.adapter_sha256 == adapter
     }
 
     pub fn reservation(&self, run_bytes: u64) -> Result<Reservation, String> {
@@ -205,7 +215,7 @@ fn checked_add(a: u64, b: u64) -> Result<u64, String> {
         .ok_or_else(|| "H3 stack memory reservation overflow".into())
 }
 
-struct DigestSink;
+pub(crate) struct DigestSink;
 impl Upload for DigestSink {
     type Staging = Vec<u8>;
     type Weight = ();

@@ -1,16 +1,23 @@
 //! Read only the maintainer-selected tensors from local safetensors fixtures.
 use crate::case::check_digest;
-use serde::Deserialize;
+use serde::{
+    de::{self, MapAccess, Visitor},
+    Deserialize, Deserializer,
+};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
-    fs::File,
-    io::{Read, Seek, SeekFrom},
+    collections::{btree_map::Entry as MapEntry, BTreeMap},
+    fmt,
+    fs::{File, OpenOptions},
+    io::{Cursor, Read, Seek, SeekFrom},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
 pub const MAX_ROWS: usize = 55_730;
 const MAX_HEADER_BYTES: u64 = 8192;
+// Linux UAPI (asm-generic/fcntl.h), shared by the Spark and x86_64 CI.
+const O_NONBLOCK: i32 = 0o4000;
 // One fixture header at a time: raw JSON, decoded entries and parser/hash scratch.
 pub const FIXTURE_HEADER_BUDGET: u64 = 256 * 1024;
 
@@ -22,29 +29,133 @@ struct Entry {
     data_offsets: [u64; 2],
 }
 
-pub struct Fixture {
-    file: File,
+struct Header(BTreeMap<String, Entry>);
+
+impl<'de> Deserialize<'de> for Header {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UniqueNames;
+
+        impl<'de> Visitor<'de> for UniqueNames {
+            type Value = Header;
+
+            fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+                out.write_str("a safetensors header with unique names")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut source: M) -> Result<Header, M::Error> {
+                let mut entries = BTreeMap::new();
+                let mut metadata = false;
+                while let Some(name) = source.next_key::<String>()? {
+                    if name == "__metadata__" {
+                        if metadata {
+                            return Err(de::Error::duplicate_field("__metadata__"));
+                        }
+                        metadata = true;
+                        source.next_value::<BTreeMap<String, String>>()?;
+                        continue;
+                    }
+                    match entries.entry(name) {
+                        MapEntry::Occupied(_) => {
+                            return Err(de::Error::custom("duplicate safetensors header name"));
+                        }
+                        MapEntry::Vacant(slot) => {
+                            slot.insert(source.next_value()?);
+                        }
+                    }
+                }
+                Ok(Header(entries))
+            }
+        }
+
+        deserializer.deserialize_map(UniqueNames)
+    }
+}
+
+pub struct Fixture<R = File> {
+    reader: R,
     data: u64,
     bytes: u64,
-    entries: BTreeMap<String, serde_json::Value>,
+    entries: BTreeMap<String, Entry>,
 }
 
 impl Fixture {
     pub fn open(path: &Path, sha256: &str, label: &str) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| format!("{label}: {e}"))?;
-        Self::open_checked(file, sha256).map_err(|e| format!("{label}: {e}"))
+        let open = || {
+            let file = File::open(path).map_err(|e| e.to_string())?;
+            let bytes = file.metadata().map_err(|e| e.to_string())?.len();
+            Self::open_checked(file, bytes, sha256)
+        };
+        open().map_err(|e| format!("{label}: {e}"))
+    }
+}
+
+impl Fixture<Cursor<Vec<u8>>> {
+    /// Retain the verified bytes when a proof cannot assume a stable source file.
+    pub fn open_snapshot(path: &Path, sha256: &str, max_bytes: u64) -> Result<Self, String> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        if !metadata.is_file() {
+            return Err("safetensors snapshots require a regular file".into());
+        }
+        let bytes = metadata.len();
+        if bytes > max_bytes {
+            return Err("safetensors file exceeds snapshot byte limit".into());
+        }
+        let len = usize::try_from(bytes).map_err(|_| "safetensors snapshot is too large")?;
+        let mut snapshot = vec![0; len];
+        file.read_exact(&mut snapshot).map_err(|e| e.to_string())?;
+        if file.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+            return Err("safetensors file size changed during snapshot".into());
+        }
+        let fixture = Self::open_checked(Cursor::new(snapshot), bytes, sha256)?;
+        fixture.validate_snapshot_ranges()?;
+        Ok(fixture)
     }
 
-    fn open_checked(mut file: File, sha256: &str) -> Result<Self, String> {
-        let bytes = file.metadata().map_err(|e| e.to_string())?.len();
+    fn validate_snapshot_ranges(&self) -> Result<(), String> {
+        let mut ranges: Vec<_> = self
+            .entries
+            .values()
+            .map(|entry| entry.data_offsets)
+            .collect();
+        ranges.sort_unstable();
+        let data_bytes = self.bytes - self.data;
+        let mut filled = 0;
+        for [start, end] in ranges {
+            if start != filled || end < start || end > data_bytes {
+                return Err(
+                    "snapshot tensors must cover the payload without overlaps or gaps".into(),
+                );
+            }
+            filled = end;
+        }
+        if filled != data_bytes {
+            return Err("snapshot tensors must cover the entire payload".into());
+        }
+        Ok(())
+    }
+
+    pub fn tensor(&self, name: &str, dtype: &str, shape: &[usize]) -> Result<&[u8], String> {
+        let (offset, len) = self.range(name, dtype, shape)?;
+        let offset = offset as usize;
+        Ok(&self.reader.get_ref()[offset..offset + len])
+    }
+}
+
+impl<R: Read + Seek> Fixture<R> {
+    fn open_checked(mut reader: R, bytes: u64, sha256: &str) -> Result<Self, String> {
         let mut length = [0; 8];
-        file.read_exact(&mut length).map_err(|e| e.to_string())?;
+        reader.read_exact(&mut length).map_err(|e| e.to_string())?;
         let length = u64::from_le_bytes(length);
         if !(2..=MAX_HEADER_BYTES).contains(&length) || length + 8 > bytes {
             return Err("invalid safetensors header length".into());
         }
         let mut header = vec![0; length as usize];
-        file.read_exact(&mut header).map_err(|e| e.to_string())?;
+        reader.read_exact(&mut header).map_err(|e| e.to_string())?;
         let mut hash = Sha256::new();
         hash.update(length.to_le_bytes());
         hash.update(&header);
@@ -52,30 +163,36 @@ impl Fixture {
         let mut rest = bytes - length - 8;
         while rest != 0 {
             let count = rest.min(chunk.len() as u64) as usize;
-            file.read_exact(&mut chunk[..count])
+            reader
+                .read_exact(&mut chunk[..count])
                 .map_err(|e| e.to_string())?;
             hash.update(&chunk[..count]);
             rest -= count as u64;
         }
-        if file.read(&mut chunk[..1]).map_err(|e| e.to_string())? != 0 {
+        if reader.read(&mut chunk[..1]).map_err(|e| e.to_string())? != 0 {
             return Err("safetensors file size changed during hashing".into());
         }
         check_digest(hash, sha256, "safetensors file")?;
-        let entries = serde_json::from_slice(&header).map_err(|e| e.to_string())?;
+        // Serde type errors can include the supplied value, which may be private.
+        let Header(entries) = serde_json::from_slice(&header).map_err(|e| {
+            format!(
+                "invalid safetensors header at line {} column {}",
+                e.line(),
+                e.column()
+            )
+        })?;
         Ok(Self {
-            file,
+            reader,
             data: length + 8,
             bytes,
             entries,
         })
     }
 
-    fn entry(&self, name: &str) -> Result<Entry, String> {
-        let entry = self
-            .entries
+    fn entry(&self, name: &str) -> Result<&Entry, String> {
+        self.entries
             .get(name)
-            .ok_or_else(|| format!("missing fixture tensor {name}"))?;
-        Entry::deserialize(entry).map_err(|e| format!("fixture tensor {name}: {e}"))
+            .ok_or_else(|| format!("missing fixture tensor {name}"))
     }
 
     pub fn rows(&self, name: &str, width: usize) -> Result<usize, String> {
@@ -89,7 +206,7 @@ impl Fixture {
         }
     }
 
-    pub fn read(&mut self, name: &str, dtype: &str, shape: &[usize]) -> Result<Vec<u8>, String> {
+    fn range(&self, name: &str, dtype: &str, shape: &[usize]) -> Result<(u64, usize), String> {
         let entry = self.entry(name)?;
         if entry.dtype != dtype || entry.shape != shape {
             return Err(format!(
@@ -109,11 +226,18 @@ impl Fixture {
         if end.checked_sub(start) != Some(len as u64) || end > self.bytes - self.data {
             return Err(format!("fixture tensor {name} byte range is invalid"));
         }
+        Ok((self.data + start, len))
+    }
+
+    pub fn read(&mut self, name: &str, dtype: &str, shape: &[usize]) -> Result<Vec<u8>, String> {
+        let (offset, len) = self.range(name, dtype, shape)?;
         let mut data = vec![0; len];
-        self.file
-            .seek(SeekFrom::Start(self.data + start))
+        self.reader
+            .seek(SeekFrom::Start(offset))
             .map_err(|e| e.to_string())?;
-        self.file.read_exact(&mut data).map_err(|e| e.to_string())?;
+        self.reader
+            .read_exact(&mut data)
+            .map_err(|e| e.to_string())?;
         Ok(data)
     }
 }
@@ -210,6 +334,66 @@ mod tests {
             verified.read("tensor", "BF16", &[1, 1]).unwrap(),
             [0x80, 0x3f]
         );
+    }
+
+    #[test]
+    fn changes_to_the_open_file_cannot_change_snapshot_tensor_bytes() {
+        let (file, hash) = LocalFile::safetensors(
+            br#"{"tensor":{"dtype":"BF16","shape":[1,1],"data_offsets":[0,2]}}"#,
+        );
+        let path = file.path();
+        let mut raw = fs::read(&path).unwrap();
+        let limit = raw.len() as u64;
+        let fixture = Fixture::open_snapshot(&path, &hash, limit).unwrap();
+        let last = raw.len() - 1;
+        raw[last] = 0x40;
+        fs::write(&path, raw).unwrap();
+        assert_eq!(
+            fixture.tensor("tensor", "BF16", &[1, 1]).unwrap(),
+            [0x80, 0x3f]
+        );
+        assert!(Fixture::open_snapshot(&path, &hash, limit).is_err());
+        assert!(Fixture::open_snapshot(&path, &hash, limit - 1).is_err());
+    }
+
+    #[test]
+    fn pinned_snapshot_refuses_payload_shared_between_two_tensors() {
+        let (file, hash) = LocalFile::safetensors(
+            br#"{"after":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]},"before":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#,
+        );
+        let err = Fixture::open_snapshot(&file.path(), &hash, 1024)
+            .err()
+            .unwrap();
+        assert!(err.contains("payload without overlaps or gaps"));
+    }
+
+    #[test]
+    fn pinned_snapshot_refuses_duplicate_tensor_declaration_hidden_by_a_valid_one() {
+        let (file, hash) = LocalFile::safetensors(
+            br#"{"after":{"dtype":"BF16","shape":[1],"data_offsets":[1,3]},"after":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#,
+        );
+        let err = Fixture::open_snapshot(&file.path(), &hash, 1024)
+            .err()
+            .unwrap();
+        assert!(err.contains("invalid safetensors header"));
+
+        let (file, hash) = LocalFile::safetensors(
+            br#"{"after":{"dtype":"BF16","shape":[1],"data_offsets":[1,3],"data_offsets":[0,2]}}"#,
+        );
+        let err = Fixture::open_snapshot(&file.path(), &hash, 1024)
+            .err()
+            .unwrap();
+        assert!(err.contains("invalid safetensors header"));
+    }
+
+    #[test]
+    fn incomplete_snapshot_header_diagnostic_does_not_expose_metadata() {
+        let (file, hash) = LocalFile::safetensors(br#"{"__metadata__":"synthetic-private-text"}"#);
+        let err = Fixture::open_snapshot(&file.path(), &hash, 1024)
+            .err()
+            .unwrap();
+        assert!(err.starts_with("invalid safetensors header at line "));
+        assert!(!err.contains("synthetic-private-text"));
     }
 
     #[test]

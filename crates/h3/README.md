@@ -168,3 +168,69 @@ with `digest` to report checkpoints from blocks 0, 25 and 49, or `files` to
 also save those states. Runs with checkpoints do not report timing. The
 `none` timing is one packed pass without file transfer, not a sampled film
 or an independent parity result.
+
+## Latent step layout
+
+`layout::Layout` builds packed row ranges and FP64 `(t, h, w)` positions
+for text, prepared keyframes or ordered references, target stereo audio,
+and target video. Text tokens can have visual modulation tags without
+moving out of the text segment. `Layout::routing` sorts the active times
+and selects modulation rows by time and modality; `Layout::rope_pairs`
+emits axis-major BF16 rotary pairs. `time_embedding::TimeWeights` emits
+interpolated FP32 FL2VA coordinates or BF16 Singularity embeddings for
+those active times. They support prepared reference inputs without a noise
+draw or denoise mask. The packed block and stack APIs accept 1–4 active
+levels; their existing fixture commands still read the two-level format.
+
+### Front/back weight export
+
+The latent step root extends the packed stack with `ends/` and an
+independently pinned `step.json` (`version: 1`, `stack_sha256`,
+`ends_sha256`). The digests bind the exact `stack.json` and
+`ends/bundle.json` bytes. `ends` uses the indexed bundle format and matches
+the stack's variant and upstream identity. Its hashed `ends.json` records
+`mode: "merged"` and the same `adapter_sha256`. Export the eight effective
+BF16 text-refiner matrices with the adapter already merged, not side
+adapter tensors. `h3-stack-check verify-step STEP_ROOT STEP_SHA256`
+preflights the joined inventory and hashes every component without CUDA.
+
+`latent_rows` packs FP32 video and audio into their projection rows and
+reverses that mapping for the raw velocities. Video requires even latent
+height and width; audio places all left-side rows before the right side.
+
+## Sampler
+
+`fuego_h3::sampler` is CPU-only. It accepts the exact four- or eight-pass
+video sigma grid (shift 12), derives the audio grid (shift 3) from the
+rounded FP32 video sigmas, and calls a supplied `Step` once per pass.
+The model receives both noise levels and returns `clean − noise` velocities
+in the order of its input.
+The sampler implements the four-/eight-pass H3 turbo recipe: Euler first,
+a second-order exponential history update thereafter, and direct assignment
+of the denoised estimate at terminal zero. Audio state advances on the video
+grid in rescaled coordinates and is returned in its original coordinates.
+This is not the Diffusers Euler sampler. The CPU tests check both trajectories
+against independently calculated inputs and velocities. The library does not
+provide a denoiser, encoder, decoder or film-file command.
+
+Run `h3-sampler-check TRACE SHA256 4|8 VIDEO_ELEMENTS AUDIO_ELEMENTS` to
+replay an operator capture on CPU. Keep the safetensors file private. The
+F32 `schedule` tensor is `[passes+1, 2]` (video then audio sigma, with
+terminal zeros). For each zero-based pass `i` and stream `video` or `audio`,
+the F32 `step.{i}.{stream}.{before,velocity_raw,velocity,after}` vectors are
+flattened in original latent order:
+
+- `before`: model input before its BF16 cast.
+- `velocity_raw`: raw FP32 `clean − noise` from the heads, unpacked.
+- `velocity`: `clean − noise` actually consumed by the sampler: round
+  `velocity_raw` to BF16 at model exit and widen to FP32 without a sign flip.
+- `after`: post-update state in next-call coordinates, or returned latents
+  at terminal zero.
+
+The checker verifies and replays one bounded in-memory snapshot of the file.
+Each tensor must occupy its own data range. The checker verifies the exit
+rounding, feeds `velocity` into the production sampler, and checks both
+states at every pass, including the final output. It requires bit-exact
+video and audio sigmas for both schedules, including terminal zeros.
+The latent check uses `1e-5 + 2e-5 * |expected|`.
+It reports the worst fraction of that tolerance, not latent contents.
