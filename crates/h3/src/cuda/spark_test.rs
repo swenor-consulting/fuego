@@ -266,6 +266,198 @@ fn synthetic(recipe: Recipe, levels: &[f32]) {
 
 #[test]
 #[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
+fn block_affine_and_residual_rounding() {
+    // One key makes attention an identity on V. Sparse projections expose the
+    // affine lanes through both real branches, without a test-only CUDA launch.
+    const ATTENTION: usize = 10;
+    const MLP: usize = 14;
+    let mut hidden = vec![32.0; WIDTH];
+    for c in [2, 5, 6, 7, 20, 21, 22, 23] {
+        hidden[c] = 48.0;
+    }
+    for c in [10, 11, 12, 14, 15, 16, 24, 25, 26, 27] {
+        hidden[c] = 0.0;
+    }
+    // Each group replaces nine 32s with four 48s and five zeros: RMS = 32.
+    let hidden: Vec<_> = hidden.iter().flat_map(|&x| bf16(x).to_le_bytes()).collect();
+    let mut norm = vec![0.0; WIDTH];
+    norm[..3].copy_from_slice(&[129.0 / 128.0, 1.0, 129.0 / 128.0]);
+    let mut bias = vec![0.0; AFFINE];
+    for stage in [0, 3 * WIDTH] {
+        bias[stage..stage + 5].copy_from_slice(&[-1.5, -1.0, -1.5, -21.375, 32.0]);
+        bias[stage + WIDTH..stage + WIDTH + 2].copy_from_slice(&[0.5, 1.0 / 256.0]);
+        let start = if stage == 0 { ATTENTION } else { MLP };
+        bias[stage + 2 * WIDTH + start..stage + 2 * WIDTH + start + 4]
+            .copy_from_slice(&[1.0, 1.0, 1.0, 1.5]);
+    }
+    let b = Dtype::BF16;
+    for recipe in [Recipe::Fl2va, Recipe::Singularity] {
+        let mut backend = CudaUpload;
+        let (dtype, dim) = recipe.modulation_input();
+        let coefficient_dtype = if recipe == Recipe::Fl2va {
+            Dtype::F16
+        } else {
+            b
+        };
+        let weights = [
+            vector(&mut backend, &norm, b),
+            matrix(
+                &mut backend,
+                3 * QKV,
+                WIDTH,
+                (0..4).map(|c| (2 * QKV + c, c, 1.0)),
+                b,
+            ),
+            vector(&mut backend, &[1.0; HEAD_DIM], b),
+            vector(&mut backend, &[1.0; HEAD_DIM], b),
+            matrix(
+                &mut backend,
+                WIDTH,
+                QKV,
+                (0..4).map(|c| (ATTENTION + c, c, 1.0)),
+                b,
+            ),
+            vector(&mut backend, &norm, b),
+            matrix(
+                &mut backend,
+                2 * FF,
+                WIDTH,
+                (0..4).flat_map(|c| [(c, 4, 1.0), (FF + c, c, 1.0)]),
+                b,
+            ),
+            matrix(
+                &mut backend,
+                WIDTH,
+                FF,
+                (0..4).map(|c| (MLP + c, c, 1.0 / 32.0)),
+                b,
+            ),
+            matrix(
+                &mut backend,
+                AFFINE,
+                dim,
+                std::iter::empty(),
+                coefficient_dtype,
+            ),
+            vector(&mut backend, &bias, coefficient_dtype),
+        ];
+        let modulation = vec![0; dim * if dtype == Dtype::F32 { 4 } else { 2 }];
+        let rope = [0x80, 0x3f, 0, 0].repeat(ROPE_PAIRS);
+        let input = Input {
+            hidden: &hidden,
+            modulation: &modulation,
+            tags: &[0],
+            rope: &rope,
+            time: 0.0,
+            levels: &[0.0],
+        };
+        let rows = input.check(recipe).unwrap();
+        let workspace = unsafe { h3_workspace_bytes(rows as i32, 1) };
+        let device = DeviceSequence::new(&mut backend, recipe, &input, rows, workspace).unwrap();
+        device.forward(&weights, 0).unwrap();
+        let out = device.readback(rows).unwrap();
+        for start in [ATTENTION, MLP] {
+            // Keep the affine in FP32 through the shift. Rounding scale or
+            // product before the shift changes the first three lanes.
+            assert_eq!(
+                out[start..start + 3],
+                [3.0 / 256.0, 1.0 / 256.0, 3.0 / 256.0],
+                "{recipe:?} single affine rounding at branch output {start}"
+            );
+            // 32 + 1.5 * -21.375 = -0.0625; a BF16 product gives zero.
+            assert_eq!(
+                out[start + 3],
+                -1.0 / 16.0,
+                "{recipe:?} single residual rounding at branch output {start}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
+fn qk_rounds_only_after_rotation() {
+    // Two rows: identical Q, opposite K and V. Only one head contributes;
+    // a change in either Q or K precision shifts a BF16 softmax numerator.
+    let mut backend = CudaUpload;
+    let b = Dtype::BF16;
+    let mut nq = [0.0; HEAD_DIM];
+    let mut nk = [0.0; HEAD_DIM];
+    (nq[0], nq[48]) = (129.0 / 128.0, 142.0 / 128.0);
+    (nk[0], nk[48]) = (186.0 / 128.0, 129.0 / 128.0);
+    let mut bias = vec![0.0; AFFINE];
+    for (tag, sign) in [(0, 1.0), (1, -1.0)] {
+        let start = tag * 6 * WIDTH;
+        bias[start..start + 9].copy_from_slice(&[
+            32.0,
+            48.0,
+            0.0,
+            31.0,
+            sign * 32.0,
+            sign * 48.0,
+            0.0,
+            sign * 31.0,
+            sign,
+        ]);
+        bias[start + 2 * WIDTH] = 1.0;
+    }
+    let taps = (0..HEAD_DIM)
+        .flat_map(|d| {
+            // Four 48s and five zeros preserve RMS 32; a 31 in place of
+            // a 32 moves the two norm-rounding witnesses clear of ties.
+            let c = match d {
+                0..=3 => 1,
+                4..=8 => 2,
+                9 => 3,
+                _ => 0,
+            };
+            [(d, c, 1.0), (QKV + d, 4 + c, 1.0)]
+        })
+        .chain([(2 * QKV, 8, 1.0)]);
+    let weights = [
+        vector(&mut backend, &[0.0; WIDTH], b),
+        matrix(&mut backend, 3 * QKV, WIDTH, taps, b),
+        vector(&mut backend, &nq, b),
+        vector(&mut backend, &nk, b),
+        matrix(&mut backend, WIDTH, QKV, [(0, 0, 1.0)].into_iter(), b),
+        vector(&mut backend, &[0.0; WIDTH], b),
+        matrix(&mut backend, 2 * FF, WIDTH, std::iter::empty(), b),
+        matrix(&mut backend, WIDTH, FF, std::iter::empty(), b),
+        matrix(&mut backend, AFFINE, 8, std::iter::empty(), Dtype::F16),
+        vector(&mut backend, &bias, Dtype::F16),
+    ];
+    let mut rope = vec![0; 2 * ROPE_PAIRS * 4];
+    let c = bf16(181.0 / 256.0).to_le_bytes();
+    for row in rope.chunks_exact_mut(ROPE_PAIRS * 4) {
+        row[..2].copy_from_slice(&c);
+        row[2..4].copy_from_slice(&c);
+    }
+    let hidden = vec![0; 2 * WIDTH * 2];
+    let input = Input {
+        hidden: &hidden,
+        modulation: &[0; 8 * 4],
+        tags: &[0, 1],
+        rope: &rope,
+        time: 0.0,
+        levels: &[0.0],
+    };
+    let recipe = Recipe::Fl2va;
+    let rows = input.check(recipe).unwrap();
+    let workspace = unsafe { h3_workspace_bytes(rows as i32, 1) };
+    let device = DeviceSequence::new(&mut backend, recipe, &input, rows, workspace).unwrap();
+    device.forward(&weights, 0).unwrap();
+    let out = device.readback(rows).unwrap();
+    // With no casts before rotation, the second key has BF16 p = 235/512.
+    // BF16((1-p)/(1+p)) is 0.37109375; either extra cast lowers p.
+    assert_eq!(
+        [out[0], out[WIDTH]],
+        [0.37109375; 2],
+        "Q/K single rounding after rotation"
+    );
+}
+
+#[test]
+#[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
 fn synthetic_block_matches_scalar_oracle() {
     for recipe in [Recipe::Fl2va, Recipe::Singularity] {
         synthetic(recipe, &[0.0, 1.0]);
