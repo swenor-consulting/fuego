@@ -470,6 +470,248 @@ mod tests {
 
     #[test]
     #[ignore = "requires DGX Spark CUDA hardware"]
+    fn audio_head_sharpness_fl2va() {
+        audio_head_sharpness(Recipe::Fl2va);
+    }
+
+    #[test]
+    #[ignore = "requires DGX Spark CUDA hardware"]
+    fn audio_head_sharpness_singularity() {
+        audio_head_sharpness(Recipe::Singularity);
+    }
+
+    fn audio_head_sharpness(recipe: Recipe) {
+        const FRAMES: usize = 3;
+        const ROWS: usize = 2 * FRAMES;
+        const SIDE1_MIDDLE: usize = FRAMES + 1;
+        const START: usize = 1; // one packed text row, then the audio, then one video row
+        const DENSE_TIME: usize = 2688;
+        let fl2va = recipe == Recipe::Fl2va;
+        let layout = Layout::new(
+            recipe,
+            vec![TextKind::Text],
+            Video {
+                frames: 1,
+                height: 2,
+                width: 2,
+            },
+            FRAMES,
+            if fl2va {
+                Conditioning::Keyframes(&[])
+            } else {
+                Conditioning::References(&[])
+            },
+        )
+        .unwrap();
+        let routing = layout
+            .routing(Times {
+                video: 0.25,
+                audio: 0.75,
+                reference_video: 1.0,
+                reference_audio: 1.0,
+            })
+            .unwrap();
+        assert_eq!(routing.levels, [0.25, 0.75]);
+        assert_eq!(routing.tags, [1, 5, 5, 5, 5, 5, 5, 0]);
+        let audio_range = layout.segments()[1].rows.clone();
+        let video_range = layout.segments()[2].rows.clone();
+        assert_eq!(audio_range, START..START + ROWS);
+        assert_eq!(video_range, START + ROWS..START + ROWS + 1);
+
+        let mut backend = CudaUpload;
+        let mut hidden = vec![32.0; (ROWS + 2) * WIDTH];
+        hidden[(START + SIDE1_MIDDLE) * WIDTH + 5] = -32.0;
+        if fl2va {
+            // 4 × 48² == 9 × 32²: this preserves the exact RMS of 32.
+            for row in hidden.chunks_exact_mut(WIDTH) {
+                row[6..10].fill(48.0);
+                row[10..15].fill(0.0);
+            }
+        }
+        let hidden = upload(&mut backend, &bf16_bytes(&hidden)).unwrap();
+        let mut norm = vec![0.0; WIDTH];
+        norm[4] = 1.0;
+        norm[5] = 1.0;
+        norm[6] = 129.0 / 128.0;
+        if fl2va {
+            norm[7] = 131.0 / 128.0;
+        }
+        let norm = upload(&mut backend, &bf16_bytes(&norm)).unwrap();
+
+        // Both recipes give the routing sentinel (feature 0) shifts 1 and 2.
+        // Singularity also exercises BF16 mul then add at feature 6.
+        let (time, affine, bias) = if fl2va {
+            let time = [
+                1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            ];
+            let mut affine = vec![0; 2 * WIDTH * 8 * 2];
+            affine[..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // FP16 1.0
+            (
+                upload_f32(&mut backend, &time).unwrap(),
+                upload(&mut backend, &affine).unwrap(),
+                upload(&mut backend, &vec![0; 2 * WIDTH * 2]).unwrap(),
+            )
+        } else {
+            let mut time = vec![0.0; 2 * DENSE_TIME];
+            time[DENSE_TIME] = 32.0; // SiLU(32) rounds to 32
+            let mut affine = vec![0; 2 * WIDTH * DENSE_TIME * 2];
+            affine[..2].copy_from_slice(&crate::layout::bf16(1.0 / 32.0).to_le_bytes());
+            let mut bias = vec![0.0; 2 * WIDTH];
+            bias[0] = 1.0;
+            bias[6] = -1.5;
+            bias[WIDTH + 6] = 0.5;
+            (
+                upload(&mut backend, &bf16_bytes(&time)).unwrap(),
+                upload(&mut backend, &affine).unwrap(),
+                upload(&mut backend, &bf16_bytes(&bias)).unwrap(),
+            )
+        };
+        let work = backend
+            .allocate(unsafe { h3_heads_workspace_bytes(ROWS as i32, 2, i32::from(fl2va)) })
+            .unwrap();
+        let mut video_weight = vec![0.0; VIDEO_ROW * WIDTH];
+        video_weight[0] = 1.0;
+        let video_weight = upload_f32(&mut backend, &video_weight).unwrap();
+        let stream_bias = upload_f32(&mut backend, &[0.0; VIDEO_ROW]).unwrap();
+        let video = backend.allocate(VIDEO_ROW * 4).unwrap();
+        let audio = backend.allocate(ROWS * AUDIO_ROW * 4).unwrap();
+        let v = FinalStream {
+            weight: video_weight.as_device_ptr(),
+            bias: stream_bias.as_device_ptr(),
+            output: video.as_device_ptr(),
+            start: video_range.start as i32,
+            rows: 1,
+            cols: VIDEO_ROW as i32,
+        };
+        let mut run = |tags: &[u8], weights: &[f32]| {
+            let tags = upload(&mut backend, tags).unwrap();
+            let weights = upload_f32(&mut backend, weights).unwrap();
+            let a = FinalStream {
+                weight: weights.as_device_ptr(),
+                bias: stream_bias.as_device_ptr(),
+                output: audio.as_device_ptr(),
+                start: audio_range.start as i32,
+                rows: ROWS as i32,
+                cols: AUDIO_ROW as i32,
+            };
+            check(
+                unsafe {
+                    h3_heads(
+                        hidden.as_device_ptr(),
+                        tags.as_device_ptr(),
+                        time.as_device_ptr(),
+                        2,
+                        i32::from(fl2va),
+                        norm.as_device_ptr(),
+                        affine.as_device_ptr(),
+                        bias.as_device_ptr(),
+                        &v,
+                        &a,
+                        work.as_device_ptr(),
+                    )
+                },
+                "H3 native audio sharpness head",
+            )
+            .unwrap();
+            let mut audio_raw = [[f32::NAN; AUDIO_ROW]; ROWS];
+            let mut video_raw = [f32::NAN; VIDEO_ROW];
+            read_f32(audio.as_device_ptr(), audio_raw.as_flattened_mut()).unwrap();
+            read_f32(video.as_device_ptr(), &mut video_raw).unwrap();
+            assert_eq!(video_raw[0], 1.0);
+            assert!(video_raw[1..].iter().all(|&x| x == 0.0));
+            audio_raw
+        };
+        let mut weights = vec![0.0; AUDIO_ROW * WIDTH];
+        weights[0] = 1.0; // route
+        weights[WIDTH + 4] = 0.5;
+        weights[WIDTH + 5] = -0.5;
+        weights[2 * WIDTH + 4] = -1.0;
+        weights[2 * WIDTH + 5] = 1.0;
+        weights[3 * WIDTH + 6] = 1.0; // FP32 identities expose the internal casts
+        weights[4 * WIDTH + 7] = 1.0;
+        let actual = run(&routing.tags, &weights);
+        let rounding = if fl2va {
+            [194.0 / 128.0, 196.0 / 128.0]
+        } else {
+            [1.0 / 64.0, 0.0]
+        };
+        let omitted = if fl2va {
+            [387.0 / 256.0, 393.0 / 256.0]
+        } else {
+            [3.0 / 256.0, 0.0]
+        };
+        for (i, row) in actual.iter().enumerate() {
+            assert_eq!(
+                row[3..5],
+                rounding,
+                "{recipe:?} internal BF16 rounding at audio row {i}"
+            );
+            assert_eq!(row[0], 2.0, "{recipe:?} consumed audio time at row {i}");
+            let sentinels = if i == SIDE1_MIDDLE {
+                [1.0, -2.0]
+            } else {
+                [0.0; 2]
+            };
+            assert_eq!(row[1..3], sentinels);
+            assert!(row[5..].iter().all(|&x| x == 0.0));
+        }
+
+        let mut tags = routing.tags;
+        tags[START + SIDE1_MIDDLE] = 2; // keep audio kind, select video level
+        let wrong_time = run(&tags, &weights);
+        let mut expected = actual;
+        expected[SIDE1_MIDDLE][0] = 1.0;
+        assert_eq!(wrong_time, expected);
+        tags[START + SIDE1_MIDDLE] = 5;
+
+        let (left, right) = weights.split_at_mut(2 * WIDTH);
+        left[WIDTH..].swap_with_slice(&mut right[..WIDTH]);
+        let swapped = run(&tags, &weights);
+        expected = actual;
+        expected[SIDE1_MIDDLE].swap(1, 2);
+        assert_eq!(swapped, expected);
+        for (raw, sentinels) in [(actual, [1.0, -2.0]), (swapped, [-2.0, 1.0])] {
+            let mut stereo = [0.0; ROWS * AUDIO_ROW];
+            latent_rows::unpack_audio(FRAMES, raw.as_flattened(), &mut stereo).unwrap();
+            assert_eq!(
+                [stereo[ROWS + SIDE1_MIDDLE], stereo[2 * ROWS + SIDE1_MIDDLE]],
+                sentinels
+            );
+        }
+
+        let (left, right) = weights.split_at_mut(2 * WIDTH);
+        left[WIDTH..].swap_with_slice(&mut right[..WIDTH]);
+        weights.iter_mut().for_each(|w| *w *= 1.005);
+        let gained = run(&tags, &weights);
+        // Same input and zero bias: scaled audio GEMM weights inject gain in
+        // the product itself. At [side 1, t=1, c=1] the FP64 dot is 1 with
+        // no cancellation, so sum(abs(products)) is 1 as well.
+        let nu = (WIDTH + 4) as f64 * 2f64.powi(-24);
+        let fp32_bound = nu / (1.0 - nu);
+        let fraction = |raw: &[[f32; AUDIO_ROW]; ROWS]| {
+            (f64::from(raw[SIDE1_MIDDLE][1]) - 1.0).abs() / fp32_bound
+        };
+        let baseline = fraction(&actual);
+        let gain = fraction(&gained);
+        assert!(
+            baseline <= 1.0 && gain > 15.0 && gain < 16.0,
+            "{recipe:?} gain probe: {baseline}, {gain}"
+        );
+        println!(
+            "{recipe:?} side=1 frame=1 tag=5→2 affine=2→1 packed/stereo=[1,-2]→[-2,1] \
+             rounding={rounding:?} omitted_or_contracted={omitted:?} gain_bound_fraction={baseline:.4}→{gain:.4}"
+        );
+    }
+
+    fn bf16_bytes(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|&x| crate::layout::bf16(x).to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires DGX Spark CUDA hardware"]
     fn final_heads_use_timestep_without_modality_and_keep_positive_raw_velocity() {
         let mut backend = CudaUpload;
         // Two active rows with different timestep and modality tags; the
