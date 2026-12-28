@@ -2,41 +2,55 @@ use super::*;
 
 #[test]
 fn pinned_video_and_audio_grids_round_once_and_reject_wrong_input() {
-    for (video, audio) in [
-        (
-            &[1.0, 0.97297297, 0.92307692, 0.8, 0.0][..],
-            &[
-                f32::from_bits(0x3f800000),
-                f32::from_bits(0x3f666667),
-                f32::from_bits(0x3f400000),
-                f32::from_bits(0x3f000000),
-                f32::from_bits(0x00000000),
-            ][..],
-        ),
-        (
-            &[
-                1.0, 0.98823529, 0.97297297, 0.95238095, 0.92307692, 0.87804878, 0.8, 0.63157895,
-                0.0,
-            ][..],
-            &[
-                1.0, 0.95454545, 0.9, 0.83333333, 0.75, 0.64285714, 0.5, 0.3, 0.0,
-            ][..],
-        ),
-    ] {
-        let schedule = Schedule::from_video_sigmas(video).unwrap();
-        for (i, (&v, &a)) in video.iter().zip(audio).enumerate() {
-            assert_eq!(schedule.levels()[i].audio.to_bits(), a.to_bits());
-            assert!(schedule.matches_capture_level(i, NoiseLevels { video: v, audio: a }));
-        }
-        if video.len() == 5 {
-            assert!(!schedule.matches_capture_level(
-                1,
+    // Four-pass film witness, plus eight-pass early and late witnesses.
+    // The two eight-pass-only interior pairs pin the derived grid.
+    let pairs = [
+        (0x3f800000, 0x3f800000),
+        (0x3f7cfcfd, 0x3f745d17),
+        (0x3f7914c2, 0x3f666667),
+        (0x3f73cf3d, 0x3f555555),
+        (0x3f6c4ec5, 0x3f400000),
+        (0x3f60c7ce, 0x3f249249),
+        (0x3f4ccccd, 0x3f000000),
+        (0x3f21af28, 0x3e999999),
+        (0, 0),
+    ];
+    for (passes, stride) in [(Passes::Four, 2), (Passes::Eight, 1)] {
+        let schedule = Schedule::new(passes);
+        let mut sigmas = Vec::new();
+        for (i, &(v, a)) in pairs.iter().step_by(stride).enumerate() {
+            let video = f32::from_bits(v);
+            sigmas.push(video);
+            assert!(schedule.matches_capture_level(
+                i,
                 NoiseLevels {
-                    video: video[1],
-                    audio: f32::from_bits(0x3f666666),
+                    video,
+                    audio: f32::from_bits(a)
+                }
+            ));
+            assert!(!schedule.matches_capture_level(
+                i,
+                NoiseLevels {
+                    video,
+                    audio: f32::from_bits(a + 1)
                 }
             ));
         }
+        assert!(Schedule::from_video_sigmas(&sigmas).is_ok());
+    }
+    for (passes, i, video, base, old_bits) in [
+        (Passes::Four, 1, 0x3f7914c2, 0.75_f64, 0x3f666666),
+        (Passes::Eight, 7, 0x3f21af28, 0.125_f64, 0x3e99999a),
+    ] {
+        let audio = (3.0 * base / (1.0 + 2.0 * base)) as f32;
+        assert_eq!(audio.to_bits(), old_bits);
+        assert!(!Schedule::new(passes).matches_capture_level(
+            i,
+            NoiseLevels {
+                video: f32::from_bits(video),
+                audio,
+            }
+        ));
     }
     let bad_grids = [
         [0.9, 0.97297297, 0.92307692, 0.8, 0.0],
@@ -45,8 +59,9 @@ fn pinned_video_and_audio_grids_round_once_and_reject_wrong_input() {
         [1.0, 0.97297297, 0.97297297, 0.8, 0.0],
         [1.0, 0.97297297, 0.92307692, 0.0, 0.0],
         [1.0, 0.97297297, 0.92307692, 0.8, 0.2],
+        [1.0, 0.97297297, 0.92307692, 0.8, -0.0],
     ];
-    for (bad, index) in bad_grids.iter().zip([0, 1, 1, 2, 3, 4]) {
+    for (bad, index) in bad_grids.iter().zip([0, 1, 1, 2, 3, 4, 4]) {
         let err = Schedule::from_video_sigmas(bad).err().unwrap();
         assert!(err.contains(&format!("index {index}:")), "{err}");
     }

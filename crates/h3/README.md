@@ -237,9 +237,10 @@ output. An existing output is never replaced.
 ## Sampler
 
 `fuego_h3::sampler` is CPU-only. It accepts the exact four- or eight-pass
-video sigma grid (shift 12), pairs it with the audio grid (shift 3), and
-calls a supplied `Step` once per pass. The model receives both noise
-levels and returns `clean − noise` velocities in the order of its input.
+video sigma grid (shift 12), derives the audio grid (shift 3) from the
+rounded FP32 video sigmas, and calls a supplied `Step` once per pass.
+The model receives both noise levels and returns `clean − noise` velocities
+in the order of its input.
 The sampler implements the four-/eight-pass H3 turbo recipe: Euler first,
 a second-order exponential history update thereafter, and direct assignment
 of the denoised estimate at terminal zero. Audio state advances on the video
@@ -265,8 +266,7 @@ flattened in original latent order:
 The checker verifies and replays one bounded in-memory snapshot of the file.
 Each tensor must occupy its own data range. The checker verifies the exit
 rounding, feeds `velocity` into the production sampler, and checks both
-states at every pass, including the final output. It requires exact video
-sigmas, exact four-pass audio sigmas, and exact terminal zeros. For the
-eight-pass nonterminal audio grid it allows up to `5e-7` absolute error.
+states at every pass, including the final output. It requires bit-exact
+video and audio sigmas for both schedules, including terminal zeros.
 The latent check uses `1e-5 + 2e-5 * |expected|`.
 It reports the worst fraction of that tolerance, not latent contents.

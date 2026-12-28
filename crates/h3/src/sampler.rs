@@ -3,14 +3,6 @@
 const VIDEO_SHIFT: f64 = 12.0;
 const AUDIO_SHIFT: f64 = 3.0;
 const AUDIO_CARRY: f32 = (VIDEO_SHIFT / AUDIO_SHIFT) as f32;
-// Captured FP32 four-pass audio grid paired with the pinned video grid.
-// Pass 2 differs by one ULP from recomputing shift 3 in FP64.
-const FOUR_AUDIO: [f32; 4] = [
-    f32::from_bits(0x3f800000),
-    f32::from_bits(0x3f666667),
-    f32::from_bits(0x3f400000),
-    f32::from_bits(0x3f000000),
-];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NoiseLevels {
@@ -39,15 +31,17 @@ impl Schedule {
             video: 0.0,
             audio: 0.0,
         }; 9];
+        let shift = |s: f64, base: f64| (s * base / (1.0 + (s - 1.0) * base)) as f32;
         for (i, level) in levels[..count].iter_mut().enumerate() {
             let base = (1000 - 1000 * i / count) as f64 / 1000.0;
-            let shift = |s: f64| (s * base / (1.0 + (s - 1.0) * base)) as f32;
+            let video = shift(VIDEO_SHIFT, base);
+            // Audio derives from the already rounded FP32 video schedule,
+            // not the ideal grid before the video shift and rounding.
+            let v = f64::from(video);
+            let video_base = v / (VIDEO_SHIFT - (VIDEO_SHIFT - 1.0) * v);
             *level = NoiseLevels {
-                video: shift(VIDEO_SHIFT),
-                audio: match passes {
-                    Passes::Four => FOUR_AUDIO[i],
-                    Passes::Eight => shift(AUDIO_SHIFT),
-                },
+                video,
+                audio: shift(AUDIO_SHIFT, video_base),
             };
         }
         Self { passes, levels }
@@ -62,7 +56,7 @@ impl Schedule {
             _ => return Err("H3 sampling requires 4 or 8 passes and a terminal sigma".into()),
         });
         for (i, (&given, expected)) in sigmas.iter().zip(schedule.levels()).enumerate() {
-            if given != expected.video {
+            if given.to_bits() != expected.video.to_bits() {
                 return Err(format!(
                     "invalid H3 video sigma at index {i}: expected {}, got {given}",
                     expected.video
@@ -73,14 +67,10 @@ impl Schedule {
     }
 
     pub fn matches_capture_level(&self, index: usize, actual: NoiseLevels) -> bool {
-        let expected = self.levels()[index];
-        let exact_audio = matches!(self.passes, Passes::Four) || expected.audio == 0.0;
-        actual.video.to_bits() == expected.video.to_bits()
-            && if exact_audio {
-                actual.audio.to_bits() == expected.audio.to_bits()
-            } else {
-                actual.audio.is_finite() && (actual.audio - expected.audio).abs() <= 5e-7
-            }
+        self.levels().get(index).is_some_and(|expected| {
+            actual.video.to_bits() == expected.video.to_bits()
+                && actual.audio.to_bits() == expected.audio.to_bits()
+        })
     }
 
     pub fn levels(&self) -> &[NoiseLevels] {
