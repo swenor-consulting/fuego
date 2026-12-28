@@ -1,4 +1,5 @@
 use super::*;
+use crate::attention_probe;
 use crate::block::{reference, silu, Geometry, Matrix, Weights};
 use crate::bundle::{AFFINE, FF, HEADS, HEAD_DIM, QKV};
 use std::time::Instant;
@@ -337,7 +338,15 @@ fn run_attention(
         kind == AttentionKind::Fp32Values,
         sample,
     );
-    let out = backend.allocate(rows * QKV * 2).unwrap();
+    let output_bytes = rows * QKV * 2;
+    let out = backend.allocate(output_bytes).unwrap();
+    // Require every output row and head to be written even if the device
+    // allocation contains values from a previous successful run.
+    check(
+        unsafe { fuego_kernels::spark_cuda_memset(out.as_device_ptr(), 0, output_bytes) },
+        "H3 attention witness clear",
+    )
+    .unwrap();
     let work = backend
         .allocate(unsafe { h3_attention_workspace_bytes(plan.0) })
         .unwrap();
@@ -359,8 +368,7 @@ fn run_attention(
     out
 }
 
-fn read_attention(out: &CudaWeight, offset: usize, count: usize) -> Vec<f32> {
-    let mut raw = vec![0; count * 2];
+fn copy_attention(out: &CudaWeight, offset: usize, raw: &mut [u8]) {
     check(
         unsafe {
             spark_cuda_memcpy_d2h(
@@ -372,6 +380,11 @@ fn read_attention(out: &CudaWeight, offset: usize, count: usize) -> Vec<f32> {
         "H3 attention witness download",
     )
     .unwrap();
+}
+
+fn read_attention(out: &CudaWeight, offset: usize, count: usize) -> Vec<f32> {
+    let mut raw = vec![0; count * 2];
+    copy_attention(out, offset, &mut raw);
     bf16_values(&raw).collect()
 }
 
@@ -407,58 +420,46 @@ fn attention_products() -> [(AttentionKind, f64); 2] {
 }
 
 fn check_attention_queries(rows: usize) {
-    let selected = [(0, 0), (1023, 41), (1024, 42), (rows - 1, HEADS - 1)];
-    let expected = selected.map(|(query, head)| {
-        let q = std::array::from_fn::<_, HEAD_DIM, _>(|d| {
-            f64::from(attention_sample(0, rows, query, head, d))
+    let mut oracles = [None; attention_probe::QUERY_MARKERS];
+    for query in 0..rows {
+        oracles[attention_probe::query_marker(rows, query)].get_or_insert_with(|| {
+            attention_probe::oracle(rows, query, 0, (0..rows).map(|key| (key, key)))
         });
-        let scores: Vec<f64> = (0..rows)
-            .map(|r| {
-                q.iter()
-                    .enumerate()
-                    .map(|(d, x)| x * f64::from(attention_sample(1, rows, r, head, d)))
-                    .sum::<f64>()
-                    / (HEAD_DIM as f64).sqrt()
-            })
-            .collect();
-        let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let mut sums = [0.0; HEAD_DIM];
-        let mut total = 0.0;
-        for (r, score) in scores.into_iter().enumerate() {
-            let weight = (score - max).exp();
-            total += weight;
-            for (d, sum) in sums.iter_mut().enumerate() {
-                *sum += weight * f64::from(attention_sample(2, rows, r, head, d));
+    }
+
+    const READ_ROWS: usize = 32;
+    let mut raw = vec![0; READ_ROWS.min(rows) * QKV * 2];
+    for (kind, limit) in attention_products() {
+        let out = run_attention(rows, kind, attention_probe::operand);
+        let mut max_error: f64 = 0.0;
+        for start in (0..rows).step_by(READ_ROWS) {
+            let count = READ_ROWS.min(rows - start);
+            let raw = &mut raw[..count * QKV * 2];
+            copy_attention(&out, start * QKV, raw);
+            for (local, row) in raw.chunks_exact(QKV * 2).enumerate() {
+                let query = start + local;
+                let oracle = oracles[attention_probe::query_marker(rows, query)]
+                    .as_ref()
+                    .unwrap();
+                for (head, values) in row.chunks_exact(HEAD_DIM * 2).enumerate() {
+                    for (d, (actual, &reference)) in bf16_values(values).zip(oracle).enumerate() {
+                        let reference = attention_probe::for_head(reference, head, d);
+                        let err = attention_probe::relative_error(actual, reference);
+                        assert!(
+                            err <= limit,
+                            "{rows} rows, {kind:?}, query {query}, head {head}, component {d}: \
+                             FP64 relative error {err} exceeds {limit} (got {actual}, want {reference})"
+                        );
+                        max_error = max_error.max(err);
+                    }
+                }
             }
         }
-        sums.map(|x| (x / total) as f32)
-    });
-
-    let measured = attention_products().map(|(kind, limit)| {
-        let out = run_attention(rows, kind, attention_sample);
-        std::array::from_fn::<_, 4, _>(|i| {
-            let (query, head) = selected[i];
-            let candidate = read_attention(&out, query * QKV + head * HEAD_DIM, HEAD_DIM);
-            let delta = difference(&candidate, &expected[i], None).unwrap();
-            assert!(
-                delta.passes_output(limit, 0.99998),
-                "{rows} rows, {kind:?}, query {query}, head {head}: disagrees with all-key oracle: {delta:?}"
-            );
-            candidate
-        })
-    });
-    for ((query, head), (fp32, bf16)) in selected
-        .into_iter()
-        .zip(measured[0].iter().zip(&measured[1]))
-    {
-        let delta = difference(bf16, fp32, None).unwrap();
-        eprintln!("{rows} rows, query {query}, head {head}, BF16 vs FP32 values: {delta:?}");
-        assert!(
-            delta.passes_output(0.008, 0.99998),
-            "{rows} rows, query {query}, head {head}: tiled value products disagree: {delta:?}"
+        eprintln!(
+            "{rows} rows, all queries and {HEADS} heads, {kind:?} vs FP64: \
+             max component relative error {max_error:.6}"
         );
     }
-    eprintln!("{rows} rows: both tiled paths vs selected all-key queries PASS");
 }
 
 #[test]

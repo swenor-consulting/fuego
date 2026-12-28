@@ -104,9 +104,12 @@ recipes to the scalar FP64 implementation at 529 rows, and prints elapsed time
 for each recipe including synthetic weight creation and upload.
 
 The attention-only CUDA tests compare both tiled value products with the dense
-witness on identical BF16-exact operands. They also check selected queries
-against every key at 4,097 and 55,730 rows, and verify that the BF16 path
-normalizes the same weights that enter the value product:
+witness on identical BF16-exact operands. At 4,097 and 55,730 rows they check
+every query, head and output component against an all-key FP64 oracle, with
+component-relative limits of 0.004 for FP32 and 0.008 for BF16 value products.
+The CPU witness test verifies that omitting any one key tile exceeds the
+limits. The CUDA tests also check that the BF16 value product normalizes by
+the same rounded weights it multiplies:
 
 ```sh
 cargo test --locked --release -p fuego-h3 --features cuda \

@@ -1,6 +1,8 @@
 //! Opt-in MiniMax H3 packed blocks and resident stack.
 
 #[cfg(test)]
+mod attention_probe;
+#[cfg(test)]
 mod block;
 pub mod bundle;
 pub mod case;
