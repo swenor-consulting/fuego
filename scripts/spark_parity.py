@@ -310,19 +310,21 @@ def quality_miss(result, answer):
     prior, _, last = result["_text"].rstrip(" \r\n").rpartition("\n")
     last = last.strip(" ")
     finish = result["finish_reason"]
-    number = last_quality_number(last)
-    if finish == "stop" and number == answer:
-        return None
-    if finish == "length":
+    # A speculative block may find EOS after it has already filled the
+    # output budget. Use generated tokens, not visible streamed tokens.
+    if finish == "length" or result["timings"]["completion_tokens"] >= QUALITY_BUDGET:
         kind = "cut off at the budget"
-    elif number is UNUSUAL_NUMBER:
-        kind = "unusual form"
-    elif number == answer or (number is None and last_quality_number(prior.rstrip(" \r\n").rpartition("\n")[2]) == answer):
-        kind = "right number, other form"
-    elif number is None:
-        kind = "no number"
     else:
-        kind = "other number"
+        number = last_quality_number(last)
+        previous = prior.rstrip(" \r\n").rpartition("\n")[2]
+        if finish == "stop" and number == answer:
+            return None
+        if number is UNUSUAL_NUMBER:
+            kind = "unusual form"
+        elif number == answer or (number is None and last_quality_number(previous) == answer):
+            kind = "right number, other form"
+        else:
+            kind = "no number" if number is None else "other number"
     return f"{kind}; last line {json.dumps(last[-80:])}"
 
 

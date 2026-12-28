@@ -478,6 +478,10 @@ class FakeServer(BaseHTTPRequestHandler):
                 text = f"{key + 1}"
         else:
             text = "word " * (ct - 1) + ("other" if mismatch else "word")
+        generated = ct
+        if quality and scenario == "quality-stop-at-budget" and quality_index >= 24 and key in (405, 833):
+            generated = 256
+            ct = 255 if key == 405 else generated  # Muse can hide a generated control token.
         rounds = ct // 2 if spec else ct
         avg = (2.0 if spec else 1.0) if ct else 0.0
         if suffix == "specsched":
@@ -496,7 +500,7 @@ class FakeServer(BaseHTTPRequestHandler):
             },
             "timings": {
                 "mode": f"{setup}-{suffix}", "prompt_tokens": pt, "cached_prefix_tokens": 0,
-                "completion_tokens": ct, "prefill_ms": 5.0, "decode_ms": 100.0,
+                "completion_tokens": generated, "prefill_ms": 5.0, "decode_ms": 100.0,
                 "tok_per_sec": 50.0, "rounds": rounds,
                 "avg_tok_per_round": avg, "draft_ms_avg": 1.0 if spec and rounds else 0.0,
                 "verify_ms_avg": 2.0 if rounds else 0.0, "saguaro_hits": 0, "saguaro_misses": 0,
@@ -534,7 +538,8 @@ class TestQualityScoring(unittest.TestCase):
             ("95 + 22 - 34 = 83", 83),
         ):
             with self.subTest(text=text):
-                self.assertIsNone(spark_parity.quality_miss({"_text": text, "finish_reason": "stop"}, answer))
+                result = {"_text": text, "finish_reason": "stop", "timings": {"completion_tokens": 255}}
+                self.assertIsNone(spark_parity.quality_miss(result, answer))
         for text, finish, kind in (
             ("405\nNo final answer.", "stop", "right number, other form"),
             ("405\n3", "stop", "other number"),
@@ -558,12 +563,14 @@ class TestQualityScoring(unittest.TestCase):
             ("405", "length", "cut off at the budget"),
         ):
             with self.subTest(text=text, finish=finish):
-                miss = spark_parity.quality_miss({"_text": text, "finish_reason": finish}, 405)
+                result = {"_text": text, "finish_reason": finish, "timings": {"completion_tokens": 12}}
+                miss = spark_parity.quality_miss(result, 405)
                 self.assertEqual(miss.split("; last line ")[0], kind)
 
     def test_miss_preview_is_bounded_and_escaped(self):
         text = "discard this line\n" + ("x" * 100) + "\t3"
-        miss = spark_parity.quality_miss({"_text": text, "finish_reason": "stop"}, 405)
+        result = {"_text": text, "finish_reason": "stop", "timings": {"completion_tokens": 12}}
+        miss = spark_parity.quality_miss(result, 405)
         self.assertEqual(json.loads(miss.split("; last line ")[1]), ("x" * 78) + "\t3")
         self.assertNotIn("\t", miss)
 
@@ -747,6 +754,7 @@ class TestScript(unittest.TestCase):
             ("quality-one-loss", 0, "alone 24/24, four at a time 23/24"),
             ("quality-prefill-stop", 0, "alone 23/24, four at a time 24/24"),
             ("quality-two-loss", 1, "alone 24/24, four at a time 22/24"),
+            ("quality-stop-at-budget", 1, "alone 24/24, four at a time 22/24"),
             ("quality-signed-grouped", 1, "alone 24/24, four at a time 22/24"),
             ("quality-tex", 1, "alone 24/24, four at a time 22/24"),
             ("quality-number-suffix", 1, "alone 24/24, four at a time 22/24"),
@@ -758,6 +766,9 @@ class TestScript(unittest.TestCase):
                 self.assertIn(scores, receipt["exact_ar_parity"])
                 if scenario == "quality-one-loss":
                     self.assertIn('task 1 C=4 expected 405: no number; last line ""', receipt["exact_ar_parity"])
+                if scenario == "quality-stop-at-budget":
+                    for task in ("task 1 C=4 expected 405", "task 2 C=4 expected 833"):
+                        self.assertIn(f"{task}: cut off at the budget", receipt["exact_ar_parity"])
                 if scenario == "quality-two-loss":
                     self.assertIn("task 1 C=4 expected 405: cut off at the budget", receipt["exact_ar_parity"])
                     self.assertIn('task 2 C=4 expected 833: other number; last line "The answer is 833. Check 2."',
