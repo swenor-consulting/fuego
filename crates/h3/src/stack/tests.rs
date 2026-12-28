@@ -1,5 +1,5 @@
 use super::*;
-use crate::bundle::schema;
+use crate::bundle::{schema, MERGE_FORMULA};
 use fuego_bundle::digest_hex;
 use serde_json::{json, Value};
 use std::{
@@ -22,6 +22,14 @@ impl Inventory {
     }
 
     fn with_last_block_adapter(recipe: Recipe, last_adapter: Option<&str>) -> Self {
+        Self::with_last_block_provenance(recipe, last_adapter, Some(MERGE_FORMULA))
+    }
+
+    fn with_last_block_provenance(
+        recipe: Recipe,
+        last_adapter: Option<&str>,
+        last_formula: Option<&str>,
+    ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "fuego-h3-stack-{}-{}",
@@ -51,6 +59,10 @@ impl Inventory {
             let dir = root.join(format!("b{i:02}"));
             fs::create_dir(&dir).unwrap();
             let mut config = json!({"block":i,"mode":"merged"});
+            let declared_formula = if i == BLOCKS - 1 { last_formula } else { Some(MERGE_FORMULA) };
+            if let Some(formula) = declared_formula {
+                config["merge_formula"] = json!(formula);
+            }
             let declared_adapter = if i == BLOCKS - 1 {
                 last_adapter
             } else {
@@ -76,7 +88,7 @@ impl Inventory {
             json!({"block":i,"bundle_sha256":sha(&manifest)})
         }).collect();
         let index = json!({"version":1,"recipe":recipe.variant(),"mode":"merged", "upstream_repository":repository,
-            "upstream_revision":revision,"adapter_sha256":adapter,"blocks":blocks});
+            "upstream_revision":revision,"adapter_sha256":adapter,"merge_formula":MERGE_FORMULA,"blocks":blocks});
         Self { root, index }
     }
 
@@ -131,7 +143,7 @@ fn refuses_base_mode_and_wrong_ordinal_even_when_index_is_pinned() {
         .map(|i| json!({"block":i,"bundle_sha256":"b".repeat(64)}))
         .collect();
     let mut index = json!({"version":1,"recipe":"fl2va","mode":"base", "upstream_repository":"local/synthetic",
-        "upstream_revision":"a".repeat(40),"adapter_sha256":"c".repeat(64),"blocks":blocks});
+        "upstream_revision":"a".repeat(40),"adapter_sha256":"c".repeat(64),"merge_formula":MERGE_FORMULA,"blocks":blocks});
     let parse = |value: &Value| {
         let data = serde_json::to_vec(value).unwrap();
         Index::parse(&data, &sha(&data)).err().unwrap()
@@ -146,6 +158,40 @@ fn refuses_base_mode_and_wrong_ordinal_even_when_index_is_pinned() {
         parse(&index),
         "H3 stack b49: wrong ordinal or invalid bundle digest"
     );
+}
+
+#[test]
+fn refuses_missing_or_unsupported_merge_formulas_in_pinned_stack_and_block() {
+    for (formula, found) in [
+        (None, "<missing>"),
+        (Some("fp32_add_then_bf16"), "\"fp32_add_then_bf16\""),
+    ] {
+        let mut inventory =
+            Inventory::with_last_block_provenance(Recipe::Fl2va, Some(&"b".repeat(64)), formula);
+        let err = Stack::open(&inventory.root, &inventory.write_index())
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            format!("H3 stack b49: block.json: expected merge_formula {MERGE_FORMULA:?}, found {found}; export the bundle anew")
+        );
+        if let Some(formula) = formula {
+            inventory.index["merge_formula"] = json!(formula);
+        } else {
+            inventory
+                .index
+                .as_object_mut()
+                .unwrap()
+                .remove("merge_formula");
+        }
+        let err = Stack::open(&inventory.root, &inventory.write_index())
+            .err()
+            .unwrap();
+        assert_eq!(
+            err,
+            format!("H3 stack.json: expected merge_formula {MERGE_FORMULA:?}, found {found}; export the bundle anew")
+        );
+    }
 }
 
 #[test]

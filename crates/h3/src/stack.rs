@@ -1,6 +1,6 @@
 //! A verified, all-or-nothing resident inventory for the 50 packed H3 blocks.
 use crate::{
-    bundle::{load_prepared, prepare_block, Recipe, TENSOR_COUNT},
+    bundle::{load_prepared, prepare_block, require_merge_formula, Recipe, TENSOR_COUNT},
     case::{check_digest, lower_hex},
 };
 use fuego_bundle::{MemoryBudget, PreparedBundle, Reservation, Upload, STAGING_BYTES};
@@ -31,6 +31,7 @@ struct Index {
     upstream_repository: String,
     upstream_revision: String,
     adapter_sha256: String,
+    merge_formula: Option<serde_json::Value>,
     blocks: Vec<BlockPin>,
 }
 
@@ -48,6 +49,7 @@ impl Index {
                 index.mode
             ));
         }
+        require_merge_formula("H3 stack.json", index.merge_formula.as_ref())?;
         if index.upstream_repository.is_empty()
             || !matches!(index.upstream_revision.len(), 40 | 64)
             || !lower_hex(&index.upstream_revision, index.upstream_revision.len())

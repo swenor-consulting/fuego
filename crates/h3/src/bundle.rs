@@ -12,6 +12,21 @@ pub(crate) const QKV: usize = HEADS * HEAD_DIM;
 pub(crate) const FF: usize = 14336;
 pub(crate) const AFFINE: usize = 6 * WIDTH * 3;
 
+pub(crate) const MERGE_FORMULA: &str = "bf16_delta_then_bf16_add";
+
+pub(crate) fn require_merge_formula(
+    name: &str,
+    found: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    if found.and_then(serde_json::Value::as_str) == Some(MERGE_FORMULA) {
+        return Ok(());
+    }
+    let found = found.map_or_else(|| "<missing>".into(), ToString::to_string);
+    Err(format!(
+        "{name}: expected merge_formula {MERGE_FORMULA:?}, found {found}; export the bundle anew"
+    ))
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Recipe {
@@ -112,6 +127,7 @@ struct Config {
     block: u8,
     mode: Option<String>,
     adapter_sha256: Option<String>,
+    merge_formula: Option<serde_json::Value>,
 }
 
 pub struct LoadedBlock<W> {
@@ -163,6 +179,7 @@ pub(crate) fn prepare_block(
     let config: Config = prepared.config("block.json")?;
     check_block(&config, index)?;
     if let Some(expected) = stack_adapter {
+        require_merge_formula("block.json", config.merge_formula.as_ref())?;
         let (Some(mode), Some(found)) = (config.mode, config.adapter_sha256) else {
             return Err("block.json lacks mode or adapter_sha256; export the stack anew".into());
         };

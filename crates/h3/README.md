@@ -117,19 +117,26 @@ cargo test --locked --release -p fuego-h3 --features cuda \
 
 Keep one recipe per root. `stack.json` is version `1` and contains `recipe`,
 `mode` (only `"merged"` is accepted), `upstream_repository`, `upstream_revision`,
-`adapter_sha256`, and `blocks`. `blocks` holds exactly 50 entries in ordinal
-order, each with integer `block` and the lowercase `bundle_sha256` of that
-block's `bundle.json`. `b00/` through `b49/` use the block-bundle format above.
-When exporting a stack, write `block`, `mode: "merged"`, and `adapter_sha256`
-to each digest-checked `block.json`. The adapter digest must come from the
-adapter used to produce that block, not from an existing stack index. Each
-child must match the stack's declared adapter, base repository, and revision
-before upload. Re-export a stack whose blocks lack these fields; do not
-retrofit the declaration onto old weights. Standalone block cases can still
-use ordinal-only `block.json` pinned by the case. Export the same effective
-weights as the original (add the adapter, round once); loading never merges
-or casts weights. Use stable local files and pin the SHA-256 of the regular
-`stack.json` file independently.
+`adapter_sha256`, `merge_formula: "bf16_delta_then_bf16_add"`, and `blocks`.
+`blocks` holds exactly 50 entries in ordinal order, each with integer `block`
+and the lowercase `bundle_sha256` of that block's `bundle.json`. `b00/` through
+`b49/` use the block-bundle format above. Write `block`, `mode: "merged"`,
+`adapter_sha256`, and the same `merge_formula` to each digest-checked
+`block.json`. Declare the adapter and formula actually used, not values copied
+from an existing index. Before upload, every child must match the stack's
+formula, adapter, base repository, and revision. Re-export bundles lacking
+these fields; do not retrofit declarations onto old weights. Standalone
+block cases can still use ordinal-only `block.json` pinned by the case.
+
+This merged export uses `w = w_base(BF16) + bf16(scale * B A)`, with the sum
+in BF16. The loader consumes the effective weights as stored; it neither
+merges nor casts them. The original's forced full load instead computes
+`bf16(fp32(w_base) + fp32(scale * B A))`. Changing the formula changes about
+one element in a thousand by one BF16 step; use one export for a comparison
+and never mix. Compare engines only on bit-for-bit equal weights; different
+loading states can change effective weights and visibly change outputs.
+Use stable local files and pin the SHA-256 of the regular `stack.json` file
+independently.
 
 ```sh
 cargo run --locked --release -p fuego-h3 --bin h3-stack-check -- \
