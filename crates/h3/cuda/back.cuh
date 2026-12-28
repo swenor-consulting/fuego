@@ -81,10 +81,12 @@ __global__ void head_norm(float* out, const bf16* input, const bf16* norm,
     for (int c = threadIdx.x; c < width; c += blockDim.x) {
         const bf16 normed = __float2bfloat16(__bfloat162float(input[c]) * inv * __bfloat162float(norm[c]));
         if constexpr (sizeof(T) == sizeof(float)) {
-            out[c] = __bfloat162float(normed) * (1.0f + coeff[width + c]) + coeff[c];
+            const float scale = 1.0f + coeff[width + c];
+            // The product rounds before the shift, even when contraction is enabled.
+            out[c] = __fadd_rn(__fmul_rn(__bfloat162float(normed), scale), coeff[c]);
         } else {
             const bf16 scale = __hadd(__float2bfloat16(1.0f), coeff[width + c]);
-            out[c] = __bfloat162float(__hadd(__hmul(normed, scale), coeff[c]));
+            out[c] = __bfloat162float(__hadd(__hmul_rn(normed, scale), coeff[c]));
         }
     }
 }
