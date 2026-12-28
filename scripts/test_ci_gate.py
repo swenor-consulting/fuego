@@ -611,11 +611,12 @@ class TestScript(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("DeepSeek /health did not report the loaded attention geometry", receipt["exact_ar_parity"])
 
-    def test_speculative_only_difference_fails(self):
+    def test_late_speculative_only_difference_fails(self):
         self.change()
-        code, out, receipt = self.run_gate(*self.serve(scenario="spec-only"), "--profile", "muse1", *self.speed())
+        code, out, receipt = self.run_gate(*self.serve(scenario="spec-only", deep=True),
+                                           "--profile", "deep4-switch", *self.speed(deep=True))
         self.assertEqual(code, 1, out)
-        self.assertIn("prompt 1 spec vs AR: first difference at context", receipt["exact_ar_parity"])
+        self.assertIn("prompt 1 spec vs AR: first difference at context ~1097", receipt["exact_ar_parity"])
         self.assertNotIn("repeat AR:", receipt["exact_ar_parity"])
 
     def test_four_request_difference_is_measured_but_not_required(self):
