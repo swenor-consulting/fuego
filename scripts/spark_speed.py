@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import statistics
 import subprocess
 import sys
@@ -33,6 +34,24 @@ ROUNDS = 2
 WARMUP_ROUNDS = 3
 MAX_SPAN_S = 2 * 3600
 METRICS = {"tok/s": "decode_tps", "rounds/s": "rounds_per_s"}
+
+
+def host_activity():
+    """Best-effort Linux diagnostics; absence or activity does not decide the gate."""
+    load = processes = None
+    try:
+        load = os.getloadavg()
+    except OSError:
+        pass
+    try:
+        with Path("/proc/stat").open() as stat:
+            for line in stat:
+                if line.startswith("processes "):
+                    processes = int(line.split()[1])
+                    break
+    except (OSError, ValueError):
+        pass
+    return load, processes
 
 
 def server_pid():
@@ -85,13 +104,16 @@ def measure(url, build, commit):
         "tp_size": health.get("tp_size"),
         "samples": [],
     }
-    warmup = build == "warmup"
+    thermal = build == "warmup"
+    load_start, processes_start = host_activity()
     started = time.monotonic()
-    if warmup:
+    if thermal:
         session["warmup_workloads"] = []
-    for pass_no in range(1, (WARMUP_ROUNDS if warmup else ROUNDS) + 1):
+    else:
+        session["warmup_samples"] = []
+    for pass_no in range(WARMUP_ROUNDS if thermal else ROUNDS + 1):
         # A plain AR request clears the prefix cache. Start each pass the
-        # same way: pass 1 must not be colder in cache state than pass 2.
+        # same way: the process warm-up and both measured passes get the same cache setup.
         reset = sse_chat(
             url, model, [{"role": "user", "content": "Say hello."}], 1,
             extra={"reasoning_effort": "none", "use_spec": False}, allow_empty_completion=True,
@@ -106,7 +128,7 @@ def measure(url, build, commit):
             check_reply(r, max_tokens)
             if server_pid() != pid:
                 raise GateError("the server changed during the measurement")
-            if warmup:
+            if thermal:
                 session["warmup_workloads"].append(name)
                 continue
             rounds = t["rounds"]
@@ -122,11 +144,24 @@ def measure(url, build, commit):
                 "decode_tps": r["decode_tps"],
                 "rounds_per_s": round(1e3 * rounds / max(r["total_ms"] - r["ttft_ms"], 1e-3), 4),
             }
-            session["samples"].append(sample)
-            print(f"  [{build} pass {pass_no} {name:12s}] {sample['decode_tps']:6.2f} tok/s"
-                  f" | {rounds} rounds at {sample['rounds_per_s']:.3f}/s", flush=True)
-    if warmup:
+            unmeasured = pass_no == 0
+            session["warmup_samples" if unmeasured else "samples"].append(sample)
+            label = "process warm-up (unmeasured)" if unmeasured else f"pass {pass_no}"
+            print(f"  [{build} {label} {name:12s}] {sample['decode_tps']:6.2f} tok/s"
+                  f" | {rounds} rounds at {sample['rounds_per_s']:.3f}/s"
+                  f" | {sample['generated_tokens']} generated ({sample['finish_reason']})"
+                  f", {sample['cached_prefix_tokens']} cached", flush=True)
+        if not thermal and pass_no == 0:
+            print(f"  [{build} process warm-up] 1 unmeasured pass: {time.monotonic() - started:.1f}s", flush=True)
+    if thermal:
         print(f"  [base warmup] {WARMUP_ROUNDS} unmeasured passes: {time.monotonic() - started:.1f}s", flush=True)
+    load_end, processes_end = host_activity()
+    session["host_activity"] = {
+        "load_average_start": load_start,
+        "load_average_end": load_end,
+        "processes_started": (processes_end - processes_start if processes_start is not None
+                              and processes_end is not None and processes_end >= processes_start else None),
+    }
     return pid, session
 
 
@@ -174,12 +209,17 @@ def problem(sessions, max_drop_pct, expected=None, same_binary_ok=True):
         return "the throwaway warmup did not run the measured base binary"
     if warmup["samples"] or warmup.get("warmup_workloads") != names * WARMUP_ROUNDS:
         return "the throwaway base session did not complete all unmeasured workload passes"
-    for s in sessions:
-        if s is not warmup and [x["workload"] for x in s["samples"]] != names * ROUNDS:
+    measured = sessions[1:]
+    for s in measured:
+        if [x["workload"] for x in s["samples"]] != names * ROUNDS:
             return "a session does not hold every workload"
-    for name, _, budget in WORKLOADS:
-        samples = [x for s in sessions for x in s["samples"] if x["workload"] == name]
-        for x in samples:
+        if [x["workload"] for x in s.get("warmup_samples", [])] != names:
+            return "a measured session needs one unmeasured process warm-up pass through every workload"
+    identity = ("prompt_sha256", "prompt_tokens", "generated_tokens", "completion_tokens", "cached_prefix_tokens")
+    for i, (name, _, budget) in enumerate(WORKLOADS):
+        samples = [x for s in measured for x in s["samples"] if x["workload"] == name]
+        process_warmups = [s["warmup_samples"][i] for s in measured]
+        for x in (*samples, *process_warmups):
             try:
                 check_generation(x.get("finish_reason"), x.get("generated_tokens"), budget,
                                  visible=x.get("completion_tokens"), rounds=x.get("rounds"), has_text=True)
@@ -187,12 +227,14 @@ def problem(sessions, max_drop_pct, expected=None, same_binary_ok=True):
                 return f"{name}: {exc}"
         # The visible count is the numerator of client-observed tokens/s;
         # independently match generated work even if some tokens were hidden.
-        for key in ("prompt_sha256", "prompt_tokens", "generated_tokens", "completion_tokens", "cached_prefix_tokens"):
+        for key in identity:
             seen = {x[key] for x in samples}
             if len(seen) != 1 or None in seen:
                 return f"{name}: requests differ in {key}: {', '.join(sorted(map(str, seen)))}"
+        if any(x.get(key) != samples[0][key] for x in process_warmups for key in identity):
+            return f"{name}: process warm-up does not match the measured prompt, token counts or cached prefix"
         if any(x["rounds"] <= 0 or any(not (math.isfinite(x[f]) and x[f] > 0) for f in METRICS.values())
-               for x in samples):
+               for x in (*samples, *process_warmups)):
             return f"{name}: a request has no usable timing"
         for build in ("base", "head"):
             for label, field in METRICS.items():
@@ -237,7 +279,7 @@ def compare(sessions, max_drop_pct, expected=None, same_binary_ok=True):
         return "failed", f"{'; '.join(map(show, slow))}; limit -{max_drop_pct:g}%"
     worst = min(delta, key=lambda k: delta[k][2])
     return ("passed", f"head against base, {len(WORKLOADS)} workloads, worst: {show(worst)};"
-            f" limit -{max_drop_pct:g}%; throwaway base excluded")
+            f" limit -{max_drop_pct:g}%; thermal and process warm-ups excluded")
 
 
 def print_table(sessions):

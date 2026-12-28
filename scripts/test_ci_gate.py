@@ -142,6 +142,8 @@ def sessions(commits=None, slow=1.0, order=spark_speed.ORDER):
         })
         if build == "warmup":
             out[-1]["warmup_workloads"] = [name for name, _, _ in spark_speed.WORKLOADS] * spark_speed.WARMUP_ROUNDS
+        else:
+            out[-1]["warmup_samples"] = [dict(x) for x in samples[:len(spark_speed.WORKLOADS)]]
     return out
 
 
@@ -198,6 +200,18 @@ class TestSpeed(unittest.TestCase):
         data[0]["samples"].clear()
         data[0]["warmup_workloads"].pop()
         self.check("inconclusive", "unmeasured workload passes", data)
+
+    def test_process_warmup_is_required_and_validated_but_its_speed_does_not_count(self):
+        data = sessions()
+        data[1]["warmup_samples"][0].update(decode_tps=5.0, rounds_per_s=1.0)
+        data[2]["host_activity"] = {"load_average_start": [9, 8, 7], "processes_started": 60000}
+        self.check("passed", "process warm-ups excluded", data)
+        data[1]["warmup_samples"][0]["cached_prefix_tokens"] += 1
+        self.check("inconclusive", "process warm-up does not match", data)
+        data[1]["warmup_samples"][0].update(cached_prefix_tokens=68, generated_tokens=255)
+        self.check("inconclusive", "generated 255/256", data)
+        data[2].pop("warmup_samples")
+        self.check("inconclusive", "needs one unmeasured process warm-up pass", data)
 
     def test_measured_base_must_restart_after_warmup(self):
         data = sessions()
@@ -265,7 +279,7 @@ class TestSpeed(unittest.TestCase):
                 else:
                     self.assertRaises(ci_gate.GateError, spark_speed.server_pid)
 
-    def test_only_the_throwaway_session_excludes_workload_samples(self):
+    def test_fresh_process_logs_its_first_pass_but_only_counts_the_next_two(self):
         import sse_reader  # noqa: E402
 
         class _FakeSSEResp:
@@ -331,6 +345,9 @@ class TestSpeed(unittest.TestCase):
         with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
              mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
              mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])), \
+             mock.patch.object(spark_speed, "host_activity", side_effect=[
+                 (None, None), (None, None), ((0.1, 0.2, 0.3), 1000), ((1.1, 1.2, 1.3), 1750),
+             ]), \
              mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=fake_urlopen):
             _, warmup = spark_speed.measure("http://127.0.0.1:18080", "warmup", "b" * 40)
             seen.clear()  # Fresh process for the first measured session.
@@ -338,10 +355,15 @@ class TestSpeed(unittest.TestCase):
         self.assertEqual(warmup["samples"], [])
         names = [name for name, _, _ in spark_speed.WORKLOADS]
         self.assertEqual(warmup["warmup_workloads"], names * spark_speed.WARMUP_ROUNDS)
+        self.assertEqual([(x["workload"], x["rounds"]) for x in sess["warmup_samples"]],
+                         [(name, 99) for name in names])
+        self.assertEqual(sess["host_activity"], {
+            "load_average_start": (0.1, 0.2, 0.3), "load_average_end": (1.1, 1.2, 1.3), "processes_started": 750,
+        })
         self.assertEqual(
             [(s["workload"], s["rounds"], s["cached_prefix_tokens"], s["completion_tokens"], s["generated_tokens"])
              for s in sess["samples"]],
-            [(name, rounds, 8 if i else 0, 255, 256) for rounds in (99, 10) for i, name in enumerate(names)],
+            [(name, 10, 8 if i else 0, 255, 256) for _ in range(2) for i, name in enumerate(names)],
         )
         # A measured workload returning empty completion must still fail.
         def invalid_workload(kind):
