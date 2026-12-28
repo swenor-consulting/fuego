@@ -131,9 +131,11 @@ block cases can still use ordinal-only `block.json` pinned by the case.
 This merged export uses `w = w_base(BF16) + bf16(scale * B A)`, with the sum
 in BF16. The loader consumes the effective weights as stored; it neither
 merges nor casts them. The original's forced full load instead computes
-`bf16(fp32(w_base) + fp32(scale * B A))`. Changing the formula changes about
-one element in a thousand by one BF16 step; use one export for a comparison
-and never mix. Compare engines only on bit-for-bit equal weights; different
+`bf16(fp32(w_base) + fp32(scale * B A))`. On the tensor measured
+(`blocks.0.attn.qkv_proj.weight` of one recipe) the other formula gives
+0.094 percent different elements, each by one BF16 step; all 208 adapter
+targets differ between the two. Use one export for a comparison and never
+mix. Compare engines only on bit-for-bit equal weights; different
 loading states can change effective weights and visibly change outputs.
 Use stable local files and pin the SHA-256 of the regular `stack.json` file
 independently.
