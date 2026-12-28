@@ -59,15 +59,15 @@
     "clock": "http_submit_to_body",
     "requests": 240,
     "reported": 240,
-    "total_ms": 1609724.557,
-    "mean_ms": 6707.186,
-    "median_ms": 3208.466,
-    "p90_ms": 12981.074,
+    "total_ms": 1611029.196,
+    "mean_ms": 6712.622,
+    "median_ms": 3215.809,
+    "p90_ms": 13000.636,
     "by_suite_mean_ms": {
-      "gpqa": 5347.012,
-      "mmlu_pro": 4196.662,
-      "ifeval": 7396.49,
-      "livecodebench": 9888.578
+      "gpqa": 5375.452,
+      "mmlu_pro": 4201.119,
+      "ifeval": 7399.61,
+      "livecodebench": 9874.306
     }
   },
   "protocol_sha256": "fb5f9e202a1b786993ec1c7efe5acb4b2bf33ea5175d865122de8ddb405e8e82",

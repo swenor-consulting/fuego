@@ -207,7 +207,9 @@ Every number published on [enfuego.dev](https://enfuego.dev) is tied to a 40-cha
 
 The [results registry](bench/results/v1.json) marks `deep4-switch` ready for
 single-user Thinking Off on the verified `DeepSeek-V4.1-Flash-1214` pack with
-Engram enabled. This does not cover Thinking On or shared use.
+Engram enabled. The counted run scored 185/240 on FIRE and averaged 89.99
+tokens/s across the five single-user decode workloads. This does not cover
+Thinking On or shared use.
 
 **[DeepSeek benchmark erratum (2026-12-27)](bench/results/runs/deep4-switch/ERRATUM.md):**
 The December 24–25 runs used

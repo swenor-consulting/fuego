@@ -39,7 +39,7 @@ Run Stages 1-3 for every solo `"ready"` release (plus Stage 4 for shared-use con
 - **Pinned grader environment**: `/tmp/fire_venv` (`langdetect==1.0.9`, `nltk==3.9.1` with `punkt_tab`, seeded `DetectorFactory.seed = 0`).
 - **Four equally weighted pillars (240 questions total, 25% each)**:
   1. **Knowledge**: `MMLU-Pro` (`60` stratified across all 14 categories)
-  2. **Reasoning**: `GPQA Diamond` (`60` deterministic hash sample of 198)
+  2. **Reasoning**: `GPQA Diamond` (`60` deterministic hash sample of 198); see the [source attribution correction](results/SCHEMA.md#standard-quality-suites).
   3. **Coding**: `LiveCodeBench v6` (`60`: 30 AtCoder stdin + 30 LeetCode functional; 10 easy / 10 medium / 10 hard each; all public + private tests in own isolated subprocesses with a timeout, with resource limits set where the system allows it)
   4. **Instruction Following**: `IFEval` (`60` strict prompt accuracy covering all 25 instruction types; empty responses rejected)
 - **Rules**:

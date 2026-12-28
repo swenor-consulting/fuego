@@ -32,6 +32,8 @@ Quality records use exact `[passed, total]` integer pairs across the six standar
 - `gpqa`: Graduate-level science reasoning (GPQA Diamond)
 - `livecodebench`: Competitive coding (LiveCodeBench)
 
+**GPQA source correction.** The frozen `quality_v1_*_protocol*.json` manifests name `fingertap/GPQA-Diamond` in `dataset`, `dataset_url`, and `dataset_revision`. The actual source was [`hendrydong/gpqa_diamond_mc` at `284143babc24a94fbac45d143333b2307e64ff80`](https://huggingface.co/datasets/hendrydong/gpqa_diamond_mc/tree/284143babc24a94fbac45d143333b2307e64ff80): the same question stems, options, and correct answers, with a different option order and prompt layout. The 60-row file was reproduced byte for byte: sort the 198 source rows by ascending SHA-256 of `fuego-quality-v1:` followed by the 64-character lowercase SHA-256 of the UTF-8 `problem` text, take the first 60, and write `solution`, `problem`, and `domain` in that order using Python's default `json.dumps` with a newline after every row. The file SHA-256 is `0fdf5c9ccd2283778103f96783354e731721be5466103d5e302daa11eb0c9d2b`. This corrects attribution only; the inputs, scores, and frozen manifest bytes are unchanged. The next protocol version will name the correct source and verify the full digest of each question file.
+
 `exact_match_ar` (boolean) records verified token-for-token greedy parity against standard autoregressive decoding and is kept distinct from task quality scores. Optional `reference_scores` record published upstream model-card numbers for the same suites.
 
 ## References
