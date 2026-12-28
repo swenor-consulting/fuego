@@ -258,6 +258,7 @@ class FixtureEnv:
         self._orig_root = validate.ROOT
         self._orig_report = validate.REPORT
         self._orig_v15_shas = dict(validate.V15_MANIFEST_SHAS)
+        self._orig_v15_evals = validate.V15_ACCEPTED_EVALS
         validate.ROOT = self.root
         validate.REPORT = self.root / "bench/results/v1.json"
 
@@ -270,6 +271,7 @@ class FixtureEnv:
         validate.REPORT = self._orig_report
         validate.V15_MANIFEST_SHAS.clear()
         validate.V15_MANIFEST_SHAS.update(self._orig_v15_shas)
+        validate.V15_ACCEPTED_EVALS = self._orig_v15_evals
         self.tmp.cleanup()
 
     def _write_json(self, rel: str, obj: dict) -> str:
@@ -852,6 +854,8 @@ class FixtureEnv:
         deep_ev_sha = self._write_json(self.deep_eval_rel, self.deep_eval_art)
         deep_st4_sha = self._write_json(self.deep_stage4_rel, self.deep_stage4_art)
 
+        # These fixtures isolate the other ready-result checks from v1.5 admission.
+        validate.V15_ACCEPTED_EVALS = self._orig_v15_evals | {ev_none_sha, ev_med_sha, deep_ev_sha}
         if not keep_sources:
             self.v1["status"]["muse1"] = "ready"
             self.v1["speed"]["muse1"] = self._speed_summary("muse1", self.speed_none_art, self.speed_none_rel, sp_none_sha)
@@ -4391,6 +4395,8 @@ class TestProtocolTableClaims(unittest.TestCase):
                 for q in files:
                     if q.read_bytes() != cur[q]:
                         q.write_bytes(cur[q])
+                touched_evals = (arts[k] for k in ("eval_none_rel", "eval_med_rel", "deep_eval_rel"))
+                return {hashlib.sha256(cur[q]).hexdigest() for q in touched_evals if cur[q] != orig[q]}
 
             accepted = set()
             crashes = []
@@ -4402,10 +4408,11 @@ class TestProtocolTableClaims(unittest.TestCase):
                     for step in path[:-1]:
                         q = q[step]
                     del q[path[-1]]
-                    _swap(p, (json.dumps(mut, indent=2) + "\n").encode("utf-8"))
+                    digests = _swap(p, (json.dumps(mut, indent=2) + "\n").encode("utf-8"))
                     label = name.replace("_rel", "") + ": " + ".".join("*" if isinstance(s, int) else str(s) for s in path)
                     try:
-                        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        with mock.patch.object(validate, "V15_ACCEPTED_EVALS", validate.V15_ACCEPTED_EVALS | digests), \
+                             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                             validate.validate()
                         accepted.add(label)
                     except ValueError:

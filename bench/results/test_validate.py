@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 RESULTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(RESULTS_DIR))
@@ -475,17 +476,16 @@ class TestArtifactClaims(unittest.TestCase):
         section_obj["source"]["artifact"] = rel_path
         section_obj["source"]["sha256"] = hashlib.sha256(raw).hexdigest()
 
-    def test_v15_ready_profile_and_variants_pass(self):
-        # 1. v1_5 result without Thinking on a ready profile passes.
-        sp_none, q_none, _, _ = self._build_v15_pair("none", "v15_prof_none", include_diagnostics=True)
-        q_none["source"]["measured_at"] = "2026-12-29T11:59:59Z"
+    def test_v15_ready_profile_and_variants_require_exact_eval_digest(self):
+        # Listed v1.5 evals can still publish on a ready profile or variant.
+        sp_none, q_none, _, ev_none = self._build_v15_pair("none", "v15_prof_none", include_diagnostics=True)
         self.data["speed"]["muse1"] = sp_none
         self.data["quality"]["muse1"] = q_none
         # 2. v1_5 result without Thinking on a ready variant passes (Off requires diagnostics).
         sp_vnone, q_vnone, _, _ = self._build_v15_pair("none", "v15_var_none", include_diagnostics=True)
         # 3. v1_5 result with Thinking (medium) on a ready variant with real-shaped Muse follow-ups
         # (including intact prefix reuse at 1K/8K, SWA ring wrap cached=0 at 32K, and zero-reasoning fresh trial) passes.
-        sp_med, q_med, sp_med_art, _ = self._build_v15_pair("medium", "v15_var_med", include_diagnostics=True)
+        sp_med, q_med, sp_med_art, ev_med = self._build_v15_pair("medium", "v15_var_med", include_diagnostics=True)
         # Make 32768 trial 0 wrap SWA ring (prev_pt + prev_rt + prev_out + 16 > prev_pt - 2048 + 4096 -> cached=0)
         fr32 = sp_med_art["context_sweep"]["sizes"]["32768"]["fresh"][0]
         fu32 = sp_med_art["context_sweep"]["sizes"]["32768"]["followup"][0]
@@ -519,15 +519,19 @@ class TestArtifactClaims(unittest.TestCase):
                 "quality": q_med,
             },
         }
-        validate.REPORT.write_text(json.dumps(self.data))
-        validate.validate()
+        accepted = validate.V15_ACCEPTED_EVALS | {q["source"]["sha256"] for q in (q_none, q_vnone, q_med)}
+        with patch.object(validate, "V15_ACCEPTED_EVALS", accepted):
+            validate.REPORT.write_text(json.dumps(self.data))
+            validate.validate()
 
-        for kind, quality in (("profile", q_none), ("variant", q_med)):
-            with self.subTest(kind=kind):
-                previous = quality["source"]["measured_at"]
-                quality["source"]["measured_at"] = "2026-12-29T12:00:00Z"
-                self.reject("local quality measurements at or after 2026-12-29T12:00:00Z require quality_v1_6")
-                quality["source"]["measured_at"] = previous
+            for kind, quality, ev in (("profile", q_none, ev_none), ("variant", q_med, ev_med)):
+                with self.subTest(kind=kind):
+                    path = quality["source"]["artifact"]
+                    try:
+                        self._rewrite_section(quality, {**ev, "label": "changed quality run"}, path)
+                        self.reject("unlisted quality_v1_5 eval artifact SHA-256; new results require quality_v1_6")
+                    finally:
+                        self._rewrite_section(quality, ev, path)
 
     def test_v16_requires_closed_evidence_and_consistent_reply_tallies(self):
         sp, q, _, ev = self._build_v15_pair("none", "v16")
@@ -550,11 +554,8 @@ class TestArtifactClaims(unittest.TestCase):
             self.data["quality"]["muse1"] = q
 
         install(ev)
-        for measured_at in ("2026-12-29T11:59:59Z", "2026-12-29T12:00:01Z"):
-            with self.subTest(measured_at=measured_at):
-                q["source"]["measured_at"] = measured_at
-                validate.REPORT.write_text(json.dumps(self.data))
-                validate.validate()
+        validate.REPORT.write_text(json.dumps(self.data))
+        validate.validate()
 
         for key in ("grader_environment", "raw_answers", "reply_tallies"):
             with self.subTest(missing=key):

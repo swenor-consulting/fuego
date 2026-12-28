@@ -74,8 +74,11 @@ V16_MANIFEST_SHAS = {
     "xhigh": "30bdc60cb166d81032305e107a0bce7510373bdf0744564ba7adf00dbd77cfa8",
 }
 LOCAL_MANIFEST_SHAS = {"quality_v1_5": V15_MANIFEST_SHAS, "quality_v1_6": V16_MANIFEST_SHAS}
-# v1.5 remains publishable only for measurements before the cutover.
-LOCAL_V15_CUTOFF = "2026-12-29T12:00:00Z"
+
+# Add the in-flight 1214 Thinking On and Muse low/medium evals in their publication PRs only; then this list is closed.
+V15_ACCEPTED_EVALS = {
+    "426c27ed984b0671b722c4ffb4b03f3c37d50768615f569b1d811ae3ea8b76e5",  # deep4-switch 1214 Thinking Off
+}
 
 MAX_SHORT_TEXT = 128
 
@@ -1066,9 +1069,6 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     if not is_legacy_pair:
         req("measured_at" in sp_entry["source"] and "measured_at" in q_entry["source"],
             f"{ctx}: new ready run requires source.measured_at on speed and quality")
-        if revision == "quality_v1_5":
-            req(q_entry["source"]["measured_at"] < LOCAL_V15_CUTOFF,
-                f"{ctx}: local quality measurements at or after {LOCAL_V15_CUTOFF} require quality_v1_6")
         req(ev_art.get("engine_revision") == rev, f"{ctx}: eval artifact requires engine_revision matching source.revision")
         st1 = ev_art.get("stage1")
         req(isinstance(st1, dict) and set(st1) == {"artifact", "sha256"},
@@ -1154,6 +1154,9 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
         check_v16_evidence(ev_art, proto_obj, ctx)
     req("solve_time" in ev_art, f"{ctx}: eval artifact missing solve_time")
     check_solve_time(ev_art["solve_time"], {"http_submit_to_body"}, ctx)
+    if revision == "quality_v1_5":
+        req(ev_sha in V15_ACCEPTED_EVALS,
+            f"{ctx}: unlisted quality_v1_5 eval artifact SHA-256; new results require quality_v1_6")
 
     # Speed entry fields, artifact consistency, effort match, and full 18-trial context_sweep
     sp_fields = set(sp_entry) - {"model", "sparks", "topology", "source"}
