@@ -279,13 +279,32 @@ fn block_affine_and_residual_rounding() {
         hidden[c] = 0.0;
     }
     // Each group replaces nine 32s with four 48s and five zeros: RMS = 32.
-    let hidden: Vec<_> = hidden.iter().flat_map(|&x| bf16(x).to_le_bytes()).collect();
+    let norm_lanes = [129.0 / 128.0, 1.0, 129.0 / 128.0];
+    let shifts = [-1.5, -1.0, -1.5, -21.375, 32.0];
+    let scales = [0.5, 1.0 / 256.0, 0.0];
+    let affine_reference = |state: &[f64]| -> [f32; 3] {
+        let mean_sq = state.iter().map(|x| x * x).sum::<f64>() / WIDTH as f64;
+        let rms = (mean_sq + 1e-5).sqrt();
+        std::array::from_fn(|c| {
+            bf16_exact(state[c] / rms * norm_lanes[c] * (1.0 + scales[c]) + shifts[c]) as f32
+        })
+    };
+    let attention = affine_reference(&hidden);
+    let residual = bf16_exact(32.0 + 1.5 * shifts[3]);
+    // The second norm sees the changed attention residual, not the input.
+    // Reconstruct that BF16 state independently of the device readback.
+    let hidden_bytes: Vec<_> = hidden.iter().flat_map(|&x| bf16(x).to_le_bytes()).collect();
+    for (state, x) in hidden[ATTENTION..ATTENTION + 3].iter_mut().zip(attention) {
+        *state = f64::from(x);
+    }
+    hidden[ATTENTION + 3] = residual;
+    let mlp = affine_reference(&hidden);
     let mut norm = vec![0.0; WIDTH];
-    norm[..3].copy_from_slice(&[129.0 / 128.0, 1.0, 129.0 / 128.0]);
+    norm[..3].copy_from_slice(&norm_lanes);
     let mut bias = vec![0.0; AFFINE];
     for stage in [0, 3 * WIDTH] {
-        bias[stage..stage + 5].copy_from_slice(&[-1.5, -1.0, -1.5, -21.375, 32.0]);
-        bias[stage + WIDTH..stage + WIDTH + 2].copy_from_slice(&[0.5, 1.0 / 256.0]);
+        bias[stage..stage + shifts.len()].copy_from_slice(&shifts);
+        bias[stage + WIDTH..stage + WIDTH + scales.len()].copy_from_slice(&scales);
         let start = if stage == 0 { ATTENTION } else { MLP };
         bias[stage + 2 * WIDTH + start..stage + 2 * WIDTH + start + 4]
             .copy_from_slice(&[1.0, 1.0, 1.0, 1.5]);
@@ -344,7 +363,7 @@ fn block_affine_and_residual_rounding() {
         let modulation = vec![0; dim * if dtype == Dtype::F32 { 4 } else { 2 }];
         let rope = [0x80, 0x3f, 0, 0].repeat(ROPE_PAIRS);
         let input = Input {
-            hidden: &hidden,
+            hidden: &hidden_bytes,
             modulation: &modulation,
             tags: &[0],
             rope: &rope,
@@ -356,18 +375,17 @@ fn block_affine_and_residual_rounding() {
         let device = DeviceSequence::new(&mut backend, recipe, &input, rows, workspace).unwrap();
         device.forward(&weights, 0).unwrap();
         let out = device.readback(rows).unwrap();
-        for start in [ATTENTION, MLP] {
-            // Keep the affine in FP32 through the shift. Rounding scale or
-            // product before the shift changes the first three lanes.
+        for (start, affine) in [(ATTENTION, attention), (MLP, mlp)] {
+            // Rounding scale or product before the shift changes these lanes.
             assert_eq!(
                 out[start..start + 3],
-                [3.0 / 256.0, 1.0 / 256.0, 3.0 / 256.0],
+                affine,
                 "{recipe:?} single affine rounding at branch output {start}"
             );
             // 32 + 1.5 * -21.375 = -0.0625; a BF16 product gives zero.
             assert_eq!(
                 out[start + 3],
-                -1.0 / 16.0,
+                residual as f32,
                 "{recipe:?} single residual rounding at branch output {start}"
             );
         }
