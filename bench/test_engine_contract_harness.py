@@ -26,18 +26,24 @@ class MixedStopContentTest(unittest.TestCase):
         self.assertFalse(contract.valid_mixed_stop_content(wrong_solo, slots, {"content": "391"}, "391"))
 
     def test_budget_counts_generated_tokens_and_requires_a_natural_stop(self):
-        def reply(generated, finish):
-            return {"timings": {"completion_tokens": generated}, "usage": {"completion_tokens": generated - 1},
+        def reply(generated, finish="length", *, visible=None):
+            return {"timings": {"completion_tokens": generated},
+                    "usage": {"completion_tokens": generated if visible is None else visible},
                     "finish_reason": finish, "saw_done": True}
 
-        runs = {arm: reply(64, "length") for arm in ("speculative", "plain", "sampled")}
-        slots = [reply(n, "length") for n in range(64, 68)]
-        self.assertTrue(contract.valid_mixed_stop_budget(runs, slots, reply(67, "stop"), 64))
-        self.assertFalse(contract.valid_mixed_stop_budget(runs, slots, reply(68, "stop"), 64))
-        self.assertFalse(contract.valid_mixed_stop_budget(runs | {"plain": reply(63, "length")}, slots,
-                                                         reply(67, "stop"), 64))
-        self.assertFalse(contract.valid_mixed_stop_budget(runs | {"plain": reply(64.0, "length")}, slots,
-                                                         reply(67, "stop"), 64))
+        runs = {arm: reply(48) for arm in ("speculative", "plain", "sampled")}
+        slots = [reply(n) for n in range(48, 52)]
+        natural = reply(51, "stop", visible=50)
+        buffered = {"choices": [{"finish_reason": "length"}], "timings": {"completion_tokens": 48},
+                    "usage": {"completion_tokens": 48}}
+        self.assertTrue(contract.valid_mixed_stop_budget(runs, slots, natural, buffered, 48))
+        self.assertFalse(contract.valid_mixed_stop_budget(runs, slots, reply(52, "stop"), buffered, 48))
+        for bad in (reply(47, visible=48), reply(48.0, visible=48), reply(48, visible=47)):
+            self.assertFalse(contract.valid_mixed_stop_budget(runs | {"plain": bad}, slots, natural, buffered, 48))
+        self.assertFalse(contract.valid_mixed_stop_budget(runs, [reply(48, visible=47), *slots[1:]], natural,
+                                                         buffered, 48))
+        self.assertFalse(contract.valid_mixed_stop_budget(
+            runs, slots, natural, buffered | {"usage": {"completion_tokens": 47}}, 48))
 
 
 class DeepSeekContractTest(unittest.TestCase):

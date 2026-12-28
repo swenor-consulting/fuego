@@ -34,15 +34,22 @@ def valid_mixed_stop_content(runs: dict, forced_slots: list[dict], natural: dict
             and natural["content"].strip() == "391")
 
 
-def valid_mixed_stop_budget(runs: dict, forced_slots: list[dict], natural: dict | None, budget: int) -> bool:
-    def stopped(r, finish, minimum, maximum):
-        generated = r["timings"].get("completion_tokens")
-        return (r["saw_done"] and r["finish_reason"] == finish
-                and type(generated) is int and minimum <= generated <= maximum)
+def valid_mixed_stop_budget(runs: dict, forced_slots: list[dict], natural: dict | None,
+                            buffered: dict, budget: int) -> bool:
+    def forced(r, finish, want):
+        generated = (r.get("timings") or {}).get("completion_tokens")
+        usage = (r.get("usage") or {}).get("completion_tokens")
+        # ignore_eos counts every generated token in public usage, even if hidden from text.
+        return finish == "length" and type(generated) is type(usage) is int and generated == usage == want
 
-    return (all(stopped(r, "length", budget, budget) for r in runs.values())
-            and all(stopped(r, "length", budget + i, budget + i) for i, r in enumerate(forced_slots))
-            and natural is not None and stopped(natural, "stop", 1, budget + len(forced_slots) - 1))
+    if natural is None or not natural["saw_done"] or natural["finish_reason"] != "stop":
+        return False
+    generated = natural["timings"].get("completion_tokens")
+    return (type(generated) is int and 1 <= generated < budget + len(forced_slots)
+            and all(r["saw_done"] and forced(r, r["finish_reason"], budget) for r in runs.values())
+            and all(r["saw_done"] and forced(r, r["finish_reason"], budget + i)
+                    for i, r in enumerate(forced_slots))
+            and forced(buffered, (buffered.get("choices") or [{}])[0].get("finish_reason"), budget))
 
 
 def http_json(url: str, path: str, payload: dict | None = None, timeout: float = 180.0):
@@ -1145,16 +1152,18 @@ def run_suite(url: str, skip_batch: bool = False, *, no_engram: bool = False):
 
         with ThreadPoolExecutor(max_workers=5) as pool:
             *slots, natural = pool.map(mixed_worker, range(5))
-        counts = {k: r["timings"].get("completion_tokens") for k, r in runs.items()}
-        counts["batched"] = [r["timings"].get("completion_tokens") for r in slots]
+        def counts(reply):
+            return tuple((reply.get(field) or {}).get("completion_tokens") for field in ("timings", "usage"))
+
+        forced_counts = {k: counts(r) for k, r in runs.items()}
+        forced_counts["batched"] = [counts(r) for r in slots]
         check(
             "ignore_eos_runs_to_max_tokens",
-            valid_mixed_stop_budget(runs, slots, natural, want)
-            and status == 200 and buffered["timings"]["completion_tokens"] == want
-            and buffered["choices"][0]["finish_reason"] == "length"
+            status == 200 and valid_mixed_stop_budget(runs, slots, natural, buffered, want)
             and valid_mixed_stop_content(runs, slots, natural, plain["content"])
             and (not deepseek or (in_ds_batch(natural) and any(in_ds_batch(r) for r in slots))),
-            f"counts={counts} forced_modes={[r['timings'].get('mode') for r in slots]} "
+            f"(generated, usage)={forced_counts} buffered={status}/{counts(buffered)} "
+            f"forced_modes={[r['timings'].get('mode') for r in slots]} "
             f"natural={None if natural is None else (natural['finish_reason'], natural['timings'].get('mode'))}",
         )
 
