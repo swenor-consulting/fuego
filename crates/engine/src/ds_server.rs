@@ -3021,6 +3021,7 @@ mod tests {
                     prefill_ms: 0.0,
                     t_dec: Instant::now(),
                     rounds: 1,
+                    peak_accept_width: 0,
                     draft_ms: 0.0,
                     verify_ms: 0.0,
                     stream_tx: stream.then_some(stream_tx),
@@ -3056,7 +3057,7 @@ mod tests {
         let (job_tx, job_rx) = mpsc::channel::<DsJob>();
         let state = DsAppState {
             job_tx, tokenizer: Tokenizer::new(model).into(), topo_label: "switch".into(),
-            max_seq: 1024, prefill_chunk_tokens: 512, vocab_size: 128,
+            max_seq: 1024, prefill_chunk_tokens: 512, attention: test_attention_geometry(), vocab_size: 128,
             engram_loaded: false, weights_checkpoint: None,
         };
         let worker = std::thread::spawn(move || {
@@ -3065,7 +3066,8 @@ mod tests {
                     slot_id: 0, prompt_tokens: job.prompt_ids.len(), cached_prefix_tokens: 0,
                     max_tokens: job.max_tokens, ignore_eos: job.ignore_eos, kv_len: job.prompt_ids.len(),
                     cur_tok: 100, out_ids: Vec::new(), prefill_ms: 0.0, t_dec: Instant::now(),
-                    rounds: 1, draft_ms: 0.0, verify_ms: 0.0, stream_tx: job.stream_tx, reply_tx: job.reply_tx,
+                    rounds: 1, peak_accept_width: 0, draft_ms: 0.0, verify_ms: 0.0,
+                    stream_tx: job.stream_tx, reply_tx: job.reply_tx,
                 };
                 let end = req.emit_speculative_round(&[100, 101], true).unwrap();
                 req.finish(end, "test".into(), true);

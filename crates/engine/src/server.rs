@@ -3305,7 +3305,7 @@ mod tests {
         let (job_tx, job_rx) = mpsc::channel::<GenerateJob>();
         let state = AppState {
             job_tx, tokenizer: Tokenizer::new(model).into(),
-            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100,
+            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512,
         };
         let worker = std::thread::spawn(move || {
             for job in job_rx {
@@ -3315,6 +3315,7 @@ mod tests {
                     cached_prefix: 0, max_tokens: job.max_tokens, kv_len: job.prompt_ids.len(),
                     cur_tok: 30, out_ids: vec![30], committed_seq: job.prompt_ids,
                     prefill_ms: 0.0, decode_start: Instant::now(), rounds: 0, total_acc: 0,
+                    peak_spec_batch_width: 0, peak_accept_width: 0,
                     draft_ms: 0.0, verify_ms: 0.0, waited_steps: 0,
                     finish_reason: "length".into(), done: false,
                     stream_tx: job.stream_tx, reply_tx: job.reply_tx,
@@ -3322,7 +3323,7 @@ mod tests {
                 EngineWorker::emit_tok(&seq.stream_tx, 30);
                 seq.apply_speculative_round(&[30, 30], EOS_EOT, 256);
                 assert!(seq.done);
-                seq.finish("test");
+                seq.finish(1, "test");
             }
         });
         for stream in [false, true] {
