@@ -15,7 +15,7 @@ Current LLM targets: Muse Glimmer 1.5 30B NVFP4 with DFlash-2, and DeepSeek-V4.1
 Changing one of these needs the owner's approval and a `Gate:` line in the pull request.
 
 1. **Real value over synthetic numbers.** Defaults are tuned for answers that are fast, coherent and free of repetition loops.
-2. **Lossless speculative decoding.** Greedy output with speculation equals plain autoregressive output (`exact_match_ar == true`).
+2. **Lossless speculative decoding for one request.** For one greedy request, drafts on and drafts off must produce exactly the same text, including across long-context path changes. When requests run together, the Spark gate reports text equality against a single request but does not require it. A fixed 24-task quality sentinel checks for a drop at four requests; it is not proof of equal quality. The broader quality comparison runs 240 questions alone and together under TASK-55.
 3. **Every published number can be checked.** It belongs to one committed 40-character revision and to checksummed files in `bench/results/`, produced as the testing protocol says. No estimates, no mixed revisions, no skipped suites. Never edit a result by hand to make a check pass.
 4. **DGX Spark only.** No work for other hardware.
 5. **Public repository, no private data.** The repository is public under Apache-2.0 since 2026-12-25. Secrets, personal hostnames, private addresses, raw prompts, raw answers and private metadata never go into Git, issues or pull requests.

@@ -112,6 +112,33 @@ pub fn send_ctrl_target(target: &mut MuseGlimmerRunner, ctrl: &TpCtrl) {
     }
 }
 
+fn resolve_muse_prefill_chunk(configured: Option<&str>, max_t: usize) -> usize {
+    // At 1024 tokens the 6656-wide BF16 activations fit in GB10's 24 MB L2.
+    // Align full chunks for the scheduler's eight-token prefill tiles.
+    configured
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1024)
+        .clamp(64, max_t.min(2048))
+        & !7
+}
+
+fn muse_prefill_chunk(max_t: usize) -> usize {
+    let configured = std::env::var("FUEGO_MUSE_PREFILL_CHUNK").ok();
+    resolve_muse_prefill_chunk(configured.as_deref(), max_t)
+}
+
+#[cfg(test)]
+#[test]
+fn muse_prefill_chunk_respects_l2_default_and_aligned_capacity() {
+    assert_eq!(resolve_muse_prefill_chunk(None, 2048), 1024);
+    assert_eq!(resolve_muse_prefill_chunk(Some("invalid"), 2048), 1024);
+    assert_eq!(resolve_muse_prefill_chunk(Some("2048"), 2048), 2048);
+    assert_eq!(resolve_muse_prefill_chunk(Some("4096"), 2048), 2048);
+    assert_eq!(resolve_muse_prefill_chunk(Some("1203"), 2048), 1200);
+    assert_eq!(resolve_muse_prefill_chunk(None, 1000), 1000);
+    assert_eq!(resolve_muse_prefill_chunk(Some("1"), 2048), 64);
+}
+
 pub fn tp_prefill_slot_with_dflash<F: FnMut(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
     target: &mut MuseGlimmerRunner,
     seq_slot: usize,
@@ -120,15 +147,7 @@ pub fn tp_prefill_slot_with_dflash<F: FnMut(*const std::ffi::c_void, usize, usiz
     dflash_window: usize,
     mut on_dflash_chunk: Option<F>,
 ) -> u32 {
-    if target.tp_size < 2 {
-        let (tok, _) = target.prefill_slot_with_dflash(seq_slot, tokens, start_pos, dflash_window, false, on_dflash_chunk);
-        return tok;
-    }
-    let chunk_sz: usize = std::env::var("FUEGO_MUSE_PREFILL_CHUNK")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1024)
-        .clamp(64, target.max_t.min(2048));
+    let chunk_sz = muse_prefill_chunk(target.max_t);
     let total_len = tokens.len();
     let dflash_start_off = if dflash_window > 0 {
         total_len.saturating_sub(dflash_window)

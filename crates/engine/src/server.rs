@@ -5,7 +5,7 @@
 //! - OpenAI function `tools` prompt injection + `tool_calls` response parsing
 
 use crate::saguaro::SaguaroClient;
-use crate::{send_batch_ctrl, send_ctrl_target, tp_prefill_batch_chunks, tp_prefill_slot_with_dflash, TpCtrl};
+use crate::{muse_prefill_chunk, send_batch_ctrl, send_ctrl_target, tp_prefill_batch_chunks, tp_prefill_slot_with_dflash, TpCtrl};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -509,6 +509,8 @@ impl MuseSampleRng {
     }
 }
 
+const DRAFT_HISTORY_TOKENS: usize = 2048;
+
 /// Number of leading `prompt` tokens whose KV in slot 0 can be reused. `cached` are the tokens that KV holds
 /// and `high_water` is the longest sequence written there since the last prefill from position 0.
 fn prefix_reuse_len(cached: &[u32], high_water: usize, prompt: &[u32]) -> usize {
@@ -639,7 +641,7 @@ impl EngineWorker {
             return (lps, EOS_EOT, 0.0);
         }
         lps.push(None);
-        let chunk_sz = self.target.max_t.min(2048);
+        let chunk_sz = muse_prefill_chunk(self.target.max_t);
         let is_tp = self.target.tp_size >= 2;
         let mut off = 0usize;
         let mut first_tok = EOS_EOT;
@@ -779,7 +781,7 @@ impl EngineWorker {
                 drafter.ctx_len = reuse_len;
             }
             let _greedy_first = tp_prefill_slot_with_dflash(
-                &mut self.target, 0, suffix, reuse_len, 2048,
+                &mut self.target, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
                 Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
                     drafter.ingest_context(d_feats, t, t, kv_off, st);
                 }),
@@ -921,7 +923,7 @@ impl EngineWorker {
                 drafter.ctx_len = reuse_len;
             }
             let first_tok = tp_prefill_slot_with_dflash(
-                &mut self.target, 0, suffix, reuse_len, 2048,
+                &mut self.target, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
                 Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
                     drafter.ingest_context(d_feats, t, t, kv_off, st);
                 }),
@@ -1099,7 +1101,7 @@ impl EngineWorker {
             drafter.ctx_len = reuse_len;
         }
         let first_tok = tp_prefill_slot_with_dflash(
-            &mut self.target, 0, suffix, reuse_len, 2048,
+            &mut self.target, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
             Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
                 drafter.ingest_context(d_feats, t, t, kv_off, st);
             }),
@@ -1224,6 +1226,7 @@ struct AppState {
     has_saguaro: bool,
     max_seq: usize,
     vocab_size: usize,
+    prefill_chunk_tokens: usize,
 }
 
 /// An explicit `reasoning_effort` wins over the `thinking`/`enable_thinking` template switches.
@@ -2012,6 +2015,8 @@ async fn handle_health(State(st): State<AppState>) -> Json<serde_json::Value> {
         "default_reasoning_effort": MUSE_DEFAULT_REASONING_EFFORT,
         "supported_reasoning_efforts": MUSE_SUPPORTED_REASONING_EFFORTS,
         "saguaro": st.has_saguaro,
+        "prefill_chunk_tokens": st.prefill_chunk_tokens,
+        "draft_history_tokens": DRAFT_HISTORY_TOKENS,
         "features": ["sse_stream", "prefix_kv_cache", "tool_calls", "nvfp4_global_kv", "swa_ring_64k", "specsched_batching", "reasoning_telemetry"]
     }))
 }
@@ -2489,6 +2494,7 @@ struct ActiveSeq {
     decode_start: Instant,
     rounds: usize,
     total_acc: usize,
+    peak_spec_batch_width: usize,
     draft_ms: f64,
     verify_ms: f64,
     waited_steps: usize,
@@ -2499,7 +2505,12 @@ struct ActiveSeq {
 }
 
 impl ActiveSeq {
-    fn finish(mut self, mode: &str) {
+    fn finish(mut self, tp_size: usize, path: &str) {
+        let mode = if self.peak_spec_batch_width > 1 {
+            format!("tp{tp_size}-dflash2-batch{}", self.peak_spec_batch_width)
+        } else {
+            format!("tp{tp_size}-{path}")
+        };
         let decode_ms = self.decode_start.elapsed().as_secs_f64() * 1000.0;
         let tps = if decode_ms > 0.0 {
             self.out_ids.len() as f64 / (decode_ms / 1000.0)
@@ -2524,7 +2535,7 @@ impl ActiveSeq {
                 verify_ms_avg: if self.rounds > 0 { self.verify_ms / self.rounds as f64 } else { 0.0 },
                 saguaro_hits: 0,
                 saguaro_misses: 0,
-                mode: mode.to_string(),
+                mode,
             },
             token_ids: std::mem::take(&mut self.out_ids),
             finish_reason: self.finish_reason,
@@ -2554,12 +2565,7 @@ struct PrefillingSeq {
 
 fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<GenerateJob>) {
     let max_slots = worker.target.n_slots.min(16);
-    // 1024-token chunks keep [1024, 6656] BF16 (13.6 MB) resident inside GB10's 24 MB L2 cache!
-    let chunk_budget: usize = std::env::var("FUEGO_MUSE_PREFILL_CHUNK")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1024)
-        .clamp(64, worker.target.max_t);
+    let chunk_budget = muse_prefill_chunk(worker.target.max_t);
     let interleave_prefill = std::env::var("FUEGO_MUSE_INTERLEAVE_PREFILL")
         .map(|v| v == "1")
         .unwrap_or(false);
@@ -2727,7 +2733,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     let p = &prefilling[pi];
                     batch_tokens.extend_from_slice(&p.prompt[start_pos..start_pos + len]);
                     segs.push((slot_id, start_pos, len, want_tok));
-                    let df_start = p.prompt.len().saturating_sub(2048);
+                    let df_start = p.prompt.len().saturating_sub(DRAFT_HISTORY_TOKENS);
                     let ov_start = start_pos.max(df_start);
                     let ov_end = start_pos + len;
                     if ov_end > ov_start {
@@ -2783,6 +2789,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                         decode_start: Instant::now(),
                         rounds: 0,
                         total_acc: 0,
+                        peak_spec_batch_width: 0,
                         draft_ms: 0.0,
                         verify_ms: 0.0,
                         waited_steps: 0,
@@ -2803,7 +2810,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     }
                     if seq.done {
                         slot_busy[seq.slot_id] = false;
-                        seq.finish(&format!("tp{}-specsched", worker.target.tp_size));
+                        seq.finish(worker.target.tp_size, "specsched");
                     } else {
                         active.push(seq);
                     }
@@ -2902,7 +2909,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     worker.cached_tokens.clear();
                 }
                 slot_busy[0] = false;
-                done_seq.finish(&format!("tp{}-dflash2", worker.target.tp_size));
+                done_seq.finish(worker.target.tp_size, "dflash2");
             }
             continue;
         }
@@ -3005,9 +3012,14 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 .decode_batch_greedy(&tok_ids, &pos_ids, &seq_ids, &seq_pfxs, &seq_locs, true);
             let ver_dt = tv0.elapsed().as_secs_f64() * 1000.0;
 
+            let spec_batch_width = drafted_blks.len();
             let mut ingest_items: Vec<(usize, usize, usize)> = Vec::with_capacity(total_t);
             for (idx, base, blk, dt) in u_blocks {
                 let seq = &mut active[idx];
+                if blk.len() > 1 {
+                    // Count only peers with drafts in this verified round, not resident slots.
+                    seq.peak_spec_batch_width = seq.peak_spec_batch_width.max(spec_batch_width);
+                }
                 seq.draft_ms += dt;
                 seq.verify_ms += ver_dt;
                 seq.waited_steps = 0;
@@ -3065,13 +3077,12 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 );
             }
 
-            let mode_str = format!("tp{}-dflash2-batch", worker.target.tp_size);
             let mut i = 0;
             while i < active.len() {
                 if active[i].done {
                     let done_seq = active.remove(i);
                     slot_busy[done_seq.slot_id] = false;
-                    done_seq.finish(&mode_str);
+                    done_seq.finish(worker.target.tp_size, "dflash2-batch");
                 } else {
                     i += 1;
                 }
@@ -3239,13 +3250,12 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
         );
 
         // 3. Reap completed sequences & free KV slots immediately
-        let mode_str = format!("tp{}-specsched-batch", worker.target.tp_size);
         let mut i = 0;
         while i < active.len() {
             if active[i].done {
                 let done_seq = active.remove(i);
                 slot_busy[done_seq.slot_id] = false;
-                done_seq.finish(&mode_str);
+                done_seq.finish(worker.target.tp_size, "specsched-batch");
             } else {
                 i += 1;
             }
@@ -3263,6 +3273,7 @@ pub fn run_http_server(
     let has_saguaro = worker.saguaro.is_some();
     let max_seq = worker.target.max_seq;
     let vocab_size = worker.target.cfg.vocab_size;
+    let prefill_chunk_tokens = muse_prefill_chunk(worker.target.max_t);
 
     let (tx, rx) = mpsc::channel::<GenerateJob>();
     std::thread::spawn(move || {
@@ -3276,6 +3287,7 @@ pub fn run_http_server(
         has_saguaro,
         max_seq,
         vocab_size,
+        prefill_chunk_tokens,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()

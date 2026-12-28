@@ -4,7 +4,7 @@
 #   Gate 0: Automatic text-model diff scope; isolated crates use their own DGX Spark proof.
 #   Gate 1: Registry/protocol validation + full workspace Rust unit tests (cargo test --workspace)
 #   Gate 2: Live HTTP/SSE engine contract suite (bench/test_engine_contract.py)
-#   Gate 3: Fast cross-model regression check (5/5 exact AR parity + decode speed of the PR head against its merge base)
+#   Gate 3: Long solo parity, concurrent text measurements and quality, and decode speed
 #           The speed part reads a file that scripts/spark_speed.py measured before this run (--speed-file)
 #   Gate 4: Optional SparkModelBench Protocol 4 lanes (--sparkmodelbench)
 #
@@ -129,48 +129,9 @@ if [[ -n "$URL" ]]; then
     record contract "$CONTRACT_RESULT" "$CONTRACT_COUNT"
 
     if [[ "$RUN_REGRESSION" -eq 1 ]]; then
-        echo "=== [CI Gate 3: Fast Exact AR Parity (5/5) & Decode Speed Against the Merge Base] ==="
-        if ! python3 - "$URL" "$MODEL_ID" > "$WORK/regression.tsv" <<'PY'
-import json, sys, urllib.request
-
-url, model = sys.argv[1:3]
-
-def post(payload, timeout=180):
-    req = urllib.request.Request(
-        f"{url.rstrip('/')}/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))
-
-# 5/5 Exact Speculative vs Plain AR Greedy Parity
-parity_prompts = [
-    "Write a concise Python function to check if a number is prime.",
-    "Explain in three sentences how TCP congestion control works.",
-    "List the first 10 Fibonacci numbers separated by commas.",
-    "What is the capital of France and why is it historically significant?",
-    "Implement binary search in Rust.",
-]
-matched = 0
-for p in parity_prompts:
-    base = {
-        "model": model,
-        "messages": [{"role": "user", "content": p}],
-        "max_tokens": 64,
-        "temperature": 0.0,
-        "reasoning_effort": "none",
-    }
-    r_spec = post({**base, "use_spec": True})
-    r_ar = post({**base, "use_spec": False})
-    c_spec = (r_spec["choices"][0]["message"].get("content") or "")
-    c_ar = (r_ar["choices"][0]["message"].get("content") or "")
-    if c_spec == c_ar and len(c_spec) > 0:
-        matched += 1
-print("parity", "passed" if matched == 5 else "failed", f"{matched}/5 exact AR", sep="\t", flush=True)
-PY
-        then
-            grep -q "^parity" "$WORK/regression.tsv" || record parity failed "check stopped with an error, see log"
+        echo "=== [CI Gate 3: Long Solo Parity, Concurrent Quality & Decode Speed] ==="
+        if ! python3 scripts/spark_parity.py --url "$URL" --model "$MODEL_ID" > "$WORK/regression.tsv"; then
+            grep -q $'^parity\tfailed\t' "$WORK/regression.tsv" || record parity failed "check stopped with an error, see log"
         fi
         if [[ -z "$SPEED_FILE" ]]; then
             echo "WARN: no --speed-file; the speed of this build is not proven." >&2
@@ -209,7 +170,10 @@ META
         --lanes $SMB_LANES \
         --effort "$SMB_EFFORT" \
         --out "$SMB_OUT"; then
-        record sparkmodelbench passed "$SMB_LANES"
+        record sparkmodelbench passed "runner completed: $SMB_LANES"
+        if [[ " $SMB_LANES " == *" needles "* ]]; then
+            record needles measured "no base comparison or quality threshold"
+        fi
         echo "SparkModelBench run saved to $SMB_OUT"
     else
         record sparkmodelbench failed "$SMB_LANES"

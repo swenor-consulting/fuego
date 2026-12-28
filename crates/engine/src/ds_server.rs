@@ -396,9 +396,17 @@ struct DsAppState {
     topo_label: String,
     max_seq: usize,
     prefill_chunk_tokens: usize,
+    attention: Arc<DsAttentionGeometry>,
     vocab_size: usize,
     engram_loaded: bool,
     weights_checkpoint: Option<Arc<DeepSeekCheckpoint>>,
+}
+
+#[derive(serde::Serialize)]
+struct DsAttentionGeometry {
+    sliding_window: usize,
+    index_topk: usize,
+    compress_ratios: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2073,6 +2081,7 @@ async fn handle_health(State(st): State<DsAppState>) -> impl IntoResponse {
         "model": DS_MODEL_ID,
         "max_model_len": st.max_seq,
         "prefill_chunk_tokens": st.prefill_chunk_tokens,
+        "attention": st.attention.as_ref(),
         "engram": st.engram_loaded,
         "weights_checkpoint": st.weights_checkpoint.as_deref(),
         "default_reasoning_effort": "none",
@@ -2663,6 +2672,11 @@ pub fn run_serve_ds1214(
     let vocab_size = runner.cfg.vocab_size;
     let prefill_chunk_tokens = runner.scratch.max_t;
     let weights_checkpoint = runner.weights_checkpoint.take().map(Arc::new);
+    let attention = Arc::new(DsAttentionGeometry {
+        sliding_window: runner.cfg.sliding_window,
+        index_topk: runner.cfg.index_topk,
+        compress_ratios: runner.cfg.compress_ratios.clone(),
+    });
     let worker_send = DsWorkerSend(runner, dspark);
     std::thread::spawn(move || {
         worker_send.run(tl_worker, rx);
@@ -2674,6 +2688,7 @@ pub fn run_serve_ds1214(
         topo_label,
         max_seq,
         prefill_chunk_tokens,
+        attention,
         vocab_size,
         engram_loaded,
         weights_checkpoint,
@@ -2815,6 +2830,14 @@ mod tests {
         }
     }
 
+    fn test_attention_geometry() -> Arc<DsAttentionGeometry> {
+        Arc::new(DsAttentionGeometry {
+            sliding_window: 128,
+            index_topk: 512,
+            compress_ratios: vec![0, 4, 128],
+        })
+    }
+
     #[tokio::test]
     async fn ds_exact_prefill_http_inputs() {
         use std::io::{Read, Write};
@@ -2828,6 +2851,7 @@ mod tests {
             topo_label: "switch".into(),
             max_seq: 131_089,
             prefill_chunk_tokens: 5632,
+            attention: test_attention_geometry(),
             vocab_size: 129_280,
             engram_loaded: false,
             weights_checkpoint: None,
@@ -3052,6 +3076,7 @@ mod tests {
             topo_label: "switch".to_owned(),
             max_seq: 1024,
             prefill_chunk_tokens: 512,
+            attention: test_attention_geometry(),
             vocab_size: 128,
             engram_loaded: false,
             weights_checkpoint: None,
