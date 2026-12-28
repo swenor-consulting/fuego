@@ -8,7 +8,7 @@
 
 use crate::server::{
     chat_token_usage, check_token_ids, invalid_prompt_response, parse_tool_calls, requested_effort,
-    zero_max_tokens_response, ChatCompletionReq, ChatMessage, CompletionPrompt, CompletionReq,
+    speculative_finish_reason, zero_max_tokens_response, ChatCompletionReq, ChatMessage, CompletionPrompt, CompletionReq,
     StreamItem, Timings, TokenizeReq, ToolCall,
 };
 use axum::extract::State;
@@ -351,10 +351,20 @@ struct BatchReq {
 }
 
 impl BatchReq {
-    fn finish(self, hit_eos: bool, mode: String, speculative: bool) {
+    fn emit_speculative_round(&mut self, accepted: &[u32], hit_eos: bool) -> Option<&'static str> {
+        let remaining = self.max_tokens - self.out_ids.len();
+        for &tk in accepted.iter().take(remaining) {
+            self.out_ids.push(tk);
+            emit_tok(&self.stream_tx, tk);
+            self.cur_tok = tk;
+        }
+        speculative_finish_reason(remaining, accepted.len(), hit_eos)
+    }
+
+    fn finish(self, reason: &str, mode: String, speculative: bool) {
         let decode_ms = self.t_dec.elapsed().as_secs_f64() * 1e3;
         let completion_tokens = self.out_ids.len();
-        let finish_reason = if hit_eos { "stop" } else { "length" }.to_string();
+        let finish_reason = reason.to_string();
         let timings = Timings {
             prompt_tokens: self.prompt_tokens,
             cached_prefix_tokens: self.cached_prefix_tokens,
@@ -1759,18 +1769,11 @@ fn run_ds1214_worker_loop(
                                 }
                                 req.draft_ms += this_draft_ms;
                                 req.verify_ms += this_ver_ms;
-                                for tk in emitted {
-                                    if req.out_ids.len() < req.max_tokens {
-                                        req.out_ids.push(tk);
-                                        emit_tok(&req.stream_tx, tk);
-                                        req.cur_tok = tk;
-                                    }
-                                }
-                                let done_len = req.out_ids.len() >= req.max_tokens || req.kv_len + bs + 2 >= BATCH_MAX_SEQ;
-                                if hit_eos || done_len {
+                                let end = req.emit_speculative_round(&emitted, hit_eos);
+                                if end.is_some() || req.kv_len + bs + 2 >= BATCH_MAX_SEQ {
                                     free_slots.push(req.slot_id);
                                     let mode = format!("ds1214-tp4-{topo_label}-bdspark{b}a{}", req.peak_accept_width);
-                                    req.finish(hit_eos, mode, true);
+                                    req.finish(end.unwrap_or("length"), mode, true);
                                 } else {
                                     keep.push(req);
                                 }
@@ -1798,7 +1801,7 @@ fn run_ds1214_worker_loop(
                                 let done_len = req.out_ids.len() >= req.max_tokens || req.kv_len + 2 >= BATCH_MAX_SEQ;
                                 if done_eos || done_len {
                                     free_slots.push(req.slot_id);
-                                    req.finish(done_eos, format!("ds1214-tp4-{}-batch{}", topo_label, b), false);
+                                    req.finish(if done_eos { "stop" } else { "length" }, format!("ds1214-tp4-{}-batch{}", topo_label, b), false);
                                 } else {
                                     keep.push(req);
                                 }
@@ -1945,16 +1948,15 @@ fn run_ds1214_worker_loop(
                     if rank == 0 && !is_sampled && rounds < 6 && log_ero {
                         println!("[ERO r={}] k_ver={} blk={} match={} ver={:.1}ms confs={:?}", rounds, k_ver, blk.len(), n_match, this_ver_ms, confs);
                     }
+                    let remaining = max_tokens - out_ids.len();
                     let mut hit_eos = false;
-                    let mut emitted_match = 0usize;
-                    for i in 0..n_match {
-                        let tk = draft_slice[i];
+                    let mut accepted_match = 0usize;
+                    for &tk in &draft_slice[..n_match] {
                         if is_stop(tk, ignore_eos) {
-                            finish_reason = "stop".to_string();
                             hit_eos = true;
                             break;
                         }
-                        emitted_match += 1;
+                        accepted_match += 1;
                         full_seq.push(tk);
                         if out_ids.len() < max_tokens {
                             out_ids.push(tk);
@@ -1965,7 +1967,6 @@ fn run_ds1214_worker_loop(
                     }
                     if !hit_eos {
                         if is_stop(next_tok, ignore_eos) {
-                            finish_reason = "stop".to_string();
                             hit_eos = true;
                         } else if out_ids.len() < max_tokens {
                             full_seq.push(next_tok);
@@ -1975,7 +1976,9 @@ fn run_ds1214_worker_loop(
                             }
                         }
                     }
-                    let n_commit = if hit_eos { emitted_match + 1 } else { n_match + 1 };
+                    let accepted = accepted_match + usize::from(!hit_eos);
+                    let end = speculative_finish_reason(remaining, accepted, hit_eos);
+                    let n_commit = if hit_eos { accepted_match + 1 } else { n_match + 1 };
                     runner.commit_verify_state(kv_len, n_commit);
                     // Defer DSpark KV append so next round's single main_proj projects ALL n_commit rows at once!
                     pending_prev_n = n_commit - 1;
@@ -1985,7 +1988,8 @@ fn run_ds1214_worker_loop(
                     rounds += 1;
                     total_acc += n_commit;
                     ema_acc = 0.65 * ema_acc + 0.35 * (n_commit as f32);
-                    if hit_eos {
+                    if let Some(reason) = end {
+                        finish_reason = reason.to_string();
                         break;
                     }
                 }
@@ -2263,11 +2267,12 @@ async fn handle_chat(State(st): State<DsAppState>, Json(req): Json<ChatCompletio
     } else {
         None
     };
-    let (msg_content, finish_reason) = if tool_calls.is_some() {
-        (None, if req.ignore_eos { out.finish_reason } else { "tool_calls".to_string() })
+    let finish_reason = if tool_calls.is_some() && !req.ignore_eos && out.finish_reason == "stop" {
+        "tool_calls".to_string()
     } else {
-        (Some(text), out.finish_reason)
+        out.finish_reason
     };
+    let msg_content = tool_calls.is_none().then_some(text);
     let (completion_tokens, total_tokens) =
         chat_token_usage(&out.timings, visible_tokens, reasoning_tokens, req.ignore_eos);
     let usage = Usage {
@@ -2992,6 +2997,106 @@ mod tests {
     }
 
     #[test]
+    fn ds_speculative_finish_at_output_limit() {
+        // DSpark removes EOS before delivering the accepted text to the request.
+        for (accepted, hit_eos, expected) in [
+            (&[][..], true, "stop"),
+            (&[30][..], true, "stop"),
+            (&[30, 31][..], true, "length"),
+            (&[30, 31, 32][..], true, "length"),
+            (&[30, 31, 32, 33][..], false, "length"),
+        ] {
+            for stream in [false, true] {
+                let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+                let (stream_tx, mut stream_rx) = tokio::sync::mpsc::unbounded_channel();
+                let mut req = BatchReq {
+                    slot_id: 0,
+                    prompt_tokens: 4,
+                    cached_prefix_tokens: 0,
+                    max_tokens: 3,
+                    ignore_eos: false,
+                    kv_len: 4,
+                    cur_tok: 29,
+                    out_ids: vec![29],
+                    prefill_ms: 0.0,
+                    t_dec: Instant::now(),
+                    rounds: 1,
+                    draft_ms: 0.0,
+                    verify_ms: 0.0,
+                    stream_tx: stream.then_some(stream_tx),
+                    reply_tx: (!stream).then_some(reply_tx),
+                };
+                let end = req.emit_speculative_round(accepted, hit_eos).unwrap();
+                req.finish(end, "batch".to_string(), true);
+                let text = &accepted[..accepted.len().min(2)];
+                let (reason, ids) = if stream {
+                    for &tk in text {
+                        assert!(matches!(stream_rx.try_recv(), Ok(StreamItem::Token(got)) if got == tk));
+                    }
+                    let StreamItem::Done(out) = stream_rx.try_recv().unwrap() else {
+                        panic!("expected stream completion");
+                    };
+                    (out.finish_reason, out.token_ids)
+                } else {
+                    let out = reply_rx.try_recv().unwrap();
+                    (out.finish_reason, out.token_ids)
+                };
+                assert_eq!(reason, expected, "accepted {accepted:?}, stream {stream}");
+                assert_eq!(&ids[1..], text);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ds_speculative_length_reaches_both_http_endpoints() {
+        let tool_text = r#"{"name":"lookup","arguments":{"id":7}}"#;
+        let model = tokenizers::models::wordlevel::WordLevel::builder()
+            .vocab([("[UNK]".into(), 0), (tool_text.into(), 100)].into_iter().collect())
+            .unk_token("[UNK]".into()).build().unwrap();
+        let (job_tx, job_rx) = mpsc::channel::<DsJob>();
+        let state = DsAppState {
+            job_tx, tokenizer: Tokenizer::new(model).into(), topo_label: "switch".into(),
+            max_seq: 1024, prefill_chunk_tokens: 512, vocab_size: 128,
+            engram_loaded: false, weights_checkpoint: None,
+        };
+        let worker = std::thread::spawn(move || {
+            for job in job_rx {
+                let mut req = BatchReq {
+                    slot_id: 0, prompt_tokens: job.prompt_ids.len(), cached_prefix_tokens: 0,
+                    max_tokens: job.max_tokens, ignore_eos: job.ignore_eos, kv_len: job.prompt_ids.len(),
+                    cur_tok: 100, out_ids: Vec::new(), prefill_ms: 0.0, t_dec: Instant::now(),
+                    rounds: 1, draft_ms: 0.0, verify_ms: 0.0, stream_tx: job.stream_tx, reply_tx: job.reply_tx,
+                };
+                let end = req.emit_speculative_round(&[100, 101], true).unwrap();
+                req.finish(end, "test".into(), true);
+            }
+        });
+        for stream in [false, true] {
+            let chat = serde_json::from_value(serde_json::json!({
+                "messages": [{"role":"user","content":"test"}], "reasoning_effort":"none",
+                "tools": [{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
+                "stream": stream, "max_tokens": 1
+            })).unwrap();
+            let completion = serde_json::from_value(serde_json::json!({
+                "prompt": [100], "stream": stream, "max_tokens": 1
+            })).unwrap();
+            let chat = crate::server::terminal_completion(handle_chat(State(state.clone()), Json(chat)).await, stream).await;
+            if !stream {
+                assert_eq!(chat["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "lookup");
+            }
+            let completion = crate::server::terminal_completion(
+                handle_completions(State(state.clone()), Json(completion)).await, stream,
+            ).await;
+            for terminal in [chat, completion] {
+                assert_eq!(terminal["choices"][0]["finish_reason"], "length");
+                assert_eq!(terminal["timings"]["completion_tokens"], 1);
+            }
+        }
+        drop(state);
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn ds_batch_finish_reports_reuse_from_prefill() {
         let prompt = [42; 65];
         let cached_prefix_tokens = 64;
@@ -3019,7 +3124,7 @@ mod tests {
                 stream_tx,
                 reply_tx,
             }
-            .finish(false, "batch".to_string(), speculative);
+            .finish("length", "batch".to_string(), speculative);
         }
 
         let StreamItem::Done(out) = stream_rx.try_recv().unwrap() else {
