@@ -73,8 +73,9 @@ impl StackRun<'_> {
                 .forward(block, source)
                 .map_err(|e| format!("H3 stack b{i:02}: {e}"))?;
             if i != LAST && self.checkpoints != Checkpoints::None && WITNESSES.contains(&i) {
-                let file = (self.checkpoints == Checkpoints::Files).then_some(i);
-                let digest = output.read(&device, source ^ 1, state_bytes, &mut buf, file)?;
+                let write_file = self.checkpoints == Checkpoints::Files;
+                let digest =
+                    output.read(&device, source ^ 1, state_bytes, &mut buf, i, write_file)?;
                 receipts.push((i, digest));
             }
         }
@@ -93,7 +94,7 @@ impl StackRun<'_> {
         } else {
             None
         };
-        let final_digest = output.read(&device, BLOCKS & 1, state_bytes, &mut buf, Some(LAST))?;
+        let final_digest = output.read(&device, BLOCKS & 1, state_bytes, &mut buf, LAST, true)?;
         if self.checkpoints != Checkpoints::None {
             receipts.push((LAST, final_digest));
         }
@@ -134,16 +135,17 @@ impl<'a> Output<'a> {
         slot: usize,
         bytes: usize,
         buf: &mut [u8],
-        ordinal: Option<usize>,
+        ordinal: usize,
+        write_file: bool,
     ) -> Result<[u8; 64], String> {
         check(
             unsafe { spark_cuda_sync() },
             "H3 checkpoint synchronization",
         )?;
-        let mut file = if let Some(i) = ordinal {
-            let file = File::create_new(self.dir.join(format!("b{i:02}.bf16")))
-                .map_err(|e| format!("H3 checkpoint b{i:02}: {e}"))?;
-            self.created.push(i);
+        let mut file = if write_file {
+            let file = File::create_new(self.dir.join(format!("b{ordinal:02}.bf16")))
+                .map_err(|e| format!("H3 checkpoint b{ordinal:02}: {e}"))?;
+            self.created.push(ordinal);
             Some(file)
         } else {
             None
@@ -153,6 +155,11 @@ impl<'a> Output<'a> {
             let count = buf.len().min(bytes - offset);
             let chunk = &mut buf[..count];
             device.read_slot(slot, offset, chunk)?;
+            if !bf16_chunk_is_finite(chunk) {
+                return Err(format!(
+                    "H3 checkpoint b{ordinal:02}: nonfinite BF16 output"
+                ));
+            }
             hash.update(&*chunk);
             if let Some(f) = &mut file {
                 f.write_all(chunk)
@@ -164,6 +171,29 @@ impl<'a> Output<'a> {
                 .map_err(|e| format!("H3 checkpoint sync: {e}"))?;
         }
         Ok(digest_hex(hash.finalize().as_ref()))
+    }
+}
+
+fn bf16_chunk_is_finite(chunk: &[u8]) -> bool {
+    chunk
+        .chunks_exact(2)
+        .all(|x| u16::from_le_bytes([x[0], x[1]]) & 0x7f80 != 0x7f80)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bf16_chunk_is_finite;
+
+    #[test]
+    fn readback_refuses_nonfinite_bf16_even_at_the_end() {
+        let [a, b] = 0x7f7fu16.to_le_bytes();
+        let [c, d] = 0xff7fu16.to_le_bytes();
+        assert!(bf16_chunk_is_finite(&[a, b, c, d]));
+        for bits in [0x7f80u16, 0xff80, 0x7fc0] {
+            let [x, y] = bits.to_le_bytes();
+            assert!(!bf16_chunk_is_finite(&[x, y, a, b]), "{bits:04x} first");
+            assert!(!bf16_chunk_is_finite(&[c, d, x, y]), "{bits:04x} last");
+        }
     }
 }
 
