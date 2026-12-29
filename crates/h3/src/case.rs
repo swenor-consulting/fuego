@@ -1,7 +1,7 @@
-use crate::bundle::Recipe;
+use crate::{bundle::Recipe, fixture::open_regular};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::Read, path::Path};
+use std::{io::Read, path::Path};
 
 const MAX_CASE_BYTES: u64 = 8192;
 
@@ -35,7 +35,8 @@ pub(crate) fn check_digest(hash: Sha256, expected: &str, label: &str) -> Result<
 
 impl Case {
     pub fn open(path: &Path, sha256: &str) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| format!("H3 case: {e}"))?;
+        let (file, _) =
+            open_regular(path, "expected a regular file").map_err(|e| format!("H3 case: {e}"))?;
         let mut bytes = Vec::new();
         file.take(MAX_CASE_BYTES + 1)
             .read_to_end(&mut bytes)
@@ -83,6 +84,36 @@ mod tests {
         json!({"recipe":"fl2va", "block":0, "source_revision":"a".repeat(40), "row_runs":"32:1",
                "bundle_sha256":"b".repeat(64), "fixture_sha256":"c".repeat(64),
                "fp32_sha256":"d".repeat(64), "bf16_sha256":"e".repeat(64)})
+    }
+
+    #[test]
+    fn case_refuses_fifo_and_symlink_without_waiting() {
+        use std::{fs, os::unix::fs::symlink, process::Command, sync::mpsc, thread, time::Duration};
+
+        let dir = std::env::temp_dir().join(format!("fuego-h3-case-fifo-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let fifo = dir.join("fifo");
+        let link = dir.join("fifo-link");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        symlink(&fifo, &link).unwrap();
+        let receivers = [fifo, link].map(|path| {
+            let (send, receive) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = send.send(Case::open(&path, &"0".repeat(64)).err());
+            });
+            receive
+        });
+        let outcomes = receivers.map(|r| r.recv_timeout(Duration::from_secs(2)));
+        fs::remove_dir_all(&dir).unwrap();
+        println!("case FIFO and symlink: {outcomes:?}");
+        for outcome in outcomes {
+            assert_eq!(
+                outcome
+                    .expect("case open must return before the two-second timeout")
+                    .as_deref(),
+                Some("H3 case: expected a regular file")
+            );
+        }
     }
 
     #[test]

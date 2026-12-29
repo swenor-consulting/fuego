@@ -80,7 +80,7 @@ pub struct Fixture<R = File> {
     entries: BTreeMap<String, Entry>,
 }
 
-fn open_regular(path: &Path, nonregular: &str) -> Result<(File, u64), String> {
+pub(crate) fn open_regular(path: &Path, nonregular: &str) -> Result<(File, u64), String> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(O_NONBLOCK)

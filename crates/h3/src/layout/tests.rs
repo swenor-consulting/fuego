@@ -53,6 +53,50 @@ fn front_requires_matching_recipe_even_for_the_same_row_geometry() {
 }
 
 #[test]
+fn fl2va_refuses_keyframes_outside_the_target_pixel_timeline() {
+    let build = |frames, index| {
+        Layout::new(
+            Recipe::Fl2va,
+            vec![TextKind::Text],
+            Video {
+                frames,
+                height: 2,
+                width: 2,
+            },
+            1,
+            Conditioning::Keyframes(&[index]),
+        )
+    };
+    for (frames, pixels) in [(1, 1), (5, 17), (6, 18), (7, 22), (17, 56)] {
+        let last = build(frames, pixels - 1).unwrap();
+        assert_eq!(
+            last.positions()[1][0].to_bits(),
+            (1.0 + scaled(pixels - 1)).to_bits()
+        );
+    }
+    let refused = [
+        (0, 0),
+        (1, 1),
+        (5, 17),
+        (6, 18),
+        (7, 22),
+        (17, 56),
+        (17, usize::MAX),
+    ]
+    .map(|(frames, index)| {
+        let error = build(frames, index).err();
+        println!("{frames} latent frames, keyframe {index}: {error:?}");
+        error
+    });
+    for error in refused {
+        assert_eq!(
+            error.as_deref(),
+            Some("H3 FL2VA keyframe index outside target clip")
+        );
+    }
+}
+
+#[test]
 fn matches_reference_geometry_bit_for_bit_for_both_recipes() {
     use sha2::{Digest, Sha256};
 

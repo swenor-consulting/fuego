@@ -23,7 +23,7 @@ pub enum Reference {
 
 #[derive(Clone, Copy)]
 pub enum Conditioning<'a> {
-    /// Target-shaped keyframes, ordered by pixel frame index.
+    /// Target-shaped keyframes, ordered by pixel frame index within the target clip.
     Keyframes(&'a [usize]),
     References(&'a [Reference]),
 }
@@ -151,6 +151,18 @@ impl Layout {
         audio_frames: usize,
         conditioning: Conditioning<'_>,
     ) -> Result<Self, String> {
+        if let (Recipe::Fl2va, Conditioning::Keyframes(indices)) = (recipe, conditioning) {
+            if indices.len() > 2 || indices.windows(2).any(|p| p[0] >= p[1]) {
+                return Err("H3 FL2VA expects up to two ordered keyframes".into());
+            }
+            // The target timeline uses one pixel frame at the start of each
+            // five-latent group and four for each other latent (see `video`).
+            let frames = video.frames as u128;
+            let pixels = 4 * frames - 3 * frames.div_ceil(5);
+            if indices.iter().any(|&i| i as u128 >= pixels) {
+                return Err("H3 FL2VA keyframe index outside target clip".into());
+            }
+        }
         let target = Grid::new(video.height, video.width)?;
         let mut layout = Self {
             recipe,
@@ -165,9 +177,6 @@ impl Layout {
         }
         match (recipe, conditioning) {
             (Recipe::Fl2va, Conditioning::Keyframes(indices)) => {
-                if indices.len() > 2 || indices.windows(2).any(|p| p[0] >= p[1]) {
-                    return Err("H3 FL2VA expects up to two ordered keyframes".into());
-                }
                 for (i, &pixel_frame) in indices.iter().enumerate() {
                     layout.video(Source::Keyframe(i), 1, target, origin + scaled(pixel_frame))?;
                 }
