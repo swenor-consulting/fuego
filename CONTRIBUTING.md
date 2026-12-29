@@ -135,6 +135,22 @@ cargo test --locked --release -p fuego-drama3 server::tests:: -- --ignored --tes
 
 With the published weights, `fuego-drama3 drama3-batch-check` must give every line its own bytes alone and together with others, and `crates/drama3/scripts/check_server.py` must pass against the running server. Follow the [Drama 3 README](crates/drama3/README.md) for both. A change that is meant to alter codes or sound says so and shows a comparison with SGLang-Omni. The test skipped by name needs codes made by SGLang-Omni; run it when they are at hand and say so if not. Record the revision, hardware, CUDA version, commands and results in the PR, without voice clips, spoken texts or recordings.
 
+### MAGI-2 isolated-crate proof
+
+On an exclusive DGX Spark at the exact, clean PR head, build the CUDA
+`fuego-magi2` binary and follow the [MAGI-2 checker guide](crates/magi2/README.md#check-a-captured-block).
+Run both the dense and routed-expert block checks against the operator's
+digest-pinned captures, using `--attn exact --experts exact`. Both checks must
+pass the per-tap relative and maximum limits fixed before the run. List fused
+taps that cannot be observed separately. Report the exact commit, hardware, CUDA
+version, case digests, commands and verdicts without publishing the private
+captures or weights.
+
+For a ring change, also compare four ranks with one on the same weights, input
+and modes. Compare the gathered output in the original row order against the
+single-rank output with limits fixed before the run, and include the result
+with the block receipts. Approximate modes do not substitute for either proof.
+
 ## Repo Rules & Standards
 
 - **Never commit secrets, credentials, personal hostnames, or private LAN/tailnet IPs.** Keep all configs and examples generic (`10.0.0.11`, `/path/to/model`, `http://127.0.0.1:18080`).

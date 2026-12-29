@@ -44,6 +44,7 @@ SCOPE_GATE = "scripts/ci_gate.py"
 ISOLATED_CRATES = {
     "crates/h3": ("h3-only", "CONTRIBUTING.md#h3-isolated-crate-proof"),
     "crates/drama3": ("drama3-only", "CONTRIBUTING.md#drama-3-isolated-crate-proof"),
+    "crates/magi2": ("magi2-only", "CONTRIBUTING.md#magi-2-isolated-crate-proof"),
 }
 SERVER_CRATE = "crates/engine"
 DEPENDENCY_TABLES = (
