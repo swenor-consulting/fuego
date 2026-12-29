@@ -28,6 +28,7 @@ use std::{
     env, fs,
     fs::File,
     io::{self, Write},
+    net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -478,7 +479,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         return Err("serve requires world size 4 and ranks 0 through 3".into());
     }
     let max_rows = checked_rows(&args[4], "max_rows")?;
-    let bind_addr = &args[5];
+    let bind_addr: SocketAddr = args[5].parse().map_err(|_| "bind endpoint must be an IP address and port")?;
     let tail = &args[6..];
     let flag_start = tail.iter().position(|v| v.starts_with("--")).unwrap_or(tail.len());
     let (workers, flags) = tail.split_at(flag_start);
@@ -489,9 +490,13 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     if workers.len() != if rank == 0 { world - 1 } else { 0 } {
         return Err("only rank 0 takes the worker endpoints, one for each other rank".into());
     }
+    let workers: Vec<SocketAddr> = workers.iter().enumerate().map(|(i, addr)| {
+        addr.parse().map_err(|_| format!("rank {} control endpoint must be an IP address and port", i + 1))
+    }).collect::<Result<_, _>>()?;
     let mode = format!("attn={} experts={}", attn.label(), experts.label());
 
     let pack = deployment_pack(&pack, &manifest, rank, world)?;
+    let listener = TcpListener::bind(bind_addr).map_err(|e| format!("rank {rank}: cannot bind configured endpoint: {e}"))?;
     println!("[rank {rank}/{world} {mode}] Connecting 4-Ring dual-rail 200 GbE RoCEv2...");
     let ring = connect_ring4(rank, 32 * 1024 * 1024)?;
     let t0 = Instant::now();
@@ -504,8 +509,13 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     );
 
     let mut engine = Magi2Engine::new(weights, max_rows, ring, attn, experts)?;
-    run_daemon(&mut engine, bind_addr, bind_addr, workers, max_rows)
-        .map_err(|error| format!("[rank {rank} {mode}] Stopping resident daemon: {error}"))
+    if let Err(error) = run_daemon(&mut engine, listener, &workers, max_rows) {
+        eprintln!("[rank {rank} {mode}] Stopping resident daemon: {error}");
+        // A different rank can still be in a collective. Close the control
+        // sockets before any possibly blocking GPU or RDMA teardown.
+        unsafe { libc::_exit(1) };
+    }
+    Ok(())
 }
 
 fn cmd_profile_layer(args: &[String]) -> Result<(), String> {

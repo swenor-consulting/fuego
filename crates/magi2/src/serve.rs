@@ -17,7 +17,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
+    os::fd::AsRawFd,
     time::{Duration, Instant},
 };
 
@@ -266,13 +267,48 @@ fn build_modality_ctx(
     })
 }
 
+fn wait_for_control_close(fds: &mut [libc::pollfd]) -> io::Result<usize> {
+    loop {
+        // POLLRDHUP reports peer closure even while unread messages are queued.
+        // Do not request POLLIN: the daemon thread owns all protocol reads.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if rc > 0 {
+            if let Some(i) = fds.iter().position(|fd| fd.revents != 0) {
+                return Ok(i);
+            }
+        } else if rc < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn monitor_control(rank: usize, first_peer: usize, peers: &[TcpStream]) -> Result<(), String> {
+    let peers = peers.iter().map(TcpStream::try_clone).collect::<io::Result<Vec<_>>>()
+        .map_err(|e| format!("clone control channels: {e}"))?;
+    std::thread::Builder::new().name("magi2-peer-monitor".into()).spawn(move || {
+        let mut fds: Vec<_> = peers.iter().map(|peer| libc::pollfd {
+            fd: peer.as_raw_fd(), events: libc::POLLRDHUP, revents: 0,
+        }).collect();
+        match wait_for_control_close(&mut fds) {
+            Ok(i) => eprintln!("[rank {rank}] Control channel to rank {} closed; stopping daemon", first_peer + i),
+            Err(error) => eprintln!("[rank {rank}] Control channel monitor failed: {error}; stopping daemon"),
+        }
+        // A collective may still be blocked on the departed peer. Skip CUDA
+        // teardown and let the OS reclaim the process and close its sockets.
+        unsafe { libc::_exit(1) };
+    }).map_err(|e| format!("start control monitor: {e}"))?;
+    Ok(())
+}
+
 /// Run the persistent daemon on Rank 0 (coordinator) or Ranks 1..W-1 (workers).
-/// `worker_addrs`: for Rank 0, list of `ip:port` for ranks 1..W-1; for Workers, their own bind `ip:port`.
+/// The listener accepts jobs on rank 0 and the control connection on workers.
 pub fn run_daemon(
     engine: &mut Magi2Engine,
-    client_bind: &str,
-    ctrl_addr: &str,
-    worker_addrs: &[String],
+    listener: TcpListener,
+    worker_addrs: &[SocketAddr],
     max_rows: usize,
 ) -> Result<(), String> {
     let rank = engine.weights.plan.rank;
@@ -285,18 +321,14 @@ pub fn run_daemon(
         for (index, addr) in worker_addrs.iter().enumerate() {
             let worker_rank = index + 1;
             println!("[rank 0 {mode}] Connecting control channel to rank {worker_rank}");
-            let mut connected = None;
-            for _ in 0..120 {
-                if let Ok(s) = TcpStream::connect(addr) {
-                    let _ = s.set_nodelay(true);
-                    connected = Some(s);
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
-            workers.push(connected.ok_or_else(|| format!("timeout connecting control channel to rank {worker_rank}"))?);
+            // The workers reserve their listeners before loading model
+            // weights; the kernel can accept one queued connection per worker.
+            let stream = TcpStream::connect_timeout(addr, Duration::from_secs(5))
+                .map_err(|e| format!("connect control channel to rank {worker_rank}: {e}"))?;
+            let _ = stream.set_nodelay(true);
+            workers.push(stream);
         }
-        let listener = TcpListener::bind(client_bind).map_err(|e| format!("bind job listener: {e}"))?;
+        monitor_control(rank, 1, &workers)?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         println!("[rank 0 {mode}] All {world} ranks ready; listening for jobs on port {port}");
         for incoming in listener.incoming() {
@@ -416,11 +448,11 @@ pub fn run_daemon(
         Ok(())
     } else {
         // Worker ranks 1..world-1
-        let listener = TcpListener::bind(ctrl_addr).map_err(|e| format!("bind rank {rank} control listener: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         println!("[rank {rank} {mode}] Listening for rank 0 control channel on port {port}");
         let (mut ctrl, _) = listener.accept().map_err(|e| e.to_string())?;
         let _ = ctrl.set_nodelay(true);
+        monitor_control(rank, 0, std::slice::from_ref(&ctrl))?;
         println!("[rank {rank} {mode}] Control channel connected; ready for jobs");
 
         loop {
@@ -501,6 +533,22 @@ mod tests {
 
     fn connect(listener: &TcpListener) -> TcpStream {
         TcpStream::connect(listener.local_addr().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn control_monitor_detects_peer_close_without_consuming_buffered_data() {
+        let listener = listener();
+        let mut peer = connect(&listener);
+        let (mut stream, _) = listener.accept().unwrap();
+        peer.write_all(b"frame").unwrap();
+        let mut fds = [libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLRDHUP, revents: 0 }];
+        assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) }, 0);
+        peer.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 1500) }, 1);
+        assert_eq!(wait_for_control_close(&mut fds).unwrap(), 0);
+        let mut data = [0; 5];
+        stream.read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"frame");
     }
 
     fn sample_request() -> SampleRequest {

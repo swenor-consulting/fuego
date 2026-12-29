@@ -401,6 +401,7 @@ dependencies = [
  "fuego-bundle",
  "fuego-kernels",
  "fuego-rdma",
+ "libc",
  "serde",
  "serde_json",
  "sha2",
