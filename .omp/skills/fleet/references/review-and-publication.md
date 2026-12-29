@@ -41,8 +41,8 @@ Omit `"$brief_file"` only when the brief has no context. Include all current
 brief invariants and non-goals, not a recommended verdict, exclusions or old
 draft. The runner checks the actual PR and origin, refuses URL rewrites and
 requires its own exact bytes on the fetched target tip. It uses that target's
-overlay and policy, a raw Git tree and a patch derived with the target's
-attributes. The [pinned helper](review-attr-source.sh) renders changed
+overlay and policy, a raw Git tree and a patch using fixed Git diff settings
+and the target's attributes. The [pinned helper](review-attr-source.sh) renders changed
 attributes as text, warns about target BOMs and refuses candidate BOMs.
 Keep the printed private `REVIEW_DIR` path; no secret or raw log goes on Pad or GitHub.
 
@@ -63,15 +63,18 @@ bash "$review_tools/check-review.sh" "$REVIEW_DIR"
 
 Require exit zero, an eligible verdict, and matching PR, target, head and
 session. The checker verifies the pinned packet, exact prompt, Sol medium
-without fallback, reviewer exit, that the patch, policy and applicable skill
-files were shown in full, at least one pinned head file read or grep match,
-and live target/head. It compares shown lines with the files and names unproved ranges.
-It requires listed `code-review` always and listed `intended-vs-implemented`
-for changes to `*.md`, `.omp/`, `.github/`, `AGENTS.md` or `templates/` paths.
-Unlisted skills fall back to the bundled policy.
+without fallback, reviewer exit, complete patch, policy and listed skill reads,
+at least one pinned head file read or grep match, and live target/head.
+Read mode is not a criterion: each numbered line must match both the file and
+the text delivered to the reviewer. Use `:raw` to avoid shortening long lines;
+the checker names unproved ranges. It requires both listed `code-review` and
+listed `intended-vs-implemented` in every review: a contract can live in source
+code alone. Unlisted skills fall back to the bundled policy.
 
-The last stdout line is the verified verdict. Exit 0 means `PASS` or
-`BASELINE-ONLY`; exit 3 means a genuine `WITHHOLD` that blocks publication.
+The last stdout line is the verified verdict. Exit 0 verifies a genuine verdict,
+not its eligibility. The current policy permits `PASS`, not `BASELINE-ONLY`;
+the latter can come only from a review pinned to an older policy that allows it.
+Exit 3 means a genuine `WITHHOLD` that blocks publication.
 Exit 1 is refusal with no verdict line. Hand-run reviews and old receipts
 do not qualify after adoption; inspect for diagnosis and rerun to qualify.
 
@@ -80,8 +83,10 @@ coverage, findings and exact-head CI. The binary-summary list shows both
 patch labels (`/dev/null` for an absent side). Distinguish real binaries
 from text: verify deleted text on the pinned base and require a text diff
 for other text changes. A summary or failed call alone does not refuse.
-The other-runs list shows sibling folders for the same repo, PR and head with
-directory modification time (UTC), exit state and any readable verdict. It cannot
+The head-file report lists every file opened with `read`, then the count and
+first ten files matched only by `grep`. The other-runs list shows sibling folders
+for the same repo (ignoring case), PR and head, with directory modification time
+(UTC), exit state and any readable verdict. It cannot
 see runs on other hosts, under other temporary directories, or in deleted folders.
 Retry the same review on the same head only if it ended without a verdict, and tell Main.
 The overlay and tool flags disable discovery, fallback, advisors and delegation;

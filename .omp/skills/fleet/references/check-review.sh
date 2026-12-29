@@ -50,7 +50,8 @@ verdict_filter='
 
 # Sibling packets are diagnostic only. Do not validate their inputs or let a
 # missing or interrupted run prevent verification of the selected packet.
-other_review_runs() {
+other_review_runs() (
+  shopt -s nocaseglob
   local other stamp exit_state code verdict found= logs=()
   for other in "${dir%/*}/$packet_prefix"*; do
     [[ $other != "$dir" && -d $other && ! -L $other ]] || continue
@@ -77,7 +78,7 @@ other_review_runs() {
     printf '| %q | %s | %s | %s\n' "${other##*/}" "$stamp" "$exit_state" "$verdict"
   done
   if [[ -z $found ]]; then printf '%s\n' '(none)'; fi
-}
+)
 
 # Compare numbered lines to both the file and the tool text delivered to the
 # reviewer. Omp normalizes CRLF in the delivered text and may append notices.
@@ -97,6 +98,8 @@ session_evidence() {
     def normalize: gsub("\r\n"; "\n");
     def file_lines: if endswith("\n") then split("\n")[:-1] else split("\n") end;
     def shown_lines: normalize | if . == "" then [""] else split("\n") end;
+    # Mode is not evidence: the numbered line must match both the current
+    # file and the delivered text, so a shortened, omitted or stale line cannot count.
     def read_lines($file; $delivered):
       .displayContent as $display
       | select(.totalLines == ($file | length) and ($display.text | type) == "string"
@@ -154,21 +157,20 @@ session_evidence() {
                 | if $d.meta.source.type != "path" then . else
                     $d.meta.source.value as $p
                     | reduce ($p | select($d.isDirectory != true) | head_file) as $f
-                        (. ; .head_files[$f] = true)
+                        (. ; .head_files[$f] = "read")
                     | if $files[$p] == null or ($m.content | any(.type == "text") | not) then . else
                         reduce ($d | read_lines($files[$p]; $m | text)) as $n
                           (. ; .lines[$p][$n|tostring] = true)
                       end
                   end
               elif $call.name == "grep" then
-                reduce ($m.details | grep_files) as $f (. ; .head_files[$f] = true)
+                reduce ($m.details | grep_files) as $f (. ; .head_files[$f] //= "grep")
               else . end
           else . end
       else . end)
     | .lines as $lines
     | .missing = ($files | with_entries(.key as $p
         | .value = missing_lines((.value | length); $lines[$p])))
-    | .head_files |= keys
     | .verdict = (.last | review_verdict)
     | del(.last, .pending, .lines)' "$log"
 }
@@ -252,30 +254,16 @@ cmp -s "$scratch/target-policy.md" "$dir/target-policy.md" || refuse 'target-pol
 review_diff "$scratch" > "$scratch/diff.patch"
 cmp -s "$scratch/diff.patch" "$dir/diff.patch" || refuse 'diff.patch differs from the pinned target-to-head patch.'
 review_context
-review_prompt > "$scratch/prompt.txt"
+# Enforce the inventory that was shown, even if a listed file disappears.
+skill_inventory=$(review_host_skills)
+review_prompt "$skill_inventory" > "$scratch/prompt.txt"
 cmp -s "$scratch/prompt.txt" "$dir/prompt.txt" || refuse 'prompt differs from the pinned template and its marked context.'
-
-# Use the same host inventory as the verified prompt. Classify both sides of
-# renames, including a docs or policy path removed by the candidate.
-ck_git diff --name-only --no-renames -z "$target" "$head" -- > "$scratch/changed-paths" ||
-  refuse 'could not classify the pinned changed paths.'
-needs_contract_skill=false
-while IFS= read -r -d '' path; do
-  case $path in *.md|.omp/*|.github/*|AGENTS.md|templates/*) needs_contract_skill=true; break ;; esac
-done < "$scratch/changed-paths"
 skills=()
-skill_notes=()
 while IFS= read -r line; do
   case $line in
-    'code-review: '*) skills+=("${line#*: }") ;;
-    'intended-vs-implemented: '*)
-      if [[ $needs_contract_skill == true ]]; then
-        skills+=("${line#*: }")
-      else
-        skill_notes+=("${line#*: } not required (no docs, policy or contract paths changed).")
-      fi ;;
+    'code-review: '*|'intended-vs-implemented: '*) skills+=("${line#*: }") ;;
   esac
-done <<< "$(review_host_skills)"
+done <<< "$skill_inventory"
 
 printf '%s\n' 'Builder context:'
 sed 's/^/| /' "$dir/context.txt"
@@ -287,13 +275,18 @@ shopt -s nullglob
 logs=("$dir"/session/*.jsonl)
 [[ ${#logs[@]} == 1 && -f ${logs[0]} ]] || refuse 'expected exactly one reviewer session log.'
 evidence=$(session_evidence "${logs[0]}" "${skills[@]}") || refuse 'could not compare review session lines with their files.'
-printf '%s\n' 'Pinned head files read (including grep matches):'
-jq -r 'if (.head_files | length) == 0 then "(none)" else .head_files[] | [.] | @tsv end' <<< "$evidence"
+jq -r '
+  .head_files as $files | ($files | keys) as $paths
+  | [$paths[] | select($files[.] == "read")] as $read
+  | [$paths[] | select($files[.] == "grep")] as $grep
+  | "Pinned head files opened with read:",
+    (if $read == [] then "(none)" else $read[] | [.] | @tsv end),
+    "", "Pinned head files matched only by grep (\($grep | length); first 10):",
+    (if $grep == [] then "(none)" else $grep[:10][] | [.] | @tsv end)' <<< "$evidence"
 printf '\n%s\n' 'Host skill reads:'
-if [[ ${#skills[@]} == 0 && ${#skill_notes[@]} == 0 ]]; then
+if [[ ${#skills[@]} == 0 ]]; then
   printf '%s\n' '(no host skills listed)'
 fi
-for note in "${skill_notes[@]}"; do printf '%s\n' "$note"; done
 for path in "${skills[@]}"; do
   status=$(jq -r --arg path "$path" '.missing[$path] // "complete"' <<< "$evidence")
   printf '%s: %s\n' "$path" "$status"
