@@ -206,10 +206,11 @@ height and width; audio places all left-side rows before the right side.
 sampler video sigma grid and calls a supplied `Step` once per pass.
 The model receives the independently rounded video/audio conditioning
 levels and returns `clean − noise` velocities in the order of its input.
-The sampler implements the four-/eight-pass H3 turbo recipe: Euler first,
-a second-order exponential history update thereafter, and direct assignment
-of the denoised estimate at terminal zero. Audio state advances on the video
-grid in rescaled coordinates and is returned in its original coordinates.
+The sampler implements the four-/eight-pass H3 turbo recipe: Euler at the
+first and last pass, and an exponential history update in between. Both
+streams use the sampler video grid. Audio velocity is converted to the carried
+coordinate with separately rounded BF16 products and sum before the FP32
+clean estimate. Returned audio is scaled by one quarter; video is unchanged.
 This is not the Diffusers Euler sampler. The CPU tests check both trajectories
 against independently calculated inputs and velocities. The library does not
 provide a denoiser, encoder, decoder or film-file command.
@@ -220,7 +221,7 @@ F32 `sampler_video` tensor is `[passes+1]` (update sigma), and the F32
 `model_noise` tensor is `[passes+1, 2]` (video then audio conditioning
 sigma). All three columns terminate at positive zero.
 For each zero-based pass `i` and stream `video` or `audio`,
-the F32 `step.{i}.{stream}.{before,model_input,velocity_raw,velocity,after}`
+the F32 `step.{i}.{stream}.{before,model_input,velocity_raw,velocity,clean,after}`
 vectors are flattened in original latent order:
 
 - `before`: carried FP32 sampler state before the pass.
@@ -231,16 +232,17 @@ vectors are flattened in original latent order:
 - `velocity_raw`: raw FP32 `clean − noise` from the heads, unpacked.
 - `velocity`: `clean − noise` actually consumed by the sampler: round
   `velocity_raw` to BF16 at model exit and widen to FP32 without a sign flip.
-- `after`: carried post-update state, or returned latents at terminal zero.
+- `clean`: FP32 clean estimate in carried coordinates, before the state update.
+- `after`: carried FP32 post-update state, including at the terminal pass.
 
 The checker verifies and replays one bounded in-memory snapshot of the file.
 The sampler trace header is limited to 16 KiB; block fixtures retain their
 8 KiB limit.
-Each tensor must occupy its own data range. The checker verifies model
-input bits against the independently recorded `before`, not the approximate
-replay state. It verifies the exit rounding, feeds `velocity` into the
-production sampler, and checks both carried states at every pass, including
-the final output. Before replay it requires bit-exact sampler video and
-model video/audio sigmas.
-The latent check uses `1e-5 + 2e-5 * |expected|`.
-It reports the worst fraction of that tolerance, not latent contents.
+Each tensor must occupy its own data range. Before replay the checker requires
+bit-exact sampler video and model video/audio sigmas. Each pass starts from
+its recorded `before` and, for history, the previous recorded `clean`. The
+checker requires exact model input, velocity rounding, clean estimate, carried
+update and pass handoff; it prints per-stream exact counts and largest
+absolute differences rather than latent values. A nonexact interior update
+fails admission rather than selecting a tolerance. If every pass matches, a
+separate uninterrupted run checks the exact returned video and uncarried audio.

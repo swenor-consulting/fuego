@@ -1,6 +1,6 @@
 //! Deterministic H3 sampling around one exact velocity-model call per step.
 
-const AUDIO_CARRY: f32 = 4.0;
+const AUDIO_RETURN_SCALE: f32 = 0.25;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NoiseLevels {
@@ -110,6 +110,17 @@ impl Schedule {
     pub fn model_noise(&self) -> &[NoiseLevels] {
         self.model_noise
     }
+
+    pub fn pass(&self, index: usize) -> Option<Pass> {
+        let pair = self.sampler_video.get(index..)?.windows(2).next()?;
+        let (sigma, next) = (pair[0], pair[1]);
+        let prior = index.checked_sub(1).map(|p| self.sampler_video[p]);
+        Some(Pass {
+            sigma,
+            noise: self.model_noise[index],
+            update: Update::new(prior, sigma, next),
+        })
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -139,15 +150,61 @@ pub fn round_model_input(value: f32) -> f32 {
     f32::from_bits(u32::from(crate::layout::bf16(value)) << 16)
 }
 
-pub struct AudioInputScale(f32);
+pub struct Pass {
+    sigma: f32,
+    noise: NoiseLevels,
+    update: Update,
+}
 
-impl AudioInputScale {
-    pub fn new(noise: NoiseLevels) -> Self {
-        Self(round_model_input(noise.audio / noise.video))
+impl Pass {
+    pub fn noise(&self) -> NoiseLevels {
+        self.noise
     }
 
-    pub fn apply(&self, carried: f32) -> f32 {
-        round_model_input(round_model_input(carried) * self.0)
+    pub fn prepare_audio(&self, carried: &[f32], model_input: &mut [f32]) {
+        let scale = round_model_input(self.noise.audio / self.noise.video);
+        for (input, &x) in model_input.iter_mut().zip(carried) {
+            *input = round_model_input(round_model_input(x) * scale);
+        }
+    }
+
+    /// Advance the carried FP32 state and replace each velocity with its
+    /// clean estimate for the next update's history.
+    pub fn advance(
+        &self,
+        state: Streams<&mut [f32]>,
+        model_audio: &[f32],
+        velocity: Streams<&mut [f32]>,
+        previous: Streams<&[f32]>,
+    ) -> Result<(), &'static str> {
+        let sigma = self.sigma;
+        if !advance(
+            self.update,
+            state.video,
+            velocity.video,
+            previous.video,
+            |x, u, _| x + sigma * u,
+        ) {
+            return Err("nonfinite H3 video estimate");
+        }
+        let audio_velocity_scale = round_model_input(1.0 + 3.0 * self.noise.audio);
+        if !advance(
+            self.update,
+            state.audio,
+            velocity.audio,
+            previous.audio,
+            |x, u, i| {
+                // Convert the signed model velocity to the carried coordinate
+                // in BF16: round each product, then round the sum before widening.
+                let p1 = round_model_input(-3.0 * model_audio[i]);
+                let p2 = round_model_input(audio_velocity_scale * -u);
+                let carried_velocity = round_model_input(p1 + p2);
+                x - carried_velocity * sigma
+            },
+        ) {
+            return Err("nonfinite H3 audio estimate");
+        }
+        Ok(())
     }
 }
 
@@ -190,25 +247,11 @@ pub fn sample<S: Step>(
     };
     let mut velocity = buffer_pair();
     let mut previous = buffer_pair();
-    let mut audio_input = vec![0.0; state.audio.len()];
     let mut model_audio = vec![0.0; state.audio.len()];
-    let sampler_video = schedule.sampler_video();
-    let model_noise = schedule.model_noise();
-    for (i, pair) in sampler_video.windows(2).enumerate() {
-        let [sigma, next] = [pair[0], pair[1]];
-        let now = model_noise[i];
-        // Both streams advance on sampler video sigma. The unrounded audio
-        // view below is for update arithmetic, not model input.
-        let input_ratio = now.audio / now.video;
-        let scale = AudioInputScale::new(now);
-        for ((input, model), &carried) in audio_input
-            .iter_mut()
-            .zip(&mut model_audio)
-            .zip(&state.audio)
-        {
-            *input = carried * input_ratio;
-            *model = scale.apply(carried);
-        }
+    let passes = schedule.sampler_video().len() - 1;
+    for i in 0..passes {
+        let pass = schedule.pass(i).unwrap();
+        pass.prepare_audio(&state.audio, &mut model_audio);
         step.predict(
             StepInput {
                 carried: Streams {
@@ -218,47 +261,41 @@ pub fn sample<S: Step>(
                 model_audio: &model_audio,
             },
             conditioning,
-            now,
+            pass.noise(),
             Streams {
                 video: &mut velocity.video,
                 audio: &mut velocity.audio,
             },
         )
         .map_err(|e| format!("H3 denoiser pass {}: {e}", i + 1))?;
-        let prior = i.checked_sub(1).map(|p| sampler_video[p]);
-        let update = Update::new(prior, sigma, next);
-        if !advance(
-            update,
-            &mut state.video,
-            None,
-            now.video,
-            &mut velocity.video,
-            &previous.video,
-        ) {
-            return Err(format!("nonfinite H3 video estimate in pass {}", i + 1));
-        }
-        if !advance(
-            update,
-            &mut state.audio,
-            Some(&audio_input),
-            now.audio,
-            &mut velocity.audio,
-            &previous.audio,
-        ) {
-            return Err(format!("nonfinite H3 audio estimate in pass {}", i + 1));
-        }
-        // Only estimates survive into the next iteration. Recycle the two
-        // allocations rather than copying the previous denoised tensors.
-        if next != 0.0 {
-            std::mem::swap(&mut previous, &mut velocity);
-        }
+        pass.advance(
+            Streams {
+                video: &mut state.video,
+                audio: &mut state.audio,
+            },
+            &model_audio,
+            Streams {
+                video: &mut velocity.video,
+                audio: &mut velocity.audio,
+            },
+            Streams {
+                video: &previous.video,
+                audio: &previous.audio,
+            },
+        )
+        .map_err(|e| format!("{e} in pass {}", i + 1))?;
+        std::mem::swap(&mut previous, &mut velocity);
+    }
+    // Return audio from the carried coordinate to its original coordinate.
+    for audio in &mut state.audio {
+        *audio *= AUDIO_RETURN_SCALE;
     }
     Ok(state)
 }
 
 #[derive(Clone, Copy)]
 enum Update {
-    First {
+    Euler {
         sigma: f32,
         delta: f32,
     },
@@ -268,15 +305,13 @@ enum Update {
         current: f32,
         prior: f32,
     },
-    Finish,
 }
 
 impl Update {
     fn new(previous: Option<f32>, sigma: f32, next: f32) -> Self {
-        if next == 0.0 {
-            return Self::Finish;
-        }
-        if let Some(previous) = previous {
+        // At terminal zero the original still divides by sigma and multiplies
+        // by the delta in FP32; assigning clean can change the last bits.
+        if let Some(previous) = previous.filter(|_| next != 0.0) {
             let log_sigma = sigma.ln();
             let step = log_sigma - next.ln();
             let spacing = (log_sigma - previous.ln()) / step;
@@ -290,7 +325,7 @@ impl Update {
                 prior,
             }
         } else {
-            Self::First {
+            Self::Euler {
                 sigma,
                 delta: next - sigma,
             }
@@ -299,14 +334,13 @@ impl Update {
 
     fn apply(self, x: f32, clean: f32, previous: f32) -> f32 {
         match self {
-            Self::First { sigma, delta } => x + (x - clean) / sigma * delta,
+            Self::Euler { sigma, delta } => x + (x - clean) / sigma * delta,
             Self::History {
                 step,
                 decay,
                 current,
                 prior,
             } => decay * x + step * (current * clean + prior * previous),
-            Self::Finish => clean,
         }
     }
 }
@@ -314,21 +348,12 @@ impl Update {
 fn advance(
     update: Update,
     state: &mut [f32],
-    audio_input: Option<&[f32]>,
-    sigma: f32,
     velocity: &mut [f32],
     previous: &[f32],
+    clean: impl Fn(f32, f32, usize) -> f32,
 ) -> bool {
     for (i, ((x, u), &old)) in state.iter_mut().zip(velocity).zip(previous).enumerate() {
-        let input = audio_input.map_or(*x, |a| a[i]);
-        let clean = input + sigma * *u;
-        // The last update assigns the estimate directly. For audio, this is
-        // the uncarried estimate, avoiding a redundant multiply/divide by 4.
-        let estimate = if audio_input.is_some() && !matches!(update, Update::Finish) {
-            AUDIO_CARRY * clean
-        } else {
-            clean
-        };
+        let estimate = clean(*x, *u, i);
         let next = update.apply(*x, estimate, old);
         if !estimate.is_finite() || !next.is_finite() {
             return false;

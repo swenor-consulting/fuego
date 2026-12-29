@@ -54,84 +54,6 @@ fn observed_sampler_and_model_grids_have_distinct_bit_exact_contracts() {
     assert!(Schedule::from_video_sigmas(&[1.0, 0.0]).is_err());
 }
 
-struct Constant<'a> {
-    original: &'a Streams<Vec<f32>>,
-    calls: Vec<NoiseLevels>,
-}
-
-impl Step for Constant<'_> {
-    type Conditioning = Streams<Vec<f32>>;
-
-    fn predict(
-        &mut self,
-        input: StepInput<'_>,
-        target: &Self::Conditioning,
-        noise: NoiseLevels,
-        velocities: Streams<&mut [f32]>,
-    ) -> Result<(), String> {
-        self.calls.push(noise);
-        let audio_ratio = noise.audio / noise.video;
-        for (sigma, latent, input_scale, original, target, out) in [
-            (
-                noise.video,
-                input.carried.video,
-                1.0,
-                &self.original.video,
-                &target.video,
-                velocities.video,
-            ),
-            (
-                noise.audio,
-                input.carried.audio,
-                audio_ratio,
-                &self.original.audio,
-                &target.audio,
-                velocities.audio,
-            ),
-        ] {
-            for i in 0..latent.len() {
-                // The original-coordinate path for a constant denoised
-                // estimate is a straight line on that stream's own schedule.
-                let expected = sigma * original[i] + (1.0 - sigma) * target[i];
-                let scaled = latent[i] * input_scale;
-                assert!(
-                    (scaled - expected).abs() < 2e-6,
-                    "sigma {sigma}: unrounded trajectory was {scaled}, expected {expected}"
-                );
-                out[i] = (target[i] - scaled) / sigma;
-            }
-        }
-        Ok(())
-    }
-}
-
-#[test]
-fn constant_target_finishes_exactly_with_audio_in_original_coordinates() {
-    for passes in [Passes::Four, Passes::Eight] {
-        let original = Streams {
-            video: vec![1.125, -1.25],
-            audio: vec![0.875, -1.25, 2.25],
-        };
-        let target = Streams {
-            video: vec![1.0, -1.0],
-            audio: vec![1.0, -1.0, 2.0],
-        };
-        let schedule = Schedule::new(passes);
-        let mut step = Constant {
-            original: &original,
-            calls: Vec::new(),
-        };
-        let state = Streams {
-            video: original.video.clone(),
-            audio: original.audio.clone(),
-        };
-        let result = sample(&mut step, &target, &schedule, state).unwrap();
-        let expected = schedule.model_noise();
-        assert_eq!(step.calls, expected[..expected.len() - 1]);
-        assert_eq!(result, target);
-    }
-}
-
 struct Varying(usize);
 
 impl Step for Varying {
@@ -141,22 +63,15 @@ impl Step for Varying {
         &mut self,
         input: StepInput<'_>,
         _: &(),
-        noise: NoiseLevels,
+        _: NoiseLevels,
         out: Streams<&mut [f32]>,
     ) -> Result<(), String> {
         // Independent FP64 calculation, using rational sigma values and
         // coefficients for the current estimate and the estimate difference.
-        let (video, audio) = [
-            (1.25, -0.625),
-            (1.255405405405, -0.555),
-            (1.275209729808, -0.804441002828),
-            (0.930382168855, -0.636675886351),
-        ][self.0];
-        let unrounded_audio = input.carried.audio[0] * (noise.audio / noise.video);
+        let video = [1.25, 1.255405405405, 1.275209729808, 0.930382168855][self.0];
         assert!((f64::from(input.carried.video[0]) - video).abs() < 2e-6);
-        assert!((f64::from(unrounded_audio) - audio).abs() < 2e-6);
         out.video[0] = [0.2, 0.3, -1.0, 0.6][self.0];
-        out.audio[0] = [0.7, -0.5, 0.125, -0.75][self.0];
+        out.audio[0] = 0.0;
         self.0 += 1;
         Ok(())
     }
@@ -170,12 +85,11 @@ fn consecutive_updates_use_separate_previous_estimates() {
         &Schedule::new(Passes::Four),
         Streams {
             video: vec![1.25],
-            audio: vec![-0.625],
+            audio: vec![0.0],
         },
     )
     .unwrap();
     assert!((f64::from(output.video[0]) - 1.410382168855).abs() < 2e-6);
-    assert!((f64::from(output.audio[0]) - -1.011675886351).abs() < 2e-6);
 }
 
 #[test]
@@ -217,6 +131,74 @@ fn model_audio_rounds_before_scaling_and_uses_the_model_video_level() {
         },
     )
     .unwrap();
+}
+
+#[test]
+fn clean_uses_sampler_sigma_and_bf16_velocity_in_carried_coordinates() {
+    let pass = Schedule::new(Passes::Eight).pass(1).unwrap();
+    let mut video = [0.0];
+    let mut audio = [1.25];
+    let mut video_velocity = [1.0];
+    let mut audio_velocity = [0.5];
+    let mut model_audio = [0.0];
+    pass.prepare_audio(&audio, &mut model_audio);
+    pass.advance(
+        Streams {
+            video: &mut video,
+            audio: &mut audio,
+        },
+        &model_audio,
+        Streams {
+            video: &mut video_velocity,
+            audio: &mut audio_velocity,
+        },
+        Streams {
+            video: &[0.0],
+            audio: &[0.0],
+        },
+    )
+    .unwrap();
+    assert_eq!(video_velocity[0].to_bits(), 0x3f7cfcfd);
+    assert_eq!(audio_velocity[0].to_bits(), 0x40d6eaeb);
+}
+
+#[test]
+fn final_audio_uses_euler_bits_before_returning_to_its_original_coordinate() {
+    struct Terminal;
+    impl Step for Terminal {
+        type Conditioning = ();
+
+        fn predict(
+            &mut self,
+            _: StepInput<'_>,
+            _: &(),
+            _: NoiseLevels,
+            out: Streams<&mut [f32]>,
+        ) -> Result<(), String> {
+            out.video[0] = 0.0;
+            out.audio[0] = f32::from_bits(0x3f450000);
+            Ok(())
+        }
+    }
+
+    const SAMPLER_VIDEO: [f32; 2] = [f32::from_bits(0x3f4ccccd), 0.0];
+    const MODEL_NOISE: [NoiseLevels; 2] = [noise(0x3f4ccccd, 0x3f000001), noise(0, 0)];
+    let schedule = Schedule {
+        sampler_video: &SAMPLER_VIDEO,
+        model_noise: &MODEL_NOISE,
+    };
+    let returned = sample(
+        &mut Terminal,
+        &(),
+        &schedule,
+        Streams {
+            video: vec![0.0],
+            audio: vec![f32::from_bits(0x3fba7063)],
+        },
+    )
+    .unwrap();
+    // Direct assignment of clean before scaling would give 0x3fa5027f.
+    assert_eq!(returned.audio[0].to_bits(), 0x3fa5027e);
 }
 
 struct Broken;

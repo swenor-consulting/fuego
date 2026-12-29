@@ -1,9 +1,6 @@
 use fuego_h3::{
     fixture::{Fixture, FIXTURE_HEADER_BUDGET, MAX_ROWS},
-    sampler::{
-        round_model_input, sample, AudioInputScale, NoiseLevels, Passes, Schedule, Step, StepInput,
-        Streams,
-    },
+    sampler::{round_model_input, sample, NoiseLevels, Passes, Schedule, Step, StepInput, Streams},
 };
 use std::{env, ffi::OsString, io::Cursor, path::Path, process::ExitCode};
 
@@ -17,111 +14,219 @@ fn floats(fixture: &Snapshot, name: &str, shape: &[usize]) -> Result<Vec<f32>, S
         .collect())
 }
 
-fn trajectory_tensor(
-    fixture: &Snapshot,
-    i: usize,
+fn values(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
+    bytes
+        .chunks_exact(4)
+        .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
+}
+
+fn tensor<'a>(
+    fixture: &'a Snapshot,
+    pass: usize,
     stream: &str,
     phase: &str,
-    elements: usize,
-) -> Result<Vec<f32>, String> {
-    floats(fixture, &format!("step.{i}.{stream}.{phase}"), &[elements])
+    len: usize,
+) -> Result<&'a [u8], String> {
+    fixture.tensor(&format!("step.{pass}.{stream}.{phase}"), "F32", &[len])
 }
 
-struct Trace {
-    fixture: Snapshot,
-    pass: usize,
-    worst: f32,
-}
-
-impl Trace {
-    fn compare(
-        &mut self,
-        pass: usize,
-        stream: &str,
-        phase: &str,
-        actual: &[f32],
-    ) -> Result<(), String> {
-        let expected = self.fixture.tensor(
-            &format!("step.{pass}.{stream}.{phase}"),
-            "F32",
-            &[actual.len()],
-        )?;
-        for (&a, bytes) in actual.iter().zip(expected.chunks_exact(4)) {
-            let b = f32::from_le_bytes(bytes.try_into().unwrap());
-            let ratio = (a - b).abs() / (1e-5 + 2e-5 * b.abs());
-            if !ratio.is_finite() || ratio > 1.0 {
-                return Err(format!(
-                    "sampler trace mismatch: pass {pass}, {stream} {phase}"
-                ));
-            }
-            self.worst = self.worst.max(ratio);
+fn load(dest: &mut [f32], source: &[u8]) -> Result<(), &'static str> {
+    for (out, x) in dest.iter_mut().zip(values(source)) {
+        if !x.is_finite() {
+            return Err("nonfinite sampler trace state");
         }
-        Ok(())
-    }
-}
-
-fn check_model_input(
-    carried: &[u8],
-    model_input: &[u8],
-    project: impl Fn(f32) -> f32,
-) -> Result<(), &'static str> {
-    for (before, received) in carried.chunks_exact(4).zip(model_input.chunks_exact(4)) {
-        let before = f32::from_le_bytes(before.try_into().unwrap());
-        let received = f32::from_le_bytes(received.try_into().unwrap());
-        if !before.is_finite()
-            || !received.is_finite()
-            || project(before).to_bits() != received.to_bits()
-        {
-            return Err("model input bits do not match the BF16 projection of recorded before");
-        }
+        *out = x;
     }
     Ok(())
 }
 
-impl Step for Trace {
+#[derive(Default)]
+struct Difference {
+    exact: usize,
+    max_abs: f64,
+}
+
+fn difference(
+    actual: impl Iterator<Item = f32>,
+    expected: impl Iterator<Item = f32>,
+) -> Difference {
+    let mut result = Difference::default();
+    for (a, b) in actual.zip(expected) {
+        if a.is_finite() && b.is_finite() {
+            result.exact += usize::from(a.to_bits() == b.to_bits());
+            result.max_abs = result.max_abs.max((f64::from(a) - f64::from(b)).abs());
+        } else {
+            result.max_abs = f64::INFINITY;
+        }
+    }
+    result
+}
+
+fn trace_velocity(
+    fixture: &Snapshot,
+    pass: usize,
+    stream: &str,
+    out: &mut [f32],
+) -> Result<(), String> {
+    let rounded = tensor(fixture, pass, stream, "velocity", out.len())?;
+    let raw = tensor(fixture, pass, stream, "velocity_raw", out.len())?;
+    read_velocity(out, rounded, raw)
+        .map_err(|e| format!("sampler trace pass {pass}, {stream}: {e}"))
+}
+
+struct Replay<'a> {
+    fixture: &'a Snapshot,
+    pass: usize,
+}
+
+impl Step for Replay<'_> {
     type Conditioning = ();
 
     fn predict(
         &mut self,
-        input: StepInput<'_>,
+        _: StepInput<'_>,
         _: &(),
-        noise: NoiseLevels,
+        _: NoiseLevels,
         velocities: Streams<&mut [f32]>,
     ) -> Result<(), String> {
-        let scale = AudioInputScale::new(noise);
-        for (stream, actual, output) in [
-            ("video", input.carried.video, velocities.video),
-            ("audio", input.carried.audio, velocities.audio),
-        ] {
-            self.compare(self.pass, stream, "before", actual)?;
-            if self.pass != 0 {
-                self.compare(self.pass - 1, stream, "after", actual)?;
-            }
-            let prefix = format!("step.{}.{stream}.", self.pass);
-            let shape = [actual.len()];
-            let before = self
-                .fixture
-                .tensor(&format!("{prefix}before"), "F32", &shape)?;
-            let received = self
-                .fixture
-                .tensor(&format!("{prefix}model_input"), "F32", &shape)?;
-            let model_input = if stream == "video" {
-                check_model_input(before, received, round_model_input)
-            } else {
-                check_model_input(before, received, |x| scale.apply(x))
-            };
-            model_input.map_err(|e| format!("sampler trace pass {}, {stream}: {e}", self.pass))?;
-            let name = format!("step.{}.{stream}.velocity", self.pass);
-            let rounded = self.fixture.tensor(&name, "F32", &[output.len()])?;
-            let raw = self
-                .fixture
-                .tensor(&(name + "_raw"), "F32", &[output.len()])?;
-            read_velocity(output, rounded, raw)
-                .map_err(|e| format!("sampler trace pass {}, {stream}: {e}", self.pass))?;
-        }
+        trace_velocity(self.fixture, self.pass, "video", velocities.video)?;
+        trace_velocity(self.fixture, self.pass, "audio", velocities.audio)?;
         self.pass += 1;
         Ok(())
     }
+}
+
+fn verify_trajectory(
+    fixture: &Snapshot,
+    schedule: &Schedule,
+    video_len: usize,
+    audio_len: usize,
+) -> Result<(), String> {
+    let pair = || Streams {
+        video: vec![0.0; video_len],
+        audio: vec![0.0; audio_len],
+    };
+    let mut state = pair();
+    let mut velocity = pair();
+    let mut previous = pair();
+    let mut model_audio = vec![0.0; audio_len];
+    let last = schedule.sampler_video().len() - 2;
+    let mut first_after_mismatch = None;
+    for i in 0..=last {
+        let pass = schedule.pass(i).unwrap();
+        for (stream, current, previous, velocity) in [
+            (
+                "video",
+                &mut state.video,
+                &mut previous.video,
+                &mut velocity.video,
+            ),
+            (
+                "audio",
+                &mut state.audio,
+                &mut previous.audio,
+                &mut velocity.audio,
+            ),
+        ] {
+            let len = current.len();
+            let before = tensor(fixture, i, stream, "before", len)?;
+            load(current, before).map_err(|e| format!("pass {i}, {stream} before: {e}"))?;
+            if i != 0 {
+                if tensor(fixture, i - 1, stream, "after", len)? != before {
+                    return Err(format!("sampler handoff mismatch at pass {i}, {stream}"));
+                }
+                load(previous, tensor(fixture, i - 1, stream, "clean", len)?)
+                    .map_err(|e| format!("pass {i}, {stream} prior clean: {e}"))?;
+            }
+            trace_velocity(fixture, i, stream, velocity)?;
+        }
+        pass.prepare_audio(&state.audio, &mut model_audio);
+        let video = difference(
+            state.video.iter().copied().map(round_model_input),
+            values(tensor(fixture, i, "video", "model_input", video_len)?),
+        );
+        let audio = difference(
+            model_audio.iter().copied(),
+            values(tensor(fixture, i, "audio", "model_input", audio_len)?),
+        );
+        if video.exact != video_len {
+            return Err(format!(
+                "sampler model input bits mismatch at pass {i}, video"
+            ));
+        }
+        if audio.exact != audio_len {
+            return Err(format!(
+                "sampler model input bits mismatch at pass {i}, audio"
+            ));
+        }
+        pass.advance(
+            Streams {
+                video: &mut state.video,
+                audio: &mut state.audio,
+            },
+            &model_audio,
+            Streams {
+                video: &mut velocity.video,
+                audio: &mut velocity.audio,
+            },
+            Streams {
+                video: &previous.video,
+                audio: &previous.audio,
+            },
+        )
+        .map_err(|e| format!("pass {i}: {e}"))?;
+        for (stream, clean, after) in [
+            ("video", &velocity.video, &state.video),
+            ("audio", &velocity.audio, &state.audio),
+        ] {
+            let len = after.len();
+            let expected = values(tensor(fixture, i, stream, "clean", len)?);
+            if difference(clean.iter().copied(), expected).exact != len {
+                return Err(format!("sampler clean bits mismatch at pass {i}, {stream}"));
+            }
+            let expected = values(tensor(fixture, i, stream, "after", len)?);
+            let d = difference(after.iter().copied(), expected);
+            println!(
+                "pass {i} {stream} after: {}/{len} exact, max abs diff {:.9e}",
+                d.exact, d.max_abs
+            );
+            if d.exact != len {
+                if i == 0 || i == last {
+                    return Err(format!("sampler Euler bits mismatch at pass {i}, {stream}"));
+                }
+                first_after_mismatch.get_or_insert((i, stream));
+            }
+        }
+    }
+    if let Some((i, stream)) = first_after_mismatch {
+        return Err(format!(
+            "sampler history bits mismatch starting at pass {i}, {stream}"
+        ));
+    }
+
+    // Only after every teacher-forced pass is exact, verify that a free run
+    // returns both streams, converting carried audio to original coordinates.
+    for (stream, current) in [("video", &mut state.video), ("audio", &mut state.audio)] {
+        let first = tensor(fixture, 0, stream, "before", current.len())?;
+        load(current, first)?;
+    }
+    let mut replay = Replay { fixture, pass: 0 };
+    let returned = sample(&mut replay, &(), schedule, state)?;
+    for (stream, actual, scale) in [
+        ("video", &returned.video, 1.0),
+        ("audio", &returned.audio, 0.25),
+    ] {
+        let expected =
+            values(tensor(fixture, last, stream, "after", actual.len())?).map(|x| x * scale);
+        if difference(actual.iter().copied(), expected).exact != actual.len() {
+            return Err(format!("sampler free-run output bits mismatch, {stream}"));
+        }
+    }
+    println!(
+        "matched {} passes and free-run output bit for bit",
+        last + 1
+    );
+    Ok(())
 }
 
 fn read_velocity(output: &mut [f32], rounded: &[u8], raw: &[u8]) -> Result<(), &'static str> {
@@ -167,7 +272,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
         elements(audio_len, MAX_ROWS * 32)?,
     );
     let levels = schedule.sampler_video().len();
-    let payload = 4 * (levels * 3 + (levels - 1) * 5 * (video_len + audio_len));
+    let payload = 4 * (levels * 3 + (levels - 1) * 6 * (video_len + audio_len));
     let fixture = Snapshot::open_sampler_snapshot(
         Path::new(path),
         digest.to_str().ok_or("invalid trace SHA-256")?,
@@ -196,24 +301,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
             return Err(format!("model noise level mismatch at index {i}"));
         }
     }
-    let state = Streams {
-        video: trajectory_tensor(&fixture, 0, "video", "before", video_len)?,
-        audio: trajectory_tensor(&fixture, 0, "audio", "before", audio_len)?,
-    };
-    let mut trace = Trace {
-        fixture,
-        pass: 0,
-        worst: 0.0,
-    };
-    let last = levels - 2;
-    let result = sample(&mut trace, &(), &schedule, state)?;
-    trace.compare(last, "video", "after", &result.video)?;
-    trace.compare(last, "audio", "after", &result.audio)?;
-    println!(
-        "matched {} passes; worst tolerance fraction {:.6}",
-        trace.pass, trace.worst
-    );
-    Ok(())
+    verify_trajectory(&fixture, &schedule, video_len, audio_len)
 }
 
 fn main() -> ExitCode {
