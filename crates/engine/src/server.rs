@@ -489,6 +489,22 @@ impl GenerateJob {
             || self.prompt_logprobs_tx.as_ref().is_some_and(|tx| tx.is_closed())
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoundAction {
+    Continue,
+    Finish,
+    Cancel,
+}
+
+fn round_action(abandoned: bool, finish_reason: Option<&str>) -> RoundAction {
+    if abandoned {
+        RoundAction::Cancel
+    } else if finish_reason.is_some() {
+        RoundAction::Finish
+    } else {
+        RoundAction::Continue
+    }
+}
 
 struct MuseSampleRng {
     state: u64,
@@ -774,12 +790,28 @@ impl EngineWorker {
                         let probs = self.sample_nucleus_tp(1, temperature, eff_top_p);
                         cur = muse_sample_from_probs(&probs[0], &mut rng);
                     }
-                    if Self::is_stop(cur, ignore_eos) {
-                        finish_reason = "stop".to_string();
-                        break;
+                    let round_end = if Self::is_stop(cur, ignore_eos) {
+                        Some("stop")
+                    } else {
+                        out.push(cur);
+                        Self::emit_tok(stream_tx, cur);
+                        None
+                    };
+                    match round_action(
+                        stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+                            || reply_tx.as_ref().is_some_and(|tx| tx.is_closed()),
+                        round_end,
+                    ) {
+                        RoundAction::Cancel => {
+                            self.cached_tokens.clear();
+                            return None;
+                        }
+                        RoundAction::Finish => {
+                            finish_reason = round_end.unwrap().to_string();
+                            break;
+                        }
+                        RoundAction::Continue => {}
                     }
-                    out.push(cur);
-                    Self::emit_tok(stream_tx, cur);
                 }
             }
             if stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
@@ -840,6 +872,7 @@ impl EngineWorker {
             let mut total_acc = 0usize;
             let mut draft_ms = 0.0f64;
             let mut verify_ms = 0.0f64;
+            let mut cancelled = false;
 
             if Self::is_stop(first_tok, ignore_eos) {
                 finish_reason = "stop".to_string();
@@ -906,13 +939,27 @@ impl EngineWorker {
                     kv_len += n_commit;
                     rounds += 1;
                     total_acc += n_commit;
-                    if let Some(reason) = end {
-                        finish_reason = reason.to_string();
-                        break;
+                    match round_action(
+                        stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+                            || reply_tx.as_ref().is_some_and(|tx| tx.is_closed()),
+                        end,
+                    ) {
+                        RoundAction::Cancel => {
+                            cancelled = true;
+                            break;
+                        }
+                        RoundAction::Finish => {
+                            finish_reason = end.unwrap().to_string();
+                            break;
+                        }
+                        RoundAction::Continue => {}
                     }
                 }
             }
             self.set_cached_sequence(committed_seq, reuse_len, cache_salt.clone());
+            if cancelled {
+                return None;
+            }
             if stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
                 || reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
             {
@@ -967,6 +1014,7 @@ impl EngineWorker {
             let mut total_acc = 0usize;
             let mut draft_ms = 0.0f64;
             let mut verify_ms = 0.0f64;
+            let mut cancelled = false;
 
             if Self::is_stop(first_tok, ignore_eos) {
                 finish_reason = "stop".to_string();
@@ -1042,8 +1090,19 @@ impl EngineWorker {
 
                     let next_tok = target_preds[n_match];
                     let end = Self::emit_speculative_round(&blk[1..n_commit], next_tok, ignore_eos, max_tokens, &mut out, stream_tx);
-                    if let Some(reason) = end {
-                        finish_reason = reason.to_string();
+                    match round_action(
+                        stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+                            || reply_tx.as_ref().is_some_and(|tx| tx.is_closed()),
+                        end,
+                    ) {
+                        RoundAction::Cancel => {
+                            cancelled = true;
+                            break;
+                        }
+                        RoundAction::Finish => {
+                            finish_reason = end.unwrap().to_string();
+                        }
+                        RoundAction::Continue => {}
                     }
 
                     kv_len += n_commit;
@@ -1079,6 +1138,9 @@ impl EngineWorker {
                 }
             }
             self.set_cached_sequence(committed_seq, reuse_len, cache_salt.clone());
+            if cancelled {
+                return None;
+            }
             if stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
                 || reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
             {
@@ -1132,6 +1194,7 @@ impl EngineWorker {
         let mut total_acc = 0usize;
         let mut draft_ms = 0.0f64;
         let mut verify_ms = 0.0f64;
+        let mut cancelled = false;
 
         if Self::is_stop(first_tok, ignore_eos) {
             finish_reason = "stop".to_string();
@@ -1184,13 +1247,27 @@ impl EngineWorker {
                 kv_len += n_commit;
                 rounds += 1;
                 total_acc += n_commit;
-                if let Some(reason) = end {
-                    finish_reason = reason.to_string();
-                    break;
+                match round_action(
+                    stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+                        || reply_tx.as_ref().is_some_and(|tx| tx.is_closed()),
+                    end,
+                ) {
+                    RoundAction::Cancel => {
+                        cancelled = true;
+                        break;
+                    }
+                    RoundAction::Finish => {
+                        finish_reason = end.unwrap().to_string();
+                        break;
+                    }
+                    RoundAction::Continue => {}
                 }
             }
         }
         self.set_cached_sequence(committed_seq, reuse_len, cache_salt.clone());
+        if cancelled {
+            return None;
+        }
         if stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
             || reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
         {
@@ -3373,6 +3450,14 @@ mod tests {
             stream_tx,
             reply_tx,
         }
+    }
+
+    #[test]
+    fn muse_round_action_stops_only_after_a_completed_round() {
+        assert_eq!(round_action(false, None), RoundAction::Continue);
+        assert_eq!(round_action(false, Some("length")), RoundAction::Finish);
+        assert_eq!(round_action(true, None), RoundAction::Cancel);
+        assert_eq!(round_action(true, Some("stop")), RoundAction::Cancel);
     }
 
     #[test]

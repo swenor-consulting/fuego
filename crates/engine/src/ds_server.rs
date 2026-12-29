@@ -136,6 +136,40 @@ impl DraftCopy {
 fn is_stop(token: u32, ignore_eos: bool) -> bool {
     token == DS_EOS && !ignore_eos
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoundAction {
+    Continue,
+    Finish,
+    Cancel,
+}
+
+fn round_action(abandoned: bool, finish_reason: Option<&str>) -> RoundAction {
+    if abandoned {
+        RoundAction::Cancel
+    } else if finish_reason.is_some() {
+        RoundAction::Finish
+    } else {
+        RoundAction::Continue
+    }
+}
+
+fn batch_draft_width(use_spec: bool, batch_width: usize) -> usize {
+    if use_spec { batch_width } else { 0 }
+}
+
+fn batch_row_plan(use_spec: &[bool], batch_width: usize) -> Vec<(usize, usize, usize)> {
+    let mut offset = 0;
+    use_spec
+        .iter()
+        .enumerate()
+        .map(|(slot, &enabled)| {
+            let rows = batch_draft_width(enabled, batch_width) + 1;
+            let row = (slot, offset, rows);
+            offset += rows;
+            row
+        })
+        .collect()
+}
 
 struct DsJob {
     prompt_ids: Vec<u32>,
@@ -336,6 +370,7 @@ struct BatchReq {
     prompt_tokens: usize,
     cached_prefix_tokens: usize,
     max_tokens: usize,
+    use_spec: bool,
     ignore_eos: bool,
     kv_len: usize,
     cur_tok: u32,
@@ -351,6 +386,11 @@ struct BatchReq {
 }
 
 impl BatchReq {
+    fn is_abandoned(&self) -> bool {
+        self.stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+            || self.reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
+    }
+
     fn emit_speculative_round(&mut self, accepted: &[u32], hit_eos: bool) -> Option<&'static str> {
         let remaining = self.max_tokens - self.out_ids.len();
         for &tk in accepted.iter().take(remaining) {
@@ -398,6 +438,20 @@ impl BatchReq {
             let _ = tx.send(DsGenOut { token_ids: self.out_ids, finish_reason, timings });
         }
     }
+}
+fn remove_abandoned_ds(active: &mut Vec<BatchReq>, free_slots: &mut Vec<usize>) -> usize {
+    let mut removed = 0;
+    let mut i = 0;
+    while i < active.len() {
+        if active[i].is_abandoned() {
+            let req = active.remove(i);
+            free_slots.push(req.slot_id);
+            removed += 1;
+        } else {
+            i += 1;
+        }
+    }
+    removed
 }
 
 #[derive(Clone)]
@@ -746,6 +800,10 @@ fn encode_batch_stop_mask(cmd: &mut [u8; 256], ignore_eos: impl Iterator<Item = 
 
 fn decode_batch_stop_mask(cmd: &[u8; 256]) -> impl Fn(usize) -> bool {
     let mask = u32::from_le_bytes(cmd[12..16].try_into().unwrap());
+    move |i| mask & (1 << i) != 0
+}
+fn decode_batch_use_spec_mask(cmd: &[u8; 256]) -> impl Fn(usize) -> bool {
+    let mask = u32::from_le_bytes(cmd[216..220].try_into().unwrap());
     move |i| mask & (1 << i) != 0
 }
 
@@ -1227,6 +1285,7 @@ fn run_ds1214_worker_loop(
                     prompt_tokens: prompt_ids.len(),
                     cached_prefix_tokens: reuse_len,
                     max_tokens,
+                    use_spec,
                     ignore_eos,
                     kv_len: prompt_ids.len(),
                     cur_tok: first_tok,
@@ -1250,6 +1309,10 @@ fn run_ds1214_worker_loop(
                     while pending_batch.len() < free_slots.len() {
                         let Some(job) = jobs.recv_batch(None) else { break };
                         pending_batch.push(job);
+                    }
+                    let removed = remove_abandoned_ds(&mut active, &mut free_slots);
+                    if removed > 0 {
+                        eprintln!("[fuego] cancelled {removed} DeepSeek batch request(s)");
                     }
                 }
 
@@ -1292,6 +1355,10 @@ fn run_ds1214_worker_loop(
                         cmd_buf[4..8].copy_from_slice(&(b as u32).to_le_bytes());
                         cmd_buf[8..12].copy_from_slice(&(bs as u32).to_le_bytes());
                         encode_batch_stop_mask(&mut cmd_buf, active.iter().map(|req| req.ignore_eos));
+                        let use_spec_mask = active.iter().enumerate().fold(0u32, |mask, (i, req)| {
+                            mask | (u32::from(req.use_spec) << i)
+                        });
+                        cmd_buf[216..220].copy_from_slice(&use_spec_mask.to_le_bytes());
                         for (i, req) in active.iter().enumerate() {
                             let off = 16 + i * 12;
                             cmd_buf[off..off + 4].copy_from_slice(&(req.slot_id as u32).to_le_bytes());
@@ -1503,6 +1570,7 @@ fn run_ds1214_worker_loop(
                                     prompt_tokens: plen,
                                     cached_prefix_tokens: 0,
                                     max_tokens: mtok,
+                                    use_spec: job.use_spec,
                                     ignore_eos: job.ignore_eos,
                                     kv_len: plen,
                                     cur_tok: ft,
@@ -1523,6 +1591,8 @@ fn run_ds1214_worker_loop(
                     let b = u32::from_le_bytes([cmd_buf[4], cmd_buf[5], cmd_buf[6], cmd_buf[7]]) as usize;
                     let bs = u32::from_le_bytes([cmd_buf[8], cmd_buf[9], cmd_buf[10], cmd_buf[11]]) as usize;
                     let batch_ignores_eos = decode_batch_stop_mask(&cmd_buf);
+                    let batch_uses_spec = decode_batch_use_spec_mask(&cmd_buf);
+                    let any_batch_spec = (0..b).any(&batch_uses_spec);
                     let mut sids = Vec::with_capacity(b);
                     let mut ctoks = Vec::with_capacity(b);
                     let mut poss = Vec::with_capacity(b);
@@ -1535,7 +1605,7 @@ fn run_ds1214_worker_loop(
                     let mut pool_opts: Vec<Option<&mut DsKvSlot>> = slot_pool.iter_mut().map(Some).collect();
                     let mut slot_refs: Vec<&mut DsKvSlot> = sids.iter().map(|&sid| pool_opts[sid].take().unwrap()).collect();
 
-                    if bs > 0 && dspark.is_some() {
+                    if bs > 0 && dspark.is_some() && any_batch_spec {
                         // Batched DSpark Speculative Step with Spark-Native Per-User Confidence Trimming!
                         // High-confidence code/JSON users verify up to 6 drafts while low-confidence prose users
                         // trim to 1-2 drafts, cutting total MoE verify T by ~35% while keeping ~98% of accepted tokens!
@@ -1589,8 +1659,8 @@ fn run_ds1214_worker_loop(
                             let cur_len = slot_seqs[sids[i]].len();
                             let lead = cur_len.saturating_sub(min_seq_len);
                             let is_straggler = straggler_boost && b >= 2 && (cur_len + 6 < max_seq_len);
-                            let mut ku = bs;
-                            if use_batch_ero && !is_straggler {
+                            let mut ku = batch_draft_width(batch_uses_spec(i), bs);
+                            if ku > 0 && use_batch_ero && !is_straggler {
                                 let mut surv = 1.0f32;
                                 ku = 1;
                                 for j in 0..bs {
@@ -1602,7 +1672,7 @@ fn run_ds1214_worker_loop(
                                         break;
                                     }
                                 }
-                            } else if !is_straggler && batch_conf_thresh > -1e8 {
+                            } else if ku > 0 && !is_straggler && batch_conf_thresh > -1e8 {
                                 for j in 1..bs {
                                     if batch_confs[i][j] < batch_conf_thresh {
                                         ku = j;
@@ -1772,8 +1842,13 @@ fn run_ds1214_worker_loop(
                                 let end = req.emit_speculative_round(&emitted, hit_eos);
                                 if end.is_some() || req.kv_len + bs + 2 >= BATCH_MAX_SEQ {
                                     free_slots.push(req.slot_id);
-                                    let mode = format!("ds1214-tp4-{topo_label}-bdspark{b}a{}", req.peak_accept_width);
-                                    req.finish(end.unwrap_or("length"), mode, true);
+                                    let mode = if req.use_spec {
+                                        format!("ds1214-tp4-{topo_label}-bdspark{b}a{}", req.peak_accept_width)
+                                    } else {
+                                        format!("ds1214-tp4-{topo_label}-batch{b}")
+                                    };
+                                    let speculative = req.use_spec;
+                                    req.finish(end.unwrap_or("length"), mode, speculative);
                                 } else {
                                     keep.push(req);
                                 }
@@ -1828,6 +1903,7 @@ fn run_ds1214_worker_loop(
         let mut rounds = 0usize;
         let mut total_acc = 0usize;
         let mut draft_ms = 0.0f64;
+        let mut cancelled = false;
         let mut verify_ms = 0.0f64;
 
         let mut full_seq: Vec<u32> = Vec::with_capacity(prompt_ids.len() + max_tokens + 8);
@@ -1992,6 +2068,19 @@ fn run_ds1214_worker_loop(
                         finish_reason = reason.to_string();
                         break;
                     }
+                    let mut cancel_buf = [0u8; 4];
+                    if rank == 0 && (stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+                        || reply_tx.as_ref().is_some_and(|tx| tx.is_closed()))
+                    {
+                        cancel_buf = 1u32.to_le_bytes();
+                    }
+                    if let Some(grp) = &mut runner.rdma {
+                        rdma_bcast_bytes(grp, &mut cancel_buf, 4);
+                    }
+                    if matches!(round_action(u32::from_le_bytes(cancel_buf) != 0, None), RoundAction::Cancel) {
+                        cancelled = true;
+                        break;
+                    }
                 }
                 // Flush any deferred DSpark KV rows at end of response so multi-turn prefix reuse stays 100% exact!
                 if pending_prev_n > 0 {
@@ -2036,6 +2125,19 @@ fn run_ds1214_worker_loop(
                         emit_tok(&stream_tx, nt);
                     }
                     cur_tok = nt;
+                    let mut cancel_buf = [0u8; 4];
+                    if rank == 0 && (stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+                        || reply_tx.as_ref().is_some_and(|tx| tx.is_closed()))
+                    {
+                        cancel_buf = 1u32.to_le_bytes();
+                    }
+                    if let Some(grp) = &mut runner.rdma {
+                        rdma_bcast_bytes(grp, &mut cancel_buf, 4);
+                    }
+                    if matches!(round_action(u32::from_le_bytes(cancel_buf) != 0, None), RoundAction::Cancel) {
+                        cancelled = true;
+                        break;
+                    }
                 }
             }
         }
@@ -2046,7 +2148,7 @@ fn run_ds1214_worker_loop(
         } else {
             0.0
         };
-        if rank == 0 {
+        if rank == 0 && !cancelled {
             let timings = Timings {
                 prompt_tokens: prompt_ids.len(),
                 cached_prefix_tokens: reuse_len,
@@ -2080,6 +2182,8 @@ fn run_ds1214_worker_loop(
             } else if let Some(tx) = reply_tx {
                 let _ = tx.send(gen_out);
             }
+        } else if rank == 0 {
+            eprintln!("[fuego] cancelled DeepSeek request");
         }
     }
 }
@@ -2745,6 +2849,66 @@ mod tests {
         ))
     }
 
+    fn abandoned_batch_req(slot_id: usize, stream: bool) -> BatchReq {
+        let (stream_tx, reply_tx) = if stream {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            drop(rx);
+            (Some(tx), None)
+        } else {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            drop(rx);
+            (None, Some(tx))
+        };
+        BatchReq {
+            slot_id,
+            prompt_tokens: 1,
+            cached_prefix_tokens: 0,
+            max_tokens: 8,
+            use_spec: true,
+            ignore_eos: false,
+            kv_len: 1,
+            cur_tok: 1,
+            out_ids: vec![1],
+            prefill_ms: 0.0,
+            t_dec: Instant::now(),
+            rounds: 0,
+            peak_accept_width: 0,
+            draft_ms: 0.0,
+            verify_ms: 0.0,
+            stream_tx,
+            reply_tx,
+        }
+    }
+
+    #[test]
+    fn ds_batch_rows_keep_plain_slots_to_one_token() {
+        assert_eq!(
+            batch_row_plan(&[true, false, true, true], 5),
+            vec![(0, 0, 6), (1, 6, 1), (2, 7, 6), (3, 13, 6)]
+        );
+        assert_eq!(batch_row_plan(&[false, false, false, false], 5), vec![
+            (0, 0, 1), (1, 1, 1), (2, 2, 1), (3, 3, 1)
+        ]);
+        assert_eq!(batch_row_plan(&[true, true, true], 5), vec![(0, 0, 6), (1, 6, 6), (2, 12, 6)]);
+    }
+
+    #[test]
+    fn ds_abandoned_active_requests_release_their_slots() {
+        for stream in [false, true] {
+            let mut active = vec![abandoned_batch_req(0, stream)];
+            let mut free_slots = Vec::new();
+            assert_eq!(remove_abandoned_ds(&mut active, &mut free_slots), 1);
+            assert!(active.is_empty());
+            assert_eq!(free_slots, [0]);
+        }
+
+        let mut active = vec![abandoned_batch_req(0, true), abandoned_batch_req(1, false)];
+        let mut free_slots = Vec::new();
+        assert_eq!(remove_abandoned_ds(&mut active, &mut free_slots), 2);
+        assert!(active.is_empty());
+        assert_eq!(free_slots, [0, 1]);
+    }
+
     #[test]
     fn ds_greedy_draft_gain_selects_short_or_full_trunk() {
         let margins = [0.0; 5];
@@ -3014,6 +3178,7 @@ mod tests {
                     prompt_tokens: 4,
                     cached_prefix_tokens: 0,
                     max_tokens: 3,
+                    use_spec: true,
                     ignore_eos: false,
                     kv_len: 4,
                     cur_tok: 29,
@@ -3064,7 +3229,7 @@ mod tests {
             for job in job_rx {
                 let mut req = BatchReq {
                     slot_id: 0, prompt_tokens: job.prompt_ids.len(), cached_prefix_tokens: 0,
-                    max_tokens: job.max_tokens, ignore_eos: job.ignore_eos, kv_len: job.prompt_ids.len(),
+                    max_tokens: job.max_tokens, use_spec: job.use_spec, ignore_eos: job.ignore_eos, kv_len: job.prompt_ids.len(),
                     cur_tok: 100, out_ids: Vec::new(), prefill_ms: 0.0, t_dec: Instant::now(),
                     rounds: 1, peak_accept_width: 0, draft_ms: 0.0, verify_ms: 0.0,
                     stream_tx: job.stream_tx, reply_tx: job.reply_tx,
@@ -3113,6 +3278,7 @@ mod tests {
                 prompt_tokens: prompt.len(),
                 cached_prefix_tokens,
                 max_tokens: 2,
+                use_spec: speculative,
                 ignore_eos: false,
                 kv_len: prompt.len() + 1,
                 cur_tok: 43,
