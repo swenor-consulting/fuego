@@ -206,14 +206,31 @@ impl Pass {
     }
 
     /// Advance the carried FP32 state and replace each velocity with its
-    /// clean estimate for the next update's history.
+    /// clean estimate for the next update's history. A length mismatch leaves
+    /// both state and velocity buffers unchanged.
     pub fn advance(
         &self,
         state: Streams<&mut [f32]>,
         model_audio: &[f32],
         velocity: Streams<&mut [f32]>,
         previous: Streams<&[f32]>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), String> {
+        let video = state.video.len();
+        let audio = state.audio.len();
+        for (slice, expected, actual) in [
+            ("video velocity", video, velocity.video.len()),
+            ("video previous estimate", video, previous.video.len()),
+            ("audio velocity", audio, velocity.audio.len()),
+            ("audio previous estimate", audio, previous.audio.len()),
+            ("prepared audio", audio, model_audio.len()),
+        ] {
+            if actual != expected {
+                return Err(format!(
+                    "H3 {slice} length mismatch: expected {expected}, found {actual}"
+                ));
+            }
+        }
+
         let sigma = self.sigma;
         if !advance(
             self.update,
@@ -222,7 +239,7 @@ impl Pass {
             previous.video,
             |x, u, _| x + sigma * u,
         ) {
-            return Err("nonfinite H3 video estimate");
+            return Err("nonfinite H3 video estimate".into());
         }
         let audio_velocity_scale = round_model_input(1.0 + 3.0 * self.noise.audio);
         if !advance(
@@ -239,7 +256,7 @@ impl Pass {
                 x - carried_velocity * sigma
             },
         ) {
-            return Err("nonfinite H3 audio estimate");
+            return Err("nonfinite H3 audio estimate".into());
         }
         Ok(())
     }

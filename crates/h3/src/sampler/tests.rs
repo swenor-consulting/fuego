@@ -215,6 +215,81 @@ fn clean_uses_sampler_sigma_and_bf16_velocity_in_carried_coordinates() {
     assert_eq!(audio_velocity[0].to_bits(), 0x40d6eaeb);
 }
 
+fn assert_shape_error_without_mutation(
+    previous_video: &[f32],
+    model_audio: &[f32],
+    audio_velocity_len: usize,
+    expected_error: &str,
+) {
+    let pass = Schedule::new(Passes::Eight).pass(1).unwrap();
+    let mut video = [0.25_f32, -0.0];
+    let mut audio = [1.25_f32, -0.5];
+    let mut video_velocity = [1.0_f32, -0.125];
+    let mut audio_velocity = [0.5_f32, 0.125];
+    let before = [
+        video.map(f32::to_bits),
+        audio.map(f32::to_bits),
+        video_velocity.map(f32::to_bits),
+        audio_velocity.map(f32::to_bits),
+    ];
+
+    let result = pass.advance(
+        Streams {
+            video: &mut video,
+            audio: &mut audio,
+        },
+        model_audio,
+        Streams {
+            video: &mut video_velocity,
+            audio: &mut audio_velocity[..audio_velocity_len],
+        },
+        Streams {
+            video: previous_video,
+            audio: &[0.0, 0.0],
+        },
+    );
+    assert_eq!(result.unwrap_err(), expected_error);
+    assert_eq!(
+        [
+            video.map(f32::to_bits),
+            audio.map(f32::to_bits),
+            video_velocity.map(f32::to_bits),
+            audio_velocity.map(f32::to_bits),
+        ],
+        before,
+    );
+}
+
+#[test]
+fn rejects_short_previous_estimate_without_mutating_streams() {
+    assert_shape_error_without_mutation(
+        &[0.125],
+        &[1.0, -0.5],
+        2,
+        "H3 video previous estimate length mismatch: expected 2, found 1",
+    );
+}
+
+#[test]
+fn rejects_short_prepared_audio_without_mutating_streams() {
+    assert_shape_error_without_mutation(
+        &[0.125, 0.0],
+        &[1.0],
+        2,
+        "H3 prepared audio length mismatch: expected 2, found 1",
+    );
+}
+
+#[test]
+fn rejects_short_velocity_without_mutating_streams() {
+    assert_shape_error_without_mutation(
+        &[0.125, 0.0],
+        &[1.0, -0.5],
+        1,
+        "H3 audio velocity length mismatch: expected 2, found 1",
+    );
+}
+
 #[test]
 fn final_audio_uses_euler_bits_before_returning_to_its_original_coordinate() {
     struct Terminal;
