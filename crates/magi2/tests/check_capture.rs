@@ -317,6 +317,8 @@ fn original_limits_use_larger_scatter_and_bf16_spacing_without_a_pack() {
     let scatter = &receipt["scatter"];
     assert_eq!(scatter["tap.mhc_attn.post"]["b_math_vs_a"], json!({"rel_l2": 0.5, "max_abs": 1.0}));
     assert_eq!(scatter["tap.mhc_attn.post"]["a_vs_fp32"], json!({"rel_l2": 0.5, "max_abs": 2.0}));
+    assert_eq!(scatter["tap.mhc_attn.res"]["bf16_a_max_abs"], 256.0);
+    assert_eq!(scatter["tap.moe.router_ids"]["bf16_a_max_abs"], 7.0);
     let limits = &receipt["limits"];
     assert_eq!(limits["tap.mhc_attn.post"], json!({"rel_l2": 0.625, "max_abs": 2.5}));
     assert_eq!(limits["tap.mhc_attn.res"], json!({"rel_l2": 0.0, "max_abs": 2.0}));

@@ -838,6 +838,7 @@ pub fn write_original_limits(
             OriginalScatter {
                 b_math_vs_a: c.math.metrics(tap),
                 a_vs_fp32: c.fp32.metrics(tap),
+                bf16_a_max_abs: c.bf16_a_max_abs,
                 bf16_max_abs_floor: c.bf16_step,
             },
         );
@@ -880,6 +881,7 @@ struct OriginalLimits<'a> {
 struct OriginalScatter {
     b_math_vs_a: Metrics,
     a_vs_fp32: Metrics,
+    bf16_a_max_abs: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     bf16_max_abs_floor: Option<f64>,
 }
@@ -923,7 +925,7 @@ impl Capture {
         rows: usize,
         tap: Tap,
         candidate: Option<&[u8]>,
-        include_bf16_step: bool,
+        summarize_a: bool,
     ) -> Result<Comparison, String> {
         let name = tap.name();
         let [a, math, fp32] = references;
@@ -933,8 +935,7 @@ impl Capture {
         // Chunk by logical elements, keeping top-k groups whole despite different element sizes.
         const BLOCK: usize = 4096;
         let count = rows * tap.row_shape().iter().product::<usize>();
-        let measure_bf16_step = include_bf16_step && ka == Kind::Bf16;
-        let mut largest_a_bits = 0u16;
+        let mut bf16_a_max_abs = 0.0f64;
         let mut buffers = [[0; BLOCK * 8]; 3];
         let [mut candidate_a, mut candidate_fp32, mut math_a, mut a_fp32] =
             [Accumulator::default(); 4];
@@ -958,6 +959,12 @@ impl Capture {
                     let offset = i * group_bytes;
                     let group = (start / MOE_TOP_K) + i;
                     let a = id_set(&va[offset..offset + group_bytes], ka, "bf16_a", group)?;
+                    if summarize_a {
+                        // id_set either rejects the group or sets MOE_TOP_K distinct bits.
+                        let word = a.iter().rposition(|&bits| bits != 0).unwrap();
+                        let largest = word * 64 + (63 - a[word].leading_zeros() as usize);
+                        bf16_a_max_abs = bf16_a_max_abs.max(largest as f64);
+                    }
                     let b = id_set(&vb[offset..offset + group_bytes], kb, "bf16_b_math", group)?;
                     let f = id_set(&vf[offset..offset + group_bytes], kf, "fp32", group)?;
                     if let Some(vc) = vc {
@@ -987,14 +994,11 @@ impl Capture {
                         ))
                     }
                 };
-                if measure_bf16_step {
-                    for word in va.chunks_exact(2) {
-                        let bits = u16::from_le_bytes([word[0], word[1]]) & 0x7fff;
-                        largest_a_bits = largest_a_bits.max(bits);
-                    }
-                }
                 for i in 0..n {
                     let a = decode(va, ka, i, "bf16_a")?;
+                    if summarize_a {
+                        bf16_a_max_abs = bf16_a_max_abs.max(a.abs());
+                    }
                     let b = decode(vb, kb, i, "bf16_b_math")?;
                     let f = decode(vf, kf, i, "fp32")?;
                     if let Some(vc) = vc {
@@ -1022,9 +1026,10 @@ impl Capture {
             }),
             math: finish(math_a),
             fp32: finish(a_fp32),
-            bf16_step: measure_bf16_step.then(|| {
+            bf16_a_max_abs,
+            bf16_step: (summarize_a && ka == Kind::Bf16).then(|| {
                 // The subnormal and lowest normal binades share the same spacing.
-                let exponent = i32::from((largest_a_bits >> 7).max(1));
+                let exponent = (((bf16_a_max_abs as f32).to_bits() >> 23) as i32).max(1);
                 2f64.powi(exponent - 127 - 7)
             }),
         })
@@ -1145,6 +1150,7 @@ struct Comparison {
     candidate: Option<Candidate>,
     math: Distance,
     fp32: Distance,
+    bf16_a_max_abs: f64,
     bf16_step: Option<f64>,
 }
 
