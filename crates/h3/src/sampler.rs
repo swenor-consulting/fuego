@@ -61,20 +61,49 @@ const fn noise(video: u32, audio: u32) -> NoiseLevels {
     }
 }
 
+// Measured FP32 factors from the original GPU for interior passes, in order
+// (state weight, step, current clean weight, previous clean weight).
+// Recomputing on the CPU changes bits in the transcendental results and
+// consequently in the state update.
+const FOUR_HISTORY: [History; 2] = [
+    history_bits(0x3f72df2d, 0x3d57a0f8, 0x3ff5870a, 0xbf71ad3a),
+    history_bits(0x3f5dddde, 0x3e128906, 0x400e9ca9, 0xbfa5f5f1),
+];
+const EIGHT_HISTORY: [History; 6] = [
+    history_bits(0x3f7c0bdd, 0x3c7f023f, 0x3fd2befc, 0xbf27795a),
+    history_bits(0x3f7a94fe, 0x3caf3c9b, 0x3fd5f9b5, 0xbf2eab63),
+    history_bits(0x3f781f82, 0x3d0002ab, 0x3fda8ee5, 0xbf39134a),
+    history_bits(0x3f73831e, 0x3d4cd7bc, 0x3fe19436, 0xbf49742e),
+    history_bits(0x3f693e95, 0x3dbea62e, 0x3fedbdd4, 0xbf67098e),
+    history_bits(0x3f4a1af2, 0x3e720feb, 0x40043723, 0xbf966f4f),
+];
+
+const fn history_bits(state: u32, step: u32, current: u32, prior: u32) -> History {
+    History {
+        state: f32::from_bits(state),
+        step: f32::from_bits(step),
+        current: f32::from_bits(current),
+        prior: f32::from_bits(prior),
+    }
+}
+
 pub struct Schedule {
     sampler_video: &'static [f32],
     model_noise: &'static [NoiseLevels],
+    history: &'static [History],
 }
 
 impl Schedule {
     pub fn new(passes: Passes) -> Self {
-        let (sampler_video, model_noise): (&[f32], &[NoiseLevels]) = match passes {
-            Passes::Four => (&FOUR_SAMPLER_VIDEO, &FOUR_MODEL_NOISE),
-            Passes::Eight => (&EIGHT_SAMPLER_VIDEO, &EIGHT_MODEL_NOISE),
-        };
+        let (sampler_video, model_noise, history): (&[f32], &[NoiseLevels], &[History]) =
+            match passes {
+                Passes::Four => (&FOUR_SAMPLER_VIDEO, &FOUR_MODEL_NOISE, &FOUR_HISTORY),
+                Passes::Eight => (&EIGHT_SAMPLER_VIDEO, &EIGHT_MODEL_NOISE, &EIGHT_HISTORY),
+            };
         Self {
             sampler_video,
             model_noise,
+            history,
         }
     }
 
@@ -114,11 +143,19 @@ impl Schedule {
     pub fn pass(&self, index: usize) -> Option<Pass> {
         let pair = self.sampler_video.get(index..)?.windows(2).next()?;
         let (sigma, next) = (pair[0], pair[1]);
-        let prior = index.checked_sub(1).map(|p| self.sampler_video[p]);
+        let update = match index.checked_sub(1).and_then(|i| self.history.get(i)) {
+            Some(&factors) => Update::History(factors),
+            // Retain the divide and multiply at terminal zero: assigning
+            // clean would change the last bits of some elements.
+            None => Update::Euler {
+                sigma,
+                delta: next - sigma,
+            },
+        };
         Some(Pass {
             sigma,
             noise: self.model_noise[index],
-            update: Update::new(prior, sigma, next),
+            update,
         })
     }
 }
@@ -294,53 +331,32 @@ pub fn sample<S: Step>(
 }
 
 #[derive(Clone, Copy)]
+struct History {
+    state: f32,
+    step: f32,
+    current: f32,
+    prior: f32,
+}
+
+#[derive(Clone, Copy)]
 enum Update {
-    Euler {
-        sigma: f32,
-        delta: f32,
-    },
-    History {
-        step: f32,
-        decay: f32,
-        current: f32,
-        prior: f32,
-    },
+    Euler { sigma: f32, delta: f32 },
+    History(History),
 }
 
 impl Update {
-    fn new(previous: Option<f32>, sigma: f32, next: f32) -> Self {
-        // At terminal zero the original still divides by sigma and multiplies
-        // by the delta in FP32; assigning clean can change the last bits.
-        if let Some(previous) = previous.filter(|_| next != 0.0) {
-            let log_sigma = sigma.ln();
-            let step = log_sigma - next.ln();
-            let spacing = (log_sigma - previous.ln()) / step;
-            let phi1 = (-step).exp_m1() / -step;
-            let phi2 = (phi1 - 1.0) / -step;
-            let prior = phi2 / spacing;
-            Self::History {
-                step,
-                decay: (-step).exp(),
-                current: phi1 - prior,
-                prior,
-            }
-        } else {
-            Self::Euler {
-                sigma,
-                delta: next - sigma,
-            }
-        }
-    }
-
     fn apply(self, x: f32, clean: f32, previous: f32) -> f32 {
         match self {
             Self::Euler { sigma, delta } => x + (x - clean) / sigma * delta,
-            Self::History {
-                step,
-                decay,
-                current,
-                prior,
-            } => decay * x + step * (current * clean + prior * previous),
+            Self::History(factors) => {
+                // Keep each FP32 operation separate: sum the two clean
+                // products before multiplying by the step. No fused multiply-add.
+                let carried = factors.state * x;
+                let current = factors.current * clean;
+                let prior = factors.prior * previous;
+                let correction = factors.step * (current + prior);
+                carried + correction
+            }
         }
     }
 }

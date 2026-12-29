@@ -207,10 +207,12 @@ sampler video sigma grid and calls a supplied `Step` once per pass.
 The model receives the independently rounded video/audio conditioning
 levels and returns `clean − noise` velocities in the order of its input.
 The sampler implements the four-/eight-pass H3 turbo recipe: Euler at the
-first and last pass, and an exponential history update in between. Both
-streams use the sampler video grid. Audio velocity is converted to the carried
-coordinate with separately rounded BF16 products and sum before the FP32
-clean estimate. Returned audio is scaled by one quarter; video is unchanged.
+first and last pass, and an exponential history update in between. The history
+uses the measured FP32 GPU factors for each grid rather than recomputing
+transcendentals on the CPU. Both streams use the sampler video grid. Audio
+velocity is converted to the carried coordinate with separately rounded BF16
+products and sum before the FP32 clean estimate. Returned audio is scaled by
+one quarter; video is unchanged.
 This is not the Diffusers Euler sampler. The CPU tests check both trajectories
 against independently calculated inputs and velocities. The library does not
 provide a denoiser, encoder, decoder or film-file command.

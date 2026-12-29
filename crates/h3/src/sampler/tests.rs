@@ -54,6 +54,58 @@ fn observed_sampler_and_model_grids_have_distinct_bit_exact_contracts() {
     assert!(Schedule::from_video_sigmas(&[1.0, 0.0]).is_err());
 }
 
+#[test]
+fn measured_history_factors_agree_with_independent_fp64_calculation() {
+    // Relative to an all-FP64 evaluation rounded only at the end, the
+    // observed FP32 tables stay within 1 ULP for state/step and 23/47
+    // for the two clean weights. Cancellation in (phi1 - 1) and division
+    // by the small step amplify FP32 error: even a one-ULP expm1 change
+    // can shift phi2 by 28 ULPs before the weights are formed.
+    for passes in [Passes::Four, Passes::Eight] {
+        let schedule = Schedule::new(passes);
+        let sigmas = schedule.sampler_video();
+        for (i, &factors) in schedule.history.iter().enumerate() {
+            let time = |j| -f64::from(sigmas[j]).ln();
+            let t = time(i + 1);
+            let step = time(i + 2) - t;
+            let spacing = (time(i) - t) / step;
+            let phi1 = (-step).exp_m1() / -step;
+            let phi2 = (phi1 - 1.0) / -step;
+            let prior = phi2 / spacing;
+            for (name, actual, reference, ulps) in [
+                ("state weight", factors.state, (-step).exp(), 1),
+                ("step", factors.step, step, 1),
+                ("current clean weight", factors.current, phi1 - prior, 23),
+                ("prior clean weight", factors.prior, prior, 47),
+            ] {
+                let distance = actual.to_bits().abs_diff((reference as f32).to_bits());
+                assert!(
+                    distance <= ulps,
+                    "{passes:?} pass {} {name}: {distance} ULPs",
+                    i + 1
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn first_history_pass_uses_the_measured_state_weight_not_cpu_exp() {
+    let update = Schedule::new(Passes::Four).pass(1).unwrap().update;
+    // With only the carried state nonzero, CPU expf yields 0x3f72df2e.
+    assert_eq!(update.apply(1.0, 0.0, 0.0).to_bits(), 0x3f72df2d);
+}
+
+#[test]
+fn history_rounds_correction_before_adding_to_carried_state() {
+    let update = Schedule::new(Passes::Four).pass(1).unwrap().update;
+    let x = f32::from_bits(0xbf11e4fc);
+    let clean = f32::from_bits(0xbf917f9c);
+    let prior = f32::from_bits(0x3fd76e69);
+    // Fusing the final h * sum + carried changes this result to 0xbf3d35f7.
+    assert_eq!(update.apply(x, clean, prior).to_bits(), 0xbf3d35f8);
+}
+
 struct Varying(usize);
 
 impl Step for Varying {
@@ -120,6 +172,7 @@ fn model_audio_rounds_before_scaling_and_uses_the_model_video_level() {
     let schedule = Schedule {
         sampler_video: &SAMPLER_VIDEO,
         model_noise: &MODEL_NOISE,
+        history: &[],
     };
     sample(
         &mut Witness,
@@ -186,6 +239,7 @@ fn final_audio_uses_euler_bits_before_returning_to_its_original_coordinate() {
     let schedule = Schedule {
         sampler_video: &SAMPLER_VIDEO,
         model_noise: &MODEL_NOISE,
+        history: &[],
     };
     let returned = sample(
         &mut Terminal,
