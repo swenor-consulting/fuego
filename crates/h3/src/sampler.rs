@@ -198,11 +198,20 @@ impl Pass {
         self.noise
     }
 
-    pub fn prepare_audio(&self, carried: &[f32], model_input: &mut [f32]) {
+    /// Prepare audio model inputs, leaving the destination unchanged on a length mismatch.
+    pub fn prepare_audio(&self, carried: &[f32], model_input: &mut [f32]) -> Result<(), String> {
+        if carried.len() != model_input.len() {
+            return Err(format!(
+                "H3 audio source length mismatch: expected {}, found {}",
+                model_input.len(),
+                carried.len()
+            ));
+        }
         let scale = round_model_input(self.noise.audio / self.noise.video);
         for (input, &x) in model_input.iter_mut().zip(carried) {
             *input = round_model_input(round_model_input(x) * scale);
         }
+        Ok(())
     }
 
     /// Advance the carried FP32 state and replace each velocity with its
@@ -305,7 +314,7 @@ pub fn sample<S: Step>(
     let passes = schedule.sampler_video().len() - 1;
     for i in 0..passes {
         let pass = schedule.pass(i).unwrap();
-        pass.prepare_audio(&state.audio, &mut model_audio);
+        pass.prepare_audio(&state.audio, &mut model_audio)?;
         step.predict(
             StepInput {
                 carried: Streams {

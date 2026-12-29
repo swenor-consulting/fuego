@@ -237,6 +237,11 @@ vectors are flattened in original latent order:
 - `clean`: FP32 clean estimate in carried coordinates, before the state update.
 - `after`: carried FP32 post-update state, including at the terminal pass.
 
+The trace also requires `returned.video` (`F32 [VIDEO_ELEMENTS]`) and
+`returned.audio` (`F32 [AUDIO_ELEMENTS]`). Record both directly at the
+original sampler's return boundary, with audio already in its returned
+coordinates. Do not derive either tensor from a pass's `after` tensor.
+
 The checker verifies and replays one bounded in-memory snapshot of the file.
 The sampler trace header is limited to 16 KiB; block fixtures retain their
 8 KiB limit.
@@ -247,4 +252,7 @@ checker requires exact model input, velocity rounding, clean estimate, carried
 update and pass handoff; it prints per-stream exact counts and largest
 absolute differences rather than latent values. A nonexact interior update
 fails admission rather than selecting a tolerance. If every pass matches, a
-separate uninterrupted run checks the exact returned video and uncarried audio.
+separate uninterrupted run compares its returned video and uncarried audio
+bit for bit with `returned.video` and `returned.audio`, without scaling the
+recorded reference. It reports exact counts and largest absolute differences
+for both returned streams.

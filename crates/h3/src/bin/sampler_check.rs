@@ -102,6 +102,21 @@ fn verify_trajectory(
     video_len: usize,
     audio_len: usize,
 ) -> Result<(), String> {
+    let recorded = [
+        (
+            "returned.video",
+            fixture.tensor("returned.video", "F32", &[video_len])?,
+        ),
+        (
+            "returned.audio",
+            fixture.tensor("returned.audio", "F32", &[audio_len])?,
+        ),
+    ];
+    for (name, bytes) in recorded {
+        if values(bytes).any(|x| !x.is_finite()) {
+            return Err(format!("nonfinite sampler trace recording {name}"));
+        }
+    }
     let pair = || Streams {
         video: vec![0.0; video_len],
         audio: vec![0.0; audio_len],
@@ -140,7 +155,8 @@ fn verify_trajectory(
             }
             trace_velocity(fixture, i, stream, velocity)?;
         }
-        pass.prepare_audio(&state.audio, &mut model_audio);
+        pass.prepare_audio(&state.audio, &mut model_audio)
+            .map_err(|e| format!("pass {i}: {e}"))?;
         let video = difference(
             state.video.iter().copied().map(round_model_input),
             values(tensor(fixture, i, "video", "model_input", video_len)?),
@@ -204,23 +220,30 @@ fn verify_trajectory(
         ));
     }
 
-    // Only after every teacher-forced pass is exact, verify that a free run
-    // returns both streams, converting carried audio to original coordinates.
+    // Compare the free run's outputs with the original sampler's independent
+    // recording, not with the terminal carried state used for pass checks.
     for (stream, current) in [("video", &mut state.video), ("audio", &mut state.audio)] {
         let first = tensor(fixture, 0, stream, "before", current.len())?;
         load(current, first)?;
     }
     let mut replay = Replay { fixture, pass: 0 };
     let returned = sample(&mut replay, &(), schedule, state)?;
-    for (stream, actual, scale) in [
-        ("video", &returned.video, 1.0),
-        ("audio", &returned.audio, 0.25),
-    ] {
-        let expected =
-            values(tensor(fixture, last, stream, "after", actual.len())?).map(|x| x * scale);
-        if difference(actual.iter().copied(), expected).exact != actual.len() {
-            return Err(format!("sampler free-run output bits mismatch, {stream}"));
+    let mut mismatch = None;
+    for ((name, expected), actual) in recorded.into_iter().zip([&returned.video, &returned.audio]) {
+        let len = actual.len();
+        let d = difference(actual.iter().copied(), values(expected));
+        println!(
+            "free run vs {name}: {}/{len} exact, max abs diff {:.9e}",
+            d.exact, d.max_abs
+        );
+        if d.exact != len {
+            mismatch.get_or_insert(name);
         }
+    }
+    if let Some(name) = mismatch {
+        return Err(format!(
+            "sampler free-run output bits mismatch against recorded {name}"
+        ));
     }
     println!(
         "matched {} passes and free-run output bit for bit",
@@ -272,7 +295,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
         elements(audio_len, MAX_ROWS * 32)?,
     );
     let levels = schedule.sampler_video().len();
-    let payload = 4 * (levels * 3 + (levels - 1) * 6 * (video_len + audio_len));
+    let payload = 4 * (levels * 3 + ((levels - 1) * 6 + 1) * (video_len + audio_len));
     let fixture = Snapshot::open_sampler_snapshot(
         Path::new(path),
         digest.to_str().ok_or("invalid trace SHA-256")?,

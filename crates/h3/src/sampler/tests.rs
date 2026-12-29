@@ -194,7 +194,7 @@ fn clean_uses_sampler_sigma_and_bf16_velocity_in_carried_coordinates() {
     let mut video_velocity = [1.0];
     let mut audio_velocity = [0.5];
     let mut model_audio = [0.0];
-    pass.prepare_audio(&audio, &mut model_audio);
+    pass.prepare_audio(&audio, &mut model_audio).unwrap();
     pass.advance(
         Streams {
             video: &mut video,
@@ -213,6 +213,23 @@ fn clean_uses_sampler_sigma_and_bf16_velocity_in_carried_coordinates() {
     .unwrap();
     assert_eq!(video_velocity[0].to_bits(), 0x3f7cfcfd);
     assert_eq!(audio_velocity[0].to_bits(), 0x40d6eaeb);
+}
+
+#[test]
+fn prepare_audio_rejects_mismatched_lengths_before_writing() {
+    let pass = Schedule::new(Passes::Four).pass(0).unwrap();
+    let mut destination = [-0.0f32, 1.25, -2.0];
+    let before = destination.map(f32::to_bits);
+    for source in [&[2.0, 3.0][..], &[2.0, 3.0, 4.0, 5.0][..]] {
+        assert_eq!(
+            pass.prepare_audio(source, &mut destination).unwrap_err(),
+            format!(
+                "H3 audio source length mismatch: expected 3, found {}",
+                source.len()
+            )
+        );
+        assert_eq!(destination.map(f32::to_bits), before);
+    }
 }
 
 fn assert_shape_error_without_mutation(
