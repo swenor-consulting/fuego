@@ -1,6 +1,6 @@
 # {{PROJECT}} OMP routing and operating rules
 
-Start at the worktree root so OMP loads `.omp/config.yml`. Main coordinates and never implements; it runs omp Opus 5.5 high. Main confirms each fresh Sol medium builder via `fleet --config {{FLEET_CONFIG}} launch TASK-N --slot SLOT`. Builders stay Run-unbound; the launch overlay pins model and effort without fallback. Independent reviewers use the unchanged unadvised overlay and pinned target policy.
+Start at the worktree root so OMP loads `.omp/config.yml`. Main coordinates and never implements; it runs Opus 5.6 `xhigh`. Main confirms each fresh Sol medium builder via `fleet --config {{FLEET_CONFIG}} launch TASK-N --slot SLOT`. Builders stay Run-unbound; the launch overlay pins model and effort without fallback. Independent reviewers use the unchanged unadvised overlay and pinned target policy.
 
 | When you are… | The rule that applies | Open |
 |---|---|---|

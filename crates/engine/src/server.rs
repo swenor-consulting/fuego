@@ -489,6 +489,30 @@ impl GenerateJob {
             || self.prompt_logprobs_tx.as_ref().is_some_and(|tx| tx.is_closed())
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoundAction {
+    Continue,
+    Finish,
+    Cancel,
+}
+
+fn round_action(abandoned: bool, finish_reason: Option<&str>) -> RoundAction {
+    if abandoned {
+        RoundAction::Cancel
+    } else if finish_reason.is_some() {
+        RoundAction::Finish
+    } else {
+        RoundAction::Continue
+    }
+}
+pub(crate) fn request_abandoned(
+    stream_tx: &Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
+    reply_tx: &Option<tokio::sync::oneshot::Sender<GenerateOut>>,
+) -> bool {
+    stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+        || reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
+}
+
 
 struct MuseSampleRng {
     state: u64,
@@ -711,10 +735,14 @@ impl EngineWorker {
         ignore_eos: bool,
         cache_salt: &Option<String>,
         stream_tx: &Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
-    ) -> GenerateOut {
+        reply_tx: &Option<tokio::sync::oneshot::Sender<GenerateOut>>,
+    ) -> Option<GenerateOut> {
         let prompt_len = prompt_ids.len().min(self.target.max_seq.saturating_sub(max_tokens + 32));
         let prompt = &prompt_ids[..prompt_len];
         let is_tp = self.target.tp_size >= 2;
+        if request_abandoned(stream_tx, reply_tx) {
+            return None;
+        }
         let is_sampled = temperature > 1e-4;
         let eff_top_p = if top_p.is_finite() { top_p.clamp(1e-4, 1.0) } else { 1.0 };
         let mut rng = if let Some(s) = seed {
@@ -767,19 +795,40 @@ impl EngineWorker {
                         let probs = self.sample_nucleus_tp(1, temperature, eff_top_p);
                         cur = muse_sample_from_probs(&probs[0], &mut rng);
                     }
-                    if Self::is_stop(cur, ignore_eos) {
-                        finish_reason = "stop".to_string();
-                        break;
+                    let round_end = if Self::is_stop(cur, ignore_eos) {
+                        Some("stop")
+                    } else {
+                        out.push(cur);
+                        Self::emit_tok(stream_tx, cur);
+                        None
+                    };
+                    match round_action(
+                        request_abandoned(stream_tx, reply_tx),
+                        round_end,
+                    ) {
+                        RoundAction::Cancel => {
+                            self.cached_tokens.clear();
+                            return None;
+                        }
+                        RoundAction::Finish => {
+                            finish_reason = round_end.unwrap().to_string();
+                            break;
+                        }
+                        RoundAction::Continue => {}
                     }
-                    out.push(cur);
-                    Self::emit_tok(stream_tx, cur);
                 }
+            }
+            if stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+                || reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
+            {
+                self.cached_tokens.clear();
+                return None;
             }
             // Invalidate cache after AR (drafter KV wasn't updated) so next spec turn refreshes cleanly
             self.cached_tokens.clear();
             let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
             let tps = if decode_ms > 0.0 { out.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
-            return GenerateOut {
+            return Some(GenerateOut {
                 timings: Timings {
                     prompt_tokens: prompt.len(),
                     cached_prefix_tokens: reuse_len,
@@ -797,7 +846,7 @@ impl EngineWorker {
                 },
                 token_ids: out,
                 finish_reason,
-            };
+            });
         }
 
         // 2. Exact full-vocabulary lossless speculative rejection sampling (TP1, TP2, TP3, TP4; temperature > 0)
@@ -827,6 +876,7 @@ impl EngineWorker {
             let mut total_acc = 0usize;
             let mut draft_ms = 0.0f64;
             let mut verify_ms = 0.0f64;
+            let mut cancelled = false;
 
             if Self::is_stop(first_tok, ignore_eos) {
                 finish_reason = "stop".to_string();
@@ -893,16 +943,29 @@ impl EngineWorker {
                     kv_len += n_commit;
                     rounds += 1;
                     total_acc += n_commit;
-                    if let Some(reason) = end {
-                        finish_reason = reason.to_string();
-                        break;
+                    match round_action(
+                        request_abandoned(stream_tx, reply_tx),
+                        end,
+                    ) {
+                        RoundAction::Cancel => {
+                            cancelled = true;
+                            break;
+                        }
+                        RoundAction::Finish => {
+                            finish_reason = end.unwrap().to_string();
+                            break;
+                        }
+                        RoundAction::Continue => {}
                     }
                 }
             }
             self.set_cached_sequence(committed_seq, reuse_len, cache_salt.clone());
+            if cancelled {
+                return None;
+            }
             let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
             let tps = if decode_ms > 0.0 { out.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
-            return GenerateOut {
+            return Some(GenerateOut {
                 timings: Timings {
                     prompt_tokens: prompt.len(),
                     cached_prefix_tokens: reuse_len,
@@ -920,7 +983,7 @@ impl EngineWorker {
                 },
                 token_ids: out,
                 finish_reason,
-            };
+            });
         }
 
         // 3. Dedicated 3-Tier Early Layer-49 Dual-Drafter Saguaro path (TP2 + saguaro-worker + local fallback!)
@@ -949,6 +1012,7 @@ impl EngineWorker {
             let mut total_acc = 0usize;
             let mut draft_ms = 0.0f64;
             let mut verify_ms = 0.0f64;
+            let mut cancelled = false;
 
             if Self::is_stop(first_tok, ignore_eos) {
                 finish_reason = "stop".to_string();
@@ -1024,8 +1088,18 @@ impl EngineWorker {
 
                     let next_tok = target_preds[n_match];
                     let end = Self::emit_speculative_round(&blk[1..n_commit], next_tok, ignore_eos, max_tokens, &mut out, stream_tx);
-                    if let Some(reason) = end {
-                        finish_reason = reason.to_string();
+                    match round_action(
+                        request_abandoned(stream_tx, reply_tx),
+                        end,
+                    ) {
+                        RoundAction::Cancel => {
+                            cancelled = true;
+                            break;
+                        }
+                        RoundAction::Finish => {
+                            finish_reason = end.unwrap().to_string();
+                        }
+                        RoundAction::Continue => {}
                     }
 
                     kv_len += n_commit;
@@ -1054,17 +1128,20 @@ impl EngineWorker {
                         blk = next_blk;
                         rounds += 1;
                     } else {
-                        self.saguaro.as_mut().unwrap().finish_sequence();
                         rounds += 1;
                         break;
                     }
                 }
+                self.saguaro.as_mut().unwrap().finish_sequence();
             }
             self.set_cached_sequence(committed_seq, reuse_len, cache_salt.clone());
+            if cancelled {
+                return None;
+            }
             let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
             let sag = self.saguaro.as_ref().unwrap();
             let tps = if decode_ms > 0.0 { out.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
-            return GenerateOut {
+            return Some(GenerateOut {
                 timings: Timings {
                     prompt_tokens: prompt.len(),
                     cached_prefix_tokens: reuse_len,
@@ -1082,7 +1159,7 @@ impl EngineWorker {
                 },
                 token_ids: out,
                 finish_reason,
-            };
+            });
         }
 
         // 4. Local DFlash2 greedy speculative decoding (TP1, TP2, TP3, or TP4, with full multi-turn prefix KV cache reuse!)
@@ -1109,6 +1186,7 @@ impl EngineWorker {
         let mut total_acc = 0usize;
         let mut draft_ms = 0.0f64;
         let mut verify_ms = 0.0f64;
+        let mut cancelled = false;
 
         if Self::is_stop(first_tok, ignore_eos) {
             finish_reason = "stop".to_string();
@@ -1161,16 +1239,35 @@ impl EngineWorker {
                 kv_len += n_commit;
                 rounds += 1;
                 total_acc += n_commit;
-                if let Some(reason) = end {
-                    finish_reason = reason.to_string();
-                    break;
+                match round_action(
+                    stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+                        || reply_tx.as_ref().is_some_and(|tx| tx.is_closed()),
+                    end,
+                ) {
+                    RoundAction::Cancel => {
+                        cancelled = true;
+                        break;
+                    }
+                    RoundAction::Finish => {
+                        finish_reason = end.unwrap().to_string();
+                        break;
+                    }
+                    RoundAction::Continue => {}
                 }
             }
         }
         self.set_cached_sequence(committed_seq, reuse_len, cache_salt.clone());
+        if cancelled {
+            return None;
+        }
+        if stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+            || reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
+        {
+            return None;
+        }
         let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
         let tps = if decode_ms > 0.0 { out.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
-        GenerateOut {
+        Some(GenerateOut {
             timings: Timings {
                 prompt_tokens: prompt.len(),
                 cached_prefix_tokens: reuse_len,
@@ -1188,7 +1285,7 @@ impl EngineWorker {
             },
             token_ids: out,
             finish_reason,
-        }
+        })
     }
 }
 
@@ -2480,6 +2577,11 @@ struct ActiveSeq {
 }
 
 impl ActiveSeq {
+    fn is_abandoned(&self) -> bool {
+        self.stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+            || self.reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
+    }
+
     fn apply_speculative_round(&mut self, matched: &[u32], next: u32, max_seq: usize) {
         let end = EngineWorker::emit_speculative_round(
             matched, next, self.ignore_eos, self.max_tokens, &mut self.out_ids, &self.stream_tx,
@@ -2538,6 +2640,59 @@ impl ActiveSeq {
     }
 }
 
+struct MuseReuse {
+    sequence: Vec<u32>,
+    cached_prefix: usize,
+    cache_salt: Option<String>,
+}
+
+struct MuseCleanup {
+    removed: usize,
+    slot0_reuse: Option<MuseReuse>,
+}
+
+fn cleanup_abandoned_muse(active: &mut Vec<ActiveSeq>, slot_busy: &mut [bool]) -> MuseCleanup {
+    let mut cleanup = MuseCleanup { removed: 0, slot0_reuse: None };
+    let mut i = 0;
+    while i < active.len() {
+        if active[i].is_abandoned() {
+            let seq = active.remove(i);
+            let slot_id = seq.slot_id;
+            if slot_id == 0 && seq.committed_seq.len() == seq.kv_len {
+                cleanup.slot0_reuse = Some(MuseReuse {
+                    sequence: seq.committed_seq,
+                    cached_prefix: seq.cached_prefix,
+                    cache_salt: seq.cache_salt,
+                });
+            }
+            slot_busy[slot_id] = false;
+            cleanup.removed += 1;
+        } else {
+            i += 1;
+        }
+    }
+    cleanup
+}
+
+fn remove_abandoned_prefilling_muse(
+    prefilling: &mut Vec<PrefillingSeq>,
+    slot_busy: &mut [bool],
+) -> usize {
+    let mut removed = 0;
+    let mut i = 0;
+    while i < prefilling.len() {
+        if request_abandoned(&prefilling[i].stream_tx, &prefilling[i].reply_tx)
+        {
+            let p = prefilling.remove(i);
+            slot_busy[p.slot_id] = false;
+            removed += 1;
+        } else {
+            i += 1;
+        }
+    }
+    removed
+}
+
 struct PrefillingSeq {
     slot_id: usize,
     priority: AgentPriority,
@@ -2579,6 +2734,21 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
 
         // An abandoned exclusive job would otherwise hold up everything behind it for its whole run.
         pending.retain(|job| !job.is_abandoned());
+
+        // Free abandoned slots before admitting this pass's drained jobs. Slot 0's completed
+        // prefix is saved before removal so a same-pass replacement can reuse it.
+        let cleanup = cleanup_abandoned_muse(&mut active, &mut slot_busy);
+        if let Some(reuse) = cleanup.slot0_reuse {
+            worker.set_cached_sequence(reuse.sequence, reuse.cached_prefix, reuse.cache_salt);
+        }
+        let removed_prefilling = remove_abandoned_prefilling_muse(&mut prefilling, &mut slot_busy);
+        if cleanup.removed + removed_prefilling > 0 {
+            eprintln!(
+                "[fuego] cancelled {} Muse request(s) before admission",
+                cleanup.removed + removed_prefilling
+            );
+        }
+
         // Stable, so equal priorities keep their arrival order.
         pending.make_contiguous().sort_by(|a, b| b.priority.cmp(&a.priority));
 
@@ -2595,7 +2765,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     let _ = lptx.send(res);
                     continue;
                 }
-                let out = worker.generate(
+                if let Some(out) = worker.generate(
                     &job.prompt_ids,
                     job.max_tokens,
                     job.temperature,
@@ -2605,11 +2775,15 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     job.ignore_eos,
                     &job.cache_salt,
                     &job.stream_tx,
-                );
-                if let Some(stx) = job.stream_tx {
-                    let _ = stx.send(StreamItem::Done(out));
-                } else if let Some(rtx) = job.reply_tx {
-                    let _ = rtx.send(out);
+                    &job.reply_tx,
+                ) {
+                    if let Some(stx) = job.stream_tx {
+                        let _ = stx.send(StreamItem::Done(out));
+                    } else if let Some(rtx) = job.reply_tx {
+                        let _ = rtx.send(out);
+                    }
+                } else {
+                    eprintln!("[fuego] cancelled Muse request");
                 }
                 continue;
             }
@@ -2677,6 +2851,13 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
         // By default drains admitted prefills before batched decode to minimize burst TTFT (set FUEGO_MUSE_INTERLEAVE_PREFILL=1
         // to interleave 1 decode step per prefill chunk).
         while !prefilling.is_empty() {
+            let removed = remove_abandoned_prefilling_muse(&mut prefilling, &mut slot_busy);
+            if removed > 0 {
+                eprintln!("[fuego] cancelled {removed} Muse request(s) during prefill");
+            }
+            if prefilling.is_empty() {
+                break;
+            }
             let mut budget_left = chunk_budget;
             let mut aligned_plan: Vec<(usize, usize, usize, usize, bool)> = Vec::new();
             let mut tail_plan: Option<(usize, usize, usize, usize, bool)> = None;
@@ -2760,6 +2941,13 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 finished_pis.sort_by(|a, b| b.0.cmp(&a.0));
                 for (pi, first_tok) in finished_pis {
                     let p = prefilling.remove(pi);
+                    let abandoned = p.stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+                        || p.reply_tx.as_ref().is_some_and(|tx| tx.is_closed());
+                    if abandoned {
+                        slot_busy[p.slot_id] = false;
+                        eprintln!("[fuego] cancelled Muse request after prefill");
+                        continue;
+                    }
                     let prefill_ms = p.prefill_start.elapsed().as_secs_f64() * 1000.0;
                     let prompt_len = p.prompt.len();
                     let mut seq = ActiveSeq {
@@ -3247,6 +3435,119 @@ pub(crate) async fn terminal_completion(response: Response, stream: bool) -> ser
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn abandoned_muse_seq(slot_id: usize, stream: bool) -> ActiveSeq {
+        let (stream_tx, reply_tx) = if stream {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            drop(rx);
+            (Some(tx), None)
+        } else {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            drop(rx);
+            (None, Some(tx))
+        };
+        ActiveSeq {
+            slot_id,
+            priority: AgentPriority::Normal,
+            use_spec: true,
+            ignore_eos: false,
+            cache_salt: None,
+            prompt_len: 1,
+            cached_prefix: 0,
+            max_tokens: 8,
+            kv_len: 1,
+            cur_tok: 1,
+            out_ids: vec![1],
+            committed_seq: vec![1],
+            prefill_ms: 0.0,
+            decode_start: Instant::now(),
+            rounds: 0,
+            total_acc: 0,
+            peak_spec_batch_width: 0,
+            peak_accept_width: 0,
+            draft_ms: 0.0,
+            verify_ms: 0.0,
+            waited_steps: 0,
+            finish_reason: "length".into(),
+            done: false,
+            stream_tx,
+            reply_tx,
+        }
+    }
+
+    #[test]
+    fn muse_round_action_stops_only_after_a_completed_round() {
+        assert_eq!(round_action(false, None), RoundAction::Continue);
+        assert_eq!(round_action(false, Some("length")), RoundAction::Finish);
+        assert_eq!(round_action(true, None), RoundAction::Cancel);
+        assert_eq!(round_action(true, Some("stop")), RoundAction::Cancel);
+    }
+
+    #[test]
+    fn muse_mixed_batch_keeps_speculation_per_request() {
+        let metas = [0usize, 1, 2, 3].map(|slot_id| ActiveSeqMeta {
+            slot_id,
+            priority: AgentPriority::Normal,
+            remaining_est: 20,
+            tokens_generated: 0,
+            waited_steps: 0,
+            use_spec: slot_id != 1,
+        });
+        let plan = plan_spec_step(&metas, 16);
+        assert!(plan.spec_slot.is_some_and(|slot| slot != 1));
+        assert!(plan.piggyback_slots.contains(&1));
+
+        let all_plain = metas.map(|mut seq| {
+            seq.use_spec = false;
+            seq
+        });
+        let plan = plan_spec_step(&all_plain, 16);
+        assert_eq!(plan.spec_slot, None);
+        assert_eq!(plan.piggyback_slots, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn muse_abandoned_active_requests_release_their_slots() {
+        for stream in [false, true] {
+            let mut active = vec![abandoned_muse_seq(0, stream)];
+            let mut slot_busy = vec![true];
+            let cleanup = cleanup_abandoned_muse(&mut active, &mut slot_busy);
+            assert_eq!(cleanup.removed, 1);
+            assert!(active.is_empty());
+            assert!(!slot_busy[0]);
+        }
+
+        let mut active = vec![abandoned_muse_seq(0, true), abandoned_muse_seq(1, false)];
+        let mut slot_busy = vec![true, true];
+        let cleanup = cleanup_abandoned_muse(&mut active, &mut slot_busy);
+        assert_eq!(cleanup.removed, 2);
+        assert!(active.is_empty());
+        assert_eq!(slot_busy, [false, false]);
+    }
+
+    #[test]
+    fn muse_cleanup_offers_only_a_complete_slot_zero_prefix() {
+        let mut active = vec![abandoned_muse_seq(0, false)];
+        active[0].cached_prefix = 17;
+        active[0].cache_salt = Some("salt".into());
+        let mut slot_busy = vec![true];
+        let cleanup = cleanup_abandoned_muse(&mut active, &mut slot_busy);
+        let reuse = cleanup.slot0_reuse.expect("completed slot-zero prefix");
+        assert_eq!(reuse.sequence, vec![1]);
+        assert_eq!(reuse.cached_prefix, 17);
+        assert_eq!(reuse.cache_salt.as_deref(), Some("salt"));
+        assert!(active.is_empty());
+        assert!(!slot_busy[0]);
+
+        let mut incomplete = vec![abandoned_muse_seq(0, false)];
+        incomplete[0].committed_seq.pop();
+        let mut slots = vec![true];
+        assert!(cleanup_abandoned_muse(&mut incomplete, &mut slots).slot0_reuse.is_none());
+
+        let mut other_slot = vec![abandoned_muse_seq(1, false)];
+        let mut slots = vec![false, true];
+        assert!(cleanup_abandoned_muse(&mut other_slot, &mut slots).slot0_reuse.is_none());
+    }
 
     #[test]
     fn muse_speculative_finish_at_output_limit() {
