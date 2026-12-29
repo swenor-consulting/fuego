@@ -9,7 +9,7 @@ use std::{
     path::Path,
 };
 
-pub const MAX_ROWS: usize = 4096;
+pub const MAX_ROWS: usize = 55_730;
 const MAX_HEADER_BYTES: u64 = 8192;
 // One fixture header at a time: raw JSON, decoded entries and parser/hash scratch.
 pub const FIXTURE_HEADER_BUDGET: u64 = 256 * 1024;
@@ -224,15 +224,21 @@ mod tests {
     #[test]
     fn row_tags_cover_each_input_row_once() {
         assert_eq!(route_rows("2:1,1:3,2:0", 5).unwrap(), [1, 1, 3, 0, 0]);
-        for (spec, rows) in [
-            ("2:1", 3),
-            ("3:6", 3),
-            ("5:3", 4),
-            ("4097:0", 4097),
-            ("0:0,1:1", 1),
-        ] {
+        for (spec, rows) in [("2:1", 3), ("3:6", 3), ("5:3", 4), ("0:0,1:1", 1)] {
             assert!(route_rows(spec, rows).is_err(), "{spec}, {rows}");
         }
+    }
+
+    #[test]
+    fn row_limit_accepts_full_length_and_refuses_one_over() {
+        let tags = route_rows("55729:0,1:5", 55_730).unwrap();
+        assert!(tags
+            .into_iter()
+            .eq(std::iter::repeat_n(0, 55_729).chain(std::iter::once(5))));
+        assert_eq!(
+            route_rows("55731:0", 55_731).unwrap_err(),
+            "unsupported H3 row count"
+        );
     }
 
     #[test]
