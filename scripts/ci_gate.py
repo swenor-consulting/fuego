@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -107,12 +108,19 @@ def git(*args):
     return os.fsdecode(r.stdout)
 
 
-def committed_manifest(head, folder):
-    path = (PurePosixPath(folder) / "Cargo.toml").as_posix()
+def committed_blob(head, path):
     entry = git("ls-tree", "--full-tree", head, "--", path)
     if not entry.startswith(("100644 blob ", "100755 blob ")):
-        raise ValueError(f"{path} is not a regular committed manifest")
-    return tomllib.loads(git("show", f"{head}:{path}"))
+        raise ValueError(f"{path} is not a regular committed file")
+    return entry.split(maxsplit=3)[2]
+
+
+def committed_file(head, path):
+    return git("cat-file", "blob", committed_blob(head, path))
+
+
+def committed_manifest(head, folder):
+    return tomllib.loads(committed_file(head, (PurePosixPath(folder) / "Cargo.toml").as_posix()))
 
 
 def local_dependency(parent, path):
@@ -133,65 +141,67 @@ def local_dependency(parent, path):
     return PurePosixPath(*parts).as_posix()
 
 
+def local_crates(head, crate):
+    """Walk committed path dependencies regardless of features, target or dependency kind."""
+    root = committed_manifest(head, ".")
+    if "patch" in root or "replace" in root or git("ls-tree", "--full-tree", head, "--", ".cargo"):
+        raise ValueError("Cargo source/path overrides are not supported")
+    inherited = root["workspace"].get("dependencies", {})
+    todo = [crate]
+    seen = set()
+    while todo:
+        folder = todo.pop()
+        if folder in seen:
+            continue
+        seen.add(folder)
+        manifest = committed_manifest(head, folder)
+        package = manifest["package"]
+        if "workspace" in package or "workspace" in manifest:
+            raise ValueError(f"workspace override in {folder}/Cargo.toml")
+        name = package["name"]
+        if not isinstance(name, str) or (folder == SERVER_CRATE and name != "fuego"):
+            raise ValueError(f"unexpected package name in {folder}/Cargo.toml")
+        for table in (manifest, *manifest.get("target", {}).values()):
+            for key in DEPENDENCY_TABLES:
+                for name, spec in table.get(key, {}).items():
+                    parent = folder
+                    if isinstance(spec, dict) and "workspace" in spec:
+                        if spec["workspace"] is not True:
+                            raise ValueError(f"invalid workspace dependency {name} in {folder}/Cargo.toml")
+                        spec, parent = inherited[name], "."
+                    if isinstance(spec, str):
+                        continue  # Registry version; not a local edge.
+                    if not isinstance(spec, dict) or "git" in spec or "workspace" in spec:
+                        raise ValueError(f"unsupported dependency {name} in {folder}/Cargo.toml")
+                    if "path" in spec:
+                        if not isinstance(spec["path"], str):
+                            raise ValueError(f"invalid path of {name} in {folder}/Cargo.toml")
+                        todo.append(local_dependency(parent, spec["path"]))
+                    elif not isinstance(spec["version"], str):
+                        raise ValueError(f"invalid version of {name} in {folder}/Cargo.toml")
+    return seen
+
+
 def server_isolated(head, crate):
     """Prove non-reachability in the committed local graph, not in Cargo's active feature set."""
     try:
-        root = committed_manifest(head, ".")
-        if "patch" in root or "replace" in root or git("ls-tree", "--full-tree", head, "--", ".cargo"):
-            return False  # Source/path overrides are not covered by the manifest walk.
-        inherited = root["workspace"].get("dependencies", {})
         if not isinstance(committed_manifest(head, crate)["package"]["name"], str):
             return False
-        todo = [SERVER_CRATE]
-        seen = set()
-        while todo:
-            folder = todo.pop()
-            if folder == crate or folder.startswith(crate + "/"):
-                return False
-            if folder in seen:
-                continue
-            seen.add(folder)
-            manifest = committed_manifest(head, folder)
-            package = manifest["package"]
-            if "workspace" in package or "workspace" in manifest:
-                return False
-            name = package["name"]
-            if not isinstance(name, str) or (folder == SERVER_CRATE and name != "fuego"):
-                return False
-            for table in (manifest, *manifest.get("target", {}).values()):
-                for key in DEPENDENCY_TABLES:
-                    for name, spec in table.get(key, {}).items():
-                        parent = folder
-                        if isinstance(spec, dict) and "workspace" in spec:
-                            if spec["workspace"] is not True:
-                                return False
-                            spec, parent = inherited[name], "."
-                        if isinstance(spec, str):
-                            continue  # Registry version; not a local edge.
-                        if not isinstance(spec, dict) or "git" in spec or "workspace" in spec:
-                            return False
-                        if "path" in spec:
-                            path = spec["path"]
-                            if not isinstance(path, str):
-                                return False
-                            todo.append(local_dependency(parent, path))
-                        elif not isinstance(spec["version"], str):
-                            return False
+        return not any(path == crate or path.startswith(crate + "/") for path in local_crates(head, SERVER_CRATE))
     except (GateError, ValueError, TypeError, KeyError, AttributeError):
         return False
-    return True
 
 
 def is_documentation(path):
     return path != "CONTRIBUTING.md" and path.endswith(".md") and ("/" not in path or path.startswith("docs/"))
 
 
-def diff_scope(base):
+def diff_scope(base, *, head=None):
     try:
         base_commit = git("rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").strip()
     except GateError as e:
         raise GateError(f"base ref {base!r} not found; fetch it or pass --base <ref> ({e})") from None
-    head = git("rev-parse", "--verify", "HEAD").strip()
+    head = head or git("rev-parse", "--verify", "HEAD").strip()
     merge_base = git("merge-base", base_commit, head).strip()
     files = [
         f for f in git("diff", "-z", "--no-renames", "--no-relative", "--name-only", merge_base, head).split("\0")
@@ -226,6 +236,91 @@ def diff_scope(base):
             result.update(scope=scope, required_models=[], required_crate_proof=proof)
             break
     return result
+
+
+def proof_entry(head, crate):
+    entries = [
+        node.value for node in ast.parse(committed_file(head, SCOPE_GATE)).body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "ISOLATED_CRATES" for t in node.targets)
+    ]
+    if len(entries) != 1 or not isinstance(entries[0], ast.Dict):
+        raise ValueError(f"cannot read the isolated-crate list in {SCOPE_GATE}")
+    values = [
+        ast.literal_eval(value) for key, value in zip(entries[0].keys, entries[0].values)
+        if isinstance(key, ast.Constant) and key.value == crate
+    ]
+    if len(values) != 1:
+        raise ValueError(f"cannot read the {crate} entry in {SCOPE_GATE}")
+    return values[0]
+
+
+def proof_section(head, proof):
+    path, anchor = proof.split("#")
+    lines = committed_file(head, path).splitlines(keepends=True)
+    headings = []
+    fence = ""
+    for i, line in enumerate(lines):
+        match = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        if match:
+            marker, tail = match.groups()
+            if not fence:
+                fence = marker
+            elif marker.startswith(fence) and not tail.strip():
+                fence = ""
+        elif not fence and line.startswith(("# ", "## ", "### ")):
+            headings.append(i)
+    starts = [i for i in headings if lines[i].startswith("### ")
+              and lines[i][4:].strip().lower().replace(" ", "-") == anchor]
+    if fence or len(starts) != 1:
+        raise ValueError(f"cannot read the proof section {proof}")
+    start = starts[0]
+    end = next((i for i in headings if i > start), len(lines))
+    if not any(line.strip() for line in lines[start + 1:end]):
+        raise ValueError(f"empty proof section {proof}")
+    return "".join(lines[start:end]).rstrip()
+
+
+def proof_input(path, crates):
+    return (path in BUILD_FILES or path == ".cargo" or path.startswith((".cargo/", "rust-toolchain"))
+            or any(path == crate or path.startswith(crate + "/") for crate in crates))
+
+
+def crate_proof(proven, base):
+    result = dict(proven=None, head=None, base=None, crate=None, changed_paths=None, status="NOT VALID")
+    try:
+        for key, ref in (("proven", proven), ("head", "HEAD"), ("base", base)):
+            result[key] = git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").strip()
+        p, h, b = result["proven"], result["head"], result["base"]
+        paths = git("diff", "-z", "--no-renames", "--no-relative", "--ignore-submodules=none",
+                    "--name-only", p, h).split("\0")[:-1]
+        result["changed_paths"] = paths
+        scope = diff_scope(b, head=h)
+        if scope["merge_base"] != b:
+            raise ValueError("head is not up to date with base")
+        crate = next((path for path, (name, _) in ISOLATED_CRATES.items() if name == scope["scope"]), None)
+        if not crate:
+            raise ValueError(f"head scope is {scope['scope']}, not an isolated crate")
+        result["crate"] = crate
+        try:
+            git("merge-base", "--is-ancestor", p, h)
+        except GateError:
+            raise ValueError("proven commit is not a verified ancestor of head") from None
+        crates = local_crates(p, crate) | local_crates(h, crate)
+        for path in paths:
+            if proof_input(path, crates):
+                raise ValueError(f"proof input changed: {path}")
+        # The workspace lockfile must exist even when it did not appear in the diff.
+        git("cat-file", "-e", committed_blob(h, "Cargo.lock"))
+        entry = ISOLATED_CRATES[crate]
+        if proof_entry(p, crate) != entry:
+            raise ValueError(f"{crate} entry changed in {SCOPE_GATE}")
+        proof = entry[1]
+        if proof_section(p, proof) != proof_section(h, proof):
+            raise ValueError(f"proof section changed: {proof}")
+    except (GateError, ValueError, TypeError, KeyError, AttributeError, SyntaxError, OSError) as e:
+        return {**result, "reason": str(e)}
+    return {**result, "status": "VALID", "reason": "crate proof inputs unchanged"}
 
 
 def model_family(model_id):
@@ -407,6 +502,9 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("scope")
     p.add_argument("--base", required=True)
+    p = sub.add_parser("crate-proof", help="check whether isolated-crate proof inputs match an earlier head")
+    p.add_argument("--base", required=True)
+    p.add_argument("--proven", required=True)
     p = sub.add_parser("preflight")
     p.add_argument("--scope", required=True)
     p.add_argument("--url", default="")
@@ -420,12 +518,16 @@ def main():
     p.add_argument("--max-drop-pct", type=float, required=True)
     a = ap.parse_args()
     try:
-        if a.cmd != "scope":
+        if a.cmd in ("preflight", "report"):
             proof = json.loads(a.scope).get("required_crate_proof")
             if proof:
                 raise GateError(f"text-model gate does not prove this scope; use the DGX Spark proof in {proof}")
         if a.cmd == "scope":
             print(json.dumps(diff_scope(a.base)))
+        elif a.cmd == "crate-proof":
+            result = crate_proof(a.proven, a.base)
+            print(json.dumps(result))
+            return 0 if result["status"] == "VALID" else 1
         elif a.cmd == "preflight":
             print(preflight(a.url, a.profile, a.skip_regression, a.max_drop_pct))
         else:

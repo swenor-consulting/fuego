@@ -65,7 +65,7 @@ This checks live HTTP/SSE invariants and prints how many checks ran and passed, 
 
 Running `ci_spark.sh` on a pull request executes that pull request’s code as your user, including `validate.py`, tests and `build.rs`. Read the diff first and use an account without credentials.
 
-The text-model commands below do not apply when the [base gate classifies the PR as isolated](.github/review-policy.md#required-ci). To classify, run `python3 -I /path/to/trusted-base/scripts/ci_gate.py scope --base <base-commit>` from the candidate repository root, not the candidate's copy of the gate. Read the proof and any instructions it references from that same base, but run the checks on the exact candidate head.
+The text-model commands below do not apply when the [base gate classifies the PR as isolated](.github/review-policy.md#required-ci). To classify, run `python3 -I /path/to/trusted-base/scripts/ci_gate.py scope --base <base-commit>` from the candidate repository root, not the candidate's copy of the gate. Read the proof and any instructions it references from that same base. Run the checks on the exact candidate head, or reuse an earlier isolated-crate proof as described below.
 
 First compare the decode speed of your commit with its merge base. Nothing else may use the GPU, so stop your own server. On 1 Spark this command builds both commits under `target/`, starts their servers in turn and measures them:
 
@@ -99,6 +99,12 @@ Long parity requires two single-request greedy AR runs and one speculative run t
 A separate quality sentinel runs the same 24 fixed, short-answer tasks alone and four at a time, with drafts on in both cases. Twelve tasks have inputs beyond the model's long-context test boundaries. A response must stop naturally before the token cap; its last nonempty line must end with the exact answer digits, either alone or immediately after `= ` or `: `, without leading zeros. Each arm must get at least 22 right, and the four-request arm may get at most one fewer right than the solo arm. The receipt lists misses by task and arm, with the expected answer, reason and up to 80 characters from the final line. A missing response or unproven batch makes the gate incomplete. This is a regression check, not proof of equal quality. A separate comparison with the full 240 questions, alone and together, is planned. The optional SparkModelBench needles lane measures recall without a base comparison; runner success is not a quality pass.
 
 It exits 0 only when every gate your diff needs ran and passed. Otherwise it prints `INCOMPLETE` with the missing or failed gates, writes them to the receipt and exits 1. It exits 2 when the run cannot start. Skipping a required gate, or `--allow-dirty`, always gives `INCOMPLETE`. So does a speed measurement that proves nothing: other builds than the merge base and your commit, a missing session, a length claim without a full generated count, requests that differ in prompt, generated or visible token count, or cached prefix, or more spread within one build than the limit (measure again on an idle Spark). A DeepSeek proof you cannot produce is listed as pending and does not make a Muse run incomplete.
+
+### Reusing an isolated-crate proof after updating a PR
+
+After updating the branch to include current `main`, run `python3 -I /path/to/trusted-base/scripts/ci_gate.py crate-proof --proven <proven-commit> --base <main-commit>` from the final head. Use the gate from that `main` commit. A Spark proof from an earlier head of this same PR can carry only if the command returns `VALID`: the final head must still be isolated, contain the proven commit, and match its crate, local dependencies, build inputs and proof requirements. Include the two head SHAs, the original Spark proof and the command's full output in the PR. The comparison does not verify that the Spark run happened.
+
+Review and required CI still run on the exact final head. The reviewer also reads the changes between the proven and final heads. Text-model proofs cannot carry over under this rule.
 
 ### H3 isolated-crate proof
 

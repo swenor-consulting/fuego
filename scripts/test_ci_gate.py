@@ -1123,6 +1123,135 @@ class TestScript(unittest.TestCase):
         self.change(gate, new_source)
         self.assert_scope("gate-scripts", ["muse"])
 
+    def proven_h3(self, *, h3_dependencies=""):
+        self.write("Cargo.lock", "locked\n")
+        self.write("rust-toolchain.toml", '[toolchain]\nchannel = "stable"\n')
+        self.write("crates/h3/input.cu", "proof input\n")
+        self.write("crates/h3/Cargo.toml", '[package]\nname = "fuego-h3"\n' + h3_dependencies)
+        self.write("crates/cuda-build/src/lib.rs", "build helper\n")
+        self.write("CONTRIBUTING.md", "# Contributing\n\n### H3 isolated-crate proof\n\n"
+                   "```bash\n# Run the proof\nh3-check\n```\n\n### Drama 3 isolated-crate proof\n\nspeech-check\n")
+        self.commit()
+        self.git("branch", "-f", "main", "HEAD")
+        self.change("crates/h3/block.cu")
+        return self.git("rev-parse", "HEAD")
+
+    def main_change(self, path, text):
+        self.git("switch", "-q", "main")
+        self.change(path, text)
+        self.git("switch", "-q", "work")
+
+    def carry(self, proven, *, valid, reason):
+        trusted = self.tmp / "trusted_gate.py"
+        trusted.write_text(self.git("show", "main:scripts/ci_gate.py") + "\n", encoding="utf-8")
+        run = subprocess.run(
+            [sys.executable, "-I", str(trusted), "crate-proof", "--base", "main", "--proven", proven],
+            cwd=self.repo, env=GIT_ENV, capture_output=True, text=True,
+        )
+        self.assertEqual(run.returncode, 0 if valid else 1, run.stdout + run.stderr)
+        result = json.loads(run.stdout)
+        self.assertEqual(result["status"], "VALID" if valid else "NOT VALID")
+        self.assertIn(reason, result["reason"])
+        return result
+
+    def test_crate_proof_survives_unrelated_main_sync(self):
+        proven = self.proven_h3()
+        gate = (self.repo / "scripts/ci_gate.py").read_text(encoding="utf-8")
+        doc = (self.repo / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        self.main_change("scripts/ci_gate.py", gate.replace("DEFAULT_MAX_DROP_PCT = 2.0", "DEFAULT_MAX_DROP_PCT = 2.1"))
+        self.main_change("CONTRIBUTING.md", doc.replace("speech-check", "speech-check --new-option"))
+        self.main_change("crates/drama3/build.rs", "fn main() {}\n")
+        self.git("merge", "-q", "--no-edit", "main")
+        result = self.carry(proven, valid=True, reason="inputs unchanged")
+        self.assertEqual((result["proven"], result["head"], result["base"], result["crate"]),
+                         (proven, self.git("rev-parse", "HEAD"), self.git("rev-parse", "main"), "crates/h3"))
+        self.assertEqual(result["changed_paths"], ["CONTRIBUTING.md", "crates/drama3/build.rs", "scripts/ci_gate.py"])
+
+    def test_crate_proof_refuses_changed_main_inputs(self):
+        proven = self.proven_h3(h3_dependencies='[target."cfg(unix)".dev-dependencies]\n'
+                               'kernels = { path = "../kernels" }\n')
+        old_main = self.git("rev-parse", "main")
+        for path in ("crates/h3/input.cu", "crates/kernels/old.cu", "crates/cuda-build/src/lib.rs",
+                     "Cargo.lock", "rust-toolchain.toml", "crates/kernels/build.rs"):
+            with self.subTest(path=path):
+                self.git("reset", "-q", "--hard", proven)
+                self.git("branch", "-f", "main", old_main)
+                self.main_change(path, "changed input\n")
+                self.git("merge", "-q", "--no-edit", "main")
+                self.carry(proven, valid=False, reason=f"proof input changed: {path}")
+
+    def test_crate_proof_refuses_changed_candidate_inputs(self):
+        proven = self.proven_h3(h3_dependencies='[dependencies]\nkernels = { path = "../kernels", optional = true }\n')
+        self.change("crates/h3/input.cu", "changed candidate input\n")
+        self.carry(proven, valid=False, reason="proof input changed: crates/h3/input.cu")
+        for path in ("crates/kernels/old.cu", "crates/cuda-build/src/lib.rs"):
+            with self.subTest(path=path):
+                self.git("reset", "-q", "--hard", proven)
+                self.change(path, "changed candidate input\n")
+                self.carry(proven, valid=False, reason="head scope is shared")
+
+    def test_crate_proof_checks_dependencies_from_both_heads(self):
+        package = '[package]\nname = "fuego-h3"\n'
+        dependent = package + '[build-dependencies]\nhelper = { path = "../cuda-build" }\n'
+        for first, last in ((dependent, package), (package, dependent)):
+            with self.subTest(h3_manifest_at_head=last):
+                self.git("reset", "-q", "--hard", "main")
+                proven = self.proven_h3(h3_dependencies=first.removeprefix(package))
+                self.main_change("crates/h3/Cargo.toml", last)
+                self.main_change("crates/cuda-build/src/lib.rs", "new helper\n")
+                # The dependency's path sorts before the changed manifest. This checks
+                # that both graphs are consulted, not just that the manifest is protected.
+                self.git("merge", "-q", "--no-edit", "main")
+                self.carry(proven, valid=False, reason="proof input changed: crates/cuda-build/src/lib.rs")
+
+    def test_crate_proof_refuses_changed_proof_definition(self):
+        proven = self.proven_h3()
+        old_main = self.git("rev-parse", "main")
+        doc = (self.repo / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        self.main_change("CONTRIBUTING.md", doc.replace("\nh3-check\n", "\nh3-check --new-option\n"))
+        self.git("merge", "-q", "--no-edit", "main")
+        self.carry(proven, valid=False, reason="proof section changed: CONTRIBUTING.md#h3-isolated-crate-proof")
+
+        self.git("reset", "-q", "--hard", proven)
+        self.git("branch", "-f", "main", old_main)
+        gate = (self.repo / "scripts/ci_gate.py").read_text(encoding="utf-8")
+        self.main_change("scripts/ci_gate.py", gate.replace('"h3-only"', '"film-only"'))
+        self.git("merge", "-q", "--no-edit", "main")
+        self.carry(proven, valid=False, reason="crates/h3 entry changed in scripts/ci_gate.py")
+
+    def test_crate_proof_refuses_renames_on_main_into_and_out_of_crate(self):
+        proven = self.proven_h3()
+        old_main = self.git("rev-parse", "main")
+        for src, dst in (("crates/kernels/old.cu", "crates/h3/moved.cu"),
+                         ("crates/h3/input.cu", "crates/kernels/moved.cu")):
+            with self.subTest(src=src):
+                self.git("reset", "-q", "--hard", proven)
+                self.git("branch", "-f", "main", old_main)
+                self.git("switch", "-q", "main")
+                self.git("mv", src, dst)
+                self.commit()
+                self.git("switch", "-q", "work")
+                self.git("merge", "-q", "--no-edit", "main")
+                result = self.carry(proven, valid=False, reason="proof input changed: crates/h3/")
+                self.assertEqual(result["changed_paths"], sorted([src, dst]))
+
+    def test_crate_proof_requires_current_base_and_proven_ancestor(self):
+        proven = self.proven_h3()
+        self.main_change("README.md", "new main\n")
+        self.carry(proven, valid=False, reason="head is not up to date with base")
+        self.assert_scope("shared", BOTH)
+        self.git("reset", "-q", "--hard", "main")
+        self.change("crates/h3/block.cu")
+        self.carry(proven, valid=False, reason="proven commit is not a verified ancestor of head")
+
+    def test_crate_proof_refuses_unreadable_inputs(self):
+        for dependencies in ('[dependencies]\nmissing = { path = "../absent" }\n',
+                             '[dependencies]\ninvalid = { path = 3 }\n'):
+            with self.subTest(dependencies=dependencies):
+                self.git("reset", "-q", "--hard", "main")
+                proven = self.proven_h3(h3_dependencies=dependencies)
+                self.carry(proven, valid=False, reason="Cargo.toml")
+
     def test_base_ref(self):
         self.assert_refused("no committed changes")
         self.change()
