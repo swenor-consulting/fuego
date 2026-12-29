@@ -1701,7 +1701,7 @@ fn run_ds1214_worker_loop(
                             }
                             if progress_eq && b >= 4 {
                                 if lead >= 36 {
-                                    ku = 1;
+                                    ku = ku.min(1);
                                 } else if lead >= 24 {
                                     ku = ku.min(2);
                                 }
