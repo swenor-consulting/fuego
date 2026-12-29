@@ -1,6 +1,8 @@
 """Local Stage 3 sampled decoding and trial evidence (not Stage 2 or Stage 4)."""
 
+import json
 import math
+import re
 import time
 from pathlib import Path
 from time import monotonic, sleep
@@ -13,26 +15,152 @@ PREFILL_SEEDS = {512: 201, 1024: 202, 2048: 203, 4096: 204}
 PREFIX_SEEDS = {"turn1": 301, "turn2": 302}
 CONTEXT_SIZES = (1024, 8192, 32768)
 TRIAL_FIELDS = ("completion_tokens", "reasoning_tokens", "ttft_ms", "decode_tps", "total_ms", "finish_reason")
-SAMPLED_TRIAL_FIELDS = ("seed", "generated_tokens", "cut")
+SAMPLED_TRIAL_FIELDS = ("seed", "generated_tokens", "cut", "start_utc_ms", "end_utc_ms")
+HOUR_MS = 3_600_000
+# Touching the five-second guard counts as overlap, including at the exact millisecond edge.
+GUARD_MS = 5_001
+MAX_AVOID_LENGTH = 128
+WINDOW_RE = re.compile(r"([0-5][0-9]):([0-5][0-9])-([0-5][0-9]):([0-5][0-9])")
+STAGE_VOID_EXIT = 3
 
 
-class StageHold:
-    """Wait for an external clock gate only between independent counted units."""
+def utc_ms():
+    return time.time_ns() // 1_000_000
 
-    def __init__(self, path: str | None):
-        self.path = Path(path) if path is not None else None
-        self.seconds = 0.0
+
+class StageVoid(ValueError):
+    def __init__(self, reason, seed, start, end):
+        super().__init__(f"Stage 3 seed={seed}: {reason}")
+        self.receipt = {"seed": seed, "start_utc_ms": start, "end_utc_ms": end}
+
+
+class StageClock:
+    """Admit whole units through the recurring UTC gaps; check actual request intervals."""
+
+    def __init__(self, avoid: str, longest_unit_s: int):
+        if type(longest_unit_s) is not int or not 1 <= longest_unit_s < 3600:
+            raise ValueError("longest_unit_s must be a positive whole number of seconds below one hour")
+        self.avoid = avoid
+        self.longest_unit_s = longest_unit_s
+        self.limit_ms = longest_unit_s * 1000
+        self.held_seconds = 0.0
+        self.intervals = {}
+
+        if len(avoid) > MAX_AVOID_LENGTH:
+            raise ValueError(f"avoid must fit in {MAX_AVOID_LENGTH} characters; combine overlapping windows")
+        windows = []
+        for window in avoid.split(","):
+            match = WINDOW_RE.fullmatch(window)
+            if match is None:
+                raise ValueError("avoid must contain comma-separated UTC MM:SS-MM:SS windows")
+            m1, s1, m2, s2 = map(int, match.groups())
+            start, end = (60 * m1 + s1) * 1000, (60 * m2 + s2) * 1000
+            if end == start:
+                raise ValueError("avoid window endpoints must differ")
+            if end < start:
+                windows.extend(((start, HOUR_MS), (0, end)))
+            else:
+                windows.append((start, end))
+
+        merged = []
+        for start, end in sorted(windows):
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+            else:
+                merged.append((start, end))
+
+        # Unwrap each gap until the next window, then border it with inclusive guard bands.
+        self.gaps = []
+        for i, (_, end) in enumerate(merged):
+            next_start = merged[i + 1][0] if i + 1 < len(merged) else merged[0][0] + HOUR_MS
+            lo, hi = end + GUARD_MS, next_start - GUARD_MS
+            if lo <= hi:
+                self.gaps.append((lo, hi))
+        if not any(hi - lo >= self.limit_ms for lo, hi in self.gaps):
+            raise ValueError("no avoid gap fits longest_unit_s and both five-second guards")
+
+    def delay_ms(self, start: int, duration: int) -> int:
+        delay = HOUR_MS
+        for lo, hi in self.gaps:
+            slack = hi - lo - duration
+            if slack < 0:
+                continue
+            offset = (start - lo) % HOUR_MS
+            if offset <= slack:
+                return 0
+            delay = min(delay, HOUR_MS - offset)
+        return delay
 
     def before(self, unit: str) -> None:
-        if self.path is None or not self.path.exists():
+        now = utc_ms()
+        delay = self.delay_ms(now, self.limit_ms)
+        if not delay:
             return
         start = monotonic()
-        print(f"[stage3 hold unit={unit}] start_unix_ns={time.time_ns()}", flush=True)
-        while self.path.exists():
-            sleep(0.25)
+        print(f"[stage3 hold unit={unit}] start_utc_ms={now}", flush=True)
+        while delay:
+            sleep(delay / 1000)
+            now = utc_ms()
+            delay = self.delay_ms(now, self.limit_ms)
         elapsed = monotonic() - start
-        self.seconds += elapsed
-        print(f"[stage3 hold unit={unit}] end_unix_ns={time.time_ns()} held_seconds={elapsed:.6f}", flush=True)
+        self.held_seconds += elapsed
+        print(f"[stage3 hold unit={unit}] end_utc_ms={now} held_seconds={elapsed:.6f}", flush=True)
+
+    def check_request(self, seed: int, start: int, end: int) -> None:
+        if type(start) is not int or type(end) is not int or not 0 <= start <= end:
+            raise StageVoid("invalid UTC request interval", seed, start, end)
+        if end - start > self.limit_ms:
+            raise StageVoid("request exceeded longest_unit_s", seed, start, end)
+        if self.delay_ms(start, end - start):
+            raise StageVoid("request touched an avoid window or its five-second guard", seed, start, end)
+
+
+def add_clock_args(parser):
+    parser.add_argument("--avoid", help="Comma-separated recurring UTC MM:SS-MM:SS dashboard windows")
+    parser.add_argument("--longest-unit-s", type=int, help="Longest independent measured unit (whole seconds)")
+
+
+def check_reasoning_budget(args):
+    budget = args.max_reasoning_tokens
+    if args.reasoning_effort == "none":
+        if budget is not None:
+            raise ValueError("--max-reasoning-tokens must not be set when --reasoning-effort is 'none'")
+    elif budget is None or not 1 <= budget <= 16384:
+        raise ValueError("--max-reasoning-tokens (int in 1..16384) is required when --reasoning-effort != 'none'")
+
+
+def clock_from_args(parser, args):
+    if args.reasoning_effort == "none":
+        if args.avoid is not None or args.longest_unit_s is not None:
+            parser.error("--avoid and --longest-unit-s are only for Thinking On")
+        return None
+    if args.avoid is None or args.longest_unit_s is None:
+        parser.error("Thinking On requires --avoid and --longest-unit-s")
+    try:
+        return StageClock(args.avoid, args.longest_unit_s)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+
+def run_stage(args, clock, run, *, newline=False):
+    artifact = {}
+    void = None
+    try:
+        run(args, clock, artifact)
+    except StageVoid as exc:
+        void = exc
+        artifact["void"] = {"reason": str(exc), **exc.receipt, "request_intervals_utc_ms": clock.intervals}
+    if clock is not None:
+        artifact.update(avoid=clock.avoid, longest_unit_s=clock.longest_unit_s,
+                        held_seconds=round(clock.held_seconds, 6))
+    with open(args.out, "w", encoding="utf-8") as file:
+        json.dump(artifact, file, indent=2)
+        if newline:
+            file.write("\n")
+    if void is not None:
+        print(f"VOID: {void}; evidence saved -> {args.out}", flush=True)
+        raise SystemExit(STAGE_VOID_EXIT)
+    print(f"Saved -> {args.out}", flush=True)
 
 
 def context_seed(size: int, followup: bool, repeat: int) -> int:
@@ -66,13 +194,18 @@ def is_cut(finish_reason: str, generated_tokens: int, budget: int) -> bool:
     return finish_reason == "length" or generated_tokens == budget
 
 
-def sampled_chat(url, model, messages, max_tokens, *, extra, decoding, seed, **kwargs):
+def sampled_chat(url, model, messages, max_tokens, *, extra, decoding, seed, clock, **kwargs):
     budget = max_tokens + extra["max_reasoning_tokens"]
-    print(f"[stage3 trial seed={seed}] start_unix_ns={time.time_ns()}", flush=True)
-    result = sse_chat(url, model, messages, max_tokens, extra={**extra, **decoding, "seed": seed},
-                      sampled_trial=True, **kwargs)
-    print(f"[stage3 trial seed={seed}] end_unix_ns={time.time_ns()} mode={result['timings']['mode']}", flush=True)
-    result["seed"] = seed
+    start = utc_ms()
+    try:
+        result = sse_chat(url, model, messages, max_tokens, extra={**extra, **decoding, "seed": seed},
+                          sampled_trial=True, **kwargs)
+    finally:
+        end = utc_ms()
+        clock.intervals[seed] = (start, end)
+        clock.check_request(seed, start, end)
+    print(f"[stage3 trial seed={seed}] start_utc_ms={start} end_utc_ms={end} mode={result['timings']['mode']}", flush=True)
+    result.update(seed=seed, start_utc_ms=start, end_utc_ms=end)
     result["generated_tokens"] = result["timings"]["completion_tokens"]
     result["cut"] = is_cut(result["finish_reason"], result["generated_tokens"], budget)
     if not result["cut"]:

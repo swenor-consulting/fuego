@@ -33,22 +33,29 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
     requests = []
     seen_text = {}
     cap = 4096 if effort == "medium" else 16384
-    hold_file = tmp / f"{profile}.hold"
-    use_hold = profile == "muse1"
-    if use_hold:
-        hold_file.touch()
-    clock = 0.0
+    use_wait = profile == "muse1"
+    wall = 1_795_000 if use_wait else 1_200_000
+    wait_ms = 0
     holds_after = []
-    remaining_ticks = 2
+    overrun_seed = None
+    avoid = "30:00-30:10"
+    hour = 3_600_000
 
     def advance_clock(seconds):
-        nonlocal clock, remaining_ticks
-        clock += seconds
-        remaining_ticks -= 1
-        if remaining_ticks == 0:
-            holds_after.append(next((row["seed"] for row in reversed(requests) if "seed" in row), None))
-            hold_file.unlink()
-            remaining_ticks = 2
+        nonlocal wall, wait_ms
+        elapsed = round(seconds * 1000)
+        wall += elapsed
+        wait_ms += elapsed
+        holds_after.append(next((row["seed"] for row in reversed(requests) if "seed" in row), None))
+
+    before = stage3.StageClock.before
+
+    def place_pair_at_last_start(clock, unit):
+        nonlocal wall
+        if use_wait and unit in ("prefix", "context-1024-r1"):
+            last_start = wall // hour * hour + 1_784_999
+            wall = last_start if last_start >= wall else last_start + hour
+        before(clock, unit)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -62,12 +69,15 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
                                               "supported_reasoning_efforts": ["none", effort]}]}).encode())
 
         def do_POST(self):
+            nonlocal wall
             assert self.path == "/v1/chat/completions"
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(body)
             seed = body.get("seed")
-            if use_hold and seed in (301, 1001):
-                hold_file.touch()  # The clock closes the gate while the first turn is in flight.
+            if use_wait and seed in (301, 1001):
+                wall += 2_000  # The next unit would wait, but the paired turn must start now.
+            if seed is not None and seed == overrun_seed:
+                wall += 8_001  # This request is short enough alone but touches the five-second guard.
             prompt = body["messages"][0]["content"]
             line_end = prompt.find("\n")
             tag = prompt if line_end == -1 else prompt[:line_end]
@@ -125,13 +135,48 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
         url = f"http://127.0.0.1:{server.server_port}"
         h2h, sweep = tmp / "speed.json", tmp / "context.json"
         common = ["--url", url, "--topology", topology, "--reasoning-effort", effort,
-                  "--max-reasoning-tokens", str(cap), "--engine-revision", REVISION, "--hold-file", str(hold_file)]
+                  "--max-reasoning-tokens", str(cap), "--engine-revision", REVISION]
+        schedule = ["--avoid", avoid, "--longest-unit-s", "10"]
         log = StringIO()
-        with redirect_stdout(log), patch.object(stage3, "sleep", advance_clock), patch.object(stage3, "monotonic", lambda: clock):
-            with patch.object(sys, "argv", ["head", *common, "--label", profile, "--concurrency", "1,4", "--out", str(h2h)]):
-                head.main()
-            with patch.object(sys, "argv", ["context", *common, "--setup", profile, "--out", str(sweep)]):
-                context.main()
+        head_args = ["head", *common, "--label", profile, "--concurrency", "1,4"]
+        context_args = ["context", *common, "--setup", profile]
+
+        def invoke(main, args, out, clock_args=schedule):
+            with patch.object(sys, "argv", [*args, *clock_args, "--out", str(out)]):
+                main()
+
+        with (redirect_stdout(log), patch.object(stage3, "sleep", advance_clock),
+              patch.object(stage3, "monotonic", lambda: wait_ms / 1000),
+              patch.object(stage3, "utc_ms", lambda: wall),
+              patch.object(stage3.StageClock, "before", place_pair_at_last_start)):
+            invoke(head.main, head_args, h2h)
+            invoke(context.main, context_args, sweep)
+            if use_wait:
+                test.assertEqual(holds_after, [None, 302, 1011])
+                for main, args, seed in ((head.main, head_args, 302), (context.main, context_args, 1011)):
+                    at = len(requests)
+                    out = tmp / f"void-{seed}.json"
+                    overrun_seed = seed
+                    with test.assertRaises(SystemExit) as exc:
+                        invoke(main, args, out)
+                    test.assertEqual(exc.exception.code, 3)
+                    packet = json.loads(out.read_text())
+                    test.assertEqual(packet["void"]["seed"], seed)
+                    test.assertEqual(packet["void"]["end_utc_ms"] % hour, 1_795_000)
+                    test.assertIn("touched an avoid window", packet["void"]["reason"])
+                    counted = [body["seed"] for body in requests[at:] if "seed" in body]
+                    test.assertEqual(counted[-2:], [301 if seed == 302 else 1001, seed])
+                    test.assertEqual(set(packet["void"]["request_intervals_utc_ms"]), set(map(str, counted)))
+                    del requests[at:]
+                at = len(requests)
+                for main, args, schedule_args in (
+                    (head.main, head_args, ["--avoid", "00:00-59:40", "--longest-unit-s", "10"]),
+                    (context.main, context_args, []),
+                ):
+                    with test.assertRaises(SystemExit) as exc:
+                        invoke(main, args, tmp / "refused.json", schedule_args)
+                    test.assertEqual(exc.exception.code, 2)
+                test.assertEqual(len(requests), at)  # Reject bad schedules before any HTTP request.
     finally:
         server.shutdown()
         thread.join()
@@ -153,12 +198,11 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
 
     speed = json.loads(h2h.read_text())
     speed["context_sweep"] = json.loads(sweep.read_text())
-    test.assertEqual(holds_after, [None, 302, 1011] if use_hold else [])
-    marks = re.findall(r"^\[stage3 hold unit=(\S+)] (start|end)_unix_ns=\d+", log.getvalue(), re.MULTILINE)
-    units = ["code_python", "concurrency-1", "context-1024-r2"] if use_hold else []
-    test.assertEqual(marks, [(unit, phase) for unit in units for phase in ("start", "end")])
-    test.assertEqual(speed["held_seconds"], 1.0 if use_hold else 0.0)
-    test.assertEqual(speed["context_sweep"]["held_seconds"], 0.5 if use_hold else 0.0)
+    marks = re.findall(r"^\[stage3 hold unit=(\S+)] (start|end)_utc_ms=\d+", log.getvalue(), re.MULTILINE)
+    units = ["code_python", "concurrency-1", "context-1024-r2"] if use_wait else []
+    test.assertEqual(marks[: len(units) * 2], [(unit, phase) for unit in units for phase in ("start", "end")])
+    test.assertEqual(speed["held_seconds"], 48.003 if use_wait else 0.0)
+    test.assertEqual(speed["context_sweep"]["held_seconds"], 28.002 if use_wait else 0.0)
     combined = json.dumps(speed)
     test.assertNotIn("synthetic visible", combined)
     test.assertNotIn("synthetic private thought", combined)

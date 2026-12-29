@@ -6,14 +6,14 @@ quality-manifest sampling for Thinking On) at 1024, 8192, and 32768 input tokens
 follow-ups (where the request can use the prefix cache; hits are measured, not demanded) with 3 repetitions per size.
 """
 import argparse
-import json
 import re
 import time
 import urllib.request
 
 from sse_reader import detect_model_info, mode_setup, sse_chat as _sse_chat
-from stage3 import (CONTEXT_SIZES, SAMPLED_TRIAL_FIELDS, TRIAL_FIELDS, StageHold,
-                    context_seed, metric, sampled_chat, sampled_metadata, summarize_arm)
+from stage3 import (CONTEXT_SIZES, SAMPLED_TRIAL_FIELDS, TRIAL_FIELDS, add_clock_args,
+                    check_reasoning_budget, clock_from_args, context_seed, metric, run_stage,
+                    sampled_chat, sampled_metadata, summarize_arm)
 
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
 ZERO_SHA = "0" * 40
@@ -53,6 +53,7 @@ def sse_chat(
     *,
     decoding: dict | None = None,
     seed: int | None = None,
+    clock=None,
 ):
     extra = {"reasoning_effort": reasoning_effort}
     if max_reasoning_tokens is not None:
@@ -62,7 +63,7 @@ def sse_chat(
                         allow_empty_completion=allow_empty_completion)
     else:
         rec = sampled_chat(url, model, messages, max_tokens, extra=extra, decoding=decoding,
-                           seed=seed, timeout=600)
+                           seed=seed, clock=clock, timeout=600)
     timings = rec["timings"]
     return {
         "prompt_tokens": rec["prompt_tokens"],
@@ -139,31 +140,31 @@ def main():
     ap.add_argument("--reasoning-effort", default="none")
     ap.add_argument("--max-reasoning-tokens", type=int, default=None)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--hold-file", help="Wait while this file exists before starting each fresh/follow-up pair")
+    add_clock_args(ap)
     args = ap.parse_args()
+    check_reasoning_budget(args)
+    sizes = [int(s.strip()) for s in args.sizes.split(",") if s.strip()]
+    if args.reasoning_effort != "none" and (
+        args.reps != 3 or args.max_tokens != 256 or set(sizes) != set(CONTEXT_SIZES) or len(sizes) != len(CONTEXT_SIZES)
+    ):
+        ap.error("Thinking On requires all three Stage 3 sizes, three repetitions, and a 256-token output budget")
+    run_stage(args, clock_from_args(ap, args), lambda a, clock, sweep: run(a, clock, sweep, sizes), newline=True)
+
+
+def run(args, clock, sweep, sizes):
     if not HEX40.match(args.engine_revision) or args.engine_revision == ZERO_SHA:
         raise ValueError(f"--engine-revision must be a non-zero 40-char lowercase git SHA, got {args.engine_revision!r}")
-    if args.reasoning_effort == "none":
-        if args.max_reasoning_tokens is not None:
-            raise ValueError("--max-reasoning-tokens must not be set when --reasoning-effort is 'none'")
-        max_reasoning_tokens = None
-    else:
-        if args.max_reasoning_tokens is None or not (1 <= args.max_reasoning_tokens <= 16384):
-            raise ValueError("--max-reasoning-tokens (int in 1..16384) is required when --reasoning-effort != 'none'")
-        max_reasoning_tokens = args.max_reasoning_tokens
+    max_reasoning_tokens = args.max_reasoning_tokens
 
     model, max_seq, supported_efforts = detect_model_info(args.url)
     if args.reasoning_effort not in supported_efforts:
         raise ValueError(f"--reasoning-effort {args.reasoning_effort!r} is not supported by the server")
 
-    sizes = [int(s.strip()) for s in args.sizes.split(",") if s.strip()]
     sampling = sampled_metadata(args.reasoning_effort)
-    hold = StageHold(args.hold_file)
-    if sampling and (args.reps != 3 or args.max_tokens != 256 or set(sizes) != set(CONTEXT_SIZES) or len(sizes) != len(CONTEXT_SIZES)):
-        ap.error("Thinking On requires all three Stage 3 sizes, three repetitions, and a 256-token output budget")
 
     def trial(messages, size, followup, repeat):
-        sampling_kwargs = {"decoding": sampling["decoding"], "seed": context_seed(size, followup, repeat)} if sampling else {}
+        sampling_kwargs = {"decoding": sampling["decoding"], "seed": context_seed(size, followup, repeat),
+                           "clock": clock} if sampling else {}
         return sse_chat(args.url, model, messages, max_tokens=args.max_tokens,
                         reasoning_effort=args.reasoning_effort, max_reasoning_tokens=max_reasoning_tokens,
                         **sampling_kwargs)
@@ -174,7 +175,7 @@ def main():
         max_tokens=8, reasoning_effort="none", allow_empty_completion=True,
     )
 
-    sweep = {
+    sweep.update({
         "setup": args.setup,
         "topology": args.topology,
         "model": model,
@@ -183,7 +184,7 @@ def main():
         "output_budget": args.max_tokens,
         "reasoning_effort": args.reasoning_effort,
         "sizes": {},
-    }
+    })
     if max_reasoning_tokens is not None:
         sweep["max_reasoning_tokens"] = max_reasoning_tokens
     sweep.update(sampling)
@@ -193,12 +194,14 @@ def main():
     for sz in sizes:
         fresh_trials = []
         followup_trials = []
+        sweep["sizes"][str(sz)] = {"fresh": fresh_trials, "followup": followup_trials}
         # Calibrate paragraph count once per size
         cal_txt = build_prompt_for_target(args.url, model, sz, f"CAL_{sz}_{int(time.time())}")
         # Strip the calibration tag line so each trial gets its own unique cold prefix
         cal_body = cal_txt.split("\n", 1)[1]
         for rep in range(1, args.reps + 1):
-            hold.before(f"context-{sz}-r{rep}")
+            if clock is not None:
+                clock.before(f"context-{sz}-r{rep}")
             pid = f"ctx{sz}_fresh_r{rep}"
             cold_prompt = f"[FRESH_TRIAL_{args.setup}_{sz}_R{rep}_{int(time.time())}_{rep*137}]\n{cal_body}"
             # Reset prefix cache with a tiny 6-tok request before each fresh trial
@@ -246,7 +249,6 @@ def main():
             followup_trials.append(frec)
             print_trial(args.setup, sz, "fup  ", rep, frec)
 
-        sweep["sizes"][str(sz)] = {"fresh": fresh_trials, "followup": followup_trials}
         if sampling:
             for kind, trials in sweep["sizes"][str(sz)].items():
                 stats = summarize_arm(trials)
@@ -256,12 +258,6 @@ def main():
 
     if first_mode is not None:
         sweep["mode"] = first_mode
-    if sampling or hold.path is not None:
-        sweep["held_seconds"] = round(hold.seconds, 6)
-    with open(args.out, "w", encoding="utf-8") as f:
-        json.dump(sweep, f, indent=2)
-        f.write("\n")
-    print(f"Saved -> {args.out}", flush=True)
 
 
 if __name__ == "__main__":

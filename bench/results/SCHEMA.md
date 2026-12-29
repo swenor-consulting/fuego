@@ -51,7 +51,7 @@ v1.6 pins the exact bytes of all four existing JSONL files under each suite's `q
 
 Thinking Off retains the greedy format and existing checks. This includes the historical `deep4-ring` artifact, which has no effort field. No local Thinking On speed artifact was committed under the previous protocol, so there is no grandfathered Thinking On digest. Cloud and Stage 4 artifacts do not use this version.
 
-A local sampled `speed.json` and its embedded `context_sweep` each carry integer `speed_protocol_version: 2`, `decoding: {"temperature": 1.0, "top_p": 0.95}` (validated against the current pinned quality manifest for the effort), and finite non-negative `held_seconds` (clock-driven waiting outside timed units, zero if unused). A Thinking Off artifact omits `held_seconds` unless `--hold-file` was supplied. Keep all existing fields and add:
+A local sampled `speed.json` and its embedded `context_sweep` each carry integer `speed_protocol_version: 2` and `decoding: {"temperature": 1.0, "top_p": 0.95}` (validated against the pinned quality manifest for the effort). Each stage also records its own `avoid` (comma-separated recurring UTC `MM:SS-MM:SS` dashboard windows, including windows that wrap), integer `longest_unit_s`, and finite non-negative `held_seconds` (clock waiting outside measured units, zero if there was none). Thinking Off has none of these clock fields. Keep all existing fields and add:
 
 | Object | Sampled evidence |
 | --- | --- |
@@ -60,6 +60,8 @@ A local sampled `speed.json` and its embedded `context_sweep` each carry integer
 | `prefix_cache` | `turn1_` and `turn2_` versions of `seed`, `generated_tokens`, `cut`, `total_ms`, `decode_tps` |
 | `concurrency.<users>.trials[]` | Ordered by zero-based slot. Each row has `seed`, `generated_tokens`, `cut`, `prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `finish_reason`, `ttft_ms`, `total_ms`, `decode_tps`. |
 | `context_sweep.sizes.<size>.{fresh,followup}[]` | `seed`, `generated_tokens`, `cut` on each existing trial record. Each arm has three trials in repeat order. |
+
+Every sampled trial has integer Unix UTC millisecond `start_utc_ms` and `end_utc_ms` (prefix adds the corresponding `turn1_` or `turn2_` prefix). The validator requires an ordered interval at most `longest_unit_s` long, with no contact, including at the boundary, between the interval expanded by five seconds at each end and any window in that stage's `avoid`. A producer that detects a violation preserves a partial diagnostic with a `void` object (reason, offending seed and UTC stamps, and all attempted counted intervals keyed by seed) and exits 3; that file is never accepted as public evidence.
 
 `generated_tokens` is the server's `timings.completion_tokens` (includes reasoning), not the displayed answer length. The validator reconciles it with usage and checks it against the request budget. `cut` is true exactly when the finish reason is `length` or the server count reached the budget. The raw finish reason is not changed. Fields that can be unavailable remain present with JSON `null`. No request or response text, credentials, or operator logs belong in `speed.json`.
 

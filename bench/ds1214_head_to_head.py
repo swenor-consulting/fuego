@@ -15,7 +15,6 @@ Needs a Fuego server (Fuego serve-ds1214 Switch/Ring), because it reads Fuego's 
 
 import argparse
 import concurrent.futures
-import json
 import math
 import re
 import sys
@@ -24,7 +23,8 @@ import urllib.request
 
 from sse_reader import detect_model_info, sse_chat
 from stage3 import (PREFILL_SEEDS, PREFIX_SEEDS, SAMPLED_TRIAL_FIELDS, TRIAL_FIELDS,
-                    WORKLOAD_SEEDS, StageHold, concurrency_seed, metric, sampled_chat, sampled_metadata)
+                    WORKLOAD_SEEDS, add_clock_args, check_reasoning_budget, clock_from_args,
+                    concurrency_seed, metric, run_stage, sampled_chat, sampled_metadata)
 
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
 ZERO_SHA = "0" * 40
@@ -80,7 +80,7 @@ def main():
     ap.add_argument("--label", required=True)
     ap.add_argument("--model", default=None)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--hold-file", help="Wait while this file exists before starting each counted unit")
+    add_clock_args(ap)
     ap.add_argument("--skip-ar", action="store_true")
     ap.add_argument("--concurrency", default="1,4,8", help="Comma-separated multi-user concurrency levels (e.g. 1,4,8,16)")
     ap.add_argument("--conc-tokens", type=int, default=128)
@@ -90,19 +90,17 @@ def main():
     ap.add_argument("--topology", default=None)
     ap.add_argument("--api-key", default=None)
     args = ap.parse_args()
+    check_reasoning_budget(args)
+    run_stage(args, clock_from_args(ap, args), run)
+
+
+def run(args, clock, results):
     if not HEX40.match(args.engine_revision) or args.engine_revision == ZERO_SHA:
         raise ValueError(f"--engine-revision must be a non-zero 40-char lowercase git SHA, got {args.engine_revision!r}")
     import os
     api_key = args.api_key or os.environ.get("OPENAI_API_KEY")
     base_extra = {"reasoning_effort": args.reasoning_effort} if args.reasoning_effort else None
-    if args.reasoning_effort == "none":
-        if args.max_reasoning_tokens is not None:
-            raise ValueError("--max-reasoning-tokens must not be set when --reasoning-effort is 'none'")
-        max_rsn = None
-    else:
-        if args.max_reasoning_tokens is None or not (1 <= args.max_reasoning_tokens <= 16384):
-            raise ValueError("--max-reasoning-tokens (int in 1..16384) is required when --reasoning-effort != 'none'")
-        max_rsn = args.max_reasoning_tokens
+    max_rsn = args.max_reasoning_tokens
     workload_extra = dict(base_extra) if base_extra else {}
     if max_rsn is not None:
         workload_extra["max_reasoning_tokens"] = max_rsn
@@ -116,12 +114,11 @@ def main():
     print(f"=== Benchmarking [{args.label}] url={args.url} model={model} max_seq={max_seq} ===", flush=True)
 
     sampling = sampled_metadata(args.reasoning_effort)
-    hold = StageHold(args.hold_file)
 
     def trial(messages, budget, seed):
         if sampling:
             return sampled_chat(args.url, model, messages, budget, extra=workload_extra,
-                                decoding=sampling["decoding"], seed=seed, api_key=api_key)
+                                decoding=sampling["decoding"], seed=seed, clock=clock, api_key=api_key)
         return sse_chat(args.url, model, messages, budget, extra=workload_extra, api_key=api_key)
 
     # Warmup (short 16-tok request so CUDA graphs & caches are warm; unmeasured, may end without visible text)
@@ -130,7 +127,7 @@ def main():
         extra={"reasoning_effort": "none"}, api_key=api_key, allow_empty_completion=True,
     )
 
-    results = {
+    results.update({
         "label": args.label,
         "url": args.url,
         "model": model,
@@ -142,7 +139,7 @@ def main():
         "prefill": {},
         "prefix_cache": {},
         "concurrency": {},
-    }
+    })
     if max_rsn is not None:
         results["max_reasoning_tokens"] = max_rsn
     if args.topology:
@@ -152,7 +149,8 @@ def main():
     # 1. 5 Decode workloads
     tps_list = []
     for name, prompt, max_tok in WORKLOADS:
-        hold.before(name)
+        if clock is not None:
+            clock.before(name)
         res = trial([{"role": "user", "content": prompt}], max_tok, WORKLOAD_SEEDS[name])
         res.pop("_text", None)
         results["workloads"][name] = res
@@ -181,7 +179,8 @@ def main():
     # 2. Cold Prefill (512, 1024, 2048, 4096 approx tokens, distinct leading digit per length!)
     allowed_cold_cached = (0, 68) if model.startswith("muse") else (0,)
     for target_len in [512, 1024, 2048, 4096]:
-        hold.before(f"prefill-{target_len}")
+        if clock is not None:
+            clock.before(f"prefill-{target_len}")
         p_txt = f"{target_len} [COLD_RUN_{args.label}_{target_len}_{int(time.time())}]\n" + make_filler_prompt(target_len)
         res = trial([{"role": "user", "content": p_txt}], 4, PREFILL_SEEDS[target_len])
         ptok = res["prompt_tokens"]
@@ -219,7 +218,8 @@ def main():
         )
 
     # 3. Multi-turn Prefix KV Cache Reuse (~1024-tok shared doc)
-    hold.before("prefix")
+    if clock is not None:
+        clock.before("prefix")
     shared_doc = f"[PREFIX_TEST_{int(time.time())}]\n" + make_filler_prompt(1024)
     t1 = trial([{"role": "user", "content": shared_doc}], 32, PREFIX_SEEDS["turn1"])
     t1_text = t1.pop("_text", None)
@@ -280,7 +280,8 @@ def main():
         def run_one(i):
             prompt = f"[CONC_C{c}_U{i}_{int(time.time())}] " + conc_prompts[i % len(conc_prompts)]
             return trial([{"role": "user", "content": prompt}], args.conc_tokens, concurrency_seed(c, i))
-        hold.before(f"concurrency-{c}")
+        if clock is not None:
+            clock.before(f"concurrency-{c}")
         t_c0 = time.perf_counter()
         with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
             outs = list(ex.map(run_one, range(c)))
@@ -328,12 +329,6 @@ def main():
             f"per_user={metric(avg_user_tps, '5.1f')} tok/s | avg_TTFT={metric(avg_ttft, '6.1f')}ms{acc_str}{dv_str}",
             flush=True,
         )
-
-    if sampling or hold.path is not None:
-        results["held_seconds"] = round(hold.seconds, 6)
-    with open(args.out, "w") as f:
-        json.dump(results, f, indent=2)
-    print(f"Saved -> {args.out}", flush=True)
 
 
 if __name__ == "__main__":

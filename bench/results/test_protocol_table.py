@@ -1491,6 +1491,39 @@ def _mut_sampled_negative_hold(f: FixtureEnv):
     f.sync_all()
 
 
+def _mut_sampled_missing_avoid(f: FixtureEnv):
+    f.speed_med_art["context_sweep"].pop("avoid")
+    f.sync_all()
+
+
+def _mut_sampled_missing_stamp(f: FixtureEnv):
+    f.speed_med_art["prefix_cache"].pop("turn2_end_utc_ms")
+    f.sync_all()
+
+
+def _mut_sampled_overlap(f: FixtureEnv):
+    row = f.speed_med_art["context_sweep"]["sizes"]["1024"]["fresh"][0]
+    row.update(start_utc_ms=3_580_000, end_utc_ms=3_587_000)  # Touch the wrapped 59:52 UTC window.
+    f.sync_all()
+
+
+def _mut_sampled_reversed_stamp(f: FixtureEnv):
+    row = f.speed_med_art["concurrency"]["4"]["trials"][0]
+    row["end_utc_ms"] = row["start_utc_ms"] - 1
+    f.sync_all()
+
+
+def _mut_sampled_overlong_request(f: FixtureEnv):
+    row = f.speed_med_art["prefill"]["512"]
+    row["end_utc_ms"] = row["start_utc_ms"] + 60_001
+    f.sync_all()
+
+
+def _mut_sampled_void(f: FixtureEnv):
+    f.speed_med_art["context_sweep"]["void"] = {"seed": 1001, "start_utc_ms": 3_580_000, "end_utc_ms": 3_587_000}
+    f.sync_all()
+
+
 def _mut_wl_avg_decode_tps_mismatch(f: FixtureEnv):
     f.speed_none_art["avg_decode_tps"] = 999.0
     f.sync_all()
@@ -2706,6 +2739,12 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
             ("wrong workload seed", _mut_sampled_wrong_seed, r"seed: must be 101"),
             ("missing follow-up seed", _mut_sampled_missing_seed, r"missing required keys \['seed'\]"),
             ("negative hold duration", _mut_sampled_negative_hold, r"held_seconds: must be non-negative"),
+            ("missing dashboard windows", _mut_sampled_missing_avoid, r"missing required keys \['avoid'\]"),
+            ("missing prefix timing stamp", _mut_sampled_missing_stamp, r"missing required keys \['turn2_end_utc_ms'\]"),
+            ("request meets five-second edge of wrapped window", _mut_sampled_overlap, r"request touched an avoid window"),
+            ("edited end stamp precedes start", _mut_sampled_reversed_stamp, r"invalid UTC request interval"),
+            ("request too long outside any window", _mut_sampled_overlong_request, r"request exceeded longest_unit_s"),
+            ("void stage cannot publish", _mut_sampled_void, r"context_sweep: VOID Stage 3 artifact"),
         ],
     ),
     # Row 5
@@ -3362,7 +3401,8 @@ def _p_stage3_temp_and_effort_args(tc: unittest.TestCase, tmp: Path):
         ("SECRET_MODEL_991", ["none", "SECRET_EFFORT_991"], "ultra"),
     ):
         for mod, base in ((ds1214_head_to_head, h2h_base), (muse_context_sweep, cs_base)):
-            with mock.patch.object(sys, "argv", base + ["--reasoning-effort", bad_eff, "--max-reasoning-tokens", "256"]), \
+            with mock.patch.object(sys, "argv", [*base, "--reasoning-effort", bad_eff, "--max-reasoning-tokens", "256",
+                                                 "--avoid", "59:52-02:00", "--longest-unit-s", "60"]), \
                  mock.patch.object(mod.urllib.request, "urlopen", return_value=_FakeJsonResp({"data": [{"id": detected_model, "max_model_len": 36864, "supported_reasoning_efforts": server_effs}]})):
                 with tc.assertRaisesRegex(ValueError, r"--reasoning-effort .* is not supported by the server") as cm:
                     mod.main()

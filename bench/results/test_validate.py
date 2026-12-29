@@ -1243,11 +1243,12 @@ class TestArtifactClaims(unittest.TestCase):
         self.reject("not supported by muse")
 
         rev = "a" * 40
-        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "bogus", "--max-reasoning-tokens", "4096"]), \
+        schedule = ["--avoid", "59:52-02:00", "--longest-unit-s", "60"]
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "bogus", "--max-reasoning-tokens", "4096", *schedule]), \
              mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864, ["none", "enabled"])):
             with self.assertRaisesRegex(ValueError, "is not supported by the server"):
                 ds1214_head_to_head.main()
-        with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "deep4-switch", "--topology", "switch", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "xhigh", "--max-reasoning-tokens", "4096"]), \
+        with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "deep4-switch", "--topology", "switch", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "xhigh", "--max-reasoning-tokens", "4096", *schedule]), \
              mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("deepseek-v4.1-flash", 36864, ["none", "enabled"])):
             with self.assertRaisesRegex(ValueError, "is not supported by the server"):
                 muse_context_sweep.main()

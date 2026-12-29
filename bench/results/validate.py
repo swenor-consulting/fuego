@@ -17,7 +17,8 @@ if _BENCH_DIR not in sys.path:
     sys.path.insert(0, _BENCH_DIR)
 from sse_reader import loads_strict_json, mode_setup, timings_mode_family  # noqa: E402
 from stage3 import (CONTEXT_SIZES, PREFILL_SEEDS, PREFIX_SEEDS, SPEED_PROTOCOL_VERSION,
-                    WORKLOAD_SEEDS, concurrency_seed, context_seed, decoding_from_manifest, is_cut)  # noqa: E402
+                    WORKLOAD_SEEDS, StageClock, concurrency_seed, context_seed,
+                    decoding_from_manifest, is_cut)  # noqa: E402
 
 
 def load_strict_json_file(path: Path, ctx: str):
@@ -263,7 +264,6 @@ ARTIFACT_SCHEMAS = {
         "reasoning_effort": "short_text",
         "max_reasoning_tokens": "int",
         "sizes": ("dict_of", "sweep_size"),
-        "held_seconds": "nonnegative_number",
     },
     "speed": {
         "label": "short_text",
@@ -281,7 +281,6 @@ ARTIFACT_SCHEMAS = {
         "prefix_cache": ("schema", "prefix_cache"),
         "concurrency": ("dict_of", "concurrency"),
         "context_sweep": ("schema", "context_sweep"),
-        "held_seconds": "nonnegative_number",
     },
     "stage4_req": {
         "slot": "int",
@@ -382,8 +381,16 @@ SAMPLED_TRIAL_SCHEMA = {
     "seed": "int",
     "generated_tokens": "int",
     "cut": "bool",
+    "start_utc_ms": "int",
+    "end_utc_ms": "int",
+}
+STAGE_CLOCK_SCHEMA = {
+    "avoid": "short_text",
+    "longest_unit_s": "int",
+    "held_seconds": "nonnegative_number",
 }
 SAMPLED_METADATA_SCHEMA = {
+    **STAGE_CLOCK_SCHEMA,
     "speed_protocol_version": "int",
     "decoding": ("schema", "stage3_decoding"),
     "max_reasoning_tokens": "int",
@@ -449,11 +456,9 @@ ARTIFACT_SCHEMAS["eval_v16"] = {
 OPTIONAL_ARTIFACT_KEYS: dict[str, dict[str, str]] = {
     "speed": {
         "max_reasoning_tokens": "needed iff reasoning_effort != 'none'",
-        "held_seconds": "present on greedy runs only with --hold-file",
     },
     "context_sweep": {
         "max_reasoning_tokens": "needed iff reasoning_effort != 'none'",
-        "held_seconds": "present on greedy runs only with --hold-file",
     },
     "stage4": {
         "stop_rule": "present only on useful_v1.1 sweeps",
@@ -898,12 +903,45 @@ def check_decode_timing(total_ms, ttft_ms, completion_tokens: int, decode_tps, c
     )
 
 
+def check_stage_clock(artifact, rows, ctx):
+    try:
+        clock = StageClock(artifact["avoid"], artifact["longest_unit_s"])
+        for row, prefix in rows:
+            clock.check_request(row[f"{prefix}seed"], row[f"{prefix}start_utc_ms"], row[f"{prefix}end_utc_ms"])
+    except ValueError as exc:
+        req(False, f"{ctx}: {exc}")
+
+
+def speed_clock_rows(speed):
+    for section in ("workloads", "prefill"):
+        for row in speed[section].values():
+            yield row, ""
+    for turn in PREFIX_SEEDS:
+        yield speed["prefix_cache"], f"{turn}_"
+    for level in speed["concurrency"].values():
+        for row in level["trials"]:
+            yield row, ""
+
+
+def context_clock_rows(sweep):
+    for size in sweep["sizes"].values():
+        for arm in ("fresh", "followup"):
+            for row in size[arm]:
+                yield row, ""
+
+
 def check_sampled_speed_schema(speed, effort, ctx):
+    req("void" not in speed, f"{ctx}: VOID Stage 3 artifact")
+    sweep = speed.get("context_sweep")
+    if isinstance(sweep, dict):
+        req("void" not in sweep, f"{ctx}.context_sweep: VOID Stage 3 artifact")
     check_artifact_schema(speed, "sampled_speed", ctx)
     expected = decoding_from_manifest(load_local_protocol_manifest("quality_v1_6", effort))
-    for obj, loc in ((speed, ctx), (speed["context_sweep"], f"{ctx}.context_sweep")):
+    for obj, rows, loc in ((speed, speed_clock_rows(speed), ctx),
+                           (sweep, context_clock_rows(sweep), f"{ctx}.context_sweep")):
         req_int(obj["speed_protocol_version"], f"{loc}.speed_protocol_version", eq=SPEED_PROTOCOL_VERSION)
         req(obj["decoding"] == expected, f"{loc}: decoding must match the pinned quality manifest for {effort}")
+        check_stage_clock(obj, rows, loc)
 
 
 def check_sampled_trial(row, budget, seed, model_k, ctx, min_visible=1):
@@ -1446,7 +1484,7 @@ def check_speed_run(sp_entry, sp_art, profile_key, effort, rev, ctx, is_legacy_p
     req("context_sweep" in sp_art, f"{ctx}: speed artifact must include 18-trial context_sweep")
     if isinstance(sp_art["context_sweep"], dict):
         check_shared_fields(sp_art, sp_art["context_sweep"], f"{ctx}.speed.context_sweep",
-                        skip=frozenset({"held_seconds"}))
+                        skip=frozenset(STAGE_CLOCK_SCHEMA))
     check_context_sweep(
         sp_art["context_sweep"],
         f"{ctx}.speed",
