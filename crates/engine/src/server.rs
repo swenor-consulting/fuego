@@ -449,6 +449,17 @@ pub enum StreamItem {
     Done(GenerateOut),
 }
 
+/// `accepted` counts text before EOS, not EOS itself. Match plain decoding: never look past the budget.
+pub(crate) fn speculative_finish_reason(remaining: usize, accepted: usize, hit_stop: bool) -> Option<&'static str> {
+    if accepted >= remaining {
+        Some("length")
+    } else if hit_stop {
+        Some("stop")
+    } else {
+        None
+    }
+}
+
 pub struct GenerateJob {
     pub prompt_ids: Vec<u32>,
     pub max_tokens: usize,
@@ -621,6 +632,24 @@ impl EngineWorker {
         if let Some(ref tx) = stream_tx {
             let _ = tx.send(StreamItem::Token(tok));
         }
+    }
+
+    fn emit_speculative_round(
+        matched: &[u32], next: u32, ignore_eos: bool, max_tokens: usize,
+        out: &mut Vec<u32>, stream_tx: &Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
+    ) -> Option<&'static str> {
+        let start = out.len();
+        let remaining = max_tokens - start;
+        let mut hit_stop = false;
+        for tk in matched.iter().copied().chain(std::iter::once(next)).take(remaining) {
+            if Self::is_stop(tk, ignore_eos) {
+                hit_stop = true;
+                break;
+            }
+            out.push(tk);
+            Self::emit_tok(stream_tx, tk);
+        }
+        speculative_finish_reason(remaining, out.len() - start, hit_stop)
     }
 
     fn sample_nucleus_tp(&mut self, t: usize, temperature: f32, top_p: f32) -> Vec<Vec<(u32, f64)>> {
@@ -859,32 +888,13 @@ impl EngineWorker {
                         committed_seq.push(blk[i]);
                     }
 
-                    let mut stopped = false;
-                    for i in 1..=n_match {
-                        if Self::is_stop(blk[i], ignore_eos) {
-                            finish_reason = "stop".to_string();
-                            stopped = true;
-                            break;
-                        }
-                        if out.len() < max_tokens {
-                            out.push(blk[i]);
-                            Self::emit_tok(stream_tx, blk[i]);
-                        }
-                    }
-                    if !stopped {
-                        if Self::is_stop(next_tok, ignore_eos) {
-                            finish_reason = "stop".to_string();
-                            stopped = true;
-                        } else if out.len() < max_tokens {
-                            out.push(next_tok);
-                            Self::emit_tok(stream_tx, next_tok);
-                        }
-                    }
+                    let end = Self::emit_speculative_round(&blk[1..n_commit], next_tok, ignore_eos, max_tokens, &mut out, stream_tx);
                     cur_tok = next_tok;
                     kv_len += n_commit;
                     rounds += 1;
                     total_acc += n_commit;
-                    if stopped {
+                    if let Some(reason) = end {
+                        finish_reason = reason.to_string();
                         break;
                     }
                 }
@@ -1012,33 +1022,16 @@ impl EngineWorker {
                         committed_seq.push(blk[i]);
                     }
 
-                    let mut stopped = false;
-                    for i in 1..=n_match {
-                        if Self::is_stop(blk[i], ignore_eos) {
-                            finish_reason = "stop".to_string();
-                            stopped = true;
-                            break;
-                        }
-                        if out.len() < max_tokens {
-                            out.push(blk[i]);
-                            Self::emit_tok(stream_tx, blk[i]);
-                        }
-                    }
                     let next_tok = target_preds[n_match];
-                    if !stopped {
-                        if Self::is_stop(next_tok, ignore_eos) {
-                            finish_reason = "stop".to_string();
-                            stopped = true;
-                        } else if out.len() < max_tokens {
-                            out.push(next_tok);
-                            Self::emit_tok(stream_tx, next_tok);
-                        }
+                    let end = Self::emit_speculative_round(&blk[1..n_commit], next_tok, ignore_eos, max_tokens, &mut out, stream_tx);
+                    if let Some(reason) = end {
+                        finish_reason = reason.to_string();
                     }
 
                     kv_len += n_commit;
                     total_acc += n_commit;
 
-                    if !stopped && out.len() < max_tokens && kv_len + 16 < self.target.max_seq {
+                    if end.is_none() && kv_len + 16 < self.target.max_seq {
                         let td1 = Instant::now();
                         let next_blk = if let Some(hit_blk) = self.saguaro.as_mut().unwrap().try_take_hit(kv_len, next_tok, rounds) {
                             hit_blk
@@ -1162,33 +1155,14 @@ impl EngineWorker {
                     committed_seq.push(blk[i]);
                 }
 
-                let mut stopped = false;
-                for i in 1..=n_match {
-                    if Self::is_stop(blk[i], ignore_eos) {
-                        finish_reason = "stop".to_string();
-                        stopped = true;
-                        break;
-                    }
-                    if out.len() < max_tokens {
-                        out.push(blk[i]);
-                        Self::emit_tok(stream_tx, blk[i]);
-                    }
-                }
                 let next_tok = target_preds[n_match];
-                if !stopped {
-                    if Self::is_stop(next_tok, ignore_eos) {
-                        finish_reason = "stop".to_string();
-                        stopped = true;
-                    } else if out.len() < max_tokens {
-                        out.push(next_tok);
-                        Self::emit_tok(stream_tx, next_tok);
-                    }
-                }
+                let end = Self::emit_speculative_round(&blk[1..n_commit], next_tok, ignore_eos, max_tokens, &mut out, stream_tx);
                 cur_tok = next_tok;
                 kv_len += n_commit;
                 rounds += 1;
                 total_acc += n_commit;
-                if stopped {
+                if let Some(reason) = end {
+                    finish_reason = reason.to_string();
                     break;
                 }
             }
@@ -2506,6 +2480,21 @@ struct ActiveSeq {
 }
 
 impl ActiveSeq {
+    fn apply_speculative_round(&mut self, matched: &[u32], next: u32, max_seq: usize) {
+        let end = EngineWorker::emit_speculative_round(
+            matched, next, self.ignore_eos, self.max_tokens, &mut self.out_ids, &self.stream_tx,
+        );
+        let n_commit = matched.len() + 1;
+        self.cur_tok = next;
+        self.kv_len += n_commit;
+        self.rounds += 1;
+        self.total_acc += n_commit;
+        if let Some(reason) = end {
+            self.finish_reason = reason.to_string();
+        }
+        self.done = end.is_some() || self.kv_len + 16 >= max_seq;
+    }
+
     fn finish(mut self, tp_size: usize, path: &str) {
         let mode = if self.peak_spec_batch_width > 1 {
             format!("tp{tp_size}-dflash2-batch{}a{}", self.peak_spec_batch_width, self.peak_accept_width)
@@ -2875,33 +2864,9 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
             for i in 0..n_commit {
                 seq.committed_seq.push(blk[i]);
             }
-            let mut stopped = false;
-            for i in 1..=n_match {
-                if EngineWorker::is_stop(blk[i], seq.ignore_eos) {
-                    seq.finish_reason = "stop".to_string();
-                    stopped = true;
-                    break;
-                }
-                if seq.out_ids.len() < seq.max_tokens {
-                    seq.out_ids.push(blk[i]);
-                    EngineWorker::emit_tok(&seq.stream_tx, blk[i]);
-                }
-            }
             let next_tok = preds[n_match];
-            if !stopped {
-                if EngineWorker::is_stop(next_tok, seq.ignore_eos) {
-                    seq.finish_reason = "stop".to_string();
-                    stopped = true;
-                } else if seq.out_ids.len() < seq.max_tokens {
-                    seq.out_ids.push(next_tok);
-                    EngineWorker::emit_tok(&seq.stream_tx, next_tok);
-                }
-            }
-            seq.cur_tok = next_tok;
-            seq.kv_len += n_commit;
-            seq.rounds += 1;
-            seq.total_acc += n_commit;
-            if stopped || seq.out_ids.len() >= seq.max_tokens || seq.kv_len + 16 >= worker.target.max_seq {
+            seq.apply_speculative_round(&blk[1..n_commit], next_tok, worker.target.max_seq);
+            if seq.done {
                 let done_seq = active.remove(0);
                 // Batched rounds advance kv_len without recording their tokens. After one, committed_seq no
                 // longer describes the KV and must not be offered for reuse.
@@ -3041,35 +3006,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 for j in 0..n_commit {
                     ingest_items.push((base + j, seq.slot_id, seq.kv_len + j));
                 }
-                let mut stopped = false;
-                for j in 1..=n_match {
-                    if EngineWorker::is_stop(blk[j], seq.ignore_eos) {
-                        seq.finish_reason = "stop".to_string();
-                        stopped = true;
-                        break;
-                    }
-                    if seq.out_ids.len() < seq.max_tokens {
-                        seq.out_ids.push(blk[j]);
-                        EngineWorker::emit_tok(&seq.stream_tx, blk[j]);
-                    }
-                }
-                let next_tok = preds[base + n_match];
-                if !stopped {
-                    if EngineWorker::is_stop(next_tok, seq.ignore_eos) {
-                        seq.finish_reason = "stop".to_string();
-                        stopped = true;
-                    } else if seq.out_ids.len() < seq.max_tokens {
-                        seq.out_ids.push(next_tok);
-                        EngineWorker::emit_tok(&seq.stream_tx, next_tok);
-                    }
-                }
-                seq.cur_tok = next_tok;
-                seq.kv_len += n_commit;
-                seq.rounds += 1;
-                seq.total_acc += n_commit;
-                if stopped || seq.out_ids.len() >= seq.max_tokens || seq.kv_len + 16 >= worker.target.max_seq {
-                    seq.done = true;
-                }
+                seq.apply_speculative_round(&blk[1..n_commit], preds[base + n_match], worker.target.max_seq);
             }
 
             // Ingest all committed tokens into DFlash2 in <=120-item chunks (fits d_logits_bf16 scratch safely)
@@ -3189,35 +3126,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
             for i in 0..n_commit {
                 ingest_items.push((i, sp_slot, seq.kv_len + i));
             }
-            let mut stopped = false;
-            for i in 1..=n_match {
-                if EngineWorker::is_stop(spec_blk[i], seq.ignore_eos) {
-                    seq.finish_reason = "stop".to_string();
-                    stopped = true;
-                    break;
-                }
-                if seq.out_ids.len() < seq.max_tokens {
-                    seq.out_ids.push(spec_blk[i]);
-                    EngineWorker::emit_tok(&seq.stream_tx, spec_blk[i]);
-                }
-            }
-            let next_tok = preds[n_match];
-            if !stopped {
-                if EngineWorker::is_stop(next_tok, seq.ignore_eos) {
-                    seq.finish_reason = "stop".to_string();
-                    stopped = true;
-                } else if seq.out_ids.len() < seq.max_tokens {
-                    seq.out_ids.push(next_tok);
-                    EngineWorker::emit_tok(&seq.stream_tx, next_tok);
-                }
-            }
-            seq.cur_tok = next_tok;
-            seq.kv_len += n_commit;
-            seq.rounds += 1;
-            seq.total_acc += n_commit;
-            if stopped || seq.out_ids.len() >= seq.max_tokens || seq.kv_len + 16 >= worker.target.max_seq {
-                seq.done = true;
-            }
+            seq.apply_speculative_round(&spec_blk[1..n_commit], preds[n_match], worker.target.max_seq);
         }
 
         // 2. Apply piggybacked background sequences (+ queue their 1-token DFlash2 ingest!)
@@ -3319,8 +3228,124 @@ pub fn run_http_server(
 }
 
 #[cfg(test)]
+pub(crate) async fn terminal_completion(response: Response, stream: bool) -> serde_json::Value {
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+    if !stream {
+        return serde_json::from_slice(&bytes).unwrap();
+    }
+    let body = std::str::from_utf8(&bytes).unwrap();
+    assert!(body.contains("data: [DONE]"));
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str::<serde_json::Value>(data).unwrap())
+        .find(|event| event["choices"][0]["finish_reason"].is_string())
+        .expect("terminal SSE completion")
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn muse_speculative_finish_at_output_limit() {
+        for (verified, expected, text) in [
+            (&[EOS_EOT, 31][..], "stop", &[][..]),
+            (&[30, EOS_EOT], "stop", &[30][..]),
+            (&[30, 31, EOS_EOT], "length", &[30, 31]),
+            (&[30, 31, 32, EOS_EOT], "length", &[30, 31]),
+            (&[30, 31, 32, 33], "length", &[30, 31]),
+        ] {
+            let (&next, matched) = verified.split_last().unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut out = vec![29];
+            let finish = EngineWorker::emit_speculative_round(matched, next, false, 3, &mut out, &Some(tx));
+            assert_eq!(finish, Some(expected), "verified {verified:?}");
+            assert_eq!(&out[1..], text);
+            for &tk in text {
+                assert!(matches!(rx.try_recv(), Ok(StreamItem::Token(got)) if got == tk));
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn muse_speculative_finish_matches_plain_for_all_budgets_and_block_cuts() {
+        let tokens = [30, 31, 32, EOS_EOT, 33, 34];
+        for ignore_eos in [false, true] {
+            for budget in 1..=tokens.len() + 2 {
+                let plain: Vec<u32> = tokens.iter().copied().take(budget)
+                    .take_while(|&tk| ignore_eos || tk != EOS_EOT).collect();
+                let reason = if plain.len() == budget {
+                    Some("length")
+                } else if !ignore_eos {
+                    Some("stop")
+                } else {
+                    None
+                };
+                for width in 1..=tokens.len() {
+                    let mut out = Vec::new();
+                    let actual = tokens.chunks(width).find_map(|block| {
+                        let (&next, matched) = block.split_last().unwrap();
+                        EngineWorker::emit_speculative_round(matched, next, ignore_eos, budget, &mut out, &None)
+                    });
+                    assert_eq!(actual, reason, "budget {budget}, width {width}, ignore_eos {ignore_eos}");
+                    assert_eq!(out, plain);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn muse_speculative_length_reaches_both_http_endpoints() {
+        let model = tokenizers::models::wordlevel::WordLevel::builder()
+            .vocab([("[UNK]".into(), 0), ("answer".into(), 30)].into_iter().collect())
+            .unk_token("[UNK]".into()).build().unwrap();
+        let (job_tx, job_rx) = mpsc::channel::<GenerateJob>();
+        let state = AppState {
+            job_tx, tokenizer: Tokenizer::new(model).into(),
+            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512,
+        };
+        let worker = std::thread::spawn(move || {
+            for job in job_rx {
+                let mut seq = ActiveSeq {
+                    slot_id: 0, priority: job.priority, use_spec: job.use_spec,
+                    ignore_eos: job.ignore_eos, cache_salt: job.cache_salt, prompt_len: job.prompt_ids.len(),
+                    cached_prefix: 0, max_tokens: job.max_tokens, kv_len: job.prompt_ids.len(),
+                    cur_tok: 30, out_ids: vec![30], committed_seq: job.prompt_ids,
+                    prefill_ms: 0.0, decode_start: Instant::now(), rounds: 0, total_acc: 0,
+                    peak_spec_batch_width: 0, peak_accept_width: 0,
+                    draft_ms: 0.0, verify_ms: 0.0, waited_steps: 0,
+                    finish_reason: "length".into(), done: false,
+                    stream_tx: job.stream_tx, reply_tx: job.reply_tx,
+                };
+                EngineWorker::emit_tok(&seq.stream_tx, 30);
+                seq.apply_speculative_round(&[30, 30], EOS_EOT, 256);
+                assert!(seq.done);
+                seq.finish(1, "test");
+            }
+        });
+        for stream in [false, true] {
+            let chat = serde_json::from_value(serde_json::json!({
+                "messages": [{"role": "user", "content": "test"}], "reasoning_effort": "none",
+                "stream": stream, "max_tokens": 2
+            })).unwrap();
+            let completion = serde_json::from_value(serde_json::json!({
+                "prompt": [30], "stream": stream, "max_tokens": 2
+            })).unwrap();
+            for response in [
+                handle_chat(State(state.clone()), Json(chat)).await,
+                handle_completions(State(state.clone()), Json(completion)).await,
+            ] {
+                let terminal = terminal_completion(response, stream).await;
+                assert_eq!(terminal["choices"][0]["finish_reason"], "length");
+                assert_eq!(terminal["timings"]["completion_tokens"], 2);
+            }
+        }
+        drop(state);
+        worker.join().unwrap();
+    }
 
     fn mock_decode(ids: &[u32]) -> String {
         let mut s = String::new();
