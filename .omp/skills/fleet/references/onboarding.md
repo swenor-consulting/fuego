@@ -255,8 +255,9 @@ cutover or recovery. Do not start a state writer during bootstrap.
 4. **Start Main in its bound terminal.** Run omp at the project root with
    `--model anthropic/claude-opus-5-6 --thinking xhigh`; do not use agy as
    orchestrator. Retain the actual startup model/effort and prove the installed
-   skill is discovered as above. Log mode is observation-only: Main uses
-   native inbox waits and builders arm `watch-pr`; no supervisor wake or
-   PR relays. Main confirms each `fleet launch` only after normal admission
+   skill is discovered as above. Main uses native inbox waits; the `builder`
+   selection includes [supervisor stall notices](main-inbox.md#main-startup-and-waiting).
+   Builders arm `watch-pr` for PR transitions, not supervisor PR relays.
+   Main confirms each `fleet launch` only after normal admission
    and watch-readiness checks pass; no further owner setup decision is needed
    for eligible work within the plan.

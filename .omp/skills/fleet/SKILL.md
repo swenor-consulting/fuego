@@ -148,8 +148,11 @@ you are about to do. Project policy still takes precedence as described above.
 
 ## Brief, propose, launch
 
-Put the full brief in the Pad task/handoff comments **before** launch. Include
-the [owner-contact rule](#contact) in every builder brief:
+Put one authoritative brief in one place on Pad **before** launch. Number
+each acceptance point and give its test. Supply exact text as files to copy
+and fixed commands instead of procedures to reconstruct. After the second
+list of corrections, write one new brief that replaces all earlier text, or
+start a fresh session with it. Include the [owner-contact rule](#contact):
 
 ```text
 Pad-Ref: TASK-N
@@ -160,7 +163,10 @@ Stock primitives: expected tools or existing paths; explain any custom replaceme
 Constraints: invariants, approvals, no secrets/extra worktrees/stash.
 Traps (optional): known false leads or assumptions to check.
 Ownership: configured slot and task branch; no competing writer.
-Observable acceptance: focused local checks, real-surface scenario, failure boundaries, review + CI receipts.
+Observable acceptance:
+1. Behavior or failure boundary — exact test command and expected result.
+2. Real-surface proof — exact command and expected observation.
+3. Publication — review and exact-head CI receipts.
 ```
 
 Use the [scope checkpoint](references/builder-threads.md#keep-the-brief-bounded)
