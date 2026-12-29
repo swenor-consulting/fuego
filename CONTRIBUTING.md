@@ -65,7 +65,17 @@ This checks live HTTP/SSE invariants and prints how many checks ran and passed, 
 
 Running `ci_spark.sh` on a pull request executes that pull request’s code as your user, including `validate.py`, tests and `build.rs`. Read the diff first and use an account without credentials.
 
-The text-model commands below do not apply when the [base gate classifies the PR as isolated](.github/review-policy.md#required-ci). To classify, run `python3 -I /path/to/trusted-base/scripts/ci_gate.py scope --base <base-commit>` from the candidate repository root, not the candidate's copy of the gate. Read the proof and any instructions it references from that same base. Run the checks on the exact candidate head, or reuse an earlier isolated-crate proof as described below.
+The text-model commands below do not apply when the [base gate classifies the PR as isolated](.github/review-policy.md#required-ci). From the candidate repository root, fetch upstream `main` and run its gate from a temporary directory, not from the candidate's copy:
+
+```bash
+git fetch https://github.com/swenor-consulting/fuego.git main &&
+base=$(git rev-parse FETCH_HEAD) &&
+trusted=$(mktemp -d) &&
+git --no-replace-objects show "$base:scripts/ci_gate.py" > "$trusted/ci_gate.py" &&
+python3 -I "$trusted/ci_gate.py" scope --base "$base"
+```
+
+Read the proof and any instructions it references from that same base. Run the checks on the exact candidate head, or reuse an earlier isolated-crate proof as described below.
 
 First compare the decode speed of your commit with its merge base. Nothing else may use the GPU, so stop your own server. On 1 Spark this command builds both commits under `target/`, starts their servers in turn and measures them:
 
@@ -102,7 +112,13 @@ It exits 0 only when every gate your diff needs ran and passed. Otherwise it pri
 
 ### Reusing an isolated-crate proof after updating a PR
 
-After updating the branch to include current `main`, run `python3 -I /path/to/trusted-base/scripts/ci_gate.py crate-proof --proven <proven-commit> --base <main-commit>` from the final head. Use the gate from that `main` commit. A Spark proof from an earlier head of this same PR can carry only if the command returns `VALID`: the final head must still be isolated, contain the proven commit, and match its crate, local dependencies, build inputs and proof requirements. Include the two head SHAs, the original Spark proof and the command's full output in the PR.
+Before updating the branch, post the clean proven head's SHA and Spark receipt on the PR. After bringing the branch up to date with `main`, fetch and extract the current gate again as shown above. From the final head, set `proven` to the recorded SHA and run:
+
+```bash
+python3 -I "$trusted/ci_gate.py" crate-proof --proven "$proven" --base "$base"
+```
+
+A Spark proof from an earlier head of this same PR can carry only if the command returns `VALID`: the final head must still be isolated, contain the proven commit, and match its crate, local dependencies, build inputs and proof requirements. Include the two head SHAs and the command's full output in the PR with the original Spark proof.
 
 `VALID` alone does not authorize carry. Before approval to merge, the reviewer and maintainer must verify that the proven commit was a published head of this PR and that the Spark receipt recorded on this PR names that commit and the required commands. Review and required CI still run on the exact final head. The reviewer also reads the changes between the proven and final heads. Text-model proofs cannot carry over under this rule.
 
@@ -118,6 +134,7 @@ cargo test --locked --release -p fuego-h3 --features cuda -- --ignored --nocaptu
 Run all tests in `crates/h3` marked for a Spark. The synthetic block test
 must pass both recipes against the FP64 scalar oracle.
 Follow the [H3 README](crates/h3/README.md#run-on-a-spark) for the local checker.
+The pinned case records and exchanged reference are private captures; outside contributors run the public tests and request the case run from a maintainer in the PR.
 Use the operator's pinned case records for both recipes at blocks 0, 25 and
 49, with 8,192 MiB and five runs each; require 6/6 parity passes. For the
 wrong-block refusal, use a negative case record with the correct fixture digest
