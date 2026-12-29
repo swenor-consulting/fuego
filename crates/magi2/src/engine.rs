@@ -1068,7 +1068,8 @@ impl Magi2Engine {
                         phase!("moe_cpu_sort+transfer");
                     }
                     let ids_h = &self.ws.host_moe_ids[h * head_routed..(h + 1) * head_routed];
-                    let (counts, offsets) = expert_order(ids_h, &mut order, &mut inv_order);
+                    let (counts, offsets) = expert_order(ids_h, &mut order, &mut inv_order)
+                        .map_err(|error| format!("MoE layer {} local head {h}: {error}", layer.layer_idx))?;
 
                     tiles_up.clear();
                     tiles_dn.clear();

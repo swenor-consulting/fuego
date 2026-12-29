@@ -33,7 +33,9 @@ fn time_gpu<F: FnMut()>(warmups: usize, iters: usize, mut f: F) -> f32 {
         cudaEventDestroy(e0);
         cudaEventDestroy(e1);
     }
-    ms / (iters as f32)
+    let mean_ms = ms / (iters as f32);
+    assert!(mean_ms.is_finite(), "nonfinite CUDA timing: {mean_ms}");
+    mean_ms
 }
 
 fn test_convrot256() {
@@ -65,7 +67,11 @@ fn test_convrot256() {
         let y_ref = convrot256_ref_f64(&x);
         for i in 0..256 {
             let got = bf16_to_f32(h_out[g * 256 + i]) as f64;
-            max_err = max_err.max((got - y_ref[i]).abs());
+            let expected = y_ref[i];
+            assert!(got.is_finite() && expected.is_finite(), "nonfinite ConvRot-256 comparison at group {g}, element {i}");
+            let err = (got - expected).abs();
+            assert!(err.is_finite(), "nonfinite ConvRot-256 error at group {g}, element {i}");
+            max_err = max_err.max(err);
         }
     }
     assert!(max_err < 0.02, "ConvRot-256 parity failed: max_err={max_err}");
@@ -81,6 +87,7 @@ fn test_convrot256() {
         );
     });
     let bw = (2.0 * (b_rows * cols * 2) as f64) / (ms as f64 * 1e6);
+    assert!(bw.is_finite(), "nonfinite ConvRot-256 bandwidth: {bw}");
     println!("[PASS] ConvRot-256 Radix-4: max_err={max_err:.5} | [13437x6144] = {ms:.3} ms ({bw:.1} GB/s)");
 }
 
@@ -130,7 +137,11 @@ fn test_mhc_sinkhorn() {
         let ref_m = mhc_sinkhorn20_ref_f64(&logits);
         for j in 0..16 {
             let got = bf16_to_f32(h_res[r * 16 + j]) as f64;
-            max_err = max_err.max((got - ref_m[j]).abs());
+            let expected = ref_m[j];
+            assert!(got.is_finite() && expected.is_finite(), "nonfinite Sinkhorn20 comparison at row {r}, element {j}");
+            let err = (got - expected).abs();
+            assert!(err.is_finite(), "nonfinite Sinkhorn20 error at row {r}, element {j}");
+            max_err = max_err.max(err);
         }
     }
     assert!(max_err < 0.005, "Sinkhorn20 parity failed: max_err={max_err}");
@@ -178,7 +189,10 @@ fn test_w4a16_gemm() {
         for c in 0..n {
             let expected = w4_dot_ref(&h_x[r * k..(r + 1) * k], &h_w[c * (k / 2)..(c + 1) * (k / 2)], h_s[c]);
             let got = bf16_to_f32(h_y[r * n + c]);
-            max_err = max_err.max((got - expected).abs() as f64);
+            assert!(got.is_finite() && expected.is_finite(), "nonfinite W4A16 comparison at row {r}, column {c}");
+            let err = (got - expected).abs();
+            assert!(err.is_finite(), "nonfinite W4A16 error at row {r}, column {c}");
+            max_err = max_err.max(err as f64);
         }
     }
     assert!(max_err < 0.05, "W4A16 GEMM parity failed: max_err={max_err}");
@@ -210,12 +224,16 @@ fn test_w4a16_gemm() {
         let a = bf16_to_f32(h_ymx[i]) as f64;
         let b = bf16_to_f32(h_y[i]) as f64;
         assert!(a.is_finite() && b.is_finite(), "nonfinite W4-MXFP8 comparison at {i}");
-        mx_max_err = mx_max_err.max((a - b).abs());
-        mx_sum_sq += (a - b) * (a - b);
+        let delta = a - b;
+        assert!(delta.is_finite(), "nonfinite W4-MXFP8 difference at {i}");
+        mx_max_err = mx_max_err.max(delta.abs());
+        mx_sum_sq += delta * delta;
         ref_sum_sq += b * b;
     }
-    let rel_l2 = (mx_sum_sq / ref_sum_sq.max(1e-12)).sqrt();
-    println!("[MEASURE] W4-MXFP8 (approximate, quality not proven) vs W4A16: max_err={mx_max_err:.5}, rel_L2={:.4}%", rel_l2 * 100.0);
+    assert!(mx_sum_sq.is_finite() && ref_sum_sq.is_finite(), "nonfinite W4-MXFP8 squared sums");
+    let rel_l2_pct = (mx_sum_sq / ref_sum_sq.max(1e-12)).sqrt() * 100.0;
+    assert!(rel_l2_pct.is_finite(), "nonfinite W4-MXFP8 relative L2 percentage");
+    println!("[MEASURE] W4-MXFP8 (approximate, quality not proven) vs W4A16: max_err={mx_max_err:.5}, rel_L2={rel_l2_pct:.4}%");
 
     // 2. Real MAGI-2 4-Spark Ulysses shapes benchmark!
     for &(bm, bn, bk, label) in &[
@@ -267,6 +285,7 @@ fn test_w4a16_gemm() {
         let tflops = (2.0 * (bm as f64) * (bn as f64) * (bk as f64)) / (ms as f64 * 1e9);
         let tflops_cb = (2.0 * (bm as f64) * (bn as f64) * (bk as f64)) / (ms_cublas as f64 * 1e9);
         let tflops_fp8 = (2.0 * (bm as f64) * (bn as f64) * (bk as f64)) / (ms_mxfp8 as f64 * 1e9);
+        assert!(tflops.is_finite() && tflops_cb.is_finite() && tflops_fp8.is_finite(), "nonfinite GEMM throughput for {label}");
         println!("  [BENCH] {label}: W4A16={ms:.2}ms ({tflops:.1} TF) | BF16={ms_cublas:.2}ms ({tflops_cb:.1} TF) | MXFP8 (approximate, quality not proven)={ms_mxfp8:.2}ms ({tflops_fp8:.1} TF)");
     }
 }
@@ -310,8 +329,10 @@ fn test_flash_attn_exact_and_sol() {
     let mut max_err = 0.0f64;
     for h in 0..h_q {
         let kh = h / (h_q / h_kv);
+        let sink = hs[h] as f64;
+        assert!(sink.is_finite(), "nonfinite FlashAttn reference sink at head {h}");
         for q_r in [0usize, 17, 63, 64, 196] {
-            let mut m = hs[h] as f64;
+            let mut m = sink;
             let mut scores = vec![0.0f64; valid];
             for k_r in 0..valid {
                 let mut dot = 0.0f64;
@@ -321,10 +342,11 @@ fn test_flash_attn_exact_and_sol() {
                     dot += qv * kv;
                 }
                 let s = dot * scale;
+                assert!(s.is_finite(), "nonfinite FlashAttn reference score at head {h}, query {q_r}, key {k_r}");
                 scores[k_r] = s;
                 m = m.max(s);
             }
-            let mut denom = (hs[h] as f64 - m).exp();
+            let mut denom = (sink - m).exp();
             let mut out_ref = vec![0.0f64; d];
             for k_r in 0..valid {
                 let p = (scores[k_r] - m).exp();
@@ -333,9 +355,14 @@ fn test_flash_attn_exact_and_sol() {
                     out_ref[c] += p * (bf16_to_f32(hv[(k_r * h_kv + kh) * d + c]) as f64);
                 }
             }
+            assert!(denom.is_finite(), "nonfinite FlashAttn reference denominator at head {h}, query {q_r}");
             for c in 0..d {
                 let got = bf16_to_f32(hout[(q_r * h_q + h) * d + c]) as f64;
-                max_err = max_err.max((got - out_ref[c] / denom).abs());
+                let expected = out_ref[c] / denom;
+                assert!(got.is_finite() && expected.is_finite(), "nonfinite FlashAttn comparison at head {h}, query {q_r}, element {c}");
+                let err = (got - expected).abs();
+                assert!(err.is_finite(), "nonfinite FlashAttn error at head {h}, query {q_r}, element {c}");
+                max_err = max_err.max(err);
             }
         }
     }
@@ -383,7 +410,9 @@ fn test_flash_attn_exact_and_sol() {
             );
         });
         let tflops = (4.0 * 16.0 * (s_len as f64) * (s_len as f64) * 128.0) / (ms_exact as f64 * 1e9);
-        println!("  [BENCH] Exact FlashAttn {label}: {ms_exact:.2} ms ({tflops:.1} TFLOPS -> {:.2}s / 40 layers)", ms_exact * 0.04);
+        let exact_secs = ms_exact * 0.04;
+        assert!(tflops.is_finite() && exact_secs.is_finite(), "nonfinite exact FlashAttn metric for {label}");
+        println!("  [BENCH] Exact FlashAttn {label}: {ms_exact:.2} ms ({tflops:.1} TFLOPS -> {exact_secs:.2}s / 40 layers)");
 
         let cb_ws_bytes = (1024 * 128 + s_len * 128 * 2) * 2 + 1024 * 2048 * 6 + 1024 * 128 * 4 + 1024 * 16 + 4096;
         let cb_ws = DevBuf::alloc(cb_ws_bytes).unwrap();
@@ -400,7 +429,9 @@ fn test_flash_attn_exact_and_sol() {
             );
         });
         let tf_cb = (4.0 * 16.0 * (s_len as f64) * (s_len as f64) * 128.0) / (ms_cb as f64 * 1e9);
-        println!("  [BENCH] cuBLAS-Tiled Exact Attn {label}: {ms_cb:.2} ms ({tf_cb:.1} TFLOPS -> {:.2}s / 40 layers)", ms_cb * 0.04);
+        let cb_secs = ms_cb * 0.04;
+        assert!(tf_cb.is_finite() && cb_secs.is_finite(), "nonfinite cuBLAS attention metric for {label}");
+        println!("  [BENCH] cuBLAS-Tiled Exact Attn {label}: {ms_cb:.2} ms ({tf_cb:.1} TFLOPS -> {cb_secs:.2}s / 40 layers)");
 
         let n_blk = (s_len + 63) / 64;
         let km = DevBuf::alloc(n_blk * 2 * 128 * 4).unwrap();
@@ -420,7 +451,10 @@ fn test_flash_attn_exact_and_sol() {
                 "fa sol bench",
             );
         });
-        println!("  [BENCH] Sol-Attn (approximate, quality not proven; a=1.0) {label}: {ms_sol:.2} ms ({:.2}x speedup -> {:.2}s / 40 layers)", ms_exact / ms_sol, ms_sol * 0.04);
+        let speedup = ms_exact / ms_sol;
+        let sol_secs = ms_sol * 0.04;
+        assert!(speedup.is_finite() && sol_secs.is_finite(), "nonfinite Sol-Attn metric for {label}");
+        println!("  [BENCH] Sol-Attn (approximate, quality not proven; a=1.0) {label}: {ms_sol:.2} ms ({speedup:.2}x speedup -> {sol_secs:.2}s / 40 layers)");
     }
 }
 
@@ -486,7 +520,9 @@ fn test_full_moe_head_bench() {
             let a = bf16_to_f32(hu[i]);
             let b = bf16_to_f32(hf[i]);
             assert!(a.is_finite() && b.is_finite(), "nonfinite fused MoE comparison at {i}");
-            max_err = max_err.max((a - b).abs());
+            let err = (a - b).abs();
+            assert!(err.is_finite(), "nonfinite fused MoE error at {i}");
+            max_err = max_err.max(err);
         }
         assert!(max_err < 1e-4, "Fused MoE Gate+Up+SwiGLU7+ConvRot256 parity failed: max_err={max_err}");
         println!("[PASS] Fused MoE Gate+Up+SwiGLU7+ConvRot256 bit-parity vs Unfused: max_err={max_err:.6}");
@@ -559,11 +595,17 @@ fn test_full_moe_head_bench() {
         let head_new = ms_fused + ms_dn;
         let tf_fused = (2.0 * (total_routed as f64) * 4096.0 * 512.0) / (ms_fused as f64 * 1e9);
         let tf_dn = (2.0 * (total_routed as f64) * 512.0 * 2048.0) / (ms_dn as f64 * 1e9);
+        assert!(head_old.is_finite() && head_new.is_finite(), "nonfinite grouped MoE head time for {label}");
+        let speedup = head_old / head_new;
+        let layer_ms = head_new * 4.0;
+        let moe_secs = layer_ms * 0.036;
+        assert!(
+            tf_fused.is_finite() && tf_dn.is_finite() && speedup.is_finite()
+                && layer_ms.is_finite() && moe_secs.is_finite(),
+            "nonfinite grouped MoE performance metric for {label}"
+        );
         println!(
-            "  [BENCH] 256-Expert MoE Head {label}: Unfused={head_old:.1}ms -> FUSED(Up+Act+Rot)={ms_fused:.1}ms ({tf_fused:.1} TF) + Dn={ms_dn:.1}ms ({tf_dn:.1} TF) = {head_new:.1}ms/head ({:.2}x! 4 heads = {:.1}ms/layer -> {:.2}s / 36 MoE layers)",
-            head_old / head_new,
-            head_new * 4.0,
-            head_new * 4.0 * 0.036
+            "  [BENCH] 256-Expert MoE Head {label}: Unfused={head_old:.1}ms -> FUSED(Up+Act+Rot)={ms_fused:.1}ms ({tf_fused:.1} TF) + Dn={ms_dn:.1}ms ({tf_dn:.1} TF) = {head_new:.1}ms/head ({speedup:.2}x! 4 heads = {layer_ms:.1}ms/layer -> {moe_secs:.2}s / 36 MoE layers)"
         );
     }
 }

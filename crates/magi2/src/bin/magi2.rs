@@ -20,12 +20,13 @@ use fuego_magi2::{
     pack::RankPackManifest,
     ring_a2a::RingAllToAll,
     serve::run_daemon,
-    weights::ResidentWeights,
+    weights::{CheckedRankPack, ResidentWeights},
 };
 use fuego_rdma::RdmaPeer;
 use serde::Deserialize;
 use std::{
     env, fs,
+    fs::File,
     io::{self, Write},
     path::{Path, PathBuf},
     time::Instant,
@@ -220,14 +221,19 @@ fn replay_inputs(
     Ok(())
 }
 
+fn checked_rows(value: &str, name: &str) -> Result<usize, String> {
+    let rows = value.parse().map_err(|_| format!("bad {name}"))?;
+    if !(1..=MAX_KERNEL_ROWS).contains(&rows) {
+        return Err(format!("{name} must be in 1..={MAX_KERNEL_ROWS}"));
+    }
+    Ok(rows)
+}
+
 fn cmd_time_block(args: &[String]) -> Result<(), String> {
     let [case_path, case_sha256, rows, flags @ ..] = args else {
         return Err("Usage: fuego-magi2 time-block <case.json> <sha256> <total_rows> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8]".into());
     };
-    let rows: usize = rows.parse().map_err(|_| "bad total_rows")?;
-    if rows == 0 || rows > i32::MAX as usize / WIDE_HIDDEN {
-        return Err("total_rows must be positive and fit i32 wide-hidden indexing".into());
-    }
+    let rows = checked_rows(rows, "total_rows")?;
     let (attn, experts) = parse_modes(flags)?;
     let case = BlockCase::open(Path::new(case_path), case_sha256)?;
     if case.layer != 2 {
@@ -441,6 +447,19 @@ fn identity_device_context(
     })
 }
 
+fn deployment_pack(pack: &Path, manifest: &Path, rank: usize, world: usize) -> Result<CheckedRankPack, String> {
+    let manifest = File::open(manifest).map_err(|e| format!("open pack manifest: {e}"))?;
+    let manifest = RankPackManifest::read(io::BufReader::new(manifest))?;
+    if (manifest.rank, manifest.world_size) != (rank, world) {
+        return Err(format!(
+            "pack rank/world {}/{} does not match configured {rank}/{world}",
+            manifest.rank, manifest.world_size,
+        ));
+    }
+    let pack = File::open(pack).map_err(|e| format!("open rank pack: {e}"))?;
+    CheckedRankPack::new(pack, manifest)
+}
+
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     if args.len() < 6 {
         return Err(
@@ -451,7 +470,13 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let manifest = PathBuf::from(&args[1]);
     let rank: usize = args[2].parse().map_err(|_| "bad rank")?;
     let world: usize = args[3].parse().map_err(|_| "bad world")?;
-    let max_rows: usize = args[4].parse().map_err(|_| "bad max_rows")?;
+    if world == 1 {
+        return Err("full serving needs four Sparks; the routed expert weights alone need 216 GiB on one Spark. Use a single-block command for one-Spark checks.".into());
+    }
+    if world != 4 || rank >= world {
+        return Err("serve requires world size 4 and ranks 0 through 3".into());
+    }
+    let max_rows = checked_rows(&args[4], "max_rows")?;
     let bind_addr = &args[5];
     let tail = &args[6..];
     let flag_start = tail.iter().position(|v| v.starts_with("--")).unwrap_or(tail.len());
@@ -460,30 +485,17 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     if matches!(attn, AttentionTier::Snap1 | AttentionTier::Snap1Block) {
         return Err("snap1 attention is available only for single-rank block checks and profiles".into());
     }
-    if !matches!(world, 1 | 4) || rank >= world || max_rows == 0 || max_rows > i32::MAX as usize {
-        return Err("serve requires a valid rank in world size 1 or 4 and positive max_rows".into());
-    }
     if workers.len() != if rank == 0 { world - 1 } else { 0 } {
         return Err("only rank 0 takes the worker endpoints, one for each other rank".into());
     }
     let mode = format!("attn={} experts={}", attn.label(), experts.label());
 
-    let ring = if world == 4 {
-        println!("[rank {rank}/{world} {mode}] Connecting 4-Ring dual-rail 200 GbE RoCEv2 before weight load...");
-        connect_ring4(rank, 32 * 1024 * 1024)?
-    } else {
-        RingAllToAll::single_rank()
-    };
-    if world == 4 {
-        println!("[rank {rank}/{world} {mode}] 4-Ring RDMA connected");
-    }
-
+    let pack = deployment_pack(&pack, &manifest, rank, world)?;
+    println!("[rank {rank}/{world} {mode}] Connecting 4-Ring dual-rail 200 GbE RoCEv2...");
+    let ring = connect_ring4(rank, 32 * 1024 * 1024)?;
     let t0 = Instant::now();
     println!("[rank {rank}/{world} {mode}] Loading resident MAGI-2 pack...");
-    let weights = ResidentWeights::load(&pack, &manifest, None)?;
-    if weights.plan.rank != rank || weights.plan.world_size != world {
-        return Err("pack rank/world does not match the serve options".into());
-    }
+    let weights = pack.load(None)?;
     println!(
         "[rank {rank}/{world} {mode}] Loaded {:.2} GB in {:.1}s",
         weights.total_device_bytes as f64 / 1e9,
@@ -492,6 +504,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
 
     let mut engine = Magi2Engine::new(weights, max_rows, ring, attn, experts)?;
     run_daemon(&mut engine, bind_addr, bind_addr, workers, max_rows)
+        .map_err(|error| format!("[rank {rank} {mode}] Stopping resident daemon: {error}"))
 }
 
 fn cmd_profile_layer(args: &[String]) -> Result<(), String> {
@@ -501,14 +514,9 @@ fn cmd_profile_layer(args: &[String]) -> Result<(), String> {
     let pack = PathBuf::from(&args[0]);
     let manifest = PathBuf::from(&args[1]);
     let layer_idx: usize = args[2].parse().map_err(|_| "bad layer_idx")?;
-    let total_rows: usize = args[3].parse().map_err(|_| "bad total_rows")?;
+    let total_rows = checked_rows(&args[3], "total_rows")?;
     let (attn, experts) = parse_modes(&args[4..])?;
-
-    let weights = ResidentWeights::load(&pack, &manifest, Some(layer_idx))?;
-    let world = weights.plan.world_size;
-    if world != 1 || total_rows == 0 || total_rows > i32::MAX as usize {
-        return Err("profile requires a single-rank pack and a positive i32 row count".into());
-    }
+    let weights = deployment_pack(&pack, &manifest, 0, 1)?.load(Some(layer_idx))?;
     let lr = total_rows;
     let mut engine = Magi2Engine::new(weights, total_rows, RingAllToAll::single_rank(), attn, experts)?;
 
@@ -533,6 +541,19 @@ fn cmd_profile_layer(args: &[String]) -> Result<(), String> {
     engine.ws.hidden_a.zero()?;
     engine.profile_layer_breakdown(layer, &ctx)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_row_count_stops_at_kernel_grid_limit() {
+        assert_eq!(checked_rows("65535", "total_rows"), Ok(65_535));
+        for value in ["0", "65536"] {
+            assert_eq!(checked_rows(value, "total_rows").unwrap_err(), "total_rows must be in 1..=65535");
+        }
+    }
 }
 
 fn main() {

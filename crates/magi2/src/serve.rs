@@ -7,7 +7,7 @@
 //! the denoised video & audio latents to the client!
 
 use crate::{
-    adapters::{compute_fourier_rope_4axis, compute_time_features, run_post_adapter, run_pre_adapter},
+    adapters::{COORD_CH, ROPE_CH, compute_fourier_rope_4axis, compute_time_features, run_post_adapter, run_pre_adapter},
     config::*,
     cuda_ffi::DevBuf,
     engine::{Magi2Engine, SeqContext},
@@ -109,7 +109,6 @@ fn write_client_response(stream: &mut TcpStream, mode: &str, json: &[u8], output
 
 const REQUEST_BYTES: usize = 64 * 1024;
 const LATENT_CH: usize = 64;
-const COORD_CH: usize = 10;
 
 fn read_request(
     bytes: &[u8],
@@ -121,7 +120,7 @@ fn read_request(
     if req.total_rows == 0 || req.total_rows > max_rows || req.total_rows % world != 0 {
         return Err(format!("total_rows {} must be in 1..={max_rows} and divisible by {world}", req.total_rows));
     }
-    if req.valid > req.total_rows
+    if req.valid == 0 || req.valid > req.total_rows
         || req.video_rows.checked_add(req.audio_rows).is_none_or(|n| n > req.valid)
         || req.text_rows > req.total_rows
         || req.frame0_rows > req.video_rows
@@ -133,6 +132,13 @@ fn read_request(
         || req.steps.checked_add(1).is_none_or(|n| n != req.vt.len() || n != req.at.len())
     {
         return Err("expected positive steps and exactly steps + 1 video and audio times".into());
+    }
+    for (name, times) in [("video", &req.vt), ("audio", &req.at)] {
+        if times.iter().any(|&v| !(v * 1000.0).is_finite())
+            || times.windows(2).any(|p| !(p[0] - p[1]).is_finite())
+        {
+            return Err(format!("{name} times must give finite embeddings and deltas"));
+        }
     }
     let matches = match attn {
         AttentionTier::Exact => req.attn_mode == "exact",
@@ -151,14 +157,27 @@ fn read_request(
 struct SampleInput {
     x: Vec<f32>,
     text: Vec<f32>,
-    coords: Vec<f32>,
+    positions: Vec<f32>,
     modality: Vec<u8>,
 }
 
-fn read_inputs(stream: &mut impl std::io::Read, rows: usize, max_text_rows: usize) -> Result<SampleInput, String> {
+fn require_finite(name: &str, values: &[f32]) -> Result<(), String> {
+    if let Some(i) = values.iter().position(|v| !v.is_finite()) {
+        return Err(format!("nonfinite {name} at element {i}"));
+    }
+    Ok(())
+}
+
+fn read_inputs(
+    stream: &mut impl Read,
+    rows: usize,
+    max_text_rows: usize,
+    (position_name, position_width): (&str, usize),
+) -> Result<SampleInput, String> {
     let x = bytes_to_f32(&read_frame(stream, "latents", FrameSize::Exactly(rows * LATENT_CH * 4))?);
+    require_finite("latents", &x)?;
     let text = read_frame(stream, "text", FrameSize::AtMost(max_text_rows * TEXT_IN_CH * 4))?;
-    let coords = bytes_to_f32(&read_frame(stream, "coordinates", FrameSize::Exactly(rows * COORD_CH * 4))?);
+    let positions = bytes_to_f32(&read_frame(stream, position_name, FrameSize::Exactly(rows * position_width * 4))?);
     let modality = read_frame(stream, "modality", FrameSize::Exactly(rows))?;
     if modality.iter().any(|&m| usize::from(m) >= NUM_MODALITY) {
         return Err("modality must be video, audio or text".into());
@@ -168,7 +187,28 @@ fn read_inputs(stream: &mut impl std::io::Read, rows: usize, max_text_rows: usiz
     if text.len() != expected {
         return Err(format!("text frame length {} does not match expected {expected}", text.len()));
     }
-    Ok(SampleInput { x, text: bytes_to_f32(&text), coords, modality })
+    let text = bytes_to_f32(&text);
+    require_finite("text", &text)?;
+    Ok(SampleInput { x, text, positions, modality })
+}
+
+fn read_client_job(
+    stream: &mut impl Read, world: usize, max_rows: usize, attn: AttentionTier,
+) -> Result<(Vec<u8>, SampleRequest, SampleInput), String> {
+    let bytes = read_frame(stream, "request", FrameSize::AtMost(REQUEST_BYTES))?;
+    let req = read_request(&bytes, world, max_rows, attn)?;
+    let mut input = read_inputs(stream, req.total_rows, req.text_rows, ("coordinates", COORD_CH))?;
+    let audio_end = req.video_rows + req.audio_rows;
+    if input.modality[..req.video_rows].iter().any(|&m| m != MOD_VIDEO)
+        || input.modality[req.video_rows..audio_end].iter().any(|&m| m != MOD_AUDIO)
+        || input.modality[req.valid..].iter().any(|&m| m != MOD_TEXT)
+        || input.text.len() / TEXT_IN_CH != req.text_rows
+    {
+        return Err("modality does not match the request's video, audio, text or padding counts".into());
+    }
+    // Compute once before dispatch so a bad position refuses only this job.
+    input.positions = compute_fourier_rope_4axis(&input.positions, req.valid)?;
+    Ok((bytes, req, input))
 }
 
 fn f32_to_bytes(v: &[f32]) -> &[u8] {
@@ -222,7 +262,7 @@ fn build_modality_ctx(
         perm_dev,
         inv_perm_dev,
         rope_dev,
-        rope_dim: 96,
+        rope_dim: ROPE_CH,
     })
 }
 
@@ -262,25 +302,9 @@ pub fn run_daemon(
         for incoming in listener.incoming() {
             let mut stream = incoming.map_err(|e| e.to_string())?;
             let _ = stream.set_nodelay(true);
-            let accepted = (|| {
-                let mut client = ClientIo::new(&mut stream);
-                let bytes = read_frame(&mut client, "request", FrameSize::AtMost(REQUEST_BYTES))?;
-                if bytes == b"SHUTDOWN" {
-                    return Ok(None);
-                }
-                let req = read_request(&bytes, world, max_rows, engine.attn_tier)?;
-                let input = read_inputs(&mut client, req.total_rows, req.text_rows)?;
-                Ok::<_, String>(Some((bytes, req, input)))
-            })();
+            let accepted = read_client_job(&mut ClientIo::new(&mut stream), world, max_rows, engine.attn_tier);
             let (req_bytes, req, input) = match accepted {
-                Ok(Some(job)) => job,
-                Ok(None) => {
-                    for worker in &mut workers {
-                        let _ = write_msg(worker, b"SHUTDOWN");
-                    }
-                    println!("[rank 0 {mode}] Shutdown requested");
-                    break;
-                }
+                Ok(job) => job,
                 Err(error) => {
                     eprintln!("[rank 0 {mode}] Refused request");
                     let response = SampleResponse { ok: false, error: Some(error), elapsed_s: 0.0, step_times_s: Vec::new(), out_floats: 0 };
@@ -289,7 +313,7 @@ pub fn run_daemon(
                     continue;
                 }
             };
-            let SampleInput { x: x_all, text: text_all, coords: coords_all, modality: mod_all } = input;
+            let SampleInput { x: x_all, text: text_all, positions: rope_all, modality: mod_all } = input;
             let t_job = Instant::now();
 
             // Broadcast request & rank-local slices to workers 1..world-1
@@ -308,23 +332,17 @@ pub fn run_daemon(
                     w_stream,
                     f32_to_bytes(&text_all[text_offsets[r] * TEXT_IN_CH..text_offsets[r + 1] * TEXT_IN_CH]),
                 )?;
-                write_msg(w_stream, f32_to_bytes(&coords_all[r * lr * 10..(r + 1) * lr * 10]))?;
+                write_msg(w_stream, f32_to_bytes(&rope_all[r * lr * ROPE_CH..(r + 1) * lr * ROPE_CH]))?;
                 write_msg(w_stream, &mod_all[r * lr..(r + 1) * lr])?;
             }
 
             // Local Rank 0 slices
-            let mut x_local = x_all[0..lr * 64].to_vec();
-            let first_frame_backup = if req.has_first_frame && req.frame0_rows <= lr {
-                x_local[0..req.frame0_rows * 64].to_vec()
-            } else {
-                Vec::new()
-            };
+            let mut x_local = x_all;
+            x_local.truncate(lr * LATENT_CH);
             let text_local = &text_all[0..text_offsets[1] * TEXT_IN_CH];
-            let coords_local = &coords_all[0..lr * 10];
             let mod_local = &mod_all[0..lr];
-
-            let rope_local = compute_fourier_rope_4axis(coords_local, lr);
-            let ctx = build_modality_ctx(mod_local, &rope_local, req.total_rows, req.valid, req.keep_tail_block)?;
+            let ctx = build_modality_ctx(mod_local, &rope_all[..lr * ROPE_CH], req.total_rows, req.valid, req.keep_tail_block)?;
+            drop(rope_all);
 
             let mut step_times = Vec::new();
             let mut last_vel_local = Vec::new();
@@ -354,6 +372,7 @@ pub fn run_daemon(
                     engine.ws.hidden_b.ptr,
                     engine.ws.x_wide_slab_f32.ptr.cast(),
                 )?;
+                require_finite("model velocity", &vel)?;
 
                 if req.single_step_only {
                     last_vel_local = vel;
@@ -364,9 +383,7 @@ pub fn run_daemon(
 
                 // Euler update on Rank 0's local video/audio rows
                 apply_euler_local(&mut x_local, &vel, &req, 0, lr, step);
-                if req.has_first_frame && !first_frame_backup.is_empty() {
-                    x_local[0..req.frame0_rows * 64].copy_from_slice(&first_frame_backup);
-                }
+                require_finite("updated latents", &x_local)?;
                 let dt = ts.elapsed().as_secs_f64();
                 step_times.push(dt);
                 println!("[rank 0 {mode}] step {}/{} in {:.2}s", step + 1, req.steps, dt);
@@ -382,6 +399,7 @@ pub fn run_daemon(
             for (wi, w_stream) in workers.iter_mut().enumerate() {
                 let r = wi + 1;
                 let w_out = bytes_to_f32(&read_frame(w_stream, "worker output", FrameSize::Exactly(lr * LATENT_CH * 4))?);
+                require_finite("worker output", &w_out)?;
                 full_out[r * lr * 64..(r + 1) * lr * 64].copy_from_slice(&w_out);
             }
 
@@ -407,16 +425,11 @@ pub fn run_daemon(
 
         loop {
             let req_bytes = read_frame(&mut ctrl, "worker request", FrameSize::AtMost(REQUEST_BYTES))?;
-            if req_bytes == b"SHUTDOWN" {
-                println!("[rank {rank} {mode}] Shutdown received");
-                break;
-            }
             let req = read_request(&req_bytes, world, max_rows, engine.attn_tier)?;
             let lr = req.total_rows / world;
-            let SampleInput { x: mut x_local, text: text_local, coords: coords_local, modality: mod_local } =
-                read_inputs(&mut ctrl, lr, req.text_rows.min(lr))?;
+            let SampleInput { x: mut x_local, text: text_local, positions: rope_local, modality: mod_local } =
+                read_inputs(&mut ctrl, lr, req.text_rows.min(lr), ("RoPE", ROPE_CH))?;
             let row_start = rank * lr;
-            let rope_local = compute_fourier_rope_4axis(&coords_local, lr);
             let ctx = build_modality_ctx(&mod_local, &rope_local, req.total_rows, req.valid, req.keep_tail_block)?;
 
             let mut last_vel_local = Vec::new();
@@ -444,12 +457,14 @@ pub fn run_daemon(
                     engine.ws.hidden_b.ptr,
                     engine.ws.x_wide_slab_f32.ptr.cast(),
                 )?;
+                require_finite("model velocity", &vel)?;
 
                 if req.single_step_only {
                     last_vel_local = vel;
                     break;
                 }
                 apply_euler_local(&mut x_local, &vel, &req, row_start, lr, step);
+                require_finite("updated latents", &x_local)?;
             }
 
             if req.single_step_only {
@@ -458,7 +473,6 @@ pub fn run_daemon(
                 write_msg(&mut ctrl, f32_to_bytes(&x_local))?;
             }
         }
-        Ok(())
     }
 }
 
@@ -487,6 +501,77 @@ mod tests {
 
     fn connect(listener: &TcpListener) -> TcpStream {
         TcpStream::connect(listener.local_addr().unwrap()).unwrap()
+    }
+
+    fn sample_request() -> SampleRequest {
+        SampleRequest {
+            total_rows: 4, valid: 3, video_rows: 1, frame0_rows: 1, audio_rows: 1, text_rows: 2,
+            keep_tail_block: 0, steps: 1, single_step_only: false, has_first_frame: true,
+            attn_mode: "exact".into(), sol_alpha: 1.0, vt: vec![1.0, 0.0], at: vec![1.0, 0.0],
+        }
+    }
+
+    fn admission(req: &SampleRequest, x: &[f32], text: &[f32], coords: &[f32]) -> Result<SampleInput, String> {
+        let mut frames = Vec::new();
+        write_msg(&mut frames, &serde_json::to_vec(req).unwrap()).unwrap();
+        for tensor in [x, text, coords] {
+            write_msg(&mut frames, f32_to_bytes(tensor)).unwrap();
+        }
+        write_msg(&mut frames, &[MOD_VIDEO, MOD_AUDIO, MOD_TEXT, MOD_TEXT]).unwrap();
+        read_client_job(&mut frames.as_slice(), 4, 4, AttentionTier::Exact).map(|(_, _, input)| input)
+    }
+
+    #[test]
+    fn former_control_word_is_not_a_job_and_next_job_is_admitted() {
+        let mut frames = Vec::new();
+        write_msg(&mut frames, b"SHUTDOWN").unwrap();
+        assert!(matches!(read_client_job(&mut frames.as_slice(), 4, 4, AttentionTier::Exact),
+            Err(error) if error.starts_with("request JSON:")));
+
+        let mut coords = [0.0; 4 * COORD_CH];
+        for row in coords.chunks_exact_mut(COORD_CH).take(3) {
+            row[4..].fill(1.0);
+        }
+        let input = admission(&sample_request(), &[0.0; 4 * LATENT_CH], &[0.0; 2 * TEXT_IN_CH], &coords).unwrap();
+        for row in input.positions.chunks_exact(ROPE_CH) {
+            assert_eq!(row[..48], [0.0; 48]);
+            assert_eq!(row[48..], [1.0; 48]);
+        }
+    }
+
+    #[test]
+    fn invalid_numbers_are_refused_before_dispatch() {
+        let mut request = sample_request();
+        let mut x = [0.0; 4 * LATENT_CH];
+        let mut text = [0.0; 2 * TEXT_IN_CH];
+        let mut coords = [0.0; 4 * COORD_CH];
+        for row in coords.chunks_exact_mut(COORD_CH).take(3) {
+            row[4..].fill(1.0);
+        }
+        let rejection = |req: &_, x: &_, text: &_, coords: &_| {
+            admission(req, x, text, coords).err().expect("invalid request admitted")
+        };
+        request.vt[0] = f32::MAX;
+        assert!(rejection(&request, &x[..], &text[..], &coords[..]).starts_with("video times"));
+        request = sample_request();
+        request.at[0] = -f32::MAX;
+        assert!(rejection(&request, &x[..], &text[..], &coords[..]).starts_with("audio times"));
+        request = sample_request();
+        x[0] = f32::NAN;
+        assert_eq!(rejection(&request, &x[..], &text[..], &coords[..]), "nonfinite latents at element 0");
+        x[0] = 0.0;
+        text[0] = f32::INFINITY;
+        assert_eq!(rejection(&request, &x[..], &text[..], &coords[..]), "nonfinite text at element 0");
+        text[0] = 0.0;
+        coords[0] = f32::NAN;
+        assert_eq!(rejection(&request, &x[..], &text[..], &coords[..]), "nonfinite coordinates at row 0");
+        coords[0] = 0.0;
+        coords[7] = 2.0;
+        assert!(rejection(&request, &x[..], &text[..], &coords[..]).starts_with("invalid coordinate dimensions"));
+        coords[4] = 2.0;
+        coords[7] = f32::MAX;
+        coords[1] = 2.0;
+        assert_eq!(rejection(&request, &x[..], &text[..], &coords[..]), "nonfinite scaled position at row 0");
     }
 
     #[test]

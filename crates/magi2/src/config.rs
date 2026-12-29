@@ -4,6 +4,8 @@ pub const NUM_LAYERS: usize = 40;
 pub const HIDDEN_SIZE: usize = 6144;
 pub const NUM_STREAMS: usize = 4;
 pub const WIDE_HIDDEN: usize = HIDDEN_SIZE * NUM_STREAMS; // 24576
+// The mHC mix/post kernels put the row count in CUDA grid Y.
+pub const MAX_KERNEL_ROWS: usize = 65_535;
 pub const HEAD_DIM: usize = 128;
 pub const NUM_HEADS_Q: usize = 64;
 pub const NUM_HEADS_KV: usize = 8;

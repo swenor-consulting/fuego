@@ -11,8 +11,7 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
-    path::Path,
+    io::{Read, Seek, SeekFrom},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -112,29 +111,23 @@ impl Drop for ResidentWeights {
     }
 }
 
-impl ResidentWeights {
-    /// Check the rank pack's header against its manifest before loading into GB10
-    /// unified GPU memory. Pass `None` for all layers or `Some(only_layer)` for one layer.
-    pub fn load(
-        pack_data_path: &Path,
-        manifest_path: &Path,
-        only_layer: Option<usize>,
-    ) -> Result<Self, String> {
-        let manifest = File::open(manifest_path).map_err(|e| format!("open pack manifest: {e}"))?;
-        let manifest = RankPackManifest::read(BufReader::new(manifest))?;
-        let file = File::open(pack_data_path).map_err(|e| format!("open rank pack: {e}"))?;
-        Self::load_pack(file, manifest, only_layer)
-    }
+/// A rank pack and its manifest, bound before CUDA allocation or connection.
+pub struct CheckedRankPack {
+    file: File,
+    manifest: RankPackManifest,
+    plan: ShardPlan,
+}
 
-    /// Check the open handle's header against the manifest and load from that handle.
-    /// Callers with a pinned full-file digest can verify it before calling this method.
-    pub fn load_pack(
-        mut file: File,
-        manifest: RankPackManifest,
-        only_layer: Option<usize>,
-    ) -> Result<Self, String> {
+impl CheckedRankPack {
+    pub fn new(mut file: File, manifest: RankPackManifest) -> Result<Self, String> {
         manifest.verify_pack_header(&mut file)?;
         let plan = ShardPlan::new(manifest.rank, manifest.world_size)?;
+        Ok(Self { file, manifest, plan })
+    }
+
+    /// Pass `None` for all layers or `Some(layer)` for one layer.
+    pub fn load(self, only_layer: Option<usize>) -> Result<ResidentWeights, String> {
+        let Self { mut file, manifest, plan } = self;
 
         // Filter which tensors we load (either all 40 layers or adapters + single target layer)
         let keep_tensor = |name: &str| -> bool {
@@ -309,13 +302,20 @@ impl ResidentWeights {
             });
         }
 
-        Ok(Self {
+        Ok(ResidentWeights {
             plan,
             adapters,
             layers,
             total_device_bytes: total_bytes,
             allocs,
         })
+    }
+}
+
+impl ResidentWeights {
+    /// Check a local pack and load only from the same open handle.
+    pub fn load_pack(file: File, manifest: RankPackManifest, only_layer: Option<usize>) -> Result<Self, String> {
+        CheckedRankPack::new(file, manifest)?.load(only_layer)
     }
 }
 

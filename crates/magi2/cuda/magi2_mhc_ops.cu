@@ -1,4 +1,5 @@
 #include "magi2_common.cuh"
+#include <math_constants.h>
 
 namespace magi2 {
 
@@ -671,7 +672,16 @@ __global__ void moe_router_top8_kernel(
     __shared__ float s_scores[256];
     s_biased[e] = bsc;
     s_scores[e] = sc;
-    __syncthreads();
+    // Keep invalid scores out of the reduction. A failed row carries an
+    // invalid negative ID for the host to report, never a shared-array index.
+    if (__syncthreads_or(!isfinite(raw) || !isfinite(bsc))) {
+        if (e < 8) {
+            size_t i = (size_t(h) * S + s) * 8 + e;
+            out_ids[i] = -1;
+            out_probs[i] = 0.0f;
+        }
+        return;
+    }
 
     // Iterative top-8 selection using 1 warp (fast & exact tie-breaking by lowest index!)
     if (e < 32) {
@@ -679,7 +689,7 @@ __global__ void moe_router_top8_kernel(
         float top_sc[8];
         float sum = 0.0f;
         for (int k = 0; k < 8; ++k) {
-            float best_v = -1.0e30f;
+            float best_v = -CUDART_INF_F;
             int best_i = 256;
             #pragma unroll
             for (int j = e; j < 256; j += 32) {
@@ -703,7 +713,7 @@ __global__ void moe_router_top8_kernel(
                 top_idx[k] = best_i;
                 top_sc[k] = s_scores[best_i];
                 sum += top_sc[k];
-                s_biased[best_i] = -1.0e30f;
+                s_biased[best_i] = -CUDART_INF_F;
             }
             __syncwarp();
         }

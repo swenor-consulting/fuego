@@ -16,10 +16,13 @@ fn check(rc: i32, op: &str) -> Result<(), String> {
     }
 }
 
-/// Exact 4-axis multimodal FourierRoPE (`head_dim = 6144 / 64 = 96`, `num_bands = 12`, output `[rows, 96]` = `[sin(48) | cos(48)]`).
-/// Input `coords` is `[rows, 10]` FP32: `(text_pos, t, h, w, T, H, W, ref_T, ref_H, ref_W)`.
-pub fn compute_fourier_rope_4axis(coords: &[f32], rows: usize) -> Vec<f32> {
-    assert_eq!(coords.len(), rows * 10);
+pub(crate) const COORD_CH: usize = 10;
+pub(crate) const ROPE_CH: usize = 96;
+
+/// Four-axis FourierRoPE: `[sin(48) | cos(48)]` for each input row
+/// `(text_pos, t, h, w, T, H, W, ref_T, ref_H, ref_W)`.
+pub(crate) fn compute_fourier_rope_4axis(coords: &[f32], valid: usize) -> Result<Vec<f32>, String> {
+    let rows = coords.len() / COORD_CH;
     let num_bands = 12usize; // 96 / 8
     let mut bands = [0.0f32; 12];
     for b in 0..num_bands {
@@ -27,9 +30,16 @@ pub fn compute_fourier_rope_4axis(coords: &[f32], rows: usize) -> Vec<f32> {
         bands[b] = 1.0f32 / 10000.0f32.powf(exp);
     }
 
-    let mut out = vec![0.0f32; rows * 96];
-    for r in 0..rows {
-        let c = &coords[r * 10..(r + 1) * 10];
+    let mut out = vec![0.0f32; rows * ROPE_CH];
+    for (r, (c, dst)) in coords.chunks_exact(COORD_CH).zip(out.chunks_exact_mut(ROPE_CH)).enumerate() {
+        if c.iter().any(|v| !v.is_finite()) {
+            return Err(format!("nonfinite coordinates at row {r}"));
+        }
+        // Padding rows have zero coordinates and are masked by attention.
+        if r >= valid {
+            dst[ROPE_CH / 2..].fill(1.0);
+            continue;
+        }
         let text_pos = c[0];
         let thw = [c[1], c[2], c[3]];
         let sizes = [c[4], c[5], c[6]];
@@ -38,6 +48,9 @@ pub fn compute_fourier_rope_4axis(coords: &[f32], rows: usize) -> Vec<f32> {
         let mut pos = [0.0f32; 4];
         pos[0] = text_pos;
         for a in 0..3 {
+            if sizes[a] < 1.0 || refs[a] < 1.0 || (sizes[a] == 1.0 && refs[a] != 1.0) {
+                return Err(format!("invalid coordinate dimensions at row {r}, axis {a}: size={}, reference={}", sizes[a], refs[a]));
+            }
             let scale = if refs[a] == 1.0 && sizes[a] == 1.0 {
                 1.0f32
             } else {
@@ -51,7 +64,9 @@ pub fn compute_fourier_rope_4axis(coords: &[f32], rows: usize) -> Vec<f32> {
         // Wait: in magi2.py line 400:
         //   proj = pos.unsqueeze(-1) * bands  -> shape [rows, 4, 12]
         //   torch.cat([proj.sin(), proj.cos()], dim=1).flatten(1) -> shape [rows, 8, 12] -> [sin(48) | cos(48)]!
-        let dst = &mut out[r * 96..(r + 1) * 96];
+        if pos.iter().any(|v| !v.is_finite()) {
+            return Err(format!("nonfinite scaled position at row {r}"));
+        }
         for a in 0..4 {
             for b in 0..12 {
                 let angle = pos[a] * bands[b];
@@ -60,7 +75,7 @@ pub fn compute_fourier_rope_4axis(coords: &[f32], rows: usize) -> Vec<f32> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Exact `sinusoidal_embedding_1d(dim=64, raw_t)` matching `data_proxy.py`:
