@@ -91,6 +91,39 @@ fn verified_subset_pack_preserves_selected_tensor_bytes() {
 }
 
 #[test]
+fn rebuild_preserves_existing_pack_outputs() {
+    let input = Inputs::new();
+    let output = input.pack();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    let data = input.0.join("out/magi2_rank0_of_1.fpack");
+    let manifest = input.0.join("out/magi2_rank0_of_1.manifest.json");
+    let data_bytes = fs::read(&data).unwrap();
+    let manifest_bytes = fs::read(&manifest).unwrap();
+    let assert_refused = |existing: &std::path::Path| {
+        let output = input.pack_layer(0, 1, "2");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(&format!("create {}:", existing.display())), "{stderr}");
+    };
+
+    assert_refused(&data);
+    assert_eq!(fs::read(&data).unwrap(), data_bytes);
+    assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
+
+    fs::remove_file(&manifest).unwrap();
+    assert_refused(&data);
+    assert_eq!(fs::read(&data).unwrap(), data_bytes);
+    assert!(!manifest.exists());
+
+    fs::write(&manifest, &manifest_bytes).unwrap();
+    fs::remove_file(&data).unwrap();
+    assert_refused(&manifest);
+    assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
+    assert!(!data.exists());
+}
+
+#[test]
 fn missing_shard_is_refused_even_for_an_excluded_layer() {
     let input = Inputs::new();
     fs::remove_file(input.0.join("test-1.safetensors")).unwrap();

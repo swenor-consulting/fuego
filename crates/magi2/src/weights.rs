@@ -125,6 +125,10 @@ impl CheckedRankPack {
         Ok(Self { file, manifest, plan })
     }
 
+    pub fn source_checksums_sha256(&self) -> &str {
+        &self.manifest.source_checksums_sha256
+    }
+
     /// Pass `None` for all layers or `Some(layer)` for one layer.
     pub fn load(self, only_layer: Option<usize>) -> Result<ResidentWeights, String> {
         let Self { mut file, manifest, plan } = self;

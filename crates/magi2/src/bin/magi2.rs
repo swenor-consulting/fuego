@@ -479,6 +479,9 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         return Err("serve requires world size 4 and ranks 0 through 3".into());
     }
     let max_rows = checked_rows(&args[4], "max_rows")?;
+    if max_rows % world != 0 {
+        return Err(format!("max_rows must be divisible by {world}"));
+    }
     let bind_addr: SocketAddr = args[5].parse().map_err(|_| "bind endpoint must be an IP address and port")?;
     let tail = &args[6..];
     let flag_start = tail.iter().position(|v| v.starts_with("--")).unwrap_or(tail.len());
@@ -501,6 +504,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let ring = connect_ring4(rank, 32 * 1024 * 1024)?;
     let t0 = Instant::now();
     println!("[rank {rank}/{world} {mode}] Loading resident MAGI-2 pack...");
+    let source = pack.source_checksums_sha256().to_owned();
     let weights = pack.load(None)?;
     println!(
         "[rank {rank}/{world} {mode}] Loaded {:.2} GB in {:.1}s",
@@ -509,7 +513,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     );
 
     let mut engine = Magi2Engine::new(weights, max_rows, ring, attn, experts)?;
-    if let Err(error) = run_daemon(&mut engine, listener, &workers, max_rows) {
+    if let Err(error) = run_daemon(&mut engine, listener, &workers, max_rows, &source) {
         eprintln!("[rank {rank} {mode}] Stopping resident daemon: {error}");
         // A different rank can still be in a collective. Close the control
         // sockets before any possibly blocking GPU or RDMA teardown.

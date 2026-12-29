@@ -12,6 +12,11 @@ fi
 source "$1"
 : "${MAGI2_BIN:?set MAGI2_BIN}" "${PACK_DIR:?set PACK_DIR}" "${LOG_DIR:?set LOG_DIR}"
 : "${RING_FILE:?set RING_FILE}" "${MAX_ROWS:?set MAX_ROWS}"
+# The daemon splits its workspace over four ranks. Attention handles partial blocks.
+if [[ ! $MAX_ROWS =~ ^[0-9]{1,5}$ ]] || (( 10#$MAX_ROWS < 4 || 10#$MAX_ROWS > 65535 || 10#$MAX_ROWS % 4 != 0 )); then
+  printf 'MAX_ROWS must be in 4..=65535 and divisible by 4.\n' >&2
+  exit 2
+fi
 
 for rank in 0 1 2 3; do
   : "${HOSTS[rank]:?set HOSTS for all ranks}" "${BINDS[rank]:?set BINDS for all ranks}"
@@ -20,6 +25,7 @@ for rank in 0 1 2 3; do
   fi
 done
 
+pids=()
 for rank in 1 2 3 0; do
   stem="${PACK_DIR}/magi2_rank${rank}_of_4"
   args=("$MAGI2_BIN" serve "$stem.fpack" "$stem.manifest.json" "$rank" 4 "$MAX_ROWS" "${BINDS[rank]}")
@@ -27,7 +33,7 @@ for rank in 1 2 3 0; do
     args+=("${WORKERS[@]}")
   fi
   args+=(--attn "${ATTN_MODE:-exact}" --experts "${EXPERT_MODE:-exact}")
-  {
+  pids[rank]=$({
     printf 'set -e\numask 077\n'
     printf 'test -x %q && test -r %q && test -r %q && test -r %q || { echo "Missing rank inputs or executable" >&2; exit 1; }\n' \
       "$MAGI2_BIN" "$RING_FILE" "$stem.fpack" "$stem.manifest.json"
@@ -36,7 +42,25 @@ for rank in 1 2 3 0; do
     printf 'export FUEGO_MAGI2_RING=%q\n' "$RING_FILE"
     printf 'nohup'
     printf ' %q' "${args[@]}"
-    printf ' </dev/null >"$log" 2>&1 &\n'
-  } | ssh -o ConnectTimeout=5 -- "${HOSTS[rank]}" bash -s
-  printf 'Submitted rank %s; inspect its newest rank log for readiness.\n' "$rank"
+    printf ' </dev/null >"$log" 2>&1 &\nprintf "%%s\\n" "$!"\n'
+  } | ssh -o ConnectTimeout=5 -- "${HOSTS[rank]}" bash -s)
+  if [[ ! ${pids[rank]} =~ ^[0-9]+$ ]]; then
+    printf 'Could not confirm process ID for rank %s; inspect its rank log.\n' "$rank" >&2
+    exit 1
+  fi
 done
+
+sleep 3
+status=0
+for rank in 0 1 2 3; do
+  if {
+    printf 'state=$(ps -o stat= -p %s) || exit 1\n' "${pids[rank]}"
+    printf 'case "$state" in ""|*Z*|*X*) exit 1;; esac\n'
+  } | ssh -o ConnectTimeout=5 -- "${HOSTS[rank]}" bash -s; then
+    printf 'Rank %s is alive; inspect its newest rank log for readiness.\n' "$rank"
+  else
+    printf 'Rank %s is not confirmed alive; inspect its newest rank log.\n' "$rank" >&2
+    status=1
+  fi
+done
+exit "$status"

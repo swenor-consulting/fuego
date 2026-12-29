@@ -254,6 +254,37 @@ fn checked_model_files(dir: &Path, manifest: &str) -> Result<BTreeMap<String, Fi
     Ok(files)
 }
 
+struct PackOutput<'a> {
+    path: &'a Path,
+    file: File,
+    keep: bool,
+}
+
+impl<'a> PackOutput<'a> {
+    fn create(path: &'a Path) -> Result<Self, String> {
+        let file = File::create_new(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+        Ok(Self {
+            path,
+            file,
+            keep: false,
+        })
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.file
+            .write_all(bytes)
+            .map_err(|e| format!("write {}: {e}", self.path.display()))
+    }
+}
+
+impl Drop for PackOutput<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
 /// Pack a single rank's resident file after checking the index, audio statistics, and
 /// every indexed shard, including shards excluded by `only_layers`.
 /// Streams in 16 MiB chunks so peak host RAM stays under ~64 MiB.
@@ -371,13 +402,12 @@ pub fn build_rank_pack(
     let id = manifest.canonical_id()?;
     manifest.pack_id = hex_string(&id);
 
-    let mut out_file = File::create(out_data_path)
-        .map_err(|e| format!("create {}: {e}", out_data_path.display()))?;
+    // Claim both paths without replacing existing files before streaming the payload.
+    let mut data_output = PackOutput::create(out_data_path)?;
+    let mut manifest_output = PackOutput::create(out_manifest_path)?;
     let mut hasher = Sha256::new();
     let mut write_pack = |bytes: &[u8]| -> Result<(), String> {
-        out_file
-            .write_all(bytes)
-            .map_err(|e| format!("write {}: {e}", out_data_path.display()))?;
+        data_output.write_all(bytes)?;
         hasher.update(bytes);
         Ok(())
     };
@@ -406,13 +436,14 @@ pub fn build_rank_pack(
             cursor = entry.offset + entry.nbytes;
         }
     }
-    out_file.flush().map_err(|e| e.to_string())?;
+    data_output.file.flush().map_err(|e| e.to_string())?;
     manifest.pack_sha256 = hex_string(hasher.finalize().as_ref());
 
     let manifest_json =
         serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-    fs::write(out_manifest_path, manifest_json)
-        .map_err(|e| format!("write {}: {e}", out_manifest_path.display()))?;
+    manifest_output.write_all(manifest_json.as_bytes())?;
+    data_output.keep = true;
+    manifest_output.keep = true;
     Ok(manifest)
 }
 

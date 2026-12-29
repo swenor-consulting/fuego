@@ -1,6 +1,6 @@
 //! Blackwell SM121a MAGI-2 Kernel Parity & Performance Benchmark Suite.
-//! Verifies exact mathematical parity against FP64 CPU references AND benchmarks real GB10
-//! throughput for every core MAGI-2 primitive at exact 4-Spark Ulysses + EP4 shapes.
+//! Checks selected kernel outputs against references and benchmarks GB10 throughput
+//! at 4-Spark Ulysses + EP4 shapes.
 
 use fuego_magi2::{
     bf16_to_f32, convrot256_ref_f64,
@@ -367,7 +367,7 @@ fn test_flash_attn_exact_and_sol() {
         }
     }
     assert!(max_err < 0.015, "FlashAttn Exact+Sink parity failed: max_err={max_err}");
-    println!("[PASS] FlashAttention-GQA8:1 + Exact Sink parity: max_err={max_err:.5}");
+    println!("[PASS] Exact FlashAttn + sink vs FP64 (5 sampled query rows, all 8 heads, 197 valid rows): max_err={max_err:.5}");
 
     // 2. Benchmark on exact 4-Spark Ulysses per-rank heads (H_q=16, H_kv=2, D=128) at S=17407 and S=53746!
     for &(s_len, tail_blk, label) in &[
@@ -379,15 +379,20 @@ fn test_flash_attn_exact_and_sol() {
         let bv = DevBuf::alloc(s_len * 2 * 128 * 2).unwrap();
         let bs = DevBuf::alloc(16 * 4).unwrap();
         let bo = DevBuf::alloc(s_len * 16 * 128 * 2).unwrap();
-        // Fill structured non-zero Q/K so Sol-Attn sees realistic block score variance!
-        let mut init_k = vec![0u16; s_len * 2 * 128];
+        // Structured Q/K give Sol-Attn block score variance; reuse K's staging buffer for V.
+        let mut init_kv = vec![0u16; s_len * 2 * 128];
         for r in 0..s_len {
             let blk = (r / 64) as f32;
             for c in 0..256 {
-                init_k[r * 256 + c] = f32_to_bf16((blk * 0.37 + (c as f32) * 0.13).sin() * 0.8);
+                init_kv[r * 256 + c] = f32_to_bf16((blk * 0.37 + (c as f32) * 0.13).sin() * 0.8);
             }
         }
-        bk.upload(bytemuck_u16(&init_k)).unwrap();
+        bk.upload(bytemuck_u16(&init_kv)).unwrap();
+        for (i, v) in init_kv.iter_mut().enumerate() {
+            *v = f32_to_bf16(((i as f32) * 0.023).sin() * 0.9);
+        }
+        bv.upload(bytemuck_u16(&init_kv)).unwrap();
+        drop(init_kv);
         let mut init_q = vec![0u16; s_len * 16 * 128];
         for r in 0..s_len {
             let blk = (r / 64) as f32;
@@ -398,6 +403,11 @@ fn test_flash_attn_exact_and_sol() {
             }
         }
         bq.upload(bytemuck_u16(&init_q)).unwrap();
+        drop(init_q);
+        // cuBLAS reads host sinks; Exact and Sol-Attn read the same values on device.
+        let sinks_host = [0.0f32; 16];
+        bs.upload(bytemuck_f32(&sinks_host)).unwrap();
+
         let ms_exact = time_gpu(2, 5, || {
             check(
                 unsafe {
@@ -412,11 +422,10 @@ fn test_flash_attn_exact_and_sol() {
         let tflops = (4.0 * 16.0 * (s_len as f64) * (s_len as f64) * 128.0) / (ms_exact as f64 * 1e9);
         let exact_secs = ms_exact * 0.04;
         assert!(tflops.is_finite() && exact_secs.is_finite(), "nonfinite exact FlashAttn metric for {label}");
-        println!("  [BENCH] Exact FlashAttn {label}: {ms_exact:.2} ms ({tflops:.1} TFLOPS -> {exact_secs:.2}s / 40 layers)");
+        println!("  [BENCH] Exact FlashAttn (parity checked only in small case above) {label}: {ms_exact:.2} ms ({tflops:.1} TFLOPS -> {exact_secs:.2}s / 40 layers)");
 
         let cb_ws_bytes = (1024 * 128 + s_len * 128 * 2) * 2 + 1024 * 2048 * 6 + 1024 * 128 * 4 + 1024 * 16 + 4096;
         let cb_ws = DevBuf::alloc(cb_ws_bytes).unwrap();
-        let sinks_host = vec![0.0f32; 16];
         let ms_cb = time_gpu(2, 5, || {
             check(
                 unsafe {
@@ -431,7 +440,7 @@ fn test_flash_attn_exact_and_sol() {
         let tf_cb = (4.0 * 16.0 * (s_len as f64) * (s_len as f64) * 128.0) / (ms_cb as f64 * 1e9);
         let cb_secs = ms_cb * 0.04;
         assert!(tf_cb.is_finite() && cb_secs.is_finite(), "nonfinite cuBLAS attention metric for {label}");
-        println!("  [BENCH] cuBLAS-Tiled Exact Attn {label}: {ms_cb:.2} ms ({tf_cb:.1} TFLOPS -> {cb_secs:.2}s / 40 layers)");
+        println!("  [BENCH] cuBLAS-Tiled Exact Attn (timed only; no parity check) {label}: {ms_cb:.2} ms ({tf_cb:.1} TFLOPS -> {cb_secs:.2}s / 40 layers)");
 
         let n_blk = (s_len + 63) / 64;
         let km = DevBuf::alloc(n_blk * 2 * 128 * 4).unwrap();
@@ -454,7 +463,7 @@ fn test_flash_attn_exact_and_sol() {
         let speedup = ms_exact / ms_sol;
         let sol_secs = ms_sol * 0.04;
         assert!(speedup.is_finite() && sol_secs.is_finite(), "nonfinite Sol-Attn metric for {label}");
-        println!("  [BENCH] Sol-Attn (approximate, quality not proven; a=1.0) {label}: {ms_sol:.2} ms ({speedup:.2}x speedup -> {sol_secs:.2}s / 40 layers)");
+        println!("  [BENCH] Sol-Attn (approximate; timed only, quality not checked; a=1.0) {label}: {ms_sol:.2} ms ({speedup:.2}x speedup -> {sol_secs:.2}s / 40 layers)");
     }
 }
 
@@ -617,5 +626,5 @@ fn main() {
     test_w4a16_gemm();
     test_full_moe_head_bench();
     test_flash_attn_exact_and_sol();
-    println!("=== ALL KERNEL PARITY CHECKS PASSED ===");
+    println!("=== ALL PERFORMED PARITY CHECKS PASSED ===");
 }

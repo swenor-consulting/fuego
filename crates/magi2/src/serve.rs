@@ -59,7 +59,11 @@ struct ClientIo<'a> {
 
 impl<'a> ClientIo<'a> {
     fn new(stream: &'a mut TcpStream) -> Self {
-        Self { stream, deadline: Instant::now() + CLIENT_IO_LIMIT }
+        Self::with_limit(stream, CLIENT_IO_LIMIT)
+    }
+
+    fn with_limit(stream: &'a mut TcpStream, limit: Duration) -> Self {
+        Self { stream, deadline: Instant::now() + limit }
     }
 
     fn remaining(&self) -> io::Result<Duration> {
@@ -110,6 +114,8 @@ fn write_client_response(stream: &mut TcpStream, mode: &str, json: &[u8], output
 
 const REQUEST_BYTES: usize = 64 * 1024;
 const LATENT_CH: usize = 64;
+// Normal denoising uses 16 steps; cap the work admitted for a single job.
+const MAX_JOB_STEPS: usize = 64;
 
 fn read_request(
     bytes: &[u8],
@@ -129,10 +135,11 @@ fn read_request(
     {
         return Err("invalid request row geometry".into());
     }
-    if req.steps == 0
-        || req.steps.checked_add(1).is_none_or(|n| n != req.vt.len() || n != req.at.len())
-    {
-        return Err("expected positive steps and exactly steps + 1 video and audio times".into());
+    if !(1..=MAX_JOB_STEPS).contains(&req.steps) {
+        return Err(format!("steps must be in 1..={MAX_JOB_STEPS}"));
+    }
+    if req.vt.len() != req.steps + 1 || req.at.len() != req.steps + 1 {
+        return Err("expected exactly steps + 1 video and audio times".into());
     }
     for (name, times) in [("video", &req.vt), ("audio", &req.at)] {
         if times.iter().any(|&v| !(v * 1000.0).is_finite())
@@ -267,6 +274,73 @@ fn build_modality_ctx(
     })
 }
 
+const CONTROL_VERSION: u8 = 1;
+// Rank packs are large; a worker may reach its greeting before other ranks finish loading.
+const CONTROL_HELLO_LIMIT: Duration = Duration::from_secs(180);
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlHello<'a> {
+    version: u8,
+    rank: usize,
+    world: usize,
+    source: &'a str,
+    attention: &'a str,
+    sol_alpha_millis: Option<u32>,
+    experts: &'a str,
+    max_rows: usize,
+}
+
+impl ControlHello<'_> {
+    fn verify(&self, rank: usize, bytes: &[u8]) -> Result<(), String> {
+        let peer: ControlHello<'_> = serde_json::from_slice(bytes)
+            .map_err(|error| format!("invalid control greeting from expected rank {rank}: {error}"))?;
+        let difference = if peer.version != self.version {
+            "protocol version"
+        } else if peer.rank != rank {
+            return Err(format!("expected control rank {rank}, got rank {}", peer.rank));
+        } else if peer.world != self.world {
+            "world size"
+        } else if peer.source != self.source {
+            "source checksum list"
+        } else if peer.attention != self.attention || peer.sol_alpha_millis != self.sol_alpha_millis {
+            "attention mode"
+        } else if peer.experts != self.experts {
+            "expert mode"
+        } else if peer.max_rows != self.max_rows {
+            "row limit"
+        } else {
+            return Ok(());
+        };
+        Err(format!("control rank {rank}: {difference} mismatch"))
+    }
+}
+
+fn read_control_hello(stream: &mut TcpStream, local: &ControlHello<'_>, rank: usize) -> Result<(), String> {
+    let bytes = read_frame(&mut ClientIo::with_limit(stream, CONTROL_HELLO_LIMIT), "control greeting", FrameSize::AtMost(512))
+        .map_err(|error| format!("control rank {rank}: {error}"))?;
+    local.verify(rank, &bytes)?;
+    stream.set_read_timeout(None).map_err(|error| format!("control rank {rank}: {error}"))
+}
+
+fn write_control_hello(stream: &mut TcpStream, hello: &[u8], rank: usize) -> Result<(), String> {
+    write_msg(&mut ClientIo::with_limit(stream, CONTROL_HELLO_LIMIT), hello)
+        .map_err(|error| format!("control rank {rank}: {error}"))?;
+    stream.set_write_timeout(None).map_err(|error| format!("control rank {rank}: {error}"))
+}
+
+fn verify_workers(workers: &mut [TcpStream], local: &ControlHello<'_>, hello: &[u8]) -> Result<(), String> {
+    // All workers send first; acknowledge none until all match. Closing the
+    // sockets on failure wakes every worker waiting for the coordinator.
+    for (i, worker) in workers.iter_mut().enumerate() {
+        read_control_hello(worker, local, i + 1)?;
+    }
+    for (i, worker) in workers.iter_mut().enumerate() {
+        write_control_hello(worker, hello, i + 1)?;
+    }
+    Ok(())
+}
+
 fn wait_for_control_close(fds: &mut [libc::pollfd]) -> io::Result<usize> {
     loop {
         // POLLRDHUP reports peer closure even while unread messages are queued.
@@ -310,10 +384,21 @@ pub fn run_daemon(
     listener: TcpListener,
     worker_addrs: &[SocketAddr],
     max_rows: usize,
+    source: &str,
 ) -> Result<(), String> {
     let rank = engine.weights.plan.rank;
     let world = engine.weights.plan.world_size;
-    let mode = format!("attn={} experts={}", engine.attn_tier.label(), engine.expert_tier().label());
+    let attention = engine.attn_tier.label();
+    let experts = engine.expert_tier().label();
+    let mode = format!("attn={attention} experts={experts}");
+    let local = ControlHello {
+        version: CONTROL_VERSION, rank, world, source, attention, experts, max_rows,
+        sol_alpha_millis: match engine.attn_tier {
+            AttentionTier::SolSparse { alpha } => Some(alpha),
+            _ => None,
+        },
+    };
+    let hello = serde_json::to_vec(&local).map_err(|error| format!("encode control greeting: {error}"))?;
 
     if rank == 0 {
         // Connect persistent TCP control channels to workers 1..world-1
@@ -328,6 +413,7 @@ pub fn run_daemon(
             let _ = stream.set_nodelay(true);
             workers.push(stream);
         }
+        verify_workers(&mut workers, &local, &hello)?;
         monitor_control(rank, 1, &workers)?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         println!("[rank 0 {mode}] All {world} ranks ready; listening for jobs on port {port}");
@@ -452,6 +538,8 @@ pub fn run_daemon(
         println!("[rank {rank} {mode}] Listening for rank 0 control channel on port {port}");
         let (mut ctrl, _) = listener.accept().map_err(|e| e.to_string())?;
         let _ = ctrl.set_nodelay(true);
+        write_control_hello(&mut ctrl, &hello, 0)?;
+        read_control_hello(&mut ctrl, &local, 0)?;
         monitor_control(rank, 0, std::slice::from_ref(&ctrl))?;
         println!("[rank {rank} {mode}] Control channel connected; ready for jobs");
 
@@ -549,6 +637,85 @@ mod tests {
         let mut data = [0; 5];
         stream.read_exact(&mut data).unwrap();
         assert_eq!(&data, b"frame");
+    }
+
+    fn greeting(rank: usize) -> ControlHello<'static> {
+        ControlHello {
+            version: 1, rank, world: 4, source: "71c51730a7e9efc0218868cc5175ffbb61921174c916710a51589836726f42c5",
+            attention: "exact", sol_alpha_millis: None, experts: "exact (W4A16)", max_rows: 65_472,
+        }
+    }
+
+    #[test]
+    fn acknowledges_workers_only_when_every_endpoint_matches() {
+        for swapped in [false, true] {
+            let listener = listener();
+            let mut peers = [connect(&listener), connect(&listener), connect(&listener)];
+            let mut workers: Vec<_> = (0..3).map(|_| listener.accept().unwrap().0).collect();
+            for (i, stream) in peers.iter_mut().enumerate() {
+                write_control_hello(stream, &serde_json::to_vec(&greeting(i + 1)).unwrap(), 0).unwrap();
+            }
+            if swapped {
+                workers.swap(1, 2);
+            }
+            let coordinator = greeting(0);
+            let hello = serde_json::to_vec(&coordinator).unwrap();
+            let result = verify_workers(&mut workers, &coordinator, &hello);
+            if swapped {
+                assert_eq!(result.unwrap_err(), "expected control rank 2, got rank 3");
+                drop(workers);
+                for mut peer in peers {
+                    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    match peer.read(&mut [0]) {
+                        Ok(0) => (),
+                        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => (),
+                        other => panic!("worker received data or stayed connected on mismatch: {other:?}"),
+                    }
+                }
+            } else {
+                result.unwrap();
+                for (i, mut peer) in peers.into_iter().enumerate() {
+                    read_control_hello(&mut peer, &greeting(i + 1), 0).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn greeting_binds_all_deployment_fields() {
+        let local = greeting(0);
+        let mut received = greeting(1);
+        let verify = |peer| local.verify(1, &serde_json::to_vec(&peer).unwrap());
+        assert_eq!(verify(received), Ok(()));
+        for (field, peer) in [
+            ("protocol version", ControlHello { version: 2, ..received }),
+            ("world size", ControlHello { world: 1, ..received }),
+            ("source checksum list", ControlHello { source: "different", ..received }),
+            ("attention mode", ControlHello { attention: "fp8", ..received }),
+            ("expert mode", ControlHello { experts: "int8", ..received }),
+            ("row limit", ControlHello { max_rows: 4, ..received }),
+        ] {
+            assert_eq!(verify(peer), Err(format!("control rank 1: {field} mismatch")));
+        }
+        received.attention = "sol";
+        received.sol_alpha_millis = Some(900);
+        let expected = ControlHello { sol_alpha_millis: Some(1000), ..received };
+        assert_eq!(expected.verify(1, &serde_json::to_vec(&received).unwrap()), Err("control rank 1: attention mode mismatch".into()));
+    }
+
+    #[test]
+    fn validates_step_count_before_reading_tensors() {
+        for steps in [0, 1, 64, 65] {
+            let req = SampleRequest { steps, at: vec![0.0; steps + 1], vt: vec![0.0; steps + 1], ..sample_request() };
+            let mut frames = Vec::new();
+            write_msg(&mut frames, &serde_json::to_vec(&req).unwrap()).unwrap();
+            let error = read_client_job(&mut frames.as_slice(), 4, 4, AttentionTier::Exact).err().unwrap();
+            if matches!(steps, 0 | 65) {
+                assert_eq!(error, "steps must be in 1..=64");
+            } else {
+                assert!(error.starts_with("latents length: "), "{error}");
+            }
+        }
     }
 
     fn sample_request() -> SampleRequest {
