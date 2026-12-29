@@ -127,10 +127,16 @@ impl RdmaPeer {
             )
         };
         if raw.is_null() {
-            return Err(format!(
-                "RDMA peer connect failed (server={}, ip={}:{}, dev0={})",
-                is_server, addr_ip, port, dev0
-            ));
+            let side = if is_server { "server" } else { "client" };
+            let mut error = format!(
+                "RDMA peer connect failed ({side}, port={port}, dev0={dev0:?}, gid0={gid0}"
+            );
+            if let Some((device, gid)) = dev1 {
+                use std::fmt::Write as _;
+                let _ = write!(error, ", dev1={device:?}, gid1={gid}");
+            }
+            error.push_str("; address not shown)");
+            return Err(error);
         }
         Ok(Self {
             raw,
@@ -1043,6 +1049,35 @@ impl RdmaGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failing_connect_reports_transport_context_without_the_address() {
+        let address = "10.254.253.252";
+        let result = RdmaPeer::connect(
+            false,
+            address,
+            1,
+            "fuego-test-no-such-device-primary",
+            3,
+            Some(("fuego-test-no-such-device-secondary", 4)),
+            64,
+        );
+        let Err(error) = result else {
+            panic!("connect succeeded with a nonexistent RDMA device");
+        };
+        assert!(!error.contains(address), "{error}");
+        for detail in [
+            "client",
+            "port=1",
+            "fuego-test-no-such-device-primary",
+            "gid0=3",
+            "fuego-test-no-such-device-secondary",
+            "gid1=4",
+            "address not shown",
+        ] {
+            assert!(error.contains(detail), "{error}: missing {detail}");
+        }
+    }
 
     #[test]
     fn test_adaptive_collective_selection() {

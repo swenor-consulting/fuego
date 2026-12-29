@@ -361,8 +361,8 @@ fuego_rdma_peer_t *fuego_rdma_peer_connect(
 
     int fd = is_server ? tcp_listen_and_accept(addr_ip, port) : tcp_connect_retry(addr_ip, port, 400);
     if (fd < 0) {
-        fprintf(stderr, "[spark-rdma] TCP rendezvous failed (server=%d ip=%s port=%d)\n",
-                is_server, addr_ip ? addr_ip : "", port);
+        fprintf(stderr, "[spark-rdma] TCP rendezvous failed (%s, port=%d; address not shown)\n",
+                is_server ? "server" : "client", port);
         free(P->tx_buf); free(P->rx_buf); free(P);
         return NULL;
     }

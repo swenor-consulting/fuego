@@ -1319,7 +1319,7 @@ fn run_serve(
     let saguaro = if let Some((s_ip, s_port, s_d0, s_g0, s_d1, s_g1)) = saguaro_cfg {
         let sag = SaguaroClient::connect_server(s_ip, s_port, s_d0, s_g0, Some((s_d1, s_g1)))
             .expect("Saguaro connect failed");
-        println!("[serve] Connected to Dual-Drafter Saguaro worker on {}:{}", s_ip, s_port);
+        println!("[serve] Connected to Dual-Drafter Saguaro worker on port {s_port} (address not logged)");
         Some(sag)
     } else {
         None

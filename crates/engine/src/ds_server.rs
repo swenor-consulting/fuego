@@ -2839,12 +2839,13 @@ pub fn run_serve_ds1214(
         let listener = tokio::net::TcpListener::bind(http_bind.expect("rank zero serves HTTP"))
             .await
             .expect("bind HTTP");
-        let addr = listener.local_addr().expect("HTTP listener address");
+        let (endpoint, warning) =
+            crate::cli::http_listener_start(listener.local_addr().expect("HTTP listener address"));
         println!(
-            "[Fuego serve-ds1214 TP4 {}] Loaded in {loaded_secs:.2}s! Listening on http://{addr} (max_seq={max_seq}, DSpark={use_dspark}, Engram={engram_loaded})",
+            "[Fuego serve-ds1214 TP4 {}] Loaded in {loaded_secs:.2}s! Listening on {endpoint} (max_seq={max_seq}, DSpark={use_dspark}, Engram={engram_loaded})",
             state.topo_label
         );
-        if let Some(warning) = crate::cli::http_exposure_warning(addr) {
+        if let Some(warning) = warning {
             eprintln!("{warning}");
         }
         axum::serve(listener, ds_router(state)).await.expect("axum serve");

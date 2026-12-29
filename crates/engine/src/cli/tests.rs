@@ -455,16 +455,31 @@ fn default_bind_and_exposure_depend_on_the_listener_address() {
             });
         }
     }
-    for addr in ["[::1]:8080", "127.42.0.1:8080", "[::ffff:127.0.0.1]:8080"] {
-        assert_eq!(http_exposure_warning(addr.parse().unwrap()), None, "{addr}");
+    let all = "port 8080 on all network interfaces";
+    let one = "port 8080 on one network interface (address not logged)";
+    let warning = "Warning: no login, no TLS, reachable from the network.";
+    let mut failures = Vec::new();
+    for (addr, endpoint, expected_warning) in [
+        ("127.0.0.1:8080", "http://127.0.0.1:8080", None),
+        ("[::1]:8080", "http://[::1]:8080", None),
+        (
+            "[::ffff:127.0.0.1]:8080",
+            "http://[::ffff:127.0.0.1]:8080",
+            None,
+        ),
+        ("0.0.0.0:8080", all, Some(warning)),
+        ("[::]:8080", all, Some(warning)),
+        ("10.254.253.252:8080", one, Some(warning)),
+        ("[fd00::254]:8080", one, Some(warning)),
+        ("[::ffff:10.254.253.252]:8080", one, Some(warning)),
+    ] {
+        let addr: SocketAddr = addr.parse().unwrap();
+        let actual = http_listener_start(addr);
+        if (actual.0.as_str(), actual.1) != (endpoint, expected_warning) {
+            failures.push(format!("{addr}: {actual:?}"));
+        }
     }
-    for addr in ["0.0.0.0:8080", "[::]:8080", "192.0.2.1:8080"] {
-        assert_eq!(
-            http_exposure_warning(addr.parse().unwrap()),
-            Some("Warning: no login, no TLS, reachable from the network."),
-            "{addr}"
-        );
-    }
+    assert!(failures.is_empty(), "unexpected startup log: {failures:?}");
 }
 
 #[test]
@@ -553,6 +568,24 @@ fn prompt_aliases_and_saguaro_values_reach_start() {
 }
 
 #[test]
+fn rdma_gid_and_port_ranges_are_checked_before_start() {
+    for flag in ["--gid0", "--gid1", "--saguaro-gid0", "--saguaro-gid1"] {
+        rejected_with(
+            &["tp2", "--saguaro-addr", "192.0.2.1", flag, "-1"],
+            |_| None,
+            flag,
+        );
+    }
+    for flag in ["--port", "--saguaro-port"] {
+        rejected_with(
+            &["tp2", "--saguaro-addr", "192.0.2.1", flag, "0"],
+            |_| None,
+            flag,
+        );
+    }
+}
+
+#[test]
 fn transport_preflight_follows_the_mode_and_rank() {
     for (name, args, bad) in [
         (
@@ -572,7 +605,7 @@ fn transport_preflight_follows_the_mode_and_rank() {
         ),
         (
             "FUEGO_TP4_DEVS",
-            &["ds1214-tp4", "--topo", "ring"],
+            &["ds1214-tp4", "--topo", "ring", "--rank", "3"],
             "d0:d1,d2:d3,d4:d5,d6:d7:d8",
         ),
         (
@@ -585,6 +618,28 @@ fn transport_preflight_follows_the_mode_and_rank() {
         ("FUEGO_HUB_IP2", &["serve", "--tp", "3"], "not-ipv4"),
     ] {
         rejected_with(args, |var| (var == name).then(|| bad.into()), name);
+    }
+    for mode in ["rdma-bench4", "ds1214-tp4", "serve-ds1214"] {
+        for (rank, devices) in [("0", "d0:d1"), ("2", "ignored,,d0:d1")] {
+            let mut started = false;
+            let (code, _, err) = invoke(
+                &[mode, "--rank", rank],
+                |var| (var == "FUEGO_TP4_DEVS").then(|| devices.into()),
+                |_| started = true,
+            );
+            assert_eq!(code, 0, "{err}");
+            assert!(started);
+        }
+        rejected_with(
+            &[mode, "--rank", "3"],
+            |var| (var == "FUEGO_TP4_DEVS").then(|| "d0:d1".into()),
+            "expected a DEVICE:DEVICE pair for this rank",
+        );
+        rejected_with(
+            &[mode],
+            |var| (var == "FUEGO_TP4_GID").then(|| "-1".into()),
+            "expected a nonnegative GID index",
+        );
     }
     for mode in ["tp3", "rdma-test3"] {
         for (rank, used, unused) in [

@@ -261,38 +261,38 @@ options! {
     &["--addr"], Some("IPV4"), RDMA, Rdma, "RDMA address (serve: TP2 only; overrides FUEGO_ADDR)",
         |c, v| { check_ipv4(v)?; c.addr = v.into(); Ok(()) }, "{}", |c| c.addr;
     &["--port"], Some("PORT"), RDMA, Rdma, "RDMA port (serve: TP2 only)",
-        |c, v| { c.port = number(v)?; Ok(()) }, "{}", |c| c.port;
+        |c, v| { c.port = rdma_port(v)?; Ok(()) }, "{}", |c| c.port;
     &["--dev0"], Some("DEVICE"), RDMA, Rdma, "RDMA rail 0 device (serve: TP2 only)",
         |c, v| { c.dev0 = v; Ok(()) }, "{}", |c| c.dev0;
     &["--gid0"], Some("INDEX"), RDMA, Rdma, "RDMA rail 0 GID index (serve: TP2 only)",
-        |c, v| { c.gid0 = number(v)?; Ok(()) }, "{}", |c| c.gid0;
+        |c, v| { c.gid0 = gid_index(v)?; Ok(()) }, "{}", |c| c.gid0;
     &["--dev1"], Some("DEVICE"), RDMA, Rdma, "RDMA rail 1 device (serve: TP2 only)",
         |c, v| { c.dev1 = v; Ok(()) }, "{}", |c| c.dev1;
     &["--gid1"], Some("INDEX"), RDMA, Rdma, "RDMA rail 1 GID index (serve: TP2 only)",
-        |c, v| { c.gid1 = number(v)?; Ok(()) }, "{}", |c| c.gid1;
+        |c, v| { c.gid1 = gid_index(v)?; Ok(()) }, "{}", |c| c.gid1;
     &["--saguaro-addr"], Some("IPV4"), SAGUARO, Saguaro, "Enable Saguaro at this address (tp2: rank 0 only)",
         |c, v| { check_ipv4(v)?; c.sag_addr = Some(v); Ok(()) }, "{}", |c| c.sag_addr.unwrap_or("disabled");
     &["--saguaro-port"], Some("PORT"), SAGUARO, SaguaroAddr, "Saguaro port (requires --saguaro-addr)",
-        |c, v| { c.sag_port = number(v)?; Ok(()) }, "{}", |c| c.sag_port;
+        |c, v| { c.sag_port = rdma_port(v)?; Ok(()) }, "{}", |c| c.sag_port;
     &["--saguaro-dev0"], Some("DEVICE"), SAGUARO, SaguaroAddr, "Saguaro rail 0 device (requires --saguaro-addr)",
         |c, v| { c.sag_dev0 = v; Ok(()) }, "{}", |c| c.sag_dev0;
     &["--saguaro-gid0"], Some("INDEX"), SAGUARO, SaguaroAddr, "Saguaro rail 0 GID index (requires --saguaro-addr)",
-        |c, v| { c.sag_gid0 = number(v)?; Ok(()) }, "{}", |c| c.sag_gid0;
+        |c, v| { c.sag_gid0 = gid_index(v)?; Ok(()) }, "{}", |c| c.sag_gid0;
     &["--saguaro-dev1"], Some("DEVICE"), SAGUARO, SaguaroAddr, "Saguaro rail 1 device (requires --saguaro-addr)",
         |c, v| { c.sag_dev1 = v; Ok(()) }, "{}", |c| c.sag_dev1;
     &["--saguaro-gid1"], Some("INDEX"), SAGUARO, SaguaroAddr, "Saguaro rail 1 GID index (requires --saguaro-addr)",
-        |c, v| { c.sag_gid1 = number(v)?; Ok(()) }, "{}", |c| c.sag_gid1;
+        |c, v| { c.sag_gid1 = gid_index(v)?; Ok(()) }, "{}", |c| c.sag_gid1;
 }
 
 fn number<T: FromStr>(text: &str) -> Result<T, &'static str> {
     text.parse().map_err(|_| "expected an integer in range")
 }
 
-fn bounded(
+fn bounded<T: FromStr + PartialOrd>(
     text: &str,
-    range: impl std::ops::RangeBounds<usize>,
+    range: impl std::ops::RangeBounds<T>,
     error: &'static str,
-) -> Result<usize, &'static str> {
+) -> Result<T, &'static str> {
     let n = number(text)?;
     range.contains(&n).then_some(n).ok_or(error)
 }
@@ -305,6 +305,14 @@ fn csv<T: FromStr>(text: &str) -> Result<Vec<T>, &'static str> {
                 .map_err(|_| "expected a nonempty comma-separated list of integers in range")
         })
         .collect()
+}
+
+fn gid_index(value: &str) -> Result<i32, &'static str> {
+    bounded(value, 0.., "expected a nonnegative GID index")
+}
+
+fn rdma_port(value: &str) -> Result<u16, &'static str> {
+    bounded(value, 1.., "expected an RDMA port from 1 to 65535")
 }
 
 fn check_ipv4(text: &str) -> Result<(), &'static str> {
@@ -386,22 +394,22 @@ fn check_transport_env(
     }
     if flex_tp4 {
         env_value("FUEGO_TP4_DEVS", env, |value| {
-            check_four(
-                value,
-                |pair| {
-                    pair.split_once(':').is_some_and(|(first, second)| {
-                        !first.is_empty()
-                            && !second.is_empty()
-                            && !second.contains(':')
-                            && !pair.chars().any(char::is_whitespace)
-                    })
-                },
-                "expected four comma-separated DEVICE:DEVICE pairs",
-            )
+            let pair = value.split(',').nth(cfg.rank).map(str::trim);
+            if pair
+                .and_then(|pair| pair.split_once(':'))
+                .is_some_and(|(first, second)| {
+                    !first.is_empty()
+                        && !second.is_empty()
+                        && !second.contains(':')
+                        && !first.chars().chain(second.chars()).any(char::is_whitespace)
+                })
+            {
+                Ok(())
+            } else {
+                Err("expected a DEVICE:DEVICE pair for this rank")
+            }
         })?;
-        env_value("FUEGO_TP4_GID", env, |value| {
-            number::<i32>(value).map(|_| ())
-        })?;
+        env_value("FUEGO_TP4_GID", env, |value| gid_index(value).map(|_| ()))?;
     }
     if matches!(cfg.mode, Tp3 | RdmaTest3) || (cfg.mode == Serve && cfg.tp_size == 3) {
         if cfg.rank != 2 {
@@ -601,12 +609,24 @@ pub(crate) fn run(
     }
 }
 
-pub(crate) fn http_exposure_warning(addr: SocketAddr) -> Option<&'static str> {
+pub(crate) fn http_listener_start(addr: SocketAddr) -> (String, Option<&'static str>) {
     let is_loopback = match addr.ip() {
         std::net::IpAddr::V4(ip) => ip.is_loopback(),
         std::net::IpAddr::V6(ip) => ip
             .to_ipv4_mapped()
             .map_or_else(|| ip.is_loopback(), |ip| ip.is_loopback()),
     };
-    (!is_loopback).then_some("Warning: no login, no TLS, reachable from the network.")
+    if is_loopback {
+        return (format!("http://{addr}"), None);
+    }
+    let port = addr.port();
+    let endpoint = if addr.ip().is_unspecified() {
+        format!("port {port} on all network interfaces")
+    } else {
+        format!("port {port} on one network interface (address not logged)")
+    };
+    (
+        endpoint,
+        Some("Warning: no login, no TLS, reachable from the network."),
+    )
 }
