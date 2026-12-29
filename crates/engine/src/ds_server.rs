@@ -2738,7 +2738,7 @@ pub fn run_serve_ds1214(
     rank: usize,
     topo_str: &str,
     max_seq: usize,
-    http_bind: &str,
+    http_bind: Option<&str>,
     use_dspark: bool,
     use_engram: bool,
 ) {
@@ -2802,15 +2802,7 @@ pub fn run_serve_ds1214(
 
     let tokenizer = Arc::new(tokenizer.expect("coordinated tokenizer load succeeded").expect("rank zero tokenizer").0);
     let engram_loaded = runner.engram_loaded();
-    println!(
-        "[Fuego serve-ds1214 TP4 {}] Loaded in {:.2}s! Listening on http://{} (max_seq={}, DSpark={}, Engram={})",
-        topo_label,
-        t0.elapsed().as_secs_f64(),
-        http_bind,
-        max_seq,
-        use_dspark,
-        engram_loaded
-    );
+    let loaded_secs = t0.elapsed().as_secs_f64();
 
     let (tx, rx) = mpsc::channel::<DsJob>();
     let tl_worker = topo_label.clone();
@@ -2844,7 +2836,17 @@ pub fn run_serve_ds1214(
         .expect("tokio rt");
 
     rt.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(http_bind).await.expect("bind HTTP");
+        let listener = tokio::net::TcpListener::bind(http_bind.expect("rank zero serves HTTP"))
+            .await
+            .expect("bind HTTP");
+        let addr = listener.local_addr().expect("HTTP listener address");
+        println!(
+            "[Fuego serve-ds1214 TP4 {}] Loaded in {loaded_secs:.2}s! Listening on http://{addr} (max_seq={max_seq}, DSpark={use_dspark}, Engram={engram_loaded})",
+            state.topo_label
+        );
+        if let Some(warning) = crate::cli::http_exposure_warning(addr) {
+            eprintln!("{warning}");
+        }
         axum::serve(listener, ds_router(state)).await.expect("axum serve");
     });
 }

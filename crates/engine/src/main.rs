@@ -1,3 +1,4 @@
+mod cli;
 mod ds_server;
 mod saguaro;
 mod server;
@@ -11,10 +12,6 @@ use fuego_model::safetensors::SafetensorsStore;
 use fuego_rdma::{RdmaGroup, RdmaPeer, Topology};
 use fuego_spec::DraftTree;
 use std::time::Instant;
-
-fn parse_prompt(s: &str) -> Vec<u32> {
-    s.split(',').filter_map(|x| x.trim().parse::<u32>().ok()).collect()
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1786,11 +1783,7 @@ fn run_ds1214_tp4(
     }
 }
 
-fn run_ds1214_parity(model_dir: &str, layers_csv: &str, prompt: &[u32], out_bin: Option<&str>) {
-    let layer_ids: Vec<usize> = layers_csv
-        .split(',')
-        .filter_map(|s| s.trim().parse::<usize>().ok())
-        .collect();
+fn run_ds1214_parity(model_dir: &str, layer_ids: &[usize], prompt: &[u32], out_bin: Option<&str>) {
     println!(
         "[Fuego DS1214 Parity] Loading layers {:?} from {} (prompt len={})...",
         layer_ids,
@@ -1800,7 +1793,7 @@ fn run_ds1214_parity(model_dir: &str, layers_csv: &str, prompt: &[u32], out_bin:
     let t0 = Instant::now();
     let (mut runner, _) = DeepSeekV41Runner::load_layers(
         model_dir,
-        &layer_ids,
+        layer_ids,
         0,
         1,
         2048,
@@ -1878,101 +1871,47 @@ fn run_ds1214_parity(model_dir: &str, layers_csv: &str, prompt: &[u32], out_bin:
     }
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    let args = std::env::args_os().skip(1).map(|arg| arg.into_string()).collect::<Result<Vec<_>, _>>();
+    let args = match args {
+        Ok(args) => args,
+        Err(arg) => {
+            eprintln!("invalid argument {arg:?}: expected UTF-8");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    std::process::ExitCode::from(cli::run(
+        &args,
+        |name| std::env::var_os(name),
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+        start,
+    ))
+}
+
+fn start(cfg: cli::Config<'_>) {
     // Enable zero-futex GPU spin-sync before any CUDA context initialization (-1.0 to -1.5 ms/step!)
     unsafe { let _ = fuego_kernels::spark_cuda_init_spin(); }
-    let args: Vec<String> = std::env::args().collect();
-    let mut model_dir = std::env::var("FUEGO_MODEL_DIR").unwrap_or_else(|_| "./models/muse-glimmer-1.5-nvfp4".to_string());
-    let mut draft_dir = std::env::var("FUEGO_DRAFT_DIR").unwrap_or_else(|_| "./models/muse-glimmer-1.5-dflash2".to_string());
+    let cli::Config {
+        mode, model_dir, draft_dir, prompt, layers, out_bin, topo, use_dspark, use_engram,
+        n_gen, tp_size, rank, max_seq, http_bind, addr, port, dev0, gid0, dev1, gid1,
+        sag_addr, sag_port, sag_dev0, sag_gid0, sag_dev1, sag_gid1,
+    } = cfg;
+    let saguaro = sag_addr.map(|ip| (ip, sag_port, sag_dev0, sag_gid0, sag_dev1, sag_gid1));
 
-    let mode = args.get(1).map(|s| s.as_str()).unwrap_or("bench1");
-    let mut prompt = if mode.starts_with("ds1214") {
-        vec![0u32, 954, 7963, 323, 11698, 373]
-    } else {
-        vec![200000u32, 954, 7963, 323, 11698, 373]
-    };
-    let mut n_gen = 128usize;
-    let mut tp_size = 1usize;
-    let mut rank = 0usize;
-    let mut max_seq = 16384usize;
-    let mut http_bind = "0.0.0.0:8080".to_string();
-    let mut addr = std::env::var("FUEGO_ADDR").unwrap_or_else(|_| "127.0.0.1".to_string());
-    let mut port = 29500u16;
-    let mut dev0 = "rocep1s0f1".to_string();
-    let mut gid0 = 3i32;
-    let mut dev1 = "roceP2p1s0f1".to_string();
-    let mut gid1 = 3i32;
-
-    let mut sag_addr: Option<String> = None;
-    let mut sag_port = 29600u16;
-    let mut sag_dev0 = "rocep1s0f0".to_string();
-    let mut sag_gid0 = 3i32;
-    let mut sag_dev1 = "roceP2p1s0f0".to_string();
-    let mut sag_gid1 = 3i32;
-    let mut layers_csv = "0".to_string();
-    let mut out_bin: Option<String> = None;
-    let mut topo_str = "switch".to_string();
-    let mut use_dspark = true;
-    let mut use_engram = true;
-
-    let mut i = 2;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--model-dir" => { model_dir = args[i + 1].clone(); i += 2; }
-            "--draft-dir" => { draft_dir = args[i + 1].clone(); i += 2; }
-            "--prompt" => { prompt = parse_prompt(&args[i + 1]); i += 2; }
-            "--layers" => { layers_csv = args[i + 1].clone(); i += 2; }
-            "--out-bin" => { out_bin = Some(args[i + 1].clone()); i += 2; }
-            "--topo" => { topo_str = args[i + 1].clone(); i += 2; }
-            "--no-dspark" => { use_dspark = false; i += 1; }
-            "--no-engram" => { use_engram = false; i += 1; }
-            "--tokens" | "--n-gen" => { n_gen = args[i + 1].parse().unwrap(); i += 2; }
-            "--tp" => { tp_size = args[i + 1].parse().unwrap(); i += 2; }
-            "--rank" => { rank = args[i + 1].parse().unwrap(); i += 2; }
-            "--max-seq" => { max_seq = args[i + 1].parse().unwrap(); i += 2; }
-            "--http-bind" => { http_bind = args[i + 1].clone(); i += 2; }
-            "--addr" => { addr = args[i + 1].clone(); i += 2; }
-            "--port" => { port = args[i + 1].parse().unwrap(); i += 2; }
-            "--dev0" => { dev0 = args[i + 1].clone(); i += 2; }
-            "--gid0" => { gid0 = args[i + 1].parse().unwrap(); i += 2; }
-            "--dev1" => { dev1 = args[i + 1].clone(); i += 2; }
-            "--gid1" => { gid1 = args[i + 1].parse().unwrap(); i += 2; }
-            "--saguaro-addr" => { sag_addr = Some(args[i + 1].clone()); i += 2; }
-            "--saguaro-port" => { sag_port = args[i + 1].parse().unwrap(); i += 2; }
-            "--saguaro-dev0" => { sag_dev0 = args[i + 1].clone(); i += 2; }
-            "--saguaro-gid0" => { sag_gid0 = args[i + 1].parse().unwrap(); i += 2; }
-            "--saguaro-dev1" => { sag_dev1 = args[i + 1].clone(); i += 2; }
-            "--saguaro-gid1" => { sag_gid1 = args[i + 1].parse().unwrap(); i += 2; }
-            other => {
-                if other.contains(',') {
-                    prompt = parse_prompt(other);
-                }
-                i += 1;
-            }
-        }
-    }
-
+    use cli::Mode::*;
     match mode {
-        "bench1" => run_bench1(&model_dir, &draft_dir, &prompt, n_gen),
-        "longctx" => run_longctx(&model_dir, &draft_dir),
-        "tp2" => {
-            let sc = sag_addr.as_deref().map(|ip| (ip, sag_port, sag_dev0.as_str(), sag_gid0, sag_dev1.as_str(), sag_gid1));
-            run_tp2(&model_dir, &draft_dir, rank, &addr, port, &dev0, gid0, &dev1, gid1, sc, &prompt, n_gen, max_seq);
-        }
-        "tp3" => run_tp3(&model_dir, &draft_dir, rank, &prompt, n_gen, max_seq),
-        "tp4" => run_tp4(&model_dir, &draft_dir, rank, &prompt, n_gen, max_seq),
-        "saguaro-worker" => {
-            run_saguaro_worker(&model_dir, &draft_dir, &addr, port, &dev0, gid0, Some((&dev1, gid1)));
-        }
-        "serve" => {
-            let sc = sag_addr.as_deref().map(|ip| (ip, sag_port, sag_dev0.as_str(), sag_gid0, sag_dev1.as_str(), sag_gid1));
-            run_serve(&model_dir, &draft_dir, tp_size, max_seq, &http_bind, &addr, port, &dev0, gid0, &dev1, gid1, sc);
-        }
-        "rdma-test3" => run_rdma_test3(rank),
-        "rdma-bench4" => run_rdma_bench4(rank, &topo_str),
-        "ds1214-parity" => run_ds1214_parity(&model_dir, &layers_csv, &prompt, out_bin.as_deref()),
-        "ds1214-tp4" => run_ds1214_tp4(&model_dir, rank, &topo_str, &prompt, n_gen, max_seq, use_dspark, use_engram),
-        "serve-ds1214" => ds_server::run_serve_ds1214(&model_dir, rank, &topo_str, max_seq, &http_bind, use_dspark, use_engram),
-        _ => panic!("unknown mode: {}", mode),
+        Bench1 => run_bench1(&model_dir, &draft_dir, &prompt, n_gen),
+        Longctx => run_longctx(&model_dir, &draft_dir),
+        Tp2 => run_tp2(&model_dir, &draft_dir, rank, &addr, port, dev0, gid0, dev1, gid1, saguaro, &prompt, n_gen, max_seq),
+        Tp3 => run_tp3(&model_dir, &draft_dir, rank, &prompt, n_gen, max_seq),
+        Tp4 => run_tp4(&model_dir, &draft_dir, rank, &prompt, n_gen, max_seq),
+        SaguaroWorker => run_saguaro_worker(&model_dir, &draft_dir, &addr, port, dev0, gid0, Some((dev1, gid1))),
+        Serve => run_serve(&model_dir, &draft_dir, tp_size, max_seq, http_bind.expect("Muse serves HTTP"), &addr, port, dev0, gid0, dev1, gid1, saguaro),
+        RdmaTest3 => run_rdma_test3(rank),
+        RdmaBench4 => run_rdma_bench4(rank, topo),
+        DsParity => run_ds1214_parity(&model_dir, &layers, &prompt, out_bin),
+        DsTp4 => run_ds1214_tp4(&model_dir, rank, topo, &prompt, n_gen, max_seq, use_dspark, use_engram),
+        ServeDs => ds_server::run_serve_ds1214(&model_dir, rank, topo, max_seq, http_bind, use_dspark, use_engram),
     }
 }

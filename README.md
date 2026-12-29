@@ -190,6 +190,12 @@ release attestation is not a verified 1214 run.
 
 ### HTTP API
 
+Both servers listen on `127.0.0.1:8080` by default. If you relied on the
+old network-wide default, pass `--http-bind 0.0.0.0:8080` explicitly on the
+HTTP-serving rank, and do so only on a trusted network: Fuego has no login or
+TLS. Run `fuego --help`, `fuego serve --help`, or `fuego serve-ds1214 --help`
+to see the available options.
+
 Both servers expose `/health`, `/v1/models`, `/tokenize`, `/v1/completions`, and `/v1/chat/completions`.
 DeepSeek’s `/health` includes `prefill_chunk_tokens`, the maximum number of prompt tokens processed per prefill chunk.
 DeepSeek’s `/health` and `/v1/models` report `engram: true` when Engram is loaded and `engram: false` when it is off.

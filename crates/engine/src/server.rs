@@ -3407,10 +3407,14 @@ pub fn run_http_server(
             .with_state(state);
 
         let listener = tokio::net::TcpListener::bind(http_bind).await.expect("bind HTTP");
+        let addr = listener.local_addr().expect("HTTP listener address");
         println!(
             "fuego v0.2 OpenAI server listening on http://{} (TP={}, Saguaro={}, 64k-NVFP4-KV + SpecSched Continuous Batching)",
-            http_bind, tp_size, has_saguaro
+            addr, tp_size, has_saguaro
         );
+        if let Some(warning) = crate::cli::http_exposure_warning(addr) {
+            eprintln!("{warning}");
+        }
         axum::serve(listener, app).await.expect("axum serve");
     });
 }
