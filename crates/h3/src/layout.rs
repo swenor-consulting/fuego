@@ -358,6 +358,10 @@ fn scaled(frames: usize) -> f64 {
 
 pub(crate) fn bf16(x: f32) -> u16 {
     let bits = x.to_bits();
+    if bits & 0x7fff_ffff > 0x7f80_0000 {
+        // Preserve the sign and retained payload, with the BF16 quiet bit set.
+        return (bits >> 16) as u16 | 0x0040;
+    }
     ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
 }
 

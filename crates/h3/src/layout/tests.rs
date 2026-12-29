@@ -1,5 +1,16 @@
 use super::*;
 
+#[test]
+fn bf16_preserves_nans_without_panicking() {
+    let inputs = [0x7fff_ffff, 0xffff_ffff, 0x7f80_0001, 0xff80_0001, 0x7fc0_0000];
+    let actual = inputs.map(|bits| {
+        let rounded = std::panic::catch_unwind(|| bf16(f32::from_bits(bits))).ok();
+        println!("{bits:#010x} -> {rounded:04x?}");
+        rounded.is_some_and(|x| f32::from_bits(u32::from(x) << 16).is_nan())
+    });
+    assert_eq!(actual, [true; 5], "each input must round to a BF16 NaN");
+}
+
 fn near(a: f64, b: f64) {
     assert!((a - b).abs() < 1e-10, "got {a}, want {b}");
 }

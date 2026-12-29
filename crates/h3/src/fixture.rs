@@ -80,14 +80,24 @@ pub struct Fixture<R = File> {
     entries: BTreeMap<String, Entry>,
 }
 
+fn open_regular(path: &Path, nonregular: &str) -> Result<(File, u64), String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err(nonregular.into());
+    }
+    Ok((file, metadata.len()))
+}
+
 impl Fixture {
     pub fn open(path: &Path, sha256: &str, label: &str) -> Result<Self, String> {
-        let open = || {
-            let file = File::open(path).map_err(|e| e.to_string())?;
-            let bytes = file.metadata().map_err(|e| e.to_string())?.len();
-            Self::open_checked(file, bytes, sha256, MAX_HEADER_BYTES)
-        };
-        open().map_err(|e| format!("{label}: {e}"))
+        open_regular(path, "safetensors fixtures require a regular file")
+            .and_then(|(file, bytes)| Self::open_checked(file, bytes, sha256, MAX_HEADER_BYTES))
+            .map_err(|e| format!("{label}: {e}"))
     }
 }
 
@@ -111,16 +121,7 @@ impl Fixture<Cursor<Vec<u8>>> {
         max_bytes: u64,
         max_header_bytes: u64,
     ) -> Result<Self, String> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NONBLOCK)
-            .open(path)
-            .map_err(|e| e.to_string())?;
-        let metadata = file.metadata().map_err(|e| e.to_string())?;
-        if !metadata.is_file() {
-            return Err("safetensors snapshots require a regular file".into());
-        }
-        let bytes = metadata.len();
+        let (mut file, bytes) = open_regular(path, "safetensors snapshots require a regular file")?;
         if bytes > max_bytes {
             return Err("safetensors file exceeds snapshot byte limit".into());
         }
@@ -309,8 +310,15 @@ mod tests {
     use super::*;
     use std::{
         fs,
+        os::unix::fs::symlink,
         path::PathBuf,
-        sync::atomic::{AtomicU64, Ordering},
+        process::Command,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
     };
 
     struct LocalFile(PathBuf);
@@ -343,21 +351,57 @@ mod tests {
     }
 
     #[test]
-    fn rejects_wrong_input_and_reference_file_digests() {
+    fn streaming_fixture_retains_digest_and_tensor_checks_through_a_symlink() {
         let (file, hash) = LocalFile::safetensors(
             br#"{"tensor":{"dtype":"BF16","shape":[1,1],"data_offsets":[0,2]}}"#,
         );
+        let link = file.0.join("regular-link");
+        symlink(file.path(), &link).unwrap();
         for label in ["H3 input fixture", "H3 FP32 reference", "H3 BF16 reference"] {
-            let err = Fixture::open(&file.path(), &"0".repeat(64), label)
-                .err()
-                .unwrap();
+            let err = Fixture::open(&link, &"0".repeat(64), label).err().unwrap();
+            println!("{err}");
             assert_eq!(err, format!("{label}: safetensors file: SHA-256 mismatch"));
         }
-        let mut verified = Fixture::open(&file.path(), &hash, "H3 input fixture").unwrap();
+        let mut verified = Fixture::open(&link, &hash, "H3 input fixture").unwrap();
         assert_eq!(
             verified.read("tensor", "BF16", &[1, 1]).unwrap(),
             [0x80, 0x3f]
         );
+        let missing = verified.read("b1.in", "BF16", &[1, 1]).unwrap_err();
+        println!("regular symlink read verified; {missing}");
+        assert_eq!(missing, "missing fixture tensor b1.in");
+    }
+
+    #[test]
+    fn streaming_fixture_refuses_fifo_and_symlink_without_waiting() {
+        let (file, hash) = LocalFile::safetensors(
+            br#"{"tensor":{"dtype":"BF16","shape":[1,1],"data_offsets":[0,2]}}"#,
+        );
+        let fifo = file.0.join("fifo");
+        let link = file.0.join("fifo-link");
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        symlink(&fifo, &link).unwrap();
+        let outcomes = [("FIFO", fifo), ("FIFO symlink", link)].map(|(kind, path)| {
+            let pin = hash.clone();
+            let (done, result) = mpsc::channel();
+            thread::spawn(move || {
+                let diagnostics = ["H3 input fixture", "H3 packed fixture"]
+                    .map(|label| Fixture::open(&path, &pin, label).err());
+                let _ = done.send(diagnostics);
+            });
+            let diagnostics = result.recv_timeout(Duration::from_secs(2));
+            println!("{kind}: {diagnostics:?}");
+            diagnostics
+        });
+        for outcome in outcomes {
+            assert_eq!(
+                outcome.expect("fixture open must return before the two-second timeout"),
+                [
+                    Some("H3 input fixture: safetensors fixtures require a regular file".into()),
+                    Some("H3 packed fixture: safetensors fixtures require a regular file".into()),
+                ]
+            );
+        }
     }
 
     #[test]
