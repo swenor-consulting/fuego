@@ -127,6 +127,7 @@ impl Front {
         budget: MemoryBudget,
         later_run_bytes: u64,
     ) -> Result<Self, String> {
+        layout.require_recipe(bundle.recipe())?;
         let run_bytes = Sizes::inspect(layout, rows)?.bytes().max(later_run_bytes);
         let weights = bundle.load(&mut CudaUpload, budget, run_bytes)?;
         Ok(Self {
@@ -143,6 +144,7 @@ impl Front {
         layout: &Layout,
         rows: &[FrontRows<'_>],
     ) -> Result<PackedFront<'_>, String> {
+        layout.require_recipe(self.weights.recipe)?;
         let sizes = Sizes::inspect(layout, rows)?;
         if sizes.bytes() > self.run_bytes {
             return Err("H3 front input exceeds admitted scratch and packed state".into());

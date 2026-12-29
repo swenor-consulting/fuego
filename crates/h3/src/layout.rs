@@ -85,6 +85,7 @@ pub struct Routing {
 
 #[derive(Debug)]
 pub struct Layout {
+    recipe: Recipe,
     segments: Vec<Segment>,
     positions: Vec<[f64; 3]>,
     text_kinds: Vec<TextKind>,
@@ -152,6 +153,7 @@ impl Layout {
     ) -> Result<Self, String> {
         let target = Grid::new(video.height, video.width)?;
         let mut layout = Self {
+            recipe,
             segments: Vec::new(),
             positions: Vec::new(),
             text_kinds,
@@ -207,6 +209,22 @@ impl Layout {
         layout.audio(Source::TargetAudio, audio_frames, target, origin)?;
         layout.video(Source::TargetVideo, video.frames, target, origin)?;
         Ok(layout)
+    }
+
+    pub fn recipe(&self) -> Recipe {
+        self.recipe
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    pub(crate) fn require_recipe(&self, weights: Recipe) -> Result<(), String> {
+        if self.recipe() != weights {
+            return Err(format!(
+                "H3 front recipe mismatch: layout {}, weights {}",
+                self.recipe().variant(),
+                weights.variant()
+            ));
+        }
+        Ok(())
     }
 
     pub fn segments(&self) -> &[Segment] {

@@ -5,6 +5,43 @@ fn near(a: f64, b: f64) {
 }
 
 #[test]
+fn front_requires_matching_recipe_even_for_the_same_row_geometry() {
+    let video = Video {
+        frames: 1,
+        height: 2,
+        width: 2,
+    };
+    let fl2va = Layout::new(
+        Recipe::Fl2va,
+        vec![TextKind::Text],
+        video,
+        1,
+        Conditioning::Keyframes(&[]),
+    )
+    .unwrap();
+    let singularity = Layout::new(
+        Recipe::Singularity,
+        vec![TextKind::Text],
+        video,
+        1,
+        Conditioning::References(&[]),
+    )
+    .unwrap();
+    assert_eq!(fl2va.segments(), singularity.segments());
+    assert_eq!(fl2va.positions(), singularity.positions());
+    fl2va.require_recipe(Recipe::Fl2va).unwrap();
+    singularity.require_recipe(Recipe::Singularity).unwrap();
+    assert_eq!(
+        fl2va.require_recipe(Recipe::Singularity).unwrap_err(),
+        "H3 front recipe mismatch: layout fl2va, weights singularity"
+    );
+    assert_eq!(
+        singularity.require_recipe(Recipe::Fl2va).unwrap_err(),
+        "H3 front recipe mismatch: layout singularity, weights fl2va"
+    );
+}
+
+#[test]
 fn matches_reference_geometry_bit_for_bit_for_both_recipes() {
     use sha2::{Digest, Sha256};
 
