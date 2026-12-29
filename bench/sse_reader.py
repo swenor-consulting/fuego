@@ -466,8 +466,8 @@ def read_sse_stream(
                 if key in obj:
                     raise RuntimeError(f"{ev_ctx}: unexpected {key} in TEXT event")
             if raw_completion:
-                # Muse raw SSE sends one delta per token, including an empty delta for skipped control tokens.
-                if not val:
+                # Raw SSE can emit an empty delta for controls or a replacement for partial UTF-8.
+                if not val or "\ufffd" in val:
                     raise RuntimeError(f"{ev_ctx}: token without visible text: control token or incomplete character")
             else:
                 if not delta:

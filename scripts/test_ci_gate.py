@@ -316,6 +316,7 @@ class TestSpeed(unittest.TestCase):
             ("explicit-self", ("", "assistant to=self", ""), "event 2: token without visible text"),
             ("empty-header", ("", ""), "event 2: token without visible text"),
             ("bare-eom", ("",), "event 2: token without visible text"),
+            ("replacement-character", (" \ufffd fragment",), "event 2: token without visible text"),
             ("merged-events", (), "raw TEXT event count does not match generated tokens"),
         ):
             generated = len(inserted) + 2 if inserted else 3
