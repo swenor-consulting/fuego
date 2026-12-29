@@ -1,6 +1,9 @@
 use fuego_h3::{
     fixture::{Fixture, FIXTURE_HEADER_BUDGET, MAX_ROWS},
-    sampler::{sample, NoiseLevels, Passes, Schedule, Step, Streams},
+    sampler::{
+        round_model_input, sample, AudioInputScale, NoiseLevels, Passes, Schedule, Step, StepInput,
+        Streams,
+    },
 };
 use std::{env, ffi::OsString, io::Cursor, path::Path, process::ExitCode};
 
@@ -57,24 +60,57 @@ impl Trace {
     }
 }
 
+fn check_model_input(
+    carried: &[u8],
+    model_input: &[u8],
+    project: impl Fn(f32) -> f32,
+) -> Result<(), &'static str> {
+    for (before, received) in carried.chunks_exact(4).zip(model_input.chunks_exact(4)) {
+        let before = f32::from_le_bytes(before.try_into().unwrap());
+        let received = f32::from_le_bytes(received.try_into().unwrap());
+        if !before.is_finite()
+            || !received.is_finite()
+            || project(before).to_bits() != received.to_bits()
+        {
+            return Err("model input bits do not match the BF16 projection of recorded before");
+        }
+    }
+    Ok(())
+}
+
 impl Step for Trace {
     type Conditioning = ();
 
     fn predict(
         &mut self,
-        latents: Streams<&[f32]>,
+        input: StepInput<'_>,
         _: &(),
-        _: NoiseLevels,
+        noise: NoiseLevels,
         velocities: Streams<&mut [f32]>,
     ) -> Result<(), String> {
+        let scale = AudioInputScale::new(noise);
         for (stream, actual, output) in [
-            ("video", latents.video, velocities.video),
-            ("audio", latents.audio, velocities.audio),
+            ("video", input.carried.video, velocities.video),
+            ("audio", input.carried.audio, velocities.audio),
         ] {
             self.compare(self.pass, stream, "before", actual)?;
             if self.pass != 0 {
                 self.compare(self.pass - 1, stream, "after", actual)?;
             }
+            let prefix = format!("step.{}.{stream}.", self.pass);
+            let shape = [actual.len()];
+            let before = self
+                .fixture
+                .tensor(&format!("{prefix}before"), "F32", &shape)?;
+            let received = self
+                .fixture
+                .tensor(&format!("{prefix}model_input"), "F32", &shape)?;
+            let model_input = if stream == "video" {
+                check_model_input(before, received, round_model_input)
+            } else {
+                check_model_input(before, received, |x| scale.apply(x))
+            };
+            model_input.map_err(|e| format!("sampler trace pass {}, {stream}: {e}", self.pass))?;
             let name = format!("step.{}.{stream}.velocity", self.pass);
             let rounded = self.fixture.tensor(&name, "F32", &[output.len()])?;
             let raw = self
@@ -130,24 +166,34 @@ fn run(args: &[OsString]) -> Result<(), String> {
         elements(video_len, MAX_ROWS * 96)?,
         elements(audio_len, MAX_ROWS * 32)?,
     );
-    let levels = schedule.levels();
-    let payload = 4 * (levels.len() * 2 + (levels.len() - 1) * 4 * (video_len + audio_len));
-    let fixture = Snapshot::open_snapshot(
+    let levels = schedule.sampler_video().len();
+    let payload = 4 * (levels * 3 + (levels - 1) * 5 * (video_len + audio_len));
+    let fixture = Snapshot::open_sampler_snapshot(
         Path::new(path),
         digest.to_str().ok_or("invalid trace SHA-256")?,
         FIXTURE_HEADER_BUDGET + payload as u64,
     )
     .map_err(|e| format!("private H3 sampler trace: {e}"))?;
-    let captured = floats(&fixture, "schedule", &[levels.len(), 2])?;
-    for (i, actual) in captured.chunks_exact(2).enumerate() {
-        if !schedule.matches_capture_level(
+    let sampler_video = floats(&fixture, "sampler_video", &[levels])?;
+    for (i, (&actual, &expected)) in sampler_video
+        .iter()
+        .zip(schedule.sampler_video())
+        .enumerate()
+    {
+        if actual.to_bits() != expected.to_bits() {
+            return Err(format!("sampler video sigma mismatch at index {i}"));
+        }
+    }
+    let model_noise = floats(&fixture, "model_noise", &[levels, 2])?;
+    for (i, actual) in model_noise.chunks_exact(2).enumerate() {
+        if !schedule.matches_model_noise(
             i,
             NoiseLevels {
                 video: actual[0],
                 audio: actual[1],
             },
         ) {
-            return Err(format!("sampler noise level mismatch at index {i}"));
+            return Err(format!("model noise level mismatch at index {i}"));
         }
     }
     let state = Streams {
@@ -159,7 +205,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
         pass: 0,
         worst: 0.0,
     };
-    let last = levels.len() - 2;
+    let last = levels - 2;
     let result = sample(&mut trace, &(), &schedule, state)?;
     trace.compare(last, "video", "after", &result.video)?;
     trace.compare(last, "audio", "after", &result.audio)?;

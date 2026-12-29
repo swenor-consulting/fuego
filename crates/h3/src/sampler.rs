@@ -1,8 +1,6 @@
 //! Deterministic H3 sampling around one exact velocity-model call per step.
 
-const VIDEO_SHIFT: f64 = 12.0;
-const AUDIO_SHIFT: f64 = 3.0;
-const AUDIO_CARRY: f32 = (VIDEO_SHIFT / AUDIO_SHIFT) as f32;
+const AUDIO_CARRY: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NoiseLevels {
@@ -16,69 +14,101 @@ pub enum Passes {
     Eight,
 }
 
+// Measured F32 bits from independent original-only four- and eight-pass
+// operator captures. The sampler advances both streams on its video grid;
+// the denoiser sees separately rounded video and audio conditioning levels.
+const FOUR_SAMPLER_VIDEO: [f32; 5] = [
+    f32::from_bits(0x3f800000),
+    f32::from_bits(0x3f7914c2),
+    f32::from_bits(0x3f6c4ec5),
+    f32::from_bits(0x3f4ccccd),
+    0.0,
+];
+const EIGHT_SAMPLER_VIDEO: [f32; 9] = [
+    f32::from_bits(0x3f800000),
+    f32::from_bits(0x3f7cfcfd),
+    f32::from_bits(0x3f7914c2),
+    f32::from_bits(0x3f73cf3d),
+    f32::from_bits(0x3f6c4ec5),
+    f32::from_bits(0x3f60c7ce),
+    f32::from_bits(0x3f4ccccd),
+    f32::from_bits(0x3f21af28),
+    0.0,
+];
+const FOUR_MODEL_NOISE: [NoiseLevels; 5] = [
+    noise(0x3f800000, 0x3f800000),
+    noise(0x3f7914c2, 0x3f666665),
+    noise(0x3f6c4ec5, 0x3f3fffff),
+    noise(0x3f4ccccd, 0x3f000001),
+    noise(0, 0),
+];
+const EIGHT_MODEL_NOISE: [NoiseLevels; 9] = [
+    noise(0x3f800000, 0x3f800000),
+    noise(0x3f7cfcfe, 0x3f745d1c),
+    noise(0x3f7914c2, 0x3f666665),
+    noise(0x3f73cf3e, 0x3f55555a),
+    noise(0x3f6c4ec5, 0x3f3fffff),
+    noise(0x3f60c7cf, 0x3f24924a),
+    noise(0x3f4ccccd, 0x3f000001),
+    noise(0x3f21af28, 0x3e999998),
+    noise(0, 0),
+];
+
+const fn noise(video: u32, audio: u32) -> NoiseLevels {
+    NoiseLevels {
+        video: f32::from_bits(video),
+        audio: f32::from_bits(audio),
+    }
+}
+
 pub struct Schedule {
-    passes: Passes,
-    levels: [NoiseLevels; 9],
+    sampler_video: &'static [f32],
+    model_noise: &'static [NoiseLevels],
 }
 
 impl Schedule {
     pub fn new(passes: Passes) -> Self {
-        let count = match passes {
-            Passes::Four => 4,
-            Passes::Eight => 8,
+        let (sampler_video, model_noise): (&[f32], &[NoiseLevels]) = match passes {
+            Passes::Four => (&FOUR_SAMPLER_VIDEO, &FOUR_MODEL_NOISE),
+            Passes::Eight => (&EIGHT_SAMPLER_VIDEO, &EIGHT_MODEL_NOISE),
         };
-        let mut levels = [NoiseLevels {
-            video: 0.0,
-            audio: 0.0,
-        }; 9];
-        let shift = |s: f64, base: f64| (s * base / (1.0 + (s - 1.0) * base)) as f32;
-        for (i, level) in levels[..count].iter_mut().enumerate() {
-            let base = (1000 - 1000 * i / count) as f64 / 1000.0;
-            let video = shift(VIDEO_SHIFT, base);
-            // Audio derives from the already rounded FP32 video schedule,
-            // not the ideal grid before the video shift and rounding.
-            let v = f64::from(video);
-            let video_base = v / (VIDEO_SHIFT - (VIDEO_SHIFT - 1.0) * v);
-            *level = NoiseLevels {
-                video,
-                audio: shift(AUDIO_SHIFT, video_base),
-            };
+        Self {
+            sampler_video,
+            model_noise,
         }
-        Self { passes, levels }
     }
 
-    /// Accept only the captured recipe grids, including their terminal zero.
-    /// A differently shifted or rounded input is not a supported H3 schedule.
+    /// Accept only the captured sampler video grid, including its positive
+    /// terminal zero. Model conditioning values are not accepted here.
     pub fn from_video_sigmas(sigmas: &[f32]) -> Result<Self, String> {
         let schedule = Self::new(match sigmas.len() {
             5 => Passes::Four,
             9 => Passes::Eight,
             _ => return Err("H3 sampling requires 4 or 8 passes and a terminal sigma".into()),
         });
-        for (i, (&given, expected)) in sigmas.iter().zip(schedule.levels()).enumerate() {
-            if given.to_bits() != expected.video.to_bits() {
+        for (i, (&given, &expected)) in sigmas.iter().zip(schedule.sampler_video()).enumerate() {
+            if given.to_bits() != expected.to_bits() {
                 return Err(format!(
-                    "invalid H3 video sigma at index {i}: expected {}, got {given}",
-                    expected.video
+                    "invalid H3 video sigma at index {i}: expected {expected}, got {given}"
                 ));
             }
         }
         Ok(schedule)
     }
 
-    pub fn matches_capture_level(&self, index: usize, actual: NoiseLevels) -> bool {
-        self.levels().get(index).is_some_and(|expected| {
+    pub fn matches_model_noise(&self, index: usize, actual: NoiseLevels) -> bool {
+        self.model_noise().get(index).is_some_and(|expected| {
             actual.video.to_bits() == expected.video.to_bits()
                 && actual.audio.to_bits() == expected.audio.to_bits()
         })
     }
 
-    pub fn levels(&self) -> &[NoiseLevels] {
-        let end = match self.passes {
-            Passes::Four => 5,
-            Passes::Eight => 9,
-        };
-        &self.levels[..end]
+    pub fn sampler_video(&self) -> &[f32] {
+        self.sampler_video
+    }
+
+    pub fn model_noise(&self) -> &[NoiseLevels] {
+        self.model_noise
     }
 }
 
@@ -88,16 +118,47 @@ pub struct Streams<T> {
     pub audio: T,
 }
 
-/// The exact denoiser fills both velocity buffers in the input order, using
-/// the model's `clean − noise` sign. Prepared conditioning is reused unchanged.
-/// The backend owns shape checks and the BF16 entry and exit casts; the
-/// sampler receives the rounded model velocity as FP32.
+/// FP32 sampler state and the audio input after BF16 scaling, widened to FP32.
+pub struct StepInput<'a> {
+    pub carried: Streams<&'a [f32]>,
+    model_audio: &'a [f32],
+}
+
+impl<'a> StepInput<'a> {
+    /// The backend casts video to BF16 at entry. Audio is already rounded.
+    pub fn model_latents(&self) -> Streams<&'a [f32]> {
+        Streams {
+            video: self.carried.video,
+            audio: self.model_audio,
+        }
+    }
+}
+
+/// BF16 round-to-nearest-even, widened back to FP32 without a second rounding.
+pub fn round_model_input(value: f32) -> f32 {
+    f32::from_bits(u32::from(crate::layout::bf16(value)) << 16)
+}
+
+pub struct AudioInputScale(f32);
+
+impl AudioInputScale {
+    pub fn new(noise: NoiseLevels) -> Self {
+        Self(round_model_input(noise.audio / noise.video))
+    }
+
+    pub fn apply(&self, carried: f32) -> f32 {
+        round_model_input(round_model_input(carried) * self.0)
+    }
+}
+
+/// The denoiser fills both velocity buffers in input order with BF16-rounded
+/// `clean − noise` widened to FP32. Prepared conditioning is reused unchanged.
 pub trait Step {
     type Conditioning: ?Sized;
 
     fn predict(
         &mut self,
-        latents: Streams<&[f32]>,
+        input: StepInput<'_>,
         conditioning: &Self::Conditioning,
         noise: NoiseLevels,
         velocities: Streams<&mut [f32]>,
@@ -130,19 +191,31 @@ pub fn sample<S: Step>(
     let mut velocity = buffer_pair();
     let mut previous = buffer_pair();
     let mut audio_input = vec![0.0; state.audio.len()];
-    let levels = schedule.levels();
-    for (i, pair) in levels.windows(2).enumerate() {
-        let [now, next] = [pair[0], pair[1]];
-        // Both samplers advance on video sigma. Only this view of the carried
-        // audio state uses the audio trajectory's original coordinate.
+    let mut model_audio = vec![0.0; state.audio.len()];
+    let sampler_video = schedule.sampler_video();
+    let model_noise = schedule.model_noise();
+    for (i, pair) in sampler_video.windows(2).enumerate() {
+        let [sigma, next] = [pair[0], pair[1]];
+        let now = model_noise[i];
+        // Both streams advance on sampler video sigma. The unrounded audio
+        // view below is for update arithmetic, not model input.
         let input_ratio = now.audio / now.video;
-        for (input, &carried) in audio_input.iter_mut().zip(&state.audio) {
+        let scale = AudioInputScale::new(now);
+        for ((input, model), &carried) in audio_input
+            .iter_mut()
+            .zip(&mut model_audio)
+            .zip(&state.audio)
+        {
             *input = carried * input_ratio;
+            *model = scale.apply(carried);
         }
         step.predict(
-            Streams {
-                video: &state.video,
-                audio: &audio_input,
+            StepInput {
+                carried: Streams {
+                    video: &state.video,
+                    audio: &state.audio,
+                },
+                model_audio: &model_audio,
             },
             conditioning,
             now,
@@ -152,8 +225,8 @@ pub fn sample<S: Step>(
             },
         )
         .map_err(|e| format!("H3 denoiser pass {}: {e}", i + 1))?;
-        let prior = i.checked_sub(1).map(|p| levels[p].video);
-        let update = Update::new(prior, now.video, next.video);
+        let prior = i.checked_sub(1).map(|p| sampler_video[p]);
+        let update = Update::new(prior, sigma, next);
         if !advance(
             update,
             &mut state.video,
@@ -176,7 +249,7 @@ pub fn sample<S: Step>(
         }
         // Only estimates survive into the next iteration. Recycle the two
         // allocations rather than copying the previous denoised tensors.
-        if next.video != 0.0 {
+        if next != 0.0 {
             std::mem::swap(&mut previous, &mut velocity);
         }
     }

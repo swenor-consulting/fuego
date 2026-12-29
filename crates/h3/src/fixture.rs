@@ -16,6 +16,8 @@ use std::{
 
 pub const MAX_ROWS: usize = 55_730;
 const MAX_HEADER_BYTES: u64 = 8192;
+// An eight-pass sampler trace with clean estimates can have 98 tensors.
+const MAX_SAMPLER_HEADER_BYTES: u64 = 16_384;
 // Linux UAPI (asm-generic/fcntl.h), shared by the Spark and x86_64 CI.
 const O_NONBLOCK: i32 = 0o4000;
 // One fixture header at a time: raw JSON, decoded entries and parser/hash scratch.
@@ -83,7 +85,7 @@ impl Fixture {
         let open = || {
             let file = File::open(path).map_err(|e| e.to_string())?;
             let bytes = file.metadata().map_err(|e| e.to_string())?.len();
-            Self::open_checked(file, bytes, sha256)
+            Self::open_checked(file, bytes, sha256, MAX_HEADER_BYTES)
         };
         open().map_err(|e| format!("{label}: {e}"))
     }
@@ -92,6 +94,23 @@ impl Fixture {
 impl Fixture<Cursor<Vec<u8>>> {
     /// Retain the verified bytes when a proof cannot assume a stable source file.
     pub fn open_snapshot(path: &Path, sha256: &str, max_bytes: u64) -> Result<Self, String> {
+        Self::snapshot_with_header_limit(path, sha256, max_bytes, MAX_HEADER_BYTES)
+    }
+
+    pub fn open_sampler_snapshot(
+        path: &Path,
+        sha256: &str,
+        max_bytes: u64,
+    ) -> Result<Self, String> {
+        Self::snapshot_with_header_limit(path, sha256, max_bytes, MAX_SAMPLER_HEADER_BYTES)
+    }
+
+    fn snapshot_with_header_limit(
+        path: &Path,
+        sha256: &str,
+        max_bytes: u64,
+        max_header_bytes: u64,
+    ) -> Result<Self, String> {
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(O_NONBLOCK)
@@ -111,7 +130,7 @@ impl Fixture<Cursor<Vec<u8>>> {
         if file.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
             return Err("safetensors file size changed during snapshot".into());
         }
-        let fixture = Self::open_checked(Cursor::new(snapshot), bytes, sha256)?;
+        let fixture = Self::open_checked(Cursor::new(snapshot), bytes, sha256, max_header_bytes)?;
         fixture.validate_snapshot_ranges()?;
         Ok(fixture)
     }
@@ -147,11 +166,16 @@ impl Fixture<Cursor<Vec<u8>>> {
 }
 
 impl<R: Read + Seek> Fixture<R> {
-    fn open_checked(mut reader: R, bytes: u64, sha256: &str) -> Result<Self, String> {
+    fn open_checked(
+        mut reader: R,
+        bytes: u64,
+        sha256: &str,
+        max_header_bytes: u64,
+    ) -> Result<Self, String> {
         let mut length = [0; 8];
         reader.read_exact(&mut length).map_err(|e| e.to_string())?;
         let length = u64::from_le_bytes(length);
-        if !(2..=MAX_HEADER_BYTES).contains(&length) || length + 8 > bytes {
+        if !(2..=max_header_bytes).contains(&length) || length + 8 > bytes {
             return Err("invalid safetensors header length".into());
         }
         let mut header = vec![0; length as usize];
@@ -397,12 +421,40 @@ mod tests {
     }
 
     #[test]
-    fn rejects_oversized_safetensors_header_even_with_matching_digest() {
-        let (file, hash) = LocalFile::safetensors(&vec![b' '; MAX_HEADER_BYTES as usize + 1]);
-        let err = Fixture::open(&file.path(), &hash, "H3 input fixture")
-            .err()
-            .unwrap();
-        assert!(err.contains("invalid safetensors header length"));
+    fn sampler_snapshot_alone_admits_headers_up_to_16_kib() {
+        for size in [8192, 8193, 16_384, 16_385] {
+            let mut header =
+                br#"{"tensor":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}"#.to_vec();
+            header.resize(size, b' ');
+            let (file, hash) = LocalFile::safetensors(&header);
+            let path = file.path();
+            let bytes = (size + 8 + 2) as u64;
+            let block = Fixture::open(&path, &hash, "H3 input fixture");
+            let strict = Fixture::open_snapshot(&path, &hash, bytes);
+            if size <= 8192 {
+                let mut block = block.unwrap();
+                assert_eq!(block.read("tensor", "BF16", &[1]).unwrap(), [0x80, 0x3f]);
+                assert_eq!(
+                    strict.unwrap().tensor("tensor", "BF16", &[1]).unwrap(),
+                    [0x80, 0x3f]
+                );
+            } else {
+                assert_eq!(
+                    block.err().unwrap(),
+                    "H3 input fixture: invalid safetensors header length"
+                );
+                assert_eq!(strict.err().unwrap(), "invalid safetensors header length");
+            }
+            let sampler = Fixture::open_sampler_snapshot(&path, &hash, bytes);
+            if size <= 16_384 {
+                assert_eq!(
+                    sampler.unwrap().tensor("tensor", "BF16", &[1]).unwrap(),
+                    [0x80, 0x3f]
+                );
+            } else {
+                assert_eq!(sampler.err().unwrap(), "invalid safetensors header length");
+            }
+        }
     }
 
     #[test]

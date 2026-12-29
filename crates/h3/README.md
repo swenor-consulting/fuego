@@ -203,10 +203,9 @@ height and width; audio places all left-side rows before the right side.
 ## Sampler
 
 `fuego_h3::sampler` is CPU-only. It accepts the exact four- or eight-pass
-video sigma grid (shift 12), derives the audio grid (shift 3) from the
-rounded FP32 video sigmas, and calls a supplied `Step` once per pass.
-The model receives both noise levels and returns `clean − noise` velocities
-in the order of its input.
+sampler video sigma grid and calls a supplied `Step` once per pass.
+The model receives the independently rounded video/audio conditioning
+levels and returns `clean − noise` velocities in the order of its input.
 The sampler implements the four-/eight-pass H3 turbo recipe: Euler first,
 a second-order exponential history update thereafter, and direct assignment
 of the denoised estimate at terminal zero. Audio state advances on the video
@@ -217,22 +216,31 @@ provide a denoiser, encoder, decoder or film-file command.
 
 Run `h3-sampler-check TRACE SHA256 4|8 VIDEO_ELEMENTS AUDIO_ELEMENTS` to
 replay an operator capture on CPU. Keep the safetensors file private. The
-F32 `schedule` tensor is `[passes+1, 2]` (video then audio sigma, with
-terminal zeros). For each zero-based pass `i` and stream `video` or `audio`,
-the F32 `step.{i}.{stream}.{before,velocity_raw,velocity,after}` vectors are
-flattened in original latent order:
+F32 `sampler_video` tensor is `[passes+1]` (update sigma), and the F32
+`model_noise` tensor is `[passes+1, 2]` (video then audio conditioning
+sigma). All three columns terminate at positive zero.
+For each zero-based pass `i` and stream `video` or `audio`,
+the F32 `step.{i}.{stream}.{before,model_input,velocity_raw,velocity,after}`
+vectors are flattened in original latent order:
 
-- `before`: model input before its BF16 cast.
+- `before`: carried FP32 sampler state before the pass.
+- `model_input`: actual BF16 denoiser input widened to FP32. Video rounds
+  carried state to BF16. Audio rounds the carried element and the ratio
+  of model audio sigma to model video sigma to BF16 separately, then
+  rounds their product to BF16.
 - `velocity_raw`: raw FP32 `clean − noise` from the heads, unpacked.
 - `velocity`: `clean − noise` actually consumed by the sampler: round
   `velocity_raw` to BF16 at model exit and widen to FP32 without a sign flip.
-- `after`: post-update state in next-call coordinates, or returned latents
-  at terminal zero.
+- `after`: carried post-update state, or returned latents at terminal zero.
 
 The checker verifies and replays one bounded in-memory snapshot of the file.
-Each tensor must occupy its own data range. The checker verifies the exit
-rounding, feeds `velocity` into the production sampler, and checks both
-states at every pass, including the final output. It requires bit-exact
-video and audio sigmas for both schedules, including terminal zeros.
+The sampler trace header is limited to 16 KiB; block fixtures retain their
+8 KiB limit.
+Each tensor must occupy its own data range. The checker verifies model
+input bits against the independently recorded `before`, not the approximate
+replay state. It verifies the exit rounding, feeds `velocity` into the
+production sampler, and checks both carried states at every pass, including
+the final output. Before replay it requires bit-exact sampler video and
+model video/audio sigmas.
 The latent check uses `1e-5 + 2e-5 * |expected|`.
 It reports the worst fraction of that tolerance, not latent contents.

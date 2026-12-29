@@ -1,57 +1,43 @@
 use super::*;
 
 #[test]
-fn pinned_video_and_audio_grids_round_once_and_reject_wrong_input() {
-    // Four-pass film witness, plus eight-pass early and late witnesses.
-    // The two eight-pass-only interior pairs pin the derived grid.
-    let pairs = [
-        (0x3f800000, 0x3f800000),
-        (0x3f7cfcfd, 0x3f745d17),
-        (0x3f7914c2, 0x3f666667),
-        (0x3f73cf3d, 0x3f555555),
-        (0x3f6c4ec5, 0x3f400000),
-        (0x3f60c7ce, 0x3f249249),
-        (0x3f4ccccd, 0x3f000000),
-        (0x3f21af28, 0x3e999999),
-        (0, 0),
+fn observed_sampler_and_model_grids_have_distinct_bit_exact_contracts() {
+    let measured = [
+        (0x3f800000, 0x3f800000, 0x3f800000),
+        (0x3f7cfcfd, 0x3f7cfcfe, 0x3f745d1c),
+        (0x3f7914c2, 0x3f7914c2, 0x3f666665),
+        (0x3f73cf3d, 0x3f73cf3e, 0x3f55555a),
+        (0x3f6c4ec5, 0x3f6c4ec5, 0x3f3fffff),
+        (0x3f60c7ce, 0x3f60c7cf, 0x3f24924a),
+        (0x3f4ccccd, 0x3f4ccccd, 0x3f000001),
+        (0x3f21af28, 0x3f21af28, 0x3e999998),
+        (0, 0, 0),
     ];
     for (passes, stride) in [(Passes::Four, 2), (Passes::Eight, 1)] {
         let schedule = Schedule::new(passes);
         let mut sigmas = Vec::new();
-        for (i, &(v, a)) in pairs.iter().step_by(stride).enumerate() {
-            let video = f32::from_bits(v);
-            sigmas.push(video);
-            assert!(schedule.matches_capture_level(
-                i,
-                NoiseLevels {
-                    video,
-                    audio: f32::from_bits(a)
-                }
-            ));
-            assert!(!schedule.matches_capture_level(
-                i,
-                NoiseLevels {
-                    video,
-                    audio: f32::from_bits(a + 1)
-                }
-            ));
-        }
-        assert!(Schedule::from_video_sigmas(&sigmas).is_ok());
-    }
-    for (passes, i, video, base, old_bits) in [
-        (Passes::Four, 1, 0x3f7914c2, 0.75_f64, 0x3f666666),
-        (Passes::Eight, 7, 0x3f21af28, 0.125_f64, 0x3e99999a),
-    ] {
-        let audio = (3.0 * base / (1.0 + 2.0 * base)) as f32;
-        assert_eq!(audio.to_bits(), old_bits);
-        assert!(!Schedule::new(passes).matches_capture_level(
-            i,
-            NoiseLevels {
-                video: f32::from_bits(video),
-                audio,
+        for (i, &(sampler, model_video, model_audio)) in measured.iter().step_by(stride).enumerate()
+        {
+            sigmas.push(f32::from_bits(sampler));
+            assert!(schedule.matches_model_noise(i, noise(model_video, model_audio)));
+            assert!(!schedule.matches_model_noise(i, noise(model_video, model_audio ^ 1)));
+            if sampler != model_video {
+                assert!(!schedule.matches_model_noise(i, noise(sampler, model_audio)));
             }
-        ));
+        }
+        let accepted = Schedule::from_video_sigmas(&sigmas).unwrap();
+        assert_eq!(accepted.sampler_video(), sigmas);
+        let zero = sigmas.len() - 1;
+        sigmas[zero] = -0.0;
+        assert!(Schedule::from_video_sigmas(&sigmas).is_err());
+        assert!(!schedule.matches_model_noise(zero, noise(0x80000000, 0)));
+        assert!(!schedule.matches_model_noise(zero, noise(0, 0x80000000)));
     }
+    let model_video = measured.map(|(_, video, _)| f32::from_bits(video));
+    assert!(Schedule::from_video_sigmas(&model_video)
+        .err()
+        .unwrap()
+        .contains("index 1"));
     let bad_grids = [
         [0.9, 0.97297297, 0.92307692, 0.8, 0.0],
         [1.0, f32::NAN, 0.92307692, 0.8, 0.0],
@@ -78,23 +64,26 @@ impl Step for Constant<'_> {
 
     fn predict(
         &mut self,
-        latents: Streams<&[f32]>,
+        input: StepInput<'_>,
         target: &Self::Conditioning,
         noise: NoiseLevels,
         velocities: Streams<&mut [f32]>,
     ) -> Result<(), String> {
         self.calls.push(noise);
-        for (sigma, latent, original, target, out) in [
+        let audio_ratio = noise.audio / noise.video;
+        for (sigma, latent, input_scale, original, target, out) in [
             (
                 noise.video,
-                latents.video,
+                input.carried.video,
+                1.0,
                 &self.original.video,
                 &target.video,
                 velocities.video,
             ),
             (
                 noise.audio,
-                latents.audio,
+                input.carried.audio,
+                audio_ratio,
                 &self.original.audio,
                 &target.audio,
                 velocities.audio,
@@ -104,12 +93,12 @@ impl Step for Constant<'_> {
                 // The original-coordinate path for a constant denoised
                 // estimate is a straight line on that stream's own schedule.
                 let expected = sigma * original[i] + (1.0 - sigma) * target[i];
+                let scaled = latent[i] * input_scale;
                 assert!(
-                    (latent[i] - expected).abs() < 2e-6,
-                    "sigma {sigma}: model saw {}, expected {expected}",
-                    latent[i]
+                    (scaled - expected).abs() < 2e-6,
+                    "sigma {sigma}: unrounded trajectory was {scaled}, expected {expected}"
                 );
-                out[i] = (target[i] - latent[i]) / sigma;
+                out[i] = (target[i] - scaled) / sigma;
             }
         }
         Ok(())
@@ -137,7 +126,8 @@ fn constant_target_finishes_exactly_with_audio_in_original_coordinates() {
             audio: original.audio.clone(),
         };
         let result = sample(&mut step, &target, &schedule, state).unwrap();
-        assert_eq!(step.calls, schedule.levels()[..schedule.levels().len() - 1]);
+        let expected = schedule.model_noise();
+        assert_eq!(step.calls, expected[..expected.len() - 1]);
         assert_eq!(result, target);
     }
 }
@@ -149,9 +139,9 @@ impl Step for Varying {
 
     fn predict(
         &mut self,
-        latents: Streams<&[f32]>,
+        input: StepInput<'_>,
         _: &(),
-        _: NoiseLevels,
+        noise: NoiseLevels,
         out: Streams<&mut [f32]>,
     ) -> Result<(), String> {
         // Independent FP64 calculation, using rational sigma values and
@@ -162,8 +152,9 @@ impl Step for Varying {
             (1.275209729808, -0.804441002828),
             (0.930382168855, -0.636675886351),
         ][self.0];
-        assert!((f64::from(latents.video[0]) - video).abs() < 2e-6);
-        assert!((f64::from(latents.audio[0]) - audio).abs() < 2e-6);
+        let unrounded_audio = input.carried.audio[0] * (noise.audio / noise.video);
+        assert!((f64::from(input.carried.video[0]) - video).abs() < 2e-6);
+        assert!((f64::from(unrounded_audio) - audio).abs() < 2e-6);
         out.video[0] = [0.2, 0.3, -1.0, 0.6][self.0];
         out.audio[0] = [0.7, -0.5, 0.125, -0.75][self.0];
         self.0 += 1;
@@ -187,13 +178,54 @@ fn consecutive_updates_use_separate_previous_estimates() {
     assert!((f64::from(output.audio[0]) - -1.011675886351).abs() < 2e-6);
 }
 
+#[test]
+fn model_audio_rounds_before_scaling_and_uses_the_model_video_level() {
+    struct Witness;
+    impl Step for Witness {
+        type Conditioning = ();
+
+        fn predict(
+            &mut self,
+            input: StepInput<'_>,
+            _: &(),
+            _: NoiseLevels,
+            out: Streams<&mut [f32]>,
+        ) -> Result<(), String> {
+            // Expected 1.0234375; multiplying in FP32 before casting or
+            // dividing by sampler video produces 1.015625, passing carried
+            // audio through a BF16 cast instead produces 1.0078125.
+            assert_eq!(input.model_latents().audio[0].to_bits(), 0x3f830000);
+            out.video[0] = 0.0;
+            out.audio[0] = 0.0;
+            Ok(())
+        }
+    }
+
+    const SAMPLER_VIDEO: [f32; 2] = [f32::from_bits(0x3f800001), 0.0];
+    const MODEL_NOISE: [NoiseLevels; 2] = [noise(0x3f800000, 0x3f818000), noise(0, 0)];
+    let schedule = Schedule {
+        sampler_video: &SAMPLER_VIDEO,
+        model_noise: &MODEL_NOISE,
+    };
+    sample(
+        &mut Witness,
+        &(),
+        &schedule,
+        Streams {
+            video: vec![0.0],
+            audio: vec![f32::from_bits(0x3f808001)],
+        },
+    )
+    .unwrap();
+}
+
 struct Broken;
 impl Step for Broken {
     type Conditioning = ();
 
     fn predict(
         &mut self,
-        _: Streams<&[f32]>,
+        _: StepInput<'_>,
         _: &(),
         _: NoiseLevels,
         out: Streams<&mut [f32]>,
