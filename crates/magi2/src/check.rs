@@ -747,6 +747,9 @@ impl BlockCase {
                     result.comparison.math.metrics(tap),
                     result.comparison.fp32.metrics(tap),
                 )?;
+                if let Some(candidate) = &result.comparison.candidate {
+                    write!(out, " | candidate_vs_fp32({})", candidate.vs_fp32.metrics(tap))?;
+                }
                 if let Some(limit) = result.limit {
                     write!(
                         out,
@@ -810,7 +813,8 @@ impl BlockCase {
         const BLOCK: usize = 4096;
         let count = self.rows * tap.row_shape().iter().product::<usize>();
         let mut buffers = [[0; BLOCK * 8]; 3];
-        let mut distances = [Accumulator::default(); 3];
+        let [mut candidate_a, mut candidate_fp32, mut math_a, mut a_fp32] =
+            [Accumulator::default(); 4];
         for start in (0..count).step_by(BLOCK) {
             let n = BLOCK.min(count - start);
             let [va, vb, vf] = &mut buffers;
@@ -841,10 +845,11 @@ impl BlockCase {
                             "candidate",
                             group,
                         )?;
-                        distances[0].add_set(c, a);
+                        candidate_a.add_set(c, a);
+                        candidate_fp32.add_set(c, f);
                     }
-                    distances[1].add_set(b, a);
-                    distances[2].add_set(a, f);
+                    math_a.add_set(b, a);
+                    a_fp32.add_set(a, f);
                 }
             } else {
                 let decode = |bytes: &[u8], kind: Kind, i: usize, source: &str| {
@@ -864,10 +869,12 @@ impl BlockCase {
                     let b = decode(vb, kb, i, "bf16_b_math")?;
                     let f = decode(vf, kf, i, "fp32")?;
                     if let Some(vc) = vc {
-                        distances[0].add_float(decode(vc, kc, i, "candidate")?, a);
+                        let candidate = decode(vc, kc, i, "candidate")?;
+                        candidate_a.add_float(candidate, a);
+                        candidate_fp32.add_float(candidate, f);
                     }
-                    distances[1].add_float(b, a);
-                    distances[2].add_float(a, f);
+                    math_a.add_float(b, a);
+                    a_fp32.add_float(a, f);
                 }
             }
         }
@@ -878,14 +885,14 @@ impl BlockCase {
                 acc.finish_float()
             }
         };
-        let [candidate_distance, math, fp32] = distances.map(finish);
         Ok(Comparison {
             candidate: candidate.map(|bytes| Candidate {
-                distance: candidate_distance,
+                distance: finish(candidate_a),
+                vs_fp32: finish(candidate_fp32),
                 sha256: fuego_bundle::digest_hex(Sha256::digest(bytes).as_ref()),
             }),
-            math,
-            fp32,
+            math: finish(math_a),
+            fp32: finish(a_fp32),
         })
     }
 }
@@ -1009,6 +1016,7 @@ struct Comparison {
 #[derive(Clone, Copy)]
 struct Candidate {
     distance: Distance,
+    vs_fp32: Distance,
     sha256: [u8; 64],
 }
 
@@ -1068,6 +1076,8 @@ struct JsonTap<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     candidate_vs_a: Option<Metrics>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_vs_fp32: Option<Metrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     limit: Option<Metrics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     verdict: Option<&'static str>,
@@ -1085,6 +1095,7 @@ impl<'a> From<&'a TapResult> for JsonTap<'a> {
             candidate_sha256: candidate
                 .map(|c| std::str::from_utf8(&c.sha256).expect("digest_hex produces ASCII")),
             candidate_vs_a: candidate.map(|c| c.distance.metrics(tap)),
+            candidate_vs_fp32: candidate.map(|c| c.vs_fp32.metrics(tap)),
             limit: result.limit.map(|limit| limit.distance.metrics(tap)),
             verdict: result.limit.map(LimitResult::verdict),
         }

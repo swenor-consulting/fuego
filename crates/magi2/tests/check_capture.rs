@@ -313,7 +313,7 @@ fn dense_capture_reports_literal_distances_and_reads_inputs() {
     );
     assert!(json.is_empty());
 
-    observe(&mut case, 0x4080); // 4 vs A's 2
+    observe(&mut case, 0x40a0); // 5 vs A's 2 and FP32's 4
     let (first, out) = report(&case);
     assert_eq!(first, None);
     let (json_first, raw) = json_report(&case, &fixture);
@@ -324,12 +324,16 @@ fn dense_capture_reports_literal_distances_and_reads_inputs() {
     let tap = json_tap(&receipt, Tap::MhcAttnPost);
     assert_eq!(
         tap["candidate_vs_a"],
-        json!({"rel_l2": 1.0, "max_abs": 2.0})
+        json!({"rel_l2": 1.5, "max_abs": 3.0})
+    );
+    assert_eq!(
+        tap["candidate_vs_fp32"],
+        json!({"rel_l2": 0.25, "max_abs": 1.0})
     );
     assert!(tap.get("limit").is_none());
     assert!(tap.get("verdict").is_none());
     assert!(out.contains("mode=synthetic (measure-only)"));
-    assert!(out.contains("tap.mhc_attn.post: candidate_vs_a(rel_l2=1.000000e0, max_abs=2.000000e0) | b_math_vs_a(rel_l2=5.000000e-1, max_abs=1.000000e0) | a_vs_fp32(rel_l2=5.000000e-1, max_abs=2.000000e0)"));
+    assert!(out.contains("tap.mhc_attn.post: candidate_vs_a(rel_l2=1.500000e0, max_abs=3.000000e0) | b_math_vs_a(rel_l2=5.000000e-1, max_abs=1.000000e0) | a_vs_fp32(rel_l2=5.000000e-1, max_abs=2.000000e0) | candidate_vs_fp32(rel_l2=2.500000e-1, max_abs=1.000000e0)"));
     let names: Vec<_> = out
         .lines()
         .skip(1)
@@ -449,6 +453,10 @@ fn expert_capture_uses_id_sets_and_skips_only_fused_candidates() {
         json!({"set_mismatch": 0.01, "max_set_mismatch": 0.0625})
     );
     assert_eq!(ids["verdict"], "OVER");
+    assert_eq!(
+        ids["candidate_vs_fp32"],
+        json!({"set_mismatch": 0.0078125, "max_set_mismatch": 0.125})
+    );
     print!("{out}");
 }
 
@@ -511,7 +519,7 @@ fn json_capture_pins_observed_bytes_and_preserves_fused_reference_scatter() {
     for tap in [Tap::RouterScores, Tap::SharedOut, Tap::ModalityOut] {
         let item = json_tap(&receipt, tap);
         assert!(item["not_visible"].as_str().unwrap().starts_with("fused in "));
-        for key in ["candidate_sha256", "candidate_vs_a", "limit", "verdict"] {
+        for key in ["candidate_sha256", "candidate_vs_a", "candidate_vs_fp32", "limit", "verdict"] {
             assert!(item.get(key).is_none());
         }
     }
