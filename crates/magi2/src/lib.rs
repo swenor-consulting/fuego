@@ -1,5 +1,8 @@
+pub mod check;
 pub mod config;
 pub mod pack;
+#[cfg(any(feature = "cuda", test))]
+mod frame;
 #[cfg(any(feature = "cuda", test))]
 mod routing;
 #[cfg(any(feature = "cuda", test))]

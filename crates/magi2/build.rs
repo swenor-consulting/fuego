@@ -11,11 +11,13 @@ fn main() {
     let sources = [
         "cuda/magi2_mhc_ops.cu",
         "cuda/magi2_convrot_w4a16.cu",
+        "cuda/magi2_experts_snap1.cu",
         "cuda/magi2_attention.cu",
         "cuda/magi2_ops_extra.cu",
     ];
     let mut objects = Vec::new();
     println!("cargo:rerun-if-changed=cuda/magi2_common.cuh");
+    println!("cargo:rerun-if-changed=cuda/magi2_attention_snap1.cuh");
     for src in sources {
         println!("cargo:rerun-if-changed={src}");
         let stem = PathBuf::from(src)

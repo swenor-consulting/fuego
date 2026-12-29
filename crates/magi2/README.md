@@ -23,10 +23,22 @@ For a resident four-rank deployment, pack ranks 0 through 3 with world size 4, w
 cargo build --locked --release -p fuego-magi2 --features cuda --bin fuego-magi2 --bin fuego-magi2-bench
 ```
 
-`exact` is the default and is the only mode in scope for fidelity checks. `fp8` and `sol` are opt-in: **approximate, quality not proven**. The mode names describe the attention path, not end-to-end equivalence to the reference.
+Attention and routed expert modes are independent. `--attn exact --experts exact` is the default and the pair in scope for fidelity checks; the names do not assert reference parity. `--experts exact` uses the snap1 BF16-activation W4A16 expert path, while `--experts int8` uses the snap2 W4A8 expert path. `--attn fp8`, `--attn sol`, and `--experts int8` are **approximate, quality not proven**. The film workflow retains the snap2 fast paths with `--attn fp8 --experts int8` (`ATTN_MODE=fp8`, `EXPERT_MODE=int8` in the launcher).
 
 For four ranks, copy [the topology example](scripts/ring.example.json) outside the checkout, set the bootstrap IPv4 address and port for each edge, and fill in each endpoint's two local RDMA devices and GID indices. The edges are in order `0–1`, `1–2`, `2–3`, `3–0`; even ranks listen and odd ranks connect. Copy the completed file to the ranks and set `FUEGO_MAGI2_RING` to the local path on each rank. `bench-ring <rank>` uses the same topology.
 
-To start the daemon, fill in a private copy of [the launcher config](scripts/launch_4spark_serve.example.sh) and run `bash crates/magi2/scripts/launch_4spark_serve.sh "$LAUNCH_CONFIG"`. The script starts ranks 1–3, then rank 0; inspect the per-rank logs for readiness. It does not stop existing processes. The coordinator and worker TCP ports have no authentication or TLS. Bind them only on an isolated, trusted operator network; never expose them to the Internet.
+To start the daemon, fill in a private copy of [the launcher config](scripts/launch_4spark_serve.example.sh) and run `bash crates/magi2/scripts/launch_4spark_serve.sh "$LAUNCH_CONFIG"`. The script uses the same modes on every rank, starts ranks 1–3, then rank 0; inspect the per-rank logs for readiness. The request's attention mode must match the resident daemon. `MAX_ROWS` caps the request rows and the permissible tensor frame sizes. The launcher does not stop existing processes. The coordinator and worker TCP ports have no authentication or TLS. Bind them only on an isolated, trusted operator network; never expose them to the Internet.
 
-The CPU tests exercise the packer and Rust routing/sampler logic, including scalar INT4, rotation, and router reference checks. They do not execute CUDA. Four-rank versus one-rank parity, performance work, and encoders are outside this takeover.
+## Check a captured block
+
+```sh
+fuego-magi2 check-block "$CASE_JSON" "$CASE_SHA256" --attn exact --experts exact
+fuego-magi2 check-block "$CASE_JSON" "$CASE_SHA256" --attn snap1 --experts exact
+fuego-magi2 check-block "$CASE_JSON" "$CASE_SHA256" --attn snap1-block --experts exact
+```
+
+The case JSON identifies `layer` (0 or 2), `rows`, and five files, each as `{"path":"relative/file","sha256":"…"}`: `bf16_a`, `bf16_b_math`, `fp32`, `pack`, and `pack_manifest`. Keep the case and its files unchanged during the run. Use a single-rank pack with the selected layer and matching weights; take the case digest from the approved run inputs. `snap1` substitutes only the historical exact SDPA kernel. `snap1-block` also restores the historical unfused mHC projection and BF16 unpack-plus-GEMM for small modality slices, while retaining the current stream-mix kernels. These are diagnostic ablations, not a byte-for-byte reconstruction of the snap1 binary. Use a separate comparison with `--experts int8` to change the expert path without changing attention.
+
+The tool reports candidate vs BF16 A, BF16 MATH vs A, and A vs FP32 in execution order. Unobserved candidate taps are named along with the fused kernel and have no candidate distance. Omit `limits` for development measurements; this is not a pass. For a held-out run, include preapproved limits for every visible tap: `{rel_l2,max_abs}` for float taps; `{set_mismatch,max_set_mismatch}` for router IDs. The first limit exceeded fails the command. Do not tune limits after the held-out run. Made-up random inputs do not prove expert-block parity: tokens near the routing boundary can select different experts.
+
+The CPU tests exercise capture comparison, packer inputs, INT4 order and scale, rotation, routing, and the sampler grid. They do not execute CUDA. Four-rank versus one-rank parity, performance work, and encoders are outside this takeover.

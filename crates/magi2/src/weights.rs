@@ -10,8 +10,8 @@ use crate::{
 use std::{
     collections::HashMap,
     ffi::c_void,
-    fs::{self, File},
-    io::{Read, Seek, SeekFrom},
+    fs::File,
+    io::{BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -120,14 +120,22 @@ impl ResidentWeights {
         manifest_path: &Path,
         only_layer: Option<usize>,
     ) -> Result<Self, String> {
-        let m_text = fs::read_to_string(manifest_path)
-            .map_err(|e| format!("read manifest {}: {e}", manifest_path.display()))?;
-        let manifest: RankPackManifest =
-            serde_json::from_str(&m_text).map_err(|e| format!("parse manifest: {e}"))?;
-        let plan = ShardPlan::new(manifest.rank, manifest.world_size)?;
-
-        let mut file = File::open(pack_data_path)
+        let manifest = File::open(manifest_path)
+            .map_err(|e| format!("open manifest {}: {e}", manifest_path.display()))?;
+        let manifest =
+            serde_json::from_reader(BufReader::new(manifest)).map_err(|e| format!("parse manifest: {e}"))?;
+        let file = File::open(pack_data_path)
             .map_err(|e| format!("open pack {}: {e}", pack_data_path.display()))?;
+        Self::load_pack(file, manifest, only_layer)
+    }
+
+    /// Take an open pack handle so diagnostic callers can hash it before loading it.
+    pub fn load_pack(
+        mut file: File,
+        manifest: RankPackManifest,
+        only_layer: Option<usize>,
+    ) -> Result<Self, String> {
+        let plan = ShardPlan::new(manifest.rank, manifest.world_size)?;
 
         // Filter which tensors we load (either all 40 layers or adapters + single target layer)
         let keep_tensor = |name: &str| -> bool {

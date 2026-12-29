@@ -1,8 +1,8 @@
 //! `fuego-magi2`: Native 4-Ring-Spark Blackwell SM121a MAGI-2 Transformer Runtime.
 //!
 //! Subcommands:
-//!   1. `check-block <pack.fpack> <manifest.json> <layer_idx> <fixture_dir> [--attn exact|fp8|sol]`
-//!      Compares single-layer output to a BF16 capture and measures the block.
+//!   1. `check-block <case.json> <sha256> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8]`
+//!      Compares single-layer taps to digest-verified original block captures.
 //!   2. `bench-ring <rank>`
 //!      Checks 4-Spark dual-rail RoCEv2 RingAllToAll correctness and bandwidth.
 //!   3. `serve <pack.fpack> <manifest.json> <rank> <world_size> <max_rows> <bind> [worker endpoints]`
@@ -11,10 +11,11 @@
 //! Four-rank commands read the RDMA topology file named by `FUEGO_MAGI2_RING`.
 
 use fuego_magi2::{
-    bf16_to_f32,
+    check::{open_verified, BlockCase, Tap},
     config::*,
     cuda_ffi::*,
     engine::{Magi2Engine, SeqContext},
+    pack::RankPackManifest,
     ring_a2a::RingAllToAll,
     serve::run_daemon,
     weights::ResidentWeights,
@@ -22,7 +23,7 @@ use fuego_magi2::{
 use fuego_rdma::RdmaPeer;
 use serde::Deserialize;
 use std::{
-    env, fs,
+    env, fs, io,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -79,91 +80,69 @@ fn connect_ring4(rank: usize, max_payload: usize) -> Result<RingAllToAll, String
     RingAllToAll::new_ring4(rank, cw, ccw)
 }
 
-#[derive(Deserialize)]
-struct BlockFixtureMeta {
-    rows: usize,
-    valid: usize,
-    sizes: [usize; 3],
-    keep_tail_block: Option<usize>,
-}
-
 fn cmd_check_block(args: &[String]) -> Result<(), String> {
-    if args.len() < 4 {
-        return Err("Usage: fuego-magi2 check-block <pack.fpack> <manifest.json> <layer_idx> <fixture_dir> [--attn exact|fp8|sol]".into());
+    if args.len() < 2 {
+        return Err("Usage: fuego-magi2 check-block <case.json> <sha256> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8]".into());
     }
-    let pack = PathBuf::from(&args[0]);
-    let manifest = PathBuf::from(&args[1]);
-    let layer_idx: usize = args[2].parse().map_err(|_| "bad layer_idx")?;
-    let fix_dir = PathBuf::from(&args[3]);
-    let attn_tier = parse_attn_tier(&args[4..]);
-
-    let meta: BlockFixtureMeta =
-        serde_json::from_str(&fs::read_to_string(fix_dir.join("meta.json")).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-
-    let t0 = Instant::now();
-    let weights = ResidentWeights::load(&pack, &manifest, Some(layer_idx))?;
-    println!(
-        "Loaded layer {layer_idx} ({:.2} GB) in {:.2}s",
-        weights.total_device_bytes as f64 / 1e9,
-        t0.elapsed().as_secs_f64()
-    );
-    let mut engine = Magi2Engine::new(weights, meta.rows, RingAllToAll::single_rank(), attn_tier)?;
-
-    let hidden_in = read_bytes(&fix_dir.join("hidden_in.bf16"))?;
-    let rope_bytes = read_bytes(&fix_dir.join("rope.f32"))?;
-    let perm_bytes = read_bytes(&fix_dir.join("perm.i32"))?;
-    let inv_perm_bytes = read_bytes(&fix_dir.join("inv_perm.i32"))?;
-
-    engine.ws.hidden_a.upload(&hidden_in)?;
-    let perm_dev = DevBuf::alloc(perm_bytes.len())?;
-    perm_dev.upload(&perm_bytes)?;
-    let inv_perm_dev = DevBuf::alloc(inv_perm_bytes.len())?;
-    inv_perm_dev.upload(&inv_perm_bytes)?;
-    let rope_dev = DevBuf::alloc(rope_bytes.len())?;
-    rope_dev.upload(&rope_bytes)?;
-
-    let ctx = SeqContext {
-        total_rows: meta.rows,
-        local_rows: meta.rows,
-        valid: meta.valid,
-        keep_tail_block: meta.keep_tail_block.unwrap_or(meta.valid / 64),
-        sizes: meta.sizes,
-        perm_dev,
-        inv_perm_dev,
-        rope_dev,
-    };
-
-    let layer = engine.weights.layers[0];
-    // Warmup + parity run
-    let t_run = Instant::now();
-    engine.run_layer(layer, &ctx)?;
-    unsafe { cudaDeviceSynchronize() };
-    let dt_ms = t_run.elapsed().as_secs_f64() * 1e3;
-
-    let mut got_bytes = vec![0u8; hidden_in.len()];
-    engine.ws.hidden_a.download(&mut got_bytes)?;
-    let _ = fs::write(fix_dir.join("got.bf16"), &got_bytes);
-
-    let ref_bf16 = read_bytes(&fix_dir.join("out_ref.bf16"))?;
-    let (max_abs, rel_l2, cos) = compare_bf16(&got_bytes, &ref_bf16);
-    println!(
-        "[COMPARISON L{:02} {}] rows={} | time={:.2}ms | vs ref_bf16: max_abs={:.5}, rel_L2={:.4}%, cos={:.7}",
-        layer_idx, attn_tier.label(), meta.rows, dt_ms, max_abs, rel_l2 * 100.0, cos
-    );
-
-    // 3 timed warm repeats
-    let mut times = Vec::new();
-    for _ in 0..3 {
-        engine.ws.hidden_a.upload(&hidden_in)?;
-        unsafe { cudaDeviceSynchronize() };
-        let s = Instant::now();
-        engine.run_layer(layer, &ctx)?;
-        unsafe { cudaDeviceSynchronize() };
-        times.push(s.elapsed().as_secs_f64() * 1e3);
+    let (attn, experts) = parse_modes(&args[2..])?;
+    let mode = format!("attn={} experts={}", attn.label(), experts.label());
+    let mut case = BlockCase::open(Path::new(&args[0]), &args[1])?;
+    let rows = case.rows;
+    let layer_idx = case.layer;
+    let hidden = case.read_hidden()?;
+    let rope = case.read_rope()?;
+    let rope_dim = rope.len() / (rows * size_of::<f32>());
+    let modality = case.read_modality()?;
+    if modality.windows(2).any(|w| w[0] > w[1]) {
+        return Err("captured block input must be modality-sorted".into());
     }
-    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    println!("[TIMING L{:02} {}] 3 warm repeats = {:?} ms (median {:.2} ms)", layer_idx, attn_tier.label(), times, times[1]);
+    let mut sizes = [0; NUM_MODALITY];
+    for m in modality {
+        sizes[usize::from(m)] += 1;
+    }
+
+    let manifest = open_verified(&case.pack_manifest.path, &case.pack_manifest.sha256)?;
+    let manifest: RankPackManifest = serde_json::from_reader(io::BufReader::new(manifest))
+        .map_err(|e| format!("parse checked pack manifest: {e}"))?;
+    if manifest.rank != 0 || manifest.world_size != 1 {
+        return Err("check-block requires a single-rank pack".into());
+    }
+    let pack = open_verified(&case.pack.path, &case.pack.sha256)?;
+    let weights = ResidentWeights::load_pack(pack, manifest, Some(layer_idx))?;
+    let layer = *weights.layers.first().ok_or("pack lacks the selected block")?;
+    let mut engine = Magi2Engine::new(weights, rows, RingAllToAll::single_rank(), attn, experts)?;
+    let ctx = identity_context(rows, rows, sizes, &rope, rope_dim)?;
+    engine.ws.hidden_a.upload(&hidden)?;
+    drop(hidden);
+    drop(rope);
+
+    let mut bytes = Vec::new();
+    let mut row_major = Vec::new();
+    engine.run_layer_with_taps(layer, &ctx, &mut |tap: Tap, dev: &DevBuf| {
+        bytes.resize(tap.candidate_bytes(rows), 0);
+        dev.download(&mut bytes)?;
+        if matches!(tap, Tap::RouterIds | Tap::RouterWeights) {
+            // The one-rank router emits [head,row,8]; the captures use [row,head,8].
+            let chunk = MOE_TOP_K * size_of::<i32>();
+            row_major.resize(bytes.len(), 0);
+            for h in 0..MOE_NUM_HEADS {
+                for row in 0..rows {
+                    let src = (h * rows + row) * chunk;
+                    let dst = (row * MOE_NUM_HEADS + h) * chunk;
+                    row_major[dst..dst + chunk].copy_from_slice(&bytes[src..src + chunk]);
+                }
+            }
+            case.observe(tap, &row_major)
+        } else {
+            case.observe(tap, &bytes)
+        }
+    })?;
+    let mut out = io::stdout().lock();
+    use io::Write as _;
+    writeln!(out, "layer={layer_idx} rows={rows} rope_dim={rope_dim} {mode}").map_err(|e| e.to_string())?;
+    if let Some(first) = case.report(&mut out, &mode)? {
+        return Err(format!("{mode}: first tap over limit: {}", first.name()));
+    }
     Ok(())
 }
 
@@ -217,45 +196,59 @@ fn cmd_bench_ring(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn compare_bf16(a: &[u8], b: &[u8]) -> (f64, f64, f64) {
-    assert_eq!(a.len(), b.len());
-    let mut max_abs = 0.0f64;
-    let mut diff_sq = 0.0f64;
-    let mut a_sq = 0.0f64;
-    let mut b_sq = 0.0f64;
-    let mut dot = 0.0f64;
-    for (ca, cb) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
-        let va = bf16_to_f32(u16::from_le_bytes([ca[0], ca[1]])) as f64;
-        let vb = bf16_to_f32(u16::from_le_bytes([cb[0], cb[1]])) as f64;
-        let d = (va - vb).abs();
-        if d > max_abs { max_abs = d; }
-        diff_sq += d * d;
-        a_sq += va * va;
-        b_sq += vb * vb;
-        dot += va * vb;
-    }
-    let rel_l2 = (diff_sq / b_sq.max(1e-12)).sqrt();
-    let cos = dot / (a_sq.sqrt() * b_sq.sqrt()).max(1e-12);
-    (max_abs, rel_l2, cos)
-}
-
-fn parse_attn_tier(args: &[String]) -> AttentionTier {
-    for i in 0..args.len() {
-        if args[i] == "--attn" && i + 1 < args.len() {
-            match args[i + 1].as_str() {
-                "sol" => return AttentionTier::SolSparse { alpha: 1000 },
-                "fp8" | "exact-fp8" => return AttentionTier::ExactFp8,
-                _ => return AttentionTier::Exact,
-            }
+fn parse_modes(args: &[String]) -> Result<(AttentionTier, ExpertTier), String> {
+    let mut attn = AttentionTier::Exact;
+    let mut experts = ExpertTier::Exact;
+    let mut flags = args.chunks_exact(2);
+    for flag in &mut flags {
+        match (flag[0].as_str(), flag[1].as_str()) {
+            ("--attn", "exact") => attn = AttentionTier::Exact,
+            ("--attn", "snap1") => attn = AttentionTier::Snap1,
+            ("--attn", "snap1-block") => attn = AttentionTier::Snap1Block,
+            ("--attn", "fp8" | "exact-fp8") => attn = AttentionTier::ExactFp8,
+            ("--attn", "sol") => attn = AttentionTier::SolSparse { alpha: 1000 },
+            ("--experts", "exact") => experts = ExpertTier::Exact,
+            ("--experts", "int8") => experts = ExpertTier::Int8,
+            (name, value) => return Err(format!("invalid option: {name} {value}")),
         }
     }
-    AttentionTier::Exact
+    if let [name] = flags.remainder() {
+        return Err(format!("missing value for {name}"));
+    }
+    Ok((attn, experts))
+}
+
+fn identity_context(
+    total: usize,
+    local: usize,
+    sizes: [usize; 3],
+    rope: &[u8],
+    rope_dim: usize,
+) -> Result<SeqContext, String> {
+    let permutation: Vec<u8> = (0..local as i32).flat_map(i32::to_le_bytes).collect();
+    let perm_dev = DevBuf::alloc(permutation.len())?;
+    perm_dev.upload(&permutation)?;
+    let inv_perm_dev = DevBuf::alloc(permutation.len())?;
+    inv_perm_dev.upload(&permutation)?;
+    let rope_dev = DevBuf::alloc(rope.len())?;
+    rope_dev.upload(rope)?;
+    Ok(SeqContext {
+        total_rows: total,
+        local_rows: local,
+        valid: total,
+        keep_tail_block: sizes[0] / 64,
+        sizes,
+        perm_dev,
+        inv_perm_dev,
+        rope_dev,
+        rope_dim,
+    })
 }
 
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     if args.len() < 6 {
         return Err(
-            "Usage: fuego-magi2 serve <pack.fpack> <manifest.json> <rank> <world_size> <max_rows> <client_bind_or_ctrl_bind> [worker1:port worker2:port worker3:port]".into(),
+            "Usage: fuego-magi2 serve <pack.fpack> <manifest.json> <rank> <world_size> <max_rows> <client_bind_or_ctrl_bind> [worker1:port worker2:port worker3:port] [--attn exact|fp8|sol] [--experts exact|int8]".into(),
         );
     }
     let pack = PathBuf::from(&args[0]);
@@ -264,64 +257,84 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let world: usize = args[3].parse().map_err(|_| "bad world")?;
     let max_rows: usize = args[4].parse().map_err(|_| "bad max_rows")?;
     let bind_addr = &args[5];
-    let worker_addrs: Vec<String> = args[6..].to_vec();
+    let tail = &args[6..];
+    let flag_start = tail.iter().position(|v| v.starts_with("--")).unwrap_or(tail.len());
+    let (workers, flags) = tail.split_at(flag_start);
+    let (attn, experts) = parse_modes(flags)?;
+    if matches!(attn, AttentionTier::Snap1 | AttentionTier::Snap1Block) {
+        return Err("snap1 attention is available only for single-rank block checks and profiles".into());
+    }
+    if !matches!(world, 1 | 4) || rank >= world || max_rows == 0 || max_rows > i32::MAX as usize {
+        return Err("serve requires a valid rank in world size 1 or 4 and positive max_rows".into());
+    }
+    if workers.len() != if rank == 0 { world - 1 } else { 0 } {
+        return Err("only rank 0 takes the worker endpoints, one for each other rank".into());
+    }
+    let mode = format!("attn={} experts={}", attn.label(), experts.label());
 
     let ring = if world == 4 {
-        println!("[rank {rank}/{world}] Connecting 4-Ring dual-rail 200 GbE RoCEv2 BEFORE weight load...");
+        println!("[rank {rank}/{world} {mode}] Connecting 4-Ring dual-rail 200 GbE RoCEv2 before weight load...");
         connect_ring4(rank, 32 * 1024 * 1024)?
     } else {
         RingAllToAll::single_rank()
     };
-    println!("[rank {rank}/{world}] 4-Ring RDMA connected!");
+    if world == 4 {
+        println!("[rank {rank}/{world} {mode}] 4-Ring RDMA connected");
+    }
 
     let t0 = Instant::now();
-    println!("[rank {rank}/{world}] Loading resident MAGI-2 pack {}...", pack.display());
+    println!("[rank {rank}/{world} {mode}] Loading resident MAGI-2 pack {}...", pack.display());
     let weights = ResidentWeights::load(&pack, &manifest, None)?;
+    if weights.plan.rank != rank || weights.plan.world_size != world {
+        return Err("pack rank/world does not match the serve options".into());
+    }
     println!(
-        "[rank {rank}/{world}] Loaded {:.2} GB (all 40 layers resident!) in {:.1}s",
+        "[rank {rank}/{world} {mode}] Loaded {:.2} GB in {:.1}s",
         weights.total_device_bytes as f64 / 1e9,
         t0.elapsed().as_secs_f64()
     );
 
-    let mut engine = Magi2Engine::new(weights, max_rows, ring, AttentionTier::Exact)?;
-    run_daemon(&mut engine, bind_addr, bind_addr, &worker_addrs)
+    let mut engine = Magi2Engine::new(weights, max_rows, ring, attn, experts)?;
+    run_daemon(&mut engine, bind_addr, bind_addr, workers, max_rows)
 }
 
 fn cmd_profile_layer(args: &[String]) -> Result<(), String> {
     if args.len() < 4 {
-        return Err("Usage: fuego-magi2 profile-layer <pack.fpack> <manifest.json> <layer_idx> <total_rows> [--attn exact|fp8|sol]".into());
+        return Err("Usage: fuego-magi2 profile-layer <pack.fpack> <manifest.json> <layer_idx> <total_rows> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8]".into());
     }
     let pack = PathBuf::from(&args[0]);
     let manifest = PathBuf::from(&args[1]);
     let layer_idx: usize = args[2].parse().map_err(|_| "bad layer_idx")?;
     let total_rows: usize = args[3].parse().map_err(|_| "bad total_rows")?;
-    let attn_tier = parse_attn_tier(&args[4..]);
+    let (attn, experts) = parse_modes(&args[4..])?;
 
     let weights = ResidentWeights::load(&pack, &manifest, Some(layer_idx))?;
-    let lr = total_rows / weights.plan.world_size;
-    let mut engine = Magi2Engine::new(weights, total_rows, RingAllToAll::single_rank(), attn_tier)?;
+    let world = weights.plan.world_size;
+    if world != 1 || total_rows == 0 || total_rows > i32::MAX as usize {
+        return Err("profile requires a single-rank pack and a positive i32 row count".into());
+    }
+    let lr = total_rows;
+    let mut engine = Magi2Engine::new(weights, total_rows, RingAllToAll::single_rank(), attn, experts)?;
 
-    let perm: Vec<i32> = (0..lr as i32).collect();
-    let perm_dev = DevBuf::alloc(lr * 4)?;
-    perm_dev.upload(unsafe { std::slice::from_raw_parts(perm.as_ptr().cast(), lr * 4) })?;
-    let inv_perm_dev = DevBuf::alloc(lr * 4)?;
-    inv_perm_dev.upload(unsafe { std::slice::from_raw_parts(perm.as_ptr().cast(), lr * 4) })?;
-    let rope_dev = DevBuf::alloc(lr * 96 * 4)?;
-    let ctx = SeqContext {
-        total_rows,
-        local_rows: lr,
-        valid: total_rows,
-        keep_tail_block: (total_rows - 512) / 64,
-        sizes: [lr - 128, 64, 64],
-        perm_dev,
-        inv_perm_dev,
-        rope_dev,
-    };
+    // Synthetic profile uses the identity rotation: sin(0) = 0, cos(0) = 1.
+    const DIM: usize = 96;
+    let mut rope = vec![0; lr * DIM * size_of::<f32>()];
+    for row in rope.chunks_exact_mut(DIM * size_of::<f32>()) {
+        for cos in row[DIM * size_of::<f32>() / 2..].chunks_exact_mut(size_of::<f32>()) {
+            cos.copy_from_slice(&1.0f32.to_le_bytes());
+        }
+    }
+    let text = lr.min(64);
+    let audio = (lr - text).min(64);
+    let mut ctx = identity_context(total_rows, lr, [lr - text - audio, audio, text], &rope, DIM)?;
+    ctx.keep_tail_block = total_rows.saturating_sub(512) / 64;
     let layer = engine.weights.layers[0];
-    // Warmup once, then profile!
-    println!("--- PROFILE ({}) ---", attn_tier.label());
+    let mode = format!("attn={} experts={}", attn.label(), experts.label());
+    println!("--- PROFILE ({mode}) ---");
+    engine.ws.hidden_a.zero()?;
     engine.profile_layer_breakdown(layer, &ctx)?;
-    println!("--- WARM RUN ({}) ---", attn_tier.label());
+    println!("--- WARM RUN ({mode}) ---");
+    engine.ws.hidden_a.zero()?;
     engine.profile_layer_breakdown(layer, &ctx)?;
     Ok(())
 }

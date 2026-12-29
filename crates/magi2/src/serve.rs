@@ -11,11 +11,12 @@ use crate::{
     config::*,
     cuda_ffi::DevBuf,
     engine::{Magi2Engine, SeqContext},
+    frame::{read_frame, FrameSize},
     sampler::{step_deltas, step_times},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    io::{Read, Write},
+    io::Write,
     net::{TcpListener, TcpStream},
     time::Instant,
 };
@@ -32,7 +33,7 @@ pub struct SampleRequest {
     pub steps: usize,            // 16 (or 1 for single-step parity mode!)
     pub single_step_only: bool,  // if true, return raw velocity [total_rows, 64] FP32 from step 0!
     pub has_first_frame: bool,
-    pub attn_mode: String,       // "exact" or "sol"
+    pub attn_mode: String,       // must match the resident server's selected attention mode
     pub sol_alpha: f32,
     pub vt: Vec<f32>,            // length steps + 1
     pub at: Vec<f32>,            // length steps + 1
@@ -54,13 +55,68 @@ fn write_msg(stream: &mut TcpStream, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn read_msg(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
-    let mut len_b = [0u8; 8];
-    stream.read_exact(&mut len_b).map_err(|e| e.to_string())?;
-    let len = u64::from_le_bytes(len_b) as usize;
-    let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf).map_err(|e| e.to_string())?;
-    Ok(buf)
+const REQUEST_BYTES: usize = 64 * 1024;
+const LATENT_CH: usize = 64;
+const COORD_CH: usize = 10;
+
+fn read_request(
+    bytes: &[u8],
+    world: usize,
+    max_rows: usize,
+    attn: AttentionTier,
+) -> Result<SampleRequest, String> {
+    let req: SampleRequest = serde_json::from_slice(bytes).map_err(|e| format!("request JSON: {e}"))?;
+    if req.total_rows == 0 || req.total_rows > max_rows || req.total_rows % world != 0 {
+        return Err(format!("total_rows {} must be in 1..={max_rows} and divisible by {world}", req.total_rows));
+    }
+    if req.valid > req.total_rows
+        || req.video_rows.checked_add(req.audio_rows).is_none_or(|n| n > req.valid)
+        || req.text_rows > req.total_rows
+        || req.frame0_rows > req.video_rows
+        || req.keep_tail_block > req.total_rows.div_ceil(64)
+    {
+        return Err("invalid request row geometry".into());
+    }
+    if req.steps == 0
+        || req.steps.checked_add(1).is_none_or(|n| n != req.vt.len() || n != req.at.len())
+    {
+        return Err("expected positive steps and exactly steps + 1 video and audio times".into());
+    }
+    let matches = match attn {
+        AttentionTier::Exact => req.attn_mode == "exact",
+        AttentionTier::ExactFp8 => matches!(req.attn_mode.as_str(), "fp8" | "exact-fp8"),
+        AttentionTier::SolSparse { alpha } => {
+            req.attn_mode == "sol" && (req.sol_alpha * 1000.0).round() == alpha as f32
+        }
+        AttentionTier::Snap1 | AttentionTier::Snap1Block => false,
+    };
+    if !matches {
+        return Err(format!("request attention mode must match resident {}", attn.label()));
+    }
+    Ok(req)
+}
+
+struct SampleInput {
+    x: Vec<f32>,
+    text: Vec<f32>,
+    coords: Vec<f32>,
+    modality: Vec<u8>,
+}
+
+fn read_inputs(stream: &mut impl std::io::Read, rows: usize, max_text_rows: usize) -> Result<SampleInput, String> {
+    let x = bytes_to_f32(&read_frame(stream, "latents", FrameSize::Exactly(rows * LATENT_CH * 4))?);
+    let text = read_frame(stream, "text", FrameSize::AtMost(max_text_rows * TEXT_IN_CH * 4))?;
+    let coords = bytes_to_f32(&read_frame(stream, "coordinates", FrameSize::Exactly(rows * COORD_CH * 4))?);
+    let modality = read_frame(stream, "modality", FrameSize::Exactly(rows))?;
+    if modality.iter().any(|&m| usize::from(m) >= NUM_MODALITY) {
+        return Err("modality must be video, audio or text".into());
+    }
+    let texts = modality.iter().filter(|&&m| m == MOD_TEXT).count();
+    let expected = texts * TEXT_IN_CH * 4;
+    if text.len() != expected {
+        return Err(format!("text frame length {} does not match expected {expected}", text.len()));
+    }
+    Ok(SampleInput { x, text: bytes_to_f32(&text), coords, modality })
 }
 
 fn f32_to_bytes(v: &[f32]) -> &[u8] {
@@ -114,6 +170,7 @@ fn build_modality_ctx(
         perm_dev,
         inv_perm_dev,
         rope_dev,
+        rope_dim: 96,
     })
 }
 
@@ -124,15 +181,17 @@ pub fn run_daemon(
     client_bind: &str,
     ctrl_addr: &str,
     worker_addrs: &[String],
+    max_rows: usize,
 ) -> Result<(), String> {
     let rank = engine.weights.plan.rank;
     let world = engine.weights.plan.world_size;
+    let mode = format!("attn={} experts={}", engine.attn_tier.label(), engine.expert_tier().label());
 
     if rank == 0 {
         // Connect persistent TCP control channels to workers 1..world-1
         let mut workers: Vec<TcpStream> = Vec::new();
         for addr in worker_addrs {
-            println!("[rank 0] Connecting control channel to worker {addr}...");
+            println!("[rank 0 {mode}] Connecting control channel to worker {addr}...");
             let mut connected = None;
             for _ in 0..120 {
                 if let Ok(s) = TcpStream::connect(addr) {
@@ -144,33 +203,39 @@ pub fn run_daemon(
             }
             workers.push(connected.ok_or_else(|| format!("timeout connecting worker {addr}"))?);
         }
-        println!("[rank 0] All {world} ranks ready! Listening for jobs on {client_bind}");
+        println!("[rank 0 {mode}] All {world} ranks ready; listening for jobs on {client_bind}");
         let listener = TcpListener::bind(client_bind).map_err(|e| e.to_string())?;
         for incoming in listener.incoming() {
             let mut stream = incoming.map_err(|e| e.to_string())?;
             let _ = stream.set_nodelay(true);
-            let req_bytes = read_msg(&mut stream)?;
-            if req_bytes == b"SHUTDOWN" {
-                for w in &mut workers {
-                    let _ = write_msg(w, b"SHUTDOWN");
+            let accepted = (|| {
+                let bytes = read_frame(&mut stream, "request", FrameSize::AtMost(REQUEST_BYTES))?;
+                if bytes == b"SHUTDOWN" {
+                    return Ok(None);
                 }
-                println!("[rank 0] Shutdown requested. Exiting cleanly.");
-                break;
-            }
-            let req: SampleRequest = serde_json::from_slice(&req_bytes).map_err(|e| e.to_string())?;
-            let x_all = bytes_to_f32(&read_msg(&mut stream)?);
-            let text_all = bytes_to_f32(&read_msg(&mut stream)?);
-            let coords_all = bytes_to_f32(&read_msg(&mut stream)?);
-            let mod_all = read_msg(&mut stream)?;
-
-            let t_job = Instant::now();
-            engine.attn_tier = match req.attn_mode.as_str() {
-                "sol" => AttentionTier::SolSparse {
-                    alpha: (req.sol_alpha * 1000.0).round() as u32,
-                },
-                "fp8" | "exact-fp8" => AttentionTier::ExactFp8,
-                _ => AttentionTier::Exact,
+                let req = read_request(&bytes, world, max_rows, engine.attn_tier)?;
+                let input = read_inputs(&mut stream, req.total_rows, req.text_rows)?;
+                Ok::<_, String>(Some((bytes, req, input)))
+            })();
+            let (req_bytes, req, input) = match accepted {
+                Ok(Some(job)) => job,
+                Ok(None) => {
+                    for worker in &mut workers {
+                        let _ = write_msg(worker, b"SHUTDOWN");
+                    }
+                    println!("[rank 0 {mode}] Shutdown requested");
+                    break;
+                }
+                Err(error) => {
+                    eprintln!("[rank 0 {mode}] Refused request: {error}");
+                    let response = SampleResponse { ok: false, error: Some(error), elapsed_s: 0.0, step_times_s: Vec::new(), out_floats: 0 };
+                    let json = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
+                    let _ = write_msg(&mut stream, &json);
+                    continue;
+                }
             };
+            let SampleInput { x: x_all, text: text_all, coords: coords_all, modality: mod_all } = input;
+            let t_job = Instant::now();
 
             // Broadcast request & rank-local slices to workers 1..world-1
             let lr = req.total_rows / world;
@@ -238,7 +303,7 @@ pub fn run_daemon(
                 if req.single_step_only {
                     last_vel_local = vel;
                     step_times.push(ts.elapsed().as_secs_f64());
-                    println!("[rank 0] single_step ({}) done in {:.2}s", engine.attn_tier.label(), step_times[0]);
+                    println!("[rank 0 {mode}] single_step done in {:.2}s", step_times[0]);
                     break;
                 }
 
@@ -249,7 +314,7 @@ pub fn run_daemon(
                 }
                 let dt = ts.elapsed().as_secs_f64();
                 step_times.push(dt);
-                println!("[rank 0] step {}/{} ({}) in {:.2}s", step + 1, req.steps, engine.attn_tier.label(), dt);
+                println!("[rank 0 {mode}] step {}/{} in {:.2}s", step + 1, req.steps, dt);
             }
 
             // Gather final local outputs from all ranks into [total_rows, 64] FP32
@@ -261,7 +326,7 @@ pub fn run_daemon(
             }
             for (wi, w_stream) in workers.iter_mut().enumerate() {
                 let r = wi + 1;
-                let w_out = bytes_to_f32(&read_msg(w_stream)?);
+                let w_out = bytes_to_f32(&read_frame(w_stream, "worker output", FrameSize::Exactly(lr * LATENT_CH * 4))?);
                 full_out[r * lr * 64..(r + 1) * lr * 64].copy_from_slice(&w_out);
             }
 
@@ -279,33 +344,22 @@ pub fn run_daemon(
         Ok(())
     } else {
         // Worker ranks 1..world-1
-        println!("[rank {rank}] Listening for Rank 0 control channel on {ctrl_addr}...");
+        println!("[rank {rank} {mode}] Listening for rank 0 control channel on {ctrl_addr}...");
         let listener = TcpListener::bind(ctrl_addr).map_err(|e| e.to_string())?;
         let (mut ctrl, _) = listener.accept().map_err(|e| e.to_string())?;
         let _ = ctrl.set_nodelay(true);
-        println!("[rank {rank}] Control channel connected! Ready for jobs.");
+        println!("[rank {rank} {mode}] Control channel connected; ready for jobs");
 
         loop {
-            let req_bytes = read_msg(&mut ctrl)?;
+            let req_bytes = read_frame(&mut ctrl, "worker request", FrameSize::AtMost(REQUEST_BYTES))?;
             if req_bytes == b"SHUTDOWN" {
-                println!("[rank {rank}] Shutdown received. Exiting cleanly.");
+                println!("[rank {rank} {mode}] Shutdown received");
                 break;
             }
-            let req: SampleRequest = serde_json::from_slice(&req_bytes).map_err(|e| e.to_string())?;
-            let mut x_local = bytes_to_f32(&read_msg(&mut ctrl)?);
-            let text_local = bytes_to_f32(&read_msg(&mut ctrl)?);
-            let coords_local = bytes_to_f32(&read_msg(&mut ctrl)?);
-            let mod_local = read_msg(&mut ctrl)?;
-
-            engine.attn_tier = match req.attn_mode.as_str() {
-                "sol" => AttentionTier::SolSparse {
-                    alpha: (req.sol_alpha * 1000.0).round() as u32,
-                },
-                "fp8" | "exact-fp8" => AttentionTier::ExactFp8,
-                _ => AttentionTier::Exact,
-            };
-
+            let req = read_request(&req_bytes, world, max_rows, engine.attn_tier)?;
             let lr = req.total_rows / world;
+            let SampleInput { x: mut x_local, text: text_local, coords: coords_local, modality: mod_local } =
+                read_inputs(&mut ctrl, lr, req.text_rows.min(lr))?;
             let row_start = rank * lr;
             let rope_local = compute_fourier_rope_4axis(&coords_local, lr);
             let ctx = build_modality_ctx(&mod_local, &rope_local, req.total_rows, req.valid, req.keep_tail_block)?;

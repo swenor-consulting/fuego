@@ -105,6 +105,10 @@ impl ShardPlan {
 pub enum AttentionTier {
     /// 100% exact BF16 full bidirectional attention over all valid tokens with learned sinks.
     Exact,
+    /// Historical BF16 SDPA kernel within the current block (for diagnostics).
+    Snap1,
+    /// Historical BF16 SDPA, mHC projection and grouped projections (for diagnostics).
+    Snap1Block,
     /// 233.6-TFLOPS Blackwell FP8 E4M3 full bidirectional attention with Smooth-K + exact learned sinks.
     ExactFp8,
     /// Opt-in 64x64 block-sparse Sol-Attn with coarse mean summary for omitted blocks.
@@ -115,8 +119,28 @@ impl AttentionTier {
     pub fn label(self) -> &'static str {
         match self {
             Self::Exact => "exact",
+            Self::Snap1 => "snap1 (historical BF16 SDPA only)",
+            Self::Snap1Block => "snap1-block (historical SDPA/mHC/grouped projections)",
             Self::ExactFp8 => "fp8 (approximate, quality not proven)",
             Self::SolSparse { .. } => "sol (approximate, quality not proven)",
+        }
+    }
+}
+
+/// Routed-expert execution tier, independent of SDPA and projection precision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertTier {
+    /// Historical W4A16 kernels with BF16 activations.
+    Exact,
+    /// W4A8 kernels with quantized activations.
+    Int8,
+}
+
+impl ExpertTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Exact => "exact (W4A16)",
+            Self::Int8 => "int8 (W4A8, approximate, quality not proven)",
         }
     }
 }

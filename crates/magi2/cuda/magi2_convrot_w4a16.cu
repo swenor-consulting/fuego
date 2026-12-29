@@ -1360,6 +1360,24 @@ int magi2_w4a16_gemm(
     return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
 
+// The historical engine emits BN=128 descriptors even when N is divisible by 256.
+int magi2_snap1_moe_grouped_w4a16(
+    const void* X_sorted, const void* W_bank, const float* Scales_bank, void* Y_sorted,
+    const void* tiles, int num_tiles, int N, int K, cudaStream_t stream
+) {
+    if (num_tiles == 0) return 0;
+    if ((K % 64) != 0) return -1;
+    magi2::moe_grouped_w4a16_kernel<<<num_tiles, 256, 0, stream>>>(
+        static_cast<const magi2::bf16*>(X_sorted),
+        static_cast<const int8_t*>(W_bank),
+        Scales_bank,
+        static_cast<magi2::bf16*>(Y_sorted),
+        static_cast<const magi2::MoeTileDesc*>(tiles),
+        num_tiles, N, K
+    );
+    return cudaGetLastError() == cudaSuccess ? 0 : -2;
+}
+
 int magi2_moe_grouped_w4a16(
     const void* X_sorted, const void* W_bank, const float* Scales_bank, void* Y_sorted,
     const void* tiles, int num_tiles, int N, int K, cudaStream_t stream

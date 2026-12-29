@@ -267,6 +267,74 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn magi2_flash_attn_snap1(
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        sinks: *const f32,
+        out: *mut c_void,
+        rows: i32,
+        valid: i32,
+        h_q: i32,
+        h_kv: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_snap1_init_experts() -> i32;
+
+    pub fn magi2_snap1_convrot256_bf16(
+        src: *const c_void,
+        dst: *mut c_void,
+        rows: i32,
+        cols: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_snap1_moe_gather_tokens(
+        x_heads: *const c_void,
+        order: *const i32,
+        x_sorted: *mut c_void,
+        rows: i32,
+        heads: i32,
+        dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_snap1_moe_grouped_gate_up_swiglu_rot_w4a16(
+        x_sorted: *const c_void,
+        w_bank: *const c_void,
+        scales_bank: *const f32,
+        h_rot_sorted: *mut c_void,
+        tiles: *const MoeTileDesc,
+        num_tiles: i32,
+        d: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_snap1_moe_grouped_w4a16(
+        x_sorted: *const c_void,
+        w_bank: *const c_void,
+        scales_bank: *const f32,
+        y_sorted: *mut c_void,
+        tiles: *const MoeTileDesc,
+        num_tiles: i32,
+        n: i32,
+        k: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_snap1_moe_weighted_reduce(
+        y_sorted: *const c_void,
+        inv_order: *const i32,
+        probs: *const f32,
+        out: *mut c_void,
+        rows: i32,
+        heads: i32,
+        dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn magi2_flash_attn_exact_fp8(
         q: *const c_void,
         k: *const c_void,
@@ -412,6 +480,7 @@ extern "C" {
 
     pub fn cudaMalloc(dev_ptr: *mut *mut c_void, size: usize) -> i32;
     pub fn cudaFree(dev_ptr: *mut c_void) -> i32;
+    pub fn cudaMemset(dev_ptr: *mut c_void, value: i32, size: usize) -> i32;
     pub fn cudaMemcpy(dst: *mut c_void, src: *const c_void, count: usize, kind: i32) -> i32;
     pub fn cudaMemcpyAsync(dst: *mut c_void, src: *const c_void, count: usize, kind: i32, stream: *mut c_void) -> i32;
     pub fn cudaDeviceSynchronize() -> i32;
@@ -439,6 +508,14 @@ impl DevBuf {
             return Err(format!("cudaMalloc({bytes}) failed rc={rc}"));
         }
         Ok(Self { ptr, bytes })
+    }
+
+    pub fn zero(&self) -> Result<(), String> {
+        let rc = unsafe { cudaMemset(self.ptr, 0, self.bytes) };
+        if rc != 0 {
+            return Err(format!("cudaMemset failed rc={rc}"));
+        }
+        Ok(())
     }
 
     pub fn upload(&self, data: &[u8]) -> Result<(), String> {

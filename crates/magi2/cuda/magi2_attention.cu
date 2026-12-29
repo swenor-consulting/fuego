@@ -1634,6 +1634,8 @@ __global__ void zero_tail_rows_kernel(bf16* Out, int valid, int rows, int cols) 
 
 } // namespace magi2
 
+#include "magi2_attention_snap1.cuh"
+
 extern "C" {
 
 int magi2_flash_attn_exact(

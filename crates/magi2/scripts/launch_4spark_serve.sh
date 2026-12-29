@@ -26,6 +26,7 @@ for rank in 1 2 3 0; do
   if (( rank == 0 )); then
     args+=("${WORKERS[@]}")
   fi
+  args+=(--attn "${ATTN_MODE:-exact}" --experts "${EXPERT_MODE:-exact}")
   {
     printf 'set -e\n'
     printf 'test -x %q && test -r %q && test -r %q && test -r %q || { echo "Missing rank inputs or executable" >&2; exit 1; }\n' \
