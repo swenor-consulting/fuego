@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Tests for scripts/ci_gate.py and the ci_spark.sh run around it. No GPU, no cargo, no network."""
+import hashlib
 import http.client
 import io
+import itertools
 import json
 import os
 import shutil
@@ -290,30 +292,35 @@ class TestSpeed(unittest.TestCase):
             def __exit__(self, *a):
                 return False
 
-        def make_stream(empty: bool, max_tok: int, cold=False, cached=0, short=False):
-            generated = max_tok - short
-            ct = 0 if empty else generated - 1
+        served_model = "muse"
+
+        def make_stream(empty: bool, max_tok: int, cold=False, cached=0, short=False, *, raw=False, prompt_tokens=16):
+            generated = 0 if empty else max_tok - short
+            obj = "text_completion" if raw else "chat.completion.chunk"
+            text_choice = {"text": "ok"} if raw else {"index": 0, "delta": {"content": "ok"}}
+            last_choice = {"text": ""} if raw else {"index": 0, "delta": {}}
             lines = []
             if not empty:
                 text_ev = {
                     "id": "spark-stream",
-                    "object": "chat.completion.chunk",
-                    "model": "muse",
-                    "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}],
+                    "object": obj,
+                    "model": served_model,
+                    "choices": [{**text_choice, "finish_reason": None}],
                 }
                 lines.extend([f"data: {json.dumps(text_ev)}\n".encode("utf-8"), b"\n"])
             last = {
                 "id": "spark-stream",
-                "object": "chat.completion.chunk",
-                "model": "muse",
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop" if empty else "length"}],
+                "object": obj,
+                "model": served_model,
+                "choices": [{**last_choice, "finish_reason": "stop" if empty else "length"}],
                 "usage": {
-                    "prompt_tokens": 16, "completion_tokens": ct, "total_tokens": 16 + ct,
+                    "prompt_tokens": prompt_tokens, "completion_tokens": generated, "total_tokens": prompt_tokens + generated,
                     "prompt_tokens_details": {"cached_tokens": cached},
                     "completion_tokens_details": {"reasoning_tokens": 0},
                 },
                 "timings": {
-                    "mode": "tp1-dflash2", "prompt_tokens": 16, "cached_prefix_tokens": cached,
+                    "mode": "tp1-dflash2" if served_model == "muse" else "ds1214-tp4-switch-dspark",
+                    "prompt_tokens": prompt_tokens, "cached_prefix_tokens": cached,
                     "completion_tokens": generated,
                     "prefill_ms": 5.0, "decode_ms": 100.0 if not empty else 0.0,
                     "tok_per_sec": 50.0 if not empty else 0.0,
@@ -328,30 +335,65 @@ class TestSpeed(unittest.TestCase):
 
         seen = set()
         has_prefix = False
+        chat_tokens = 16
+        raw_requests = []
 
         def fake_urlopen(req, timeout=None):
             nonlocal has_prefix
             body = json.loads(req.data.decode("utf-8"))
+            raw = req.full_url.endswith("/v1/completions")
             if body.get("use_spec") is False:
+                self.assertFalse(raw)
                 has_prefix = False
                 return _FakeSSEResp(make_stream(empty=True, max_tok=1))
-            prompt = body["messages"][0]["content"]
+            if raw:
+                raw_requests.append(body)
+            else:
+                self.assertEqual(req.full_url, "http://127.0.0.1:18080/v1/chat/completions")
+                self.assertEqual(body["reasoning_effort"], "none")
+            prompt = body["prompt"] if raw else body["messages"][0]["content"]
             cold = prompt not in seen
             seen.add(prompt)
             cached = 8 if has_prefix else 0
             has_prefix = True
-            return _FakeSSEResp(make_stream(empty=False, max_tok=body["max_tokens"], cold=cold, cached=cached))
+            return _FakeSSEResp(make_stream(empty=False, max_tok=body["max_tokens"], cold=cold, cached=cached,
+                                            raw=raw, prompt_tokens=16 if raw else chat_tokens))
 
         with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
              mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
-             mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])), \
+             mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])) as model_info, \
              mock.patch.object(spark_speed, "host_activity", side_effect=[
                  (None, None), (None, None), ((0.1, 0.2, 0.3), 1000), ((1.1, 1.2, 1.3), 1750),
+                 *((None, None),) * 8,
              ]), \
-             mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=fake_urlopen):
-            _, warmup = spark_speed.measure("http://127.0.0.1:18080", "warmup", "b" * 40)
-            seen.clear()  # Fresh process for the first measured session.
-            _, sess = spark_speed.measure("http://127.0.0.1:18080", "base", "b" * 40)
+             mock.patch.object(sse_reader.time, "perf_counter", side_effect=itertools.count(0, 0.01)), \
+             mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=fake_urlopen), \
+             mock.patch("builtins.print"):
+            measured = []
+            for i, build in enumerate(spark_speed.ORDER):
+                seen.clear()  # Fresh process for every session.
+                chat_tokens = 22 if build == "head" else 16
+                _, session = spark_speed.measure("http://127.0.0.1:18080", build, ("a" if build == "head" else "b") * 40)
+                session["server_pid"] = 100 + i
+                measured.append(session)
+            muse_request_count = len(raw_requests)
+            served_model = "deepseek-v4.1-flash-1214"
+            model_info.return_value = (served_model, 36864, ["none"])
+            _, deep = spark_speed.measure("http://127.0.0.1:18080", "base", "b" * 40)
+        self.assertEqual(len(raw_requests), muse_request_count)
+        self.assertEqual(deep["samples"][0]["prompt_sha256"],
+                         hashlib.sha256(spark_speed.WORKLOADS[0][1].encode()).hexdigest())
+        served_model = "muse"
+        warmup, sess = measured[:2]
+        self.check("passed", "", measured)
+        golden = (ROOT / "scripts" / "fixtures" / "muse_speed_prompt.txt").read_bytes()
+        first = raw_requests[0]
+        self.assertEqual(first["prompt"].encode(), golden)
+        self.assertEqual(sess["samples"][0]["prompt_sha256"], hashlib.sha256(golden).hexdigest())
+        self.assertEqual({key: first[key] for key in ("add_special_tokens", "use_spec", "temperature", "top_p",
+                                                       "ignore_eos", "stream", "max_tokens")},
+                         {"add_special_tokens": False, "use_spec": True, "temperature": 0.0, "top_p": 1.0,
+                          "ignore_eos": False, "stream": True, "max_tokens": 256})
         self.assertEqual(warmup["samples"], [])
         names = [name for name, _, _ in spark_speed.WORKLOADS]
         self.assertEqual(warmup["warmup_workloads"], names * spark_speed.WARMUP_ROUNDS)
@@ -363,7 +405,7 @@ class TestSpeed(unittest.TestCase):
         self.assertEqual(
             [(s["workload"], s["rounds"], s["cached_prefix_tokens"], s["completion_tokens"], s["generated_tokens"])
              for s in sess["samples"]],
-            [(name, 10, 8 if i else 0, 255, 256) for _ in range(2) for i, name in enumerate(names)],
+            [(name, 10, 8 if i else 0, 256, 256) for _ in range(2) for i, name in enumerate(names)],
         )
         # A measured workload returning empty completion must still fail.
         def invalid_workload(kind):
@@ -371,6 +413,7 @@ class TestSpeed(unittest.TestCase):
                 body = json.loads(req.data.decode("utf-8"))
                 reset = body.get("use_spec") is False
                 return _FakeSSEResp(make_stream(empty=reset or kind == "empty", max_tok=body["max_tokens"],
+                                                raw=req.full_url.endswith("/v1/completions"),
                                                 short=not reset and kind == "short"))
             return fake
         with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
@@ -386,6 +429,44 @@ class TestSpeed(unittest.TestCase):
             for build in ("warmup", "head"):
                 with self.subTest(build=build), self.assertRaisesRegex(ci_gate.GateError, "generated 255/256"):
                     spark_speed.measure("http://127.0.0.1:18080", build, "a" * 40)
+
+        # Raw transport must not silently accept chat-shaped events.
+        lines = make_stream(False, 256)
+        with mock.patch.object(sse_reader.urllib.request, "urlopen", return_value=_FakeSSEResp(lines)):
+            with self.assertRaisesRegex(RuntimeError, r"event.object must be 'text_completion'"):
+                spark_speed.sse_muse_raw("http://127.0.0.1:18080", "muse", "framed", 256)
+
+    def test_muse_transport_parity_compares_all_passes_and_rejects_answer_mismatch(self):
+        for mismatch in (False, True):
+            seen = []
+
+            def request(transport, budget):
+                seen.append(transport)
+                return {
+                    "prompt_tokens": 16, "completion_tokens": budget, "finish_reason": "length",
+                    "timings": {"completion_tokens": budget, "cached_prefix_tokens": 12, "rounds": 44},
+                    "_text": "candidate" if transport == "raw" and mismatch else "reference",
+                    "decode_tps": 50.0,
+                }
+
+            with self.subTest(mismatch=mismatch), \
+                 mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])), \
+                 mock.patch.object(spark_speed, "server_pid", return_value=1234), \
+                 mock.patch.object(spark_speed, "reset_cache", side_effect=lambda *_: seen.append("reset")), \
+                 mock.patch.object(spark_speed, "speed_chat", side_effect=lambda *_args: request("chat", _args[-1])), \
+                 mock.patch.object(spark_speed, "sse_muse_raw", side_effect=lambda *_args: request("raw", _args[-1])), \
+                 mock.patch.object(sys, "argv", ["spark_speed.py", "muse-parity", "--url", "http://127.0.0.1"]), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                 mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                self.assertEqual(spark_speed.main(), int(mismatch))
+            self.assertEqual(seen, [step for mode in ("chat", "raw", "raw", "chat")
+                                    for step in ["reset"] + [mode] * len(spark_speed.WORKLOADS)])
+            if mismatch:
+                self.assertIn("FAIL: raw code_python answer_sha256", stderr.getvalue())
+            else:
+                self.assertIn("PASS: Muse chat and raw speed workloads match", stdout.getvalue())
+            self.assertNotIn("candidate", stdout.getvalue() + stderr.getvalue())
+            self.assertNotIn("reference", stdout.getvalue() + stderr.getvalue())
 
     def test_spark_speed_strict_health_and_detect_model_info(self):
         import sse_reader  # noqa: E402

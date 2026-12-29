@@ -100,6 +100,7 @@ def http_open(req, *, timeout: float, ctx: str):
 EVENT_TEXT_KEYS = frozenset({"id", "object", "model", "choices"})
 EVENT_LAST_KEYS = frozenset({"id", "object", "model", "choices", "usage", "timings"})
 CHOICE_KEYS = frozenset({"index", "delta", "finish_reason"})
+RAW_CHOICE_KEYS = frozenset({"text", "finish_reason"})
 TEXT_DELTA_KEYS = frozenset({"content", "reasoning_content"})
 USAGE_KEYS = frozenset({
     "prompt_tokens",
@@ -346,7 +347,9 @@ def read_sse_stream(
     allow_empty_completion: bool = False,
     sampled_trial: bool = False,
     t0: float | None = None,
+    raw_completion: bool = False,
 ) -> dict:
+    """Read the chat protocol above, or opt into raw text completion events with the same SSE envelope."""
     if type(model) is not str or not model:
         raise ValueError("model must be a non-empty str")
     if t0 is None:
@@ -360,6 +363,7 @@ def read_sse_stream(
     need_blank: str | None = None
     line_no = 0
     ev_no = 0
+    expected_object = "text_completion" if raw_completion else "chat.completion.chunk"
 
     for raw in raw_lines:
         line_no += 1
@@ -434,8 +438,8 @@ def read_sse_stream(
         elif ev_id != stream_id:
             raise RuntimeError(f"{ev_ctx}: event.id mismatch")
         ev_object = obj["object"]
-        if type(ev_object) is not str or ev_object != "chat.completion.chunk":
-            raise RuntimeError(f"{ev_ctx}: event.object must be 'chat.completion.chunk', got {type(ev_object).__name__}")
+        if type(ev_object) is not str or ev_object != expected_object:
+            raise RuntimeError(f"{ev_ctx}: event.object must be {expected_object!r}, got {type(ev_object).__name__}")
         ev_model = obj["model"]
         if type(ev_model) is not str or ev_model != model:
             raise RuntimeError(f"{ev_ctx}: event.model mismatch, got {type(ev_model).__name__}")
@@ -443,38 +447,49 @@ def read_sse_stream(
         choices = obj["choices"]
         if type(choices) is not list or len(choices) != 1:
             raise RuntimeError(f"{ev_ctx}: event.choices must be list of length 1, got {type(choices).__name__}")
-        ch = _require_closed_dict(choices[0], CHOICE_KEYS, "choice", ev_ctx)
-        idx = ch["index"]
-        if type(idx) is not int or idx != 0:
-            raise RuntimeError(f"{ev_ctx}: choice.index must be 0, got {type(idx).__name__}")
-        delta = ch["delta"]
-        if type(delta) is not dict:
-            raise RuntimeError(f"{ev_ctx}: choice.delta must be dict, got {type(delta).__name__}")
+        ch = _require_closed_dict(choices[0], RAW_CHOICE_KEYS if raw_completion else CHOICE_KEYS, "choice", ev_ctx)
+        if raw_completion:
+            val = ch["text"]
+            if type(val) is not str:
+                raise RuntimeError(f"{ev_ctx}: choice.text must be str, got {type(val).__name__}")
+        else:
+            idx = ch["index"]
+            if type(idx) is not int or idx != 0:
+                raise RuntimeError(f"{ev_ctx}: choice.index must be 0, got {type(idx).__name__}")
+            delta = ch["delta"]
+            if type(delta) is not dict:
+                raise RuntimeError(f"{ev_ctx}: choice.delta must be dict, got {type(delta).__name__}")
         fr = ch["finish_reason"]
 
         if fr is None:
             for key in ("usage", "timings"):
                 if key in obj:
                     raise RuntimeError(f"{ev_ctx}: unexpected {key} in TEXT event")
-            if not delta:
-                raise RuntimeError(f"{ev_ctx}: TEXT choice.delta must not be empty")
-            if not delta.keys() <= TEXT_DELTA_KEYS:
-                raise RuntimeError(f"{ev_ctx}: TEXT choice.delta has unknown key")
-            if len(delta) != 1:
-                raise RuntimeError(f"{ev_ctx}: TEXT choice.delta must have exactly one of content or reasoning_content")
-            field = next(iter(delta))
-            if reasoning_effort == "none" and field == "reasoning_content":
-                raise RuntimeError(f"{ev_ctx}: unexpected reasoning_content in choice.delta while reasoning_effort is none")
-            val = delta[field]
-            if type(val) is not str:
-                raise RuntimeError(f"{ev_ctx}: choice.delta.{field} must be str, got {type(val).__name__}")
-            if val and field == "content":
+            if not raw_completion:
+                if not delta:
+                    raise RuntimeError(f"{ev_ctx}: TEXT choice.delta must not be empty")
+                if not delta.keys() <= TEXT_DELTA_KEYS:
+                    raise RuntimeError(f"{ev_ctx}: TEXT choice.delta has unknown key")
+                if len(delta) != 1:
+                    raise RuntimeError(f"{ev_ctx}: TEXT choice.delta must have exactly one of content or reasoning_content")
+                field = next(iter(delta))
+                if reasoning_effort == "none" and field == "reasoning_content":
+                    raise RuntimeError(f"{ev_ctx}: unexpected reasoning_content in choice.delta while reasoning_effort is none")
+                val = delta[field]
+                if type(val) is not str:
+                    raise RuntimeError(f"{ev_ctx}: choice.delta.{field} must be str, got {type(val).__name__}")
+                if field == "reasoning_content":
+                    continue
+            if val:
                 if t_first is None:
                     t_first = time.perf_counter()
                 text_parts.append(val)
         elif type(fr) is str and fr in ("stop", "length"):
             _require_closed_dict(obj, EVENT_LAST_KEYS, "LAST event", ev_ctx)
-            if delta:
+            if raw_completion:
+                if val:
+                    raise RuntimeError(f"{ev_ctx}: LAST choice.text must be empty")
+            elif delta:
                 raise RuntimeError(f"{ev_ctx}: LAST choice.delta must be empty")
             usage = obj["usage"]
             if type(usage) is not dict:
@@ -504,6 +519,8 @@ def read_sse_stream(
         allow_empty_completion=allow_empty_completion or sampled_trial,
         ctx=f"event {last_ev_no}",
     )
+    if raw_completion and (reasoning_toks != 0 or comp_toks != valid_timings["completion_tokens"]):
+        raise RuntimeError(f"event {last_ev_no}: raw completion usage must count all generated tokens and no reasoning")
 
     ttft_ms = ((t_first - t0) * 1e3) if t_first is not None else ((t_end - t0) * 1e3)
     total_ms = (t_end - t0) * 1e3
