@@ -3,9 +3,71 @@ use crate::bundle::{schema, MERGE_FORMULA};
 use fuego_bundle::digest_hex;
 use serde_json::{json, Value};
 use std::{
-    fs,
-    sync::atomic::{AtomicU64, Ordering},
+    fs::{self, File},
+    os::unix::fs::symlink,
+    process::Command,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
 };
+
+#[test]
+fn step_and_stack_indices_refuse_fifos_and_symlinks_without_waiting() {
+    struct IndexDir(PathBuf);
+
+    impl Drop for IndexDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    let dir = IndexDir(std::env::temp_dir().join(format!(
+        "fuego-h3-index-types-{}",
+        std::process::id()
+    )));
+    fs::create_dir(&dir.0).unwrap();
+    let fifo = dir.0.join("fifo");
+    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let regular = dir.0.join("regular");
+    fs::write(&regular, b"{}").unwrap();
+    let (done, result) = mpsc::channel();
+    let root = dir.0.clone();
+    let worker = thread::spawn(move || {
+        let pin = sha(b"{}");
+        for name in ["stack.json", "step.json"] {
+            let path = root.join(name);
+            let error = || {
+                let opened = match name {
+                    "stack.json" => Stack::open(&root, &pin).map(|_| ()),
+                    _ => crate::ends::StepBundle::open(&root, &pin).map(|_| ()),
+                };
+                opened.unwrap_err()
+            };
+            fs::rename(&fifo, &path).unwrap();
+            assert_eq!(error(), format!("H3 {name}: expected a regular file"));
+            fs::rename(&path, &fifo).unwrap();
+            for target in [&fifo, &regular] {
+                symlink(target, &path).unwrap();
+                // Linux O_NOFOLLOW rejects the symlink with ELOOP, before reading its target.
+                let message = error();
+                assert!(message.starts_with(&format!("H3 {name}: ")), "{message}");
+                assert!(message.ends_with("(os error 40)"), "{message}");
+                fs::remove_file(&path).unwrap();
+            }
+        }
+        done.send(()).unwrap();
+    });
+    let outcome = result.recv_timeout(Duration::from_secs(2));
+    assert_ne!(
+        outcome,
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "index open blocked"
+    );
+    worker.join().unwrap();
+}
 
 fn sha(bytes: &[u8]) -> String {
     String::from_utf8(digest_hex(Sha256::digest(bytes).as_ref()).to_vec()).unwrap()

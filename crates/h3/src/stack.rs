@@ -2,28 +2,44 @@
 use crate::{
     bundle::{load_prepared, prepare_block, require_merge_formula, Recipe, TENSOR_COUNT},
     case::{check_digest, lower_hex},
+    fixture::O_NONBLOCK,
 };
 use fuego_bundle::{MemoryBudget, PreparedBundle, Reservation, Upload, STAGING_BYTES};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
+    fs::OpenOptions,
     io::Read,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
 pub const BLOCKS: usize = 50;
 const MAX_INDEX_BYTES: u64 = 16 * 1024;
+// Linux UAPI: arch/arm64/include/uapi/asm/fcntl.h overrides asm-generic/fcntl.h.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
+compile_error!("H3 index opening requires Linux aarch64 or x86_64 open flags");
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const _: () = assert!(O_NOFOLLOW == 0o100000); // Linux arm64 fcntl.h: 0100000
 
 pub(crate) fn read_index(root: &Path, name: &str) -> Result<Vec<u8>, String> {
-    let path = root.join(name);
-    let meta = fs::symlink_metadata(&path).map_err(|e| format!("H3 {name}: {e}"))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK | O_NOFOLLOW)
+        .open(root.join(name))
+        .map_err(|e| format!("H3 {name}: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("H3 {name}: {e}"))?;
     if !meta.is_file() {
         return Err(format!("H3 {name}: expected a regular file"));
     }
     let mut bytes = Vec::new();
-    File::open(path)
-        .and_then(|f| f.take(MAX_INDEX_BYTES + 1).read_to_end(&mut bytes))
+    file.take(MAX_INDEX_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("H3 {name}: {e}"))?;
     if bytes.len() as u64 > MAX_INDEX_BYTES {
         return Err(format!("H3 {name} exceeds 16 KiB"));

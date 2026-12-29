@@ -92,12 +92,11 @@ impl Sizes {
             project_rows = project_rows.max(n);
         }
         let mut work = unsafe { h3_project_workspace_bytes(project_rows as i32) };
-        let projection_global = if refiner_rows != 0 {
+        if refiner_rows != 0 {
             work = work.max(unsafe { h3_workspace_bytes(refiner_rows as i32, 0) });
-            unsafe { fuego_cublaslt_workspace_bytes() }
-        } else {
-            0
-        };
+        }
+        // The shared projection workspace stays allocated for the process once created.
+        let projection_global = unsafe { fuego_cublaslt_workspace_bytes() };
         Ok(Self {
             input,
             work,

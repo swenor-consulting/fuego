@@ -19,7 +19,7 @@ const MAX_HEADER_BYTES: u64 = 8192;
 // An eight-pass sampler trace has 100 tensors, including the two recorded returns.
 const MAX_SAMPLER_HEADER_BYTES: u64 = 16_384;
 // Linux UAPI (asm-generic/fcntl.h), shared by the Spark and x86_64 CI.
-const O_NONBLOCK: i32 = 0o4000;
+pub(crate) const O_NONBLOCK: i32 = 0o4000;
 // One fixture header at a time: raw JSON, decoded entries and parser/hash scratch.
 pub const FIXTURE_HEADER_BUDGET: u64 = 256 * 1024;
 
