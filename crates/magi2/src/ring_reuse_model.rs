@@ -74,10 +74,31 @@ enum Delay {
 enum Error {
     Gpu { rank: usize, from: usize, slot: usize, chunk: u8, observed: u8 },
     Nic { rank: usize, from: usize, slot: usize, chunk: u8, observed: u8 },
+    Inline { rank: usize, from: usize, slot: usize, chunk: u8, observed: u8 },
     Deadlock,
 }
 
-fn run(rounds: u8, mut random: u64, delay: Delay) -> Vec<Error> {
+fn run(rounds: u8, random: u64, delay: Delay) -> Vec<Error> {
+    run_shape(rounds, random, delay, false)
+}
+
+fn run_shape(rounds: u8, mut random: u64, delay: Delay, one_byte: bool) -> Vec<Error> {
+    // At one byte the clockwise half is empty, leaving only slots 2 and 4
+    // for the opposite-rank byte. The two generations are consecutive seeds.
+    let mut short_calls = [Sync; CALLS.len()];
+    let calls = if one_byte {
+        let mut len = 0;
+        for &call in CALLS {
+            if !matches!(call, Write(_, 1) | Wait(_, 1 | 3) | Copy(_, 3) | Forward { slot: 3, .. }) {
+                short_calls[len] = call;
+                len += 1;
+            }
+        }
+        &short_calls[..len]
+    } else {
+        CALLS
+    };
+    let generations = if one_byte { 2 } else { CHUNKS };
     let mut pc = [0; RANKS];
     let mut chunk = [1; RANKS];
     let mut credit = [[0; RANKS]; RANKS];
@@ -98,14 +119,14 @@ fn run(rounds: u8, mut random: u64, delay: Delay) -> Vec<Error> {
         let mut push = |event| { events[n] = event; n += 1; };
         for rank in 0..RANKS {
             let generation = chunk[rank];
-            if generation <= CHUNKS {
-                let eligible = match CALLS.get(pc[rank]) {
+            if generation <= generations {
+                let eligible = match calls.get(pc[rank]) {
                     Some(Wait(_, 3)) if held && rank == 0 && generation == 1 && matches!(delay, Delay::BeforeForwardedCopy) => false,
                     Some(Wait(side, slot)) => rx[rank][peer(rank, *side)][*slot].flag >= generation,
                     Some(Sync) => gpu[rank].is_empty(),
                     Some(_) => true,
                     None => {
-                        let phase = pc[rank] - CALLS.len();
+                        let phase = pc[rank] - calls.len();
                         phase == usize::from(rounds) * 2 || phase % 2 == 0 || {
                             let seq = (generation - 1) * rounds + (phase / 2 + 1) as u8;
                             credit[rank][peer(rank, CW)] >= seq && credit[rank][peer(rank, CCW)] >= seq
@@ -136,7 +157,7 @@ fn run(rounds: u8, mut random: u64, delay: Delay) -> Vec<Error> {
                 held = false;
                 continue;
             }
-            if chunk.iter().any(|&g| g <= CHUNKS) {
+            if chunk.iter().any(|&g| g <= generations) {
                 faults.push(Error::Deadlock);
             }
             return faults;
@@ -148,26 +169,36 @@ fn run(rounds: u8, mut random: u64, delay: Delay) -> Vec<Error> {
             Event::Cpu(rank) => {
                 let seq = chunk[rank];
                 let state = pc[rank];
-                let mut post = |dst: usize, source, slot, seq| {
-                    wire[rank][dst].push_back(Packet { source, slot, seq, payload: None });
+                let mut post = |dst: usize, source, slot, seq, payload| {
+                    wire[rank][dst].push_back(Packet { source, slot, seq, payload });
                 };
                 pc[rank] += 1;
-                match CALLS.get(state) {
+                match calls.get(state) {
                     Some(FillTx) => tx[rank] = seq,
-                    Some(Write(side, slot)) => post(peer(rank, *side), Source::Tx, *slot, seq),
+                    Some(Write(side, slot)) =>
+                        post(peer(rank, *side), Source::Tx, *slot, seq, one_byte.then_some(tx[rank])),
                     Some(Copy(side, slot)) => gpu[rank].push_back((peer(rank, *side), *slot, seq)),
                     Some(Forward { to, slot, from, receive }) => {
-                        post(peer(rank, *to), Source::Rx { from: peer(rank, *from), slot: *receive }, *slot, seq);
+                        let from = peer(rank, *from);
+                        // Inline work requests snapshot the source when posted;
+                        // non-inline work leaves it for a later NIC read.
+                        let payload = one_byte.then(|| rx[rank][from][*receive].payload);
+                        if let Some(observed) = payload {
+                            if observed != seq {
+                                faults.push(Error::Inline { rank, from, slot: *receive, chunk: seq, observed });
+                            }
+                        }
+                        post(peer(rank, *to), Source::Rx { from, slot: *receive }, *slot, seq, payload);
                     }
                     Some(Wait(..) | Sync) => (),
                     None => {
-                        let phase = state - CALLS.len();
+                        let phase = state - calls.len();
                         if phase == usize::from(rounds) * 2 {
                             chunk[rank] += 1;
                             pc[rank] = 0;
                         } else if phase % 2 == 0 {
                             let seq = (seq - 1) * rounds + (phase / 2 + 1) as u8;
-                            for side in [CW, CCW] { post(peer(rank, side), Source::Credit, 0, seq); }
+                            for side in [CW, CCW] { post(peer(rank, side), Source::Credit, 0, seq, None); }
                         }
                     }
                 }
@@ -231,6 +262,23 @@ fn one_credit_round_does_not_finish_forward_nic_reads() {
         }
         assert_eq!(run(REUSE_ROUNDS, 4, delay), []);
         println!("rank 0 NIC delay on forward to rank {to}, zero or one credit round: {expected:?}");
+    }
+}
+
+#[test]
+fn one_byte_seed_reuse_can_corrupt_the_undelayed_opposite_receiver() {
+    // Rank 1 can finish seed 1 via rank 2 without a forward from rank 0.
+    let faults = run_shape(0, 50, Delay::Gpu, true);
+    assert!(faults.contains(&Error::Inline { rank: 0, from: 1, slot: 2, chunk: 1, observed: 2 }));
+    assert!(faults.contains(&Error::Gpu { rank: 3, from: 0, slot: 4, chunk: 1, observed: 2 }));
+    assert!(!faults.contains(&Error::Deadlock));
+    println!("one-byte schedule 50, zero credits: {faults:?}");
+    // One credit already protects this inline schedule; the delayed NIC
+    // reads above are a separate case that still requires both rounds.
+    for rounds in [1, REUSE_ROUNDS] {
+        let faults = run_shape(rounds, 50, Delay::Gpu, true);
+        assert!(faults.is_empty(), "{rounds} credit rounds: {faults:?}");
+        println!("one-byte schedule 50, {rounds} credit rounds: {faults:?}");
     }
 }
 
