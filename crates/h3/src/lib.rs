@@ -1,5 +1,7 @@
-//! Opt-in MiniMax H3 single-block primitives.
+//! Opt-in MiniMax H3 packed blocks and resident stack.
 
+#[cfg(test)]
+mod attention_probe;
 #[cfg(test)]
 mod block;
 pub mod bundle;
@@ -10,3 +12,4 @@ pub mod fixture;
 pub mod metrics;
 #[cfg(test)]
 mod modulation;
+pub mod stack;

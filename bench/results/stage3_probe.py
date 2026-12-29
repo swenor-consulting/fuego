@@ -1,0 +1,240 @@
+"""Loopback HTTP/SSE acceptance probe, called by the protocol conformance test."""
+
+import json
+import re
+import sys
+import threading
+import time
+from collections import Counter
+from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import StringIO
+from unittest.mock import patch
+
+import ds1214_head_to_head as head
+import muse_context_sweep as context
+import stage3
+import validate
+from stage3 import summarize_arm
+
+REVISION = "a" * 40
+
+
+def probe_sampled_speed(test, tmp):
+    for profile, model, mode, topology, effort in (
+        ("muse1", "muse-glimmer-1.5-30b-nvfp4", "tp1-dflash2", "local", "medium"),
+        ("deep4-switch", "deepseek-v4.1-flash", "ds1214-tp4-switch-dspark", "switch", "enabled"),
+    ):
+        with test.subTest(profile=profile):
+            _probe_profile(test, tmp, profile, model, mode, topology, effort)
+
+
+def _probe_profile(test, tmp, profile, model, mode, topology, effort):
+    requests = []
+    seen_text = {}
+    cap = 4096 if effort == "medium" else 16384
+    use_wait = profile == "muse1"
+    wall = 1_795_000 if use_wait else 1_200_000
+    wait_ms = 0
+    holds_after = []
+    overrun_seed = None
+    avoid = "30:00-30:10"
+    hour = 3_600_000
+
+    def advance_clock(seconds):
+        nonlocal wall, wait_ms
+        elapsed = round(seconds * 1000)
+        wall += elapsed
+        wait_ms += elapsed
+        holds_after.append(next((row["seed"] for row in reversed(requests) if "seed" in row), None))
+
+    before = stage3.StageClock.before
+
+    def place_pair_at_last_start(clock, unit):
+        nonlocal wall
+        if use_wait and unit in ("prefix", "context-1024-r1"):
+            last_start = wall // hour * hour + 1_784_999
+            wall = last_start if last_start >= wall else last_start + hour
+        before(clock, unit)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            assert self.path == "/v1/models"
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"data": [{"id": model, "max_model_len": 69632,
+                                              "supported_reasoning_efforts": ["none", effort]}]}).encode())
+
+        def do_POST(self):
+            nonlocal wall
+            assert self.path == "/v1/chat/completions"
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(body)
+            seed = body.get("seed")
+            if use_wait and seed in (301, 1001):
+                wall += 2_000  # The next unit would wait, but the paired turn must start now.
+            if seed is not None and seed == overrun_seed:
+                wall += 8_001  # This request is short enough alone but touches the five-second guard.
+            prompt = body["messages"][0]["content"]
+            line_end = prompt.find("\n")
+            tag = prompt if line_end == -1 else prompt[:line_end]
+            if tag.startswith("[CAL_"):
+                pt = int(tag.split("_", 2)[1])
+            elif tag.startswith("[FRESH_TRIAL_"):
+                pt = int(tag.rsplit("_", 4)[1])
+            elif " [COLD_RUN_" in tag:
+                pt = int(tag.partition(" ")[0])
+            else:
+                pt = 100
+            if len(body["messages"]) == 3:
+                pt += 140
+            cached = 0
+            budget = body["max_tokens"] + body.get("max_reasoning_tokens", 0)
+            ct = min(body["max_tokens"], 100) if seed is None else 100 + seed % 10
+            rt = 0 if seed is None else 25
+            finish = "stop"
+            if seed in (101, 301, 1101, 1201, 14000, 14001, 14002, 14003):
+                ct, rt, finish = 0, budget, "length"
+            elif seed in (201, 1111):
+                ct, rt, finish = 1, budget - 1, "length"
+            elif seed == 1202:
+                # Muse can count a generated control token outside visible/reasoning usage.
+                ct, rt = 41, budget - 41 - (effort == "medium")
+            generated = budget if seed == 1202 else ct + rt
+            visible = f"synthetic visible {seed}" if ct else ""
+            if seed is not None:
+                seen_text[seed] = visible
+            hdr = {"id": "stage3-probe", "object": "chat.completion.chunk", "model": model}
+
+            def event(delta, reason, **fields):
+                obj = {**hdr, "choices": [{"index": 0, "delta": delta, "finish_reason": reason}], **fields}
+                self.wfile.write(b"data: " + json.dumps(obj).encode() + b"\n\n")
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if rt:
+                event({"reasoning_content": "synthetic private thought"}, None)
+            if ct:
+                event({"content": visible}, None)
+            time.sleep(0.003)  # Keep a measurable visible-writing interval on the real HTTP clock.
+            event({}, finish, usage={"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct + rt,
+                  "prompt_tokens_details": {"cached_tokens": cached}, "completion_tokens_details": {"reasoning_tokens": rt}},
+                  timings={"mode": mode, "prompt_tokens": pt, "completion_tokens": generated, "cached_prefix_tokens": cached,
+                           "prefill_ms": 0.01, "decode_ms": 10.0, "tok_per_sec": 100.0, "rounds": 1, "avg_tok_per_round": 2.0,
+                           "draft_ms_avg": 1.0, "verify_ms_avg": 1.0, "saguaro_hits": 0, "saguaro_misses": 0})
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        h2h, sweep = tmp / "speed.json", tmp / "context.json"
+        common = ["--url", url, "--topology", topology, "--reasoning-effort", effort,
+                  "--max-reasoning-tokens", str(cap), "--engine-revision", REVISION]
+        schedule = ["--avoid", avoid, "--longest-unit-s", "10"]
+        log = StringIO()
+        head_args = ["head", *common, "--label", profile, "--concurrency", "1,4"]
+        context_args = ["context", *common, "--setup", profile]
+
+        def invoke(main, args, out, clock_args=schedule):
+            with patch.object(sys, "argv", [*args, *clock_args, "--out", str(out)]):
+                main()
+
+        with (redirect_stdout(log), patch.object(stage3, "sleep", advance_clock),
+              patch.object(stage3, "monotonic", lambda: wait_ms / 1000),
+              patch.object(stage3, "utc_ms", lambda: wall),
+              patch.object(stage3.StageClock, "before", place_pair_at_last_start)):
+            invoke(head.main, head_args, h2h)
+            invoke(context.main, context_args, sweep)
+            if use_wait:
+                test.assertEqual(holds_after, [None, 302, 1011])
+                for main, args, seed in ((head.main, head_args, 302), (context.main, context_args, 1011)):
+                    at = len(requests)
+                    out = tmp / f"void-{seed}.json"
+                    overrun_seed = seed
+                    with test.assertRaises(SystemExit) as exc:
+                        invoke(main, args, out)
+                    test.assertEqual(exc.exception.code, 3)
+                    packet = json.loads(out.read_text())
+                    test.assertEqual(packet["void"]["seed"], seed)
+                    test.assertEqual(packet["void"]["end_utc_ms"] % hour, 1_795_000)
+                    test.assertIn("touched an avoid window", packet["void"]["reason"])
+                    counted = [body["seed"] for body in requests[at:] if "seed" in body]
+                    test.assertEqual(counted[-2:], [301 if seed == 302 else 1001, seed])
+                    test.assertEqual(set(packet["void"]["request_intervals_utc_ms"]), set(map(str, counted)))
+                    del requests[at:]
+                at = len(requests)
+                for main, args, schedule_args in (
+                    (head.main, head_args, ["--avoid", "00:00-59:40", "--longest-unit-s", "10"]),
+                    (context.main, context_args, []),
+                ):
+                    with test.assertRaises(SystemExit) as exc:
+                        invoke(main, args, tmp / "refused.json", schedule_args)
+                    test.assertEqual(exc.exception.code, 2)
+                test.assertEqual(len(requests), at)  # Reject bad schedules before any HTTP request.
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+    measured = [body for body in requests if body["reasoning_effort"] != "none"]
+    expected_seeds = [101, 102, 103, 104, 105, 201, 202, 203, 204, 301, 302, 11000, 14000, 14001, 14002, 14003,
+                      1001, 1002, 1003, 1011, 1012, 1013, 1101, 1102, 1103, 1111, 1112, 1113, 1201, 1202, 1203, 1211, 1212, 1213]
+    test.assertEqual(Counter(body["seed"] for body in measured), Counter(expected_seeds))
+    for body in requests:
+        if body["reasoning_effort"] == "none":
+            test.assertEqual(body["temperature"], 0.0)
+            test.assertFalse({"seed", "top_p", "max_reasoning_tokens"} & body.keys())
+        else:
+            test.assertEqual((body["temperature"], body["top_p"], body["max_reasoning_tokens"]), (1.0, 0.95, cap))
+    by_seed = {body["seed"]: body for body in measured}
+    for fresh, follow in ((301, 302), (1101, 1111), (1202, 1212)):
+        test.assertEqual(by_seed[follow]["messages"][1], {"role": "assistant", "content": seen_text[fresh]})
+
+    speed = json.loads(h2h.read_text())
+    speed["context_sweep"] = json.loads(sweep.read_text())
+    marks = re.findall(r"^\[stage3 hold unit=(\S+)] (start|end)_utc_ms=\d+", log.getvalue(), re.MULTILINE)
+    units = ["code_python", "concurrency-1", "context-1024-r2"] if use_wait else []
+    test.assertEqual(marks[: len(units) * 2], [(unit, phase) for unit in units for phase in ("start", "end")])
+    test.assertEqual(speed["held_seconds"], 48.003 if use_wait else 0.0)
+    test.assertEqual(speed["context_sweep"]["held_seconds"], 28.002 if use_wait else 0.0)
+    combined = json.dumps(speed)
+    test.assertNotIn("synthetic visible", combined)
+    test.assertNotIn("synthetic private thought", combined)
+    h2h.write_text(combined)
+    test.assertIsNone(speed["avg_decode_tps"])
+    test.assertIsNone(speed["prefix_cache"]["speedup_x"])
+    test.assertIsNone(speed["prefill"]["512"]["decode_tps"])
+    test.assertGreater(speed["prefill"]["512"]["ttft_ms"], 0)
+    test.assertEqual(speed["concurrency"]["4"]["agg_tps"], 0)
+
+    sizes = speed["context_sweep"]["sizes"]
+    for size, ncuts in (("1024", 0), ("8192", 1), ("32768", 2)):
+        arm = sizes[size]["fresh"]
+        summary = summarize_arm(arm)
+        test.assertEqual(summary["cut_count"], ncuts)
+        rates = sorted((1000 * row["completion_tokens"] / row["total_ms"] for row in arm if not row["cut"]), reverse=True)
+        test.assertEqual(summary["effective_tps"], rates[1] if ncuts < 2 else None)
+    no_text, partial, _ = sizes["32768"]["fresh"]
+    test.assertEqual((no_text["ttft_ms"], no_text["decode_tps"]), (None, None))
+    test.assertGreater(no_text["total_ms"], 0)
+    test.assertEqual(partial["finish_reason"], "stop")
+    test.assertTrue(partial["cut"])
+    test.assertGreater(partial["ttft_ms"], 0)
+    test.assertGreater(partial["decode_tps"], 0)
+
+    summary = {
+        "source": {"artifact": h2h.name, "revision": REVISION},
+        "decode": {k: v["decode_tps"] for k, v in speed["workloads"].items()},
+        "prefill": {k: {"tokens": v["prompt_tokens"], "tps": v["prefill_tps"]} for k, v in speed["prefill"].items()},
+        "concurrency": {k: {"aggregate": v["agg_tps"], "ttft_ms": v["avg_ttft_ms"]} for k, v in speed["concurrency"].items()},
+        "prefix_ms": speed["prefix_cache"]["turn2_ttft_ms"], "prefix_gain": speed["prefix_cache"]["speedup_x"],
+    }
+    validate.check_sampled_speed_schema(speed, effort, "loopback")
+    with patch.object(validate, "ROOT", tmp):
+        validate.check_speed_run(summary, speed, profile, effort, REVISION, "loopback")

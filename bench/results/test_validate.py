@@ -13,6 +13,7 @@ from unittest.mock import patch
 RESULTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(RESULTS_DIR))
 import validate  # noqa: E402
+from stage3_test_fixture import add_sampled_evidence  # noqa: E402
 
 
 class TestValidateCommitted(unittest.TestCase):
@@ -451,6 +452,9 @@ class TestArtifactClaims(unittest.TestCase):
                     fu["total_ms"] = 26382.3
                     fu["decode_tps"] = round(1000.0 * (fu["completion_tokens"] - 1) / (fu["total_ms"] - fu["ttft_ms"]), 2)
 
+        if effort != "none":
+            add_sampled_evidence(sp_art)
+
         ev_rel = f"bench/results/runs/muse1/eval_{tag}.json"
         sp_rel = f"bench/results/runs/muse1/speed_{tag}.json"
         ev_raw = json.dumps(ev_art).encode()
@@ -508,6 +512,7 @@ class TestArtifactClaims(unittest.TestCase):
         fu32 = sp_med_art["context_sweep"]["sizes"]["32768"]["followup"][0]
         fr32["reasoning_tokens"] = 400
         fr32["completion_tokens"] = 1900
+        fr32["generated_tokens"] = fr32["completion_tokens"] + fr32["reasoning_tokens"]
         fr32["decode_tps"] = round(1000.0 * (fr32["completion_tokens"] - 1) / (fr32["total_ms"] - fr32["ttft_ms"]), 2)
         fu32["prompt_tokens"] = fr32["prompt_tokens"] + fr32["completion_tokens"] + 42
         fu32["cached_prefix_tokens"] = 0
@@ -516,6 +521,7 @@ class TestArtifactClaims(unittest.TestCase):
         fu32_1 = sp_med_art["context_sweep"]["sizes"]["32768"]["followup"][1]
         fr32_1["reasoning_tokens"] = 0
         fr32_1["completion_tokens"] = 200
+        fr32_1["generated_tokens"] = fr32_1["completion_tokens"]
         fr32_1["decode_tps"] = round(1000.0 * (fr32_1["completion_tokens"] - 1) / (fr32_1["total_ms"] - fr32_1["ttft_ms"]), 2)
         fu32_1["prompt_tokens"] = fr32_1["prompt_tokens"] + fr32_1["completion_tokens"] + 42
         fu32_1["cached_prefix_tokens"] = fr32_1["prompt_tokens"] + fr32_1["completion_tokens"]
@@ -908,19 +914,18 @@ class TestArtifactClaims(unittest.TestCase):
             tr["prompt_tokens"] = 500
             tr["cached_prefix_tokens"] = 400
         check_variant_speed_mutation("sp_fup_pt", bad_fup_pt, "must exceed fresh prompt_tokens")
-        # Missing or 'length' finish_reason on thinking sweep trial
+        # Missing finish_reason on thinking sweep trial
         check_variant_speed_mutation("sp_nofr", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].pop("finish_reason"), r"missing required keys \['finish_reason'\]")
-        check_variant_speed_mutation("sp_lenfr", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].__setitem__("finish_reason", "length"), "must end with finish_reason='stop'")
         # Missing reasoning_tokens
         check_variant_speed_mutation("sp_nort", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].pop("reasoning_tokens"), r"missing required keys \['reasoning_tokens'\]")
         # Thinking sweep missing/mismatched max_reasoning_tokens, exceeding 256+max_reasoning_tokens, or below 80 visible tokens
-        check_variant_speed_mutation("sp_nomrt", lambda sp, q, art: art.pop("max_reasoning_tokens"), "artifact requires max_reasoning_tokens")
-        check_variant_speed_mutation("sp_cs_nomrt", lambda sp, q, art: art["context_sweep"].pop("max_reasoning_tokens"), "context_sweep requires max_reasoning_tokens")
+        check_variant_speed_mutation("sp_nomrt", lambda sp, q, art: art.pop("max_reasoning_tokens"), r"missing required keys \['max_reasoning_tokens'\]")
+        check_variant_speed_mutation("sp_cs_nomrt", lambda sp, q, art: art["context_sweep"].pop("max_reasoning_tokens"), r"missing required keys \['max_reasoning_tokens'\]")
         check_variant_speed_mutation("sp_cs_diffmrt", lambda sp, q, art: art["context_sweep"].__setitem__("max_reasoning_tokens", 2048), "variants.muse1-medium.speed.context_sweep: artifact mismatch max_reasoning_tokens")
         def bad_sweep_rsn_limit(sp, q, art):
             tr = art["context_sweep"]["sizes"]["1024"]["fresh"][0]
             tr["reasoning_tokens"] = 4353 - tr["completion_tokens"]
-        check_variant_speed_mutation("sp_sweep_rsn_lim", bad_sweep_rsn_limit, "exceeds 256 \\+ max_reasoning_tokens")
+        check_variant_speed_mutation("sp_sweep_rsn_lim", bad_sweep_rsn_limit, "generated_tokens must reconcile")
         def bad_sweep_short(sp, q, art):
             tr = art["context_sweep"]["sizes"]["1024"]["fresh"][0]
             tr["completion_tokens"] = 79
@@ -941,7 +946,7 @@ class TestArtifactClaims(unittest.TestCase):
         check_variant_speed_mutation(
             "sp_ttft",
             lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].__setitem__("ttft_ms", art["context_sweep"]["sizes"]["1024"]["fresh"][0]["total_ms"] + 10.0),
-            "total_ms must exceed ttft_ms",
+            "ttft_ms cannot exceed total_ms",
         )
         # Followup absurd prompt_tokens (1000000) exceeds max_seq
         def bad_fup_huge(sp, q, art):
@@ -957,8 +962,7 @@ class TestArtifactClaims(unittest.TestCase):
         check_variant_speed_mutation("sp_wl_notimes", lambda sp, q, art: (art["workloads"]["code_python"].pop("ttft_ms"), art["workloads"]["code_python"].pop("total_ms")), r"missing required keys \['total_ms', 'ttft_ms'\]")
         check_variant_speed_mutation("sp_wl_negttft", lambda sp, q, art: art["workloads"]["code_python"].__setitem__("ttft_ms", -100.0), "ttft_ms: must be finite > 0")
         check_variant_speed_mutation("sp_wl_nort", lambda sp, q, art: art["workloads"]["code_python"].pop("reasoning_tokens"), r"missing required keys \['reasoning_tokens'\]")
-        check_variant_speed_mutation("sp_wl_lenfr", lambda sp, q, art: art["workloads"]["code_python"].__setitem__("finish_reason", "length"), "must end with finish_reason='stop'")
-        check_variant_speed_mutation("sp_wl_budget", lambda sp, q, art: art["workloads"]["code_python"].__setitem__("reasoning_tokens", 4129), "exceeds 256 \\+ max_reasoning_tokens")
+        check_variant_speed_mutation("sp_wl_budget", lambda sp, q, art: art["workloads"]["code_python"].__setitem__("reasoning_tokens", 4129), "generated_tokens must reconcile")
         # Workload decode_tps contradicting elapsed time, or missing prompt_tokens
         def bad_wl_rate(sp, q, art):
             art["workloads"]["code_rust"]["decode_tps"] = 99999.0
@@ -1037,7 +1041,7 @@ class TestArtifactClaims(unittest.TestCase):
         self.data["quality"]["muse1"] = q_p2
         self.reject("speed.muse1: artifact mismatch reasoning_effort")
 
-    def test_speed_scripts_require_explicit_max_reasoning_tokens_and_reject_cut_thinking(self):
+    def test_speed_scripts_require_explicit_max_reasoning_tokens(self):
         from unittest import mock
         bench_dir = validate.ROOT / "bench"
         if str(bench_dir) not in sys.path:
@@ -1081,24 +1085,6 @@ class TestArtifactClaims(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "must not be set"):
                 muse_context_sweep.main()
 
-        # Budget-cut trial (finish_reason='length') fails in both scripts.
-        cut_resp = {
-            "prompt_tokens": 100, "cached_prefix_tokens": 0, "completion_tokens": 100,
-            "reasoning_tokens": 500, "ttft_ms": 500.0, "decode_tps": 40.0, "total_ms": 3000.0,
-            "finish_reason": "length", "timings": {"mode": "tp1-dflash2", "cached_prefix_tokens": 0}, "mode": "tp1-dflash2", "_text": "x",
-        }
-        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "medium", "--max-reasoning-tokens", "4096"]), \
-             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 49152, ["none", "medium"])), \
-             mock.patch.object(ds1214_head_to_head, "sse_chat", return_value=dict(cut_resp)):
-            with self.assertRaisesRegex(RuntimeError, "must be 'stop'"):
-                ds1214_head_to_head.main()
-        with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", rev, "--sizes", "1024", "--reps", "1", "--out", "/tmp/x.json", "--reasoning-effort", "medium", "--max-reasoning-tokens", "4096"]), \
-             mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("m", 49152, ["none", "medium"])), \
-             mock.patch.object(muse_context_sweep, "build_prompt_for_target", return_value="tag\nbody"), \
-             mock.patch.object(muse_context_sweep, "sse_chat", return_value=dict(cut_resp)):
-            with self.assertRaisesRegex(RuntimeError, "must be 'stop'"):
-                muse_context_sweep.main()
-
         # Valid ds1214_head_to_head run writes top-level engine_revision and max_seq (P1.3).
         ok_resp = {
             "prompt_tokens": 100, "cached_prefix_tokens": 0, "completion_tokens": 256,
@@ -1122,6 +1108,7 @@ class TestArtifactClaims(unittest.TestCase):
         fr["prompt_tokens"] = 8191
         fr["reasoning_tokens"] = 100
         fr["completion_tokens"] = 1932
+        fr["generated_tokens"] = 2032
         fr["decode_tps"] = round(1000.0 * (fr["completion_tokens"] - 1) / (fr["total_ms"] - fr["ttft_ms"]), 2)
         fu["prompt_tokens"] = 8191 + 1932 + 100 + 42
         for idx, ct_val in enumerate((0, 68, 8191, 8192, 8200, 8191 + 1932, 8191 + 1932 + 100 + 8)):
@@ -1256,11 +1243,12 @@ class TestArtifactClaims(unittest.TestCase):
         self.reject("not supported by muse")
 
         rev = "a" * 40
-        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "bogus", "--max-reasoning-tokens", "4096"]), \
+        schedule = ["--avoid", "59:52-02:00", "--longest-unit-s", "60"]
+        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--label", "t", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "bogus", "--max-reasoning-tokens", "4096", *schedule]), \
              mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 36864, ["none", "enabled"])):
             with self.assertRaisesRegex(ValueError, "is not supported by the server"):
                 ds1214_head_to_head.main()
-        with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "deep4-switch", "--topology", "switch", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "xhigh", "--max-reasoning-tokens", "4096"]), \
+        with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "deep4-switch", "--topology", "switch", "--engine-revision", rev, "--out", "/tmp/x.json", "--reasoning-effort", "xhigh", "--max-reasoning-tokens", "4096", *schedule]), \
              mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("deepseek-v4.1-flash", 36864, ["none", "enabled"])):
             with self.assertRaisesRegex(ValueError, "is not supported by the server"):
                 muse_context_sweep.main()
@@ -1384,6 +1372,7 @@ class TestArtifactClaims(unittest.TestCase):
         fr["prompt_tokens"] = 8192
         fr["reasoning_tokens"] = 0
         fr["completion_tokens"] = 1900
+        fr["generated_tokens"] = 1900
         fr["decode_tps"] = round(1000.0 * (fr["completion_tokens"] - 1) / (fr["total_ms"] - fr["ttft_ms"]), 2)
         fu["prompt_tokens"] = 8192 + 1900 + 42
         fu["cached_prefix_tokens"] = 0
@@ -1400,73 +1389,6 @@ class TestArtifactClaims(unittest.TestCase):
         m_path.write_bytes(m_raw)
         self.reject("manifest SHA-256 drifted")
 
-    def test_rev23e_1_prefix_probe_thinking_and_no_end_of_stream_ttft(self):
-        from unittest import mock
-        import io
-        bench_dir = validate.ROOT / "bench"
-        if str(bench_dir) not in sys.path:
-            sys.path.insert(0, str(bench_dir))
-        import ds1214_head_to_head  # noqa: E402
-
-        # 1. sse_chat MUST raise (never substitute stream-end for TTFT) when reasoning-only SSE produces 0 visible content.
-        sse_lines = [
-            b'data: {"id":"spark-stream","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"reasoning_content":"thinking..."},"finish_reason":null}]}\n',
-            b"\n",
-            b'data: {"id":"spark-stream","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":20,"completion_tokens":0,"total_tokens":52,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":32}},"timings":{"mode":"tp1-dflash2","prefill_ms":10.0,"decode_ms":100.0,"tok_per_sec":50.0,"rounds":8,"avg_tok_per_round":4.0,"draft_ms_avg":1.0,"verify_ms_avg":2.0,"saguaro_hits":0,"saguaro_misses":0,"prompt_tokens":20,"cached_prefix_tokens":0,"completion_tokens":32}}\n',
-            b"\n",
-            b"data: [DONE]\n",
-            b"\n",
-        ]
-        class _FakeResp:
-            def __enter__(self): return iter(sse_lines)
-            def __exit__(self, *a): return False
-        with mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", return_value=_FakeResp()):
-            with self.assertRaisesRegex(RuntimeError, "no visible content tokens received"):
-                ds1214_head_to_head.sse_chat("http://127.0.0.1:18080", "m", [{"role": "user", "content": "hi"}], 32, extra={"reasoning_effort": "medium"})
-
-        # 2. ds1214_head_to_head.main passes max_reasoning_tokens to BOTH prefix_cache turns and records completion_tokens + finish_reason.
-        rev = "a" * 40
-        seen_extras = []
-        def fake_sse(url, model, msgs, max_tokens, extra=None, api_key=None, allow_empty_completion=False):
-            seen_extras.append((max_tokens, dict(extra) if extra else None))
-            return {
-                "prompt_tokens": 100 if len(msgs) == 1 else 142,
-                "cached_prefix_tokens": 0 if len(msgs) == 1 else 101,
-                "completion_tokens": 120 if max_tokens == 256 else 16,
-                "reasoning_tokens": 20,
-                "ttft_ms": 120.0,
-                "decode_tps": 50.0,
-                "total_ms": 2500.0,
-                "finish_reason": "stop",
-                "timings": {"prefill_ms": 50.0, "cached_prefix_tokens": 0 if len(msgs) == 1 else 101},
-                "_text": "ok",
-            }
-        out_p = self.root / "h2h_think_ok.json"
-        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", rev, "--reasoning-effort", "medium", "--max-reasoning-tokens", "4096", "--concurrency", "1", "--out", str(out_p)]), \
-             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 49152, ["none", "medium"])), \
-             mock.patch.object(ds1214_head_to_head, "sse_chat", side_effect=fake_sse):
-            ds1214_head_to_head.main()
-        # Every measured call after warmup (index 1..end) must carry max_reasoning_tokens=4096 (including prefill, both prefix turns, concurrency).
-        for mt, ex in seen_extras[1:]:
-            self.assertEqual((ex or {}).get("max_reasoning_tokens"), 4096)
-        written = json.loads(out_p.read_text(encoding="utf-8"))
-        self.assertEqual(written["prefix_cache"]["turn1_finish_reason"], "stop")
-        self.assertEqual(written["prefix_cache"]["turn2_finish_reason"], "stop")
-        self.assertEqual(written["prefix_cache"]["turn1_completion_tokens"], 16)
-        self.assertEqual(written["prefix_cache"]["turn2_completion_tokens"], 16)
-
-        # 3. Validator rejects missing/cut prefix_cache turns on Thinking On.
-        sp, q, sp_art, _ = self._build_v15_pair("medium", "r23e_pc_cut", include_diagnostics=True)
-        sp_art["prefix_cache"]["turn2_finish_reason"] = "length"
-        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_r23e_pc_cut.json")
-        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("turn2_finish_reason must be 'stop'")
-
-        sp, q, sp_art, _ = self._build_v15_pair("medium", "r23e_pc_0tok", include_diagnostics=True)
-        sp_art["prefix_cache"]["turn1_completion_tokens"] = 0
-        self._rewrite_section(sp, sp_art, "bench/results/runs/muse1/speed_r23e_pc_0tok.json")
-        self.data["variants"] = {"muse1-medium": {"profile": "muse1", "reasoning_effort": "medium", "status": "ready", "speed": sp, "quality": q}}
-        self.reject("turn1_completion_tokens: must be positive int")
 
     def test_rev23e_2_stage1_artifact_verified_against_eval_and_setup(self):
         # 1. Stage 1 artifact from a wrong setup (tp4-dflash2 instead of tp1-dflash2) is rejected.

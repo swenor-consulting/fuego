@@ -42,6 +42,8 @@ import muse_concurrency_sweep  # noqa: E402
 import muse_context_sweep  # noqa: E402
 import sse_reader  # noqa: E402
 import validate  # noqa: E402
+from stage3_probe import probe_sampled_speed  # noqa: E402
+from stage3_test_fixture import add_sampled_evidence  # noqa: E402
 
 PROTOCOL_DOC = REPO_ROOT / "bench/TESTING_PROTOCOL.md"
 NEW_REV = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
@@ -432,6 +434,7 @@ class FixtureEnv:
         if is_think:
             sp_art["max_reasoning_tokens"] = mrt
             cs["max_reasoning_tokens"] = mrt
+            add_sampled_evidence(sp_art)
         return sp_art
 
     def _make_stage1_art(self, profile: str, rev: str) -> dict:
@@ -1446,6 +1449,80 @@ def _mut_wl_decode_tps_mismatch(f: FixtureEnv):
     f.speed_none_art["workloads"]["code_python"]["decode_tps"] = 500.0
     f.speed_none_art["avg_decode_tps"] = round(sum(w["decode_tps"] for w in f.speed_none_art["workloads"].values()) / 5.0, 2)
     f.sync_all()
+
+def _mut_wl_think_cut_mean(f: FixtureEnv):
+    f.speed_med_art["workloads"]["code_python"].update(cut=True, finish_reason="length")
+    f.sync_all()
+
+
+def _mut_sampled_legacy_digest(f: FixtureEnv):
+    original = json.loads((REPO_ROOT / "bench/results/v1.json").read_text())
+    f.v1["variants"]["muse1-medium"].update(speed=original["speed"]["muse1"], quality=original["quality"]["muse1"])
+    f.write_registries()
+
+
+def _mut_sampled_wrong_version(f: FixtureEnv):
+    f.speed_med_art["speed_protocol_version"] = 1
+    f.sync_all()
+
+
+def _mut_sampled_wrong_temperature(f: FixtureEnv):
+    f.speed_med_art["decoding"]["temperature"] = 0.0
+    f.sync_all()
+
+
+def _mut_sampled_wrong_top_p(f: FixtureEnv):
+    f.speed_med_art["context_sweep"]["decoding"]["top_p"] = 1.0
+    f.sync_all()
+
+
+def _mut_sampled_wrong_seed(f: FixtureEnv):
+    f.speed_med_art["workloads"]["code_python"]["seed"] = 102
+    f.sync_all()
+
+
+def _mut_sampled_missing_seed(f: FixtureEnv):
+    f.speed_med_art["context_sweep"]["sizes"]["1024"]["followup"][0].pop("seed")
+    f.sync_all()
+
+
+def _mut_sampled_negative_hold(f: FixtureEnv):
+    f.speed_med_art["context_sweep"]["held_seconds"] = -0.5
+    f.sync_all()
+
+
+def _mut_sampled_missing_avoid(f: FixtureEnv):
+    f.speed_med_art["context_sweep"].pop("avoid")
+    f.sync_all()
+
+
+def _mut_sampled_missing_stamp(f: FixtureEnv):
+    f.speed_med_art["prefix_cache"].pop("turn2_end_utc_ms")
+    f.sync_all()
+
+
+def _mut_sampled_overlap(f: FixtureEnv):
+    row = f.speed_med_art["context_sweep"]["sizes"]["1024"]["fresh"][0]
+    row.update(start_utc_ms=3_580_000, end_utc_ms=3_587_000)  # Touch the wrapped 59:52 UTC window.
+    f.sync_all()
+
+
+def _mut_sampled_reversed_stamp(f: FixtureEnv):
+    row = f.speed_med_art["concurrency"]["4"]["trials"][0]
+    row["end_utc_ms"] = row["start_utc_ms"] - 1
+    f.sync_all()
+
+
+def _mut_sampled_overlong_request(f: FixtureEnv):
+    row = f.speed_med_art["prefill"]["512"]
+    row["end_utc_ms"] = row["start_utc_ms"] + 60_001
+    f.sync_all()
+
+
+def _mut_sampled_void(f: FixtureEnv):
+    f.speed_med_art["context_sweep"]["void"] = {"seed": 1001, "start_utc_ms": 3_580_000, "end_utc_ms": 3_587_000}
+    f.sync_all()
+
 
 def _mut_wl_avg_decode_tps_mismatch(f: FixtureEnv):
     f.speed_none_art["avg_decode_tps"] = 999.0
@@ -2548,18 +2625,18 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        'workload tokens/reasoning/`finish_reason` (`256` & `rt == 0` for `none`, or `80..16384` + `finish_reason == "stop"` + `ct + rt <= 256 + mrt` for Thinking On)',
+        'workload tokens/reasoning/`finish_reason` and cut evidence (`256` & `rt == 0` for `none`, or `80..16384` visible for completed Thinking On trials)',
         [
             ("none completion_tokens != 256", _mut_wl_none_ct_255, r"completion_tokens must be 256"),
             ("none reasoning_tokens != 0", _mut_wl_none_rt_nonzero, r"effort=none requires reasoning_tokens=0"),
             ("none invalid finish_reason", _mut_wl_none_bad_fr, r"invalid finish_reason"),
             ("Thinking On completion_tokens < 80", _mut_wl_think_ct_lt_80, r"thinking completion_tokens must be in 80\.\.16384"),
-            ("Thinking On finish_reason != stop", _mut_wl_think_fr_length, r"thinking workload must end with finish_reason='stop'"),
-            ("Thinking On ct + rt > 256 + mrt", _mut_wl_think_over_budget, r"exceeds 256 \+ max_reasoning_tokens"),
+            ("Thinking On mislabeled cut", _mut_wl_think_fr_length, r"cut disagrees with finish_reason or token budget"),
+            ("Thinking On ct + rt > 256 + mrt", _mut_wl_think_over_budget, r"generated_tokens must reconcile"),
         ],
     ),
     (
-        "workload `timings` reconciliation (`prompt_tokens`, `completion_tokens` exact `== completion_tokens + reasoning_tokens` for `ds1214-...` and `<=` for `tp<N>-...`, `cached_prefix_tokens`), `decode_tps` formula, and `avg_decode_tps`",
+        "workload `timings` reconciliation (`prompt_tokens`, `completion_tokens` exact `== completion_tokens + reasoning_tokens` for `ds1214-...` and `<=` for `tp<N>-...`, `cached_prefix_tokens`), `decode_tps` formula, and `avg_decode_tps` (null when a workload was cut)",
         [
             ("timings.prompt_tokens disagrees", _mut_wl_timings_pt_mismatch, r"timings\.prompt_tokens missing or disagrees"),
             ("timings.completion_tokens < completion+reasoning", _mut_wl_timings_ct_mismatch, r"timings\.completion_tokens .* disagrees"),
@@ -2569,6 +2646,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
             ("timings.cached_prefix_tokens invalid", _mut_wl_timings_cached_bad, r"invalid timings\.cached_prefix_tokens"),
             ("decode_tps formula disagrees", _mut_wl_decode_tps_mismatch, r"decode_tps .* disagrees with elapsed time"),
             ("avg_decode_tps disagrees", _mut_wl_avg_decode_tps_mismatch, r"avg_decode_tps .* disagrees with workload mean"),
+            ("cut workload cannot have a mean", _mut_wl_think_cut_mean, r"avg_decode_tps must be null"),
         ],
     ),
     (
@@ -2592,8 +2670,8 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
             ("none turn1_completion_tokens > 32", _mut_pc_none_ct_gt_32, r"turn1_completion_tokens .* exceeds 32"),
             ("none turn2_reasoning_tokens != 0", _mut_pc_none_rt_nonzero, r"turn2_reasoning_tokens must be present and 0"),
             ("none turn1_finish_reason invalid", _mut_pc_none_bad_fr, r"turn1_finish_reason: invalid"),
-            ("Thinking On turn2_finish_reason != stop", _mut_pc_think_fr_length, r"turn2_finish_reason must be 'stop'"),
-            ("Thinking On turn1 ct+rt > 32+mrt", _mut_pc_think_over_budget, r"completion\+reasoning exceeds 32 \+ max_reasoning_tokens"),
+            ("Thinking On mislabeled prefix cut", _mut_pc_think_fr_length, r"cut disagrees with finish_reason or token budget"),
+            ("Thinking On turn1 ct+rt > 32+mrt", _mut_pc_think_over_budget, r"generated_tokens must reconcile"),
             ("turn2_prompt_tokens <= turn1_prompt_tokens", _mut_pc_t2_le_t1, r"turn2_prompt_tokens must exceed turn1"),
             ("turn2_cached_tokens >= turn2_prompt_tokens", _mut_pc_t2_cached_oob, r"invalid turn2_cached_tokens"),
             ("speedup_x disagrees", _mut_pc_speedup_mismatch, r"speedup_x disagrees"),
@@ -2646,9 +2724,27 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
             ("none reasoning_tokens != 0", _mut_cs_trial_none_rt_nonzero, r"effort=none requires reasoning_tokens=0"),
             ("none invalid finish_reason", _mut_cs_trial_none_bad_fr, r"invalid finish_reason"),
             ("Thinking On completion_tokens < 80", _mut_cs_trial_think_ct_lt_80, r"thinking completion_tokens must be in 80\.\.16384"),
-            ("Thinking On finish_reason != stop", _mut_cs_trial_think_fr_length, r"thinking trial must end with finish_reason='stop'"),
-            ("Thinking On ct + rt > 256 + mrt", _mut_cs_trial_think_over_budget, r"exceeds 256 \+ max_reasoning_tokens"),
+            ("Thinking On mislabeled context cut", _mut_cs_trial_think_fr_length, r"cut disagrees with finish_reason or token budget"),
+            ("Thinking On ct + rt > 256 + mrt", _mut_cs_trial_think_over_budget, r"generated_tokens must reconcile"),
             ("decode_tps formula mismatch", _mut_cs_trial_decode_tps_mismatch, r"decode_tps .* disagrees with elapsed time"),
+        ],
+    ),
+    (
+        "sampled Stage 3 version, manifest decoding, exact per-trial seeds and non-negative `held_seconds` on both artifacts",
+        [
+            ("old speed digest cannot substitute for sampled evidence", _mut_sampled_legacy_digest, r"missing required keys .*speed_protocol_version"),
+            ("wrong speed protocol version", _mut_sampled_wrong_version, r"speed_protocol_version: must be 2"),
+            ("wrong temperature", _mut_sampled_wrong_temperature, r"decoding must match the pinned quality manifest"),
+            ("wrong context top_p", _mut_sampled_wrong_top_p, r"context_sweep: decoding must match the pinned quality manifest"),
+            ("wrong workload seed", _mut_sampled_wrong_seed, r"seed: must be 101"),
+            ("missing follow-up seed", _mut_sampled_missing_seed, r"missing required keys \['seed'\]"),
+            ("negative hold duration", _mut_sampled_negative_hold, r"held_seconds: must be non-negative"),
+            ("missing dashboard windows", _mut_sampled_missing_avoid, r"missing required keys \['avoid'\]"),
+            ("missing prefix timing stamp", _mut_sampled_missing_stamp, r"missing required keys \['turn2_end_utc_ms'\]"),
+            ("request meets five-second edge of wrapped window", _mut_sampled_overlap, r"request touched an avoid window"),
+            ("edited end stamp precedes start", _mut_sampled_reversed_stamp, r"invalid UTC request interval"),
+            ("request too long outside any window", _mut_sampled_overlong_request, r"request exceeded longest_unit_s"),
+            ("void stage cannot publish", _mut_sampled_void, r"context_sweep: VOID Stage 3 artifact"),
         ],
     ),
     # Row 5
@@ -3305,7 +3401,8 @@ def _p_stage3_temp_and_effort_args(tc: unittest.TestCase, tmp: Path):
         ("SECRET_MODEL_991", ["none", "SECRET_EFFORT_991"], "ultra"),
     ):
         for mod, base in ((ds1214_head_to_head, h2h_base), (muse_context_sweep, cs_base)):
-            with mock.patch.object(sys, "argv", base + ["--reasoning-effort", bad_eff, "--max-reasoning-tokens", "256"]), \
+            with mock.patch.object(sys, "argv", [*base, "--reasoning-effort", bad_eff, "--max-reasoning-tokens", "256",
+                                                 "--avoid", "59:52-02:00", "--longest-unit-s", "60"]), \
                  mock.patch.object(mod.urllib.request, "urlopen", return_value=_FakeJsonResp({"data": [{"id": detected_model, "max_model_len": 36864, "supported_reasoning_efforts": server_effs}]})):
                 with tc.assertRaisesRegex(ValueError, r"--reasoning-effort .* is not supported by the server") as cm:
                     mod.main()
@@ -3920,40 +4017,6 @@ def _p_prefill_ms_required(tc: unittest.TestCase, tmp: Path):
         tc.assertEqual(pf["cached_prefix_tokens"], 68)
         tc.assertEqual(pf["prefill_tps"], round((100 - 68) / 0.05, 1))
 
-def _p_thinking_finish_reason_stop(tc: unittest.TestCase, tmp: Path):
-    # 1. Workload (call 2) and prefix probe Turn 1/2 (calls 11, 12) in ds1214_head_to_head
-    for target_call, pat in (
-        (2, r"Workload .* ended with finish_reason='length'"),
-        (11, r"Prefix probe turn1 ended with finish_reason='length'"),
-        (12, r"Prefix probe turn2 ended with finish_reason='length'"),
-    ):
-        calls = [0]
-        def h2h_http(req, timeout=None, _t=target_call):
-            calls[0] += 1
-            mt = json.loads(req.data.decode("utf-8"))["max_tokens"]
-            rt = 0 if calls[0] == 1 else 10
-            ct = mt if calls[0] == 1 else 120
-            fr = "length" if calls[0] == _t else "stop"
-            return _FakeSSEResp(_sse_lines(completion_tokens=ct, rt=rt, finish_reason=fr))
-        with mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080", "--model", "m", "--label", "t", "--engine-revision", NEW_REV, "--reasoning-effort", "medium", "--max-reasoning-tokens", "512", "--concurrency", "1", "--out", str(tmp / "th.json")]), \
-             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=("m", 49152, ["none", "medium"])), \
-             mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=h2h_http):
-            with tc.assertRaisesRegex(RuntimeError, pat):
-                ds1214_head_to_head.main()
-        # Verify stop happened immediately at the failing call (in particular, prefix turn 1 stops before turn 2 is sent).
-        tc.assertEqual(calls[0], target_call)
-    # 2. Context-sweep fresh trial in muse_context_sweep
-    def cs_sse(url, model, msgs, max_tokens=256, reasoning_effort="none", max_reasoning_tokens=None, allow_empty_completion=False):
-        if allow_empty_completion:
-            return {"prompt_tokens": 6, "cached_prefix_tokens": 0, "completion_tokens": 2, "reasoning_tokens": 0, "ttft_ms": 1.0, "decode_tps": 10.0, "total_ms": 2.0, "finish_reason": "stop", "mode": "tp1-dflash2", "_text": "ok"}
-        return {"prompt_tokens": 1024, "cached_prefix_tokens": 0, "completion_tokens": 120, "reasoning_tokens": 20, "ttft_ms": 50.0, "decode_tps": 100.0, "total_ms": 2600.0, "finish_reason": "length", "mode": "tp1-dflash2", "_text": "cut"}
-    with mock.patch.object(sys, "argv", ["muse_context_sweep.py", "--url", "http://127.0.0.1:18080", "--setup", "muse1", "--topology", "local", "--engine-revision", NEW_REV, "--reasoning-effort", "medium", "--max-reasoning-tokens", "512", "--sizes", "1024", "--reps", "1", "--out", str(tmp / "cs_cut.json")]), \
-         mock.patch.object(muse_context_sweep, "detect_model_info", return_value=("m", 49152, ["none", "medium"])), \
-         mock.patch.object(muse_context_sweep, "build_prompt_for_target", return_value="CAL\nbody"), \
-         mock.patch.object(muse_context_sweep, "sse_chat", side_effect=cs_sse):
-        with tc.assertRaisesRegex(RuntimeError, r"Trial .* ended with finish_reason='length'"):
-            muse_context_sweep.main()
-
 def _p_prefix_full_turn2(tc: unittest.TestCase, tmp: Path):
     long_reply = "A" * 700
     seen_msgs = []
@@ -4246,11 +4309,11 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     ("`eval_broad.py --protocol` stops on runtime `task_ids_sha256` or row-count mismatch", _p_eval_broad_task_ids),
     ("`eval_broad.py --protocol` uses each suite's manifest `max_tokens`, sends `use_spec = true`, and never sends `max_reasoning_tokens` in `post_chat`", _p_eval_broad_post_chat_fields),
     # Row 4
-    ("both Stage 3 programs hardcode `temperature = 0.0` and check `--reasoning-effort` against `/v1/models` `supported_reasoning_efforts` (stopping if missing, not a list, or effort not in it) and `--max-reasoning-tokens` (`1..16384`, forbidden for `none`)", _p_stage3_temp_and_effort_args),
-    ('`bench/sse_reader.py` (used by both Stage 3 programs and through `muse_context_sweep.py` by Stage 4) accepts only streams matching this rule: stream = any number of TEXT events, then exactly one LAST event, then exactly one "data: [DONE]" event, then nothing. event = one "data:" line (removing at most one leading ASCII space) and one empty line behind it, with ":" comment lines (each followed by one empty line) allowed before and between events. Every JSON object has a closed set of keys (any missing or unknown key stops): TEXT = {id (non-empty str, equal in all events), object ("chat.completion.chunk"), model (requested model), choices ([choice])}. LAST = {id, object, model, choices ([choice]), usage, timings}. choice = {index (0), delta, finish_reason} (finish_reason is null in TEXT and "stop" or "length" in LAST). delta = exactly one of content or reasoning_content (str) in TEXT, and {} in LAST. usage = {prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details ({cached_tokens}), completion_tokens_details ({reasoning_tokens})}. timings = the exact 13 fields of struct Timings (validated types, mode matching [a-z0-9-]{1,40} with setup tp<N> or ds1214-tp<N>-<topo>, non-negative values). If our server gets a new field one day, the reader changes in the same PR. Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere). Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309). Token counts come only as exact ints from usage with no fallback to timings, and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens == timings.completion_tokens for ds1214-tp<N>-<topo>-... and <= timings.completion_tokens for tp<N>-... (any other timings.mode stops), with timings.completion_tokens <= max_tokens + max_reasoning_tokens (0 if not sent)). Measured requests require visible content (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content in delta and non-zero reasoning_tokens, and refusal errors (including HTTPError and http.client.HTTPException in the shared HTTP wrapper) never echo server text, keys, or values.', _p_sse_reader_contract),
+    ("both Stage 3 programs keep `temperature = 0.0` for Thinking Off and check `--reasoning-effort` against `/v1/models` `supported_reasoning_efforts` (stopping if missing, not a list, or effort not in it) and `--max-reasoning-tokens` (`1..16384`, forbidden for `none`)", _p_stage3_temp_and_effort_args),
+    ('`bench/sse_reader.py` (used by both Stage 3 programs and through `muse_context_sweep.py` by Stage 4) accepts only streams matching this rule: stream = any number of TEXT events, then exactly one LAST event, then exactly one "data: [DONE]" event, then nothing. event = one "data:" line (removing at most one leading ASCII space) and one empty line behind it, with ":" comment lines (each followed by one empty line) allowed before and between events. Every JSON object has a closed set of keys (any missing or unknown key stops): TEXT = {id (non-empty str, equal in all events), object ("chat.completion.chunk"), model (requested model), choices ([choice])}. LAST = {id, object, model, choices ([choice]), usage, timings}. choice = {index (0), delta, finish_reason} (finish_reason is null in TEXT and "stop" or "length" in LAST). delta = exactly one of content or reasoning_content (str) in TEXT, and {} in LAST. usage = {prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details ({cached_tokens}), completion_tokens_details ({reasoning_tokens})}. timings = the exact 13 fields of struct Timings (validated types, mode matching [a-z0-9-]{1,40} with setup tp<N> or ds1214-tp<N>-<topo>, non-negative values). If our server gets a new field one day, the reader changes in the same PR. Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere). Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309). Token counts come only as exact ints from usage with no fallback to timings, and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens == timings.completion_tokens for ds1214-tp<N>-<topo>-... and <= timings.completion_tokens for tp<N>-... (any other timings.mode stops), with timings.completion_tokens <= max_tokens + max_reasoning_tokens (0 if not sent)). Measured requests require visible content except sampled cut trials (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content in delta and non-zero reasoning_tokens, and refusal errors (including HTTPError and http.client.HTTPException in the shared HTTP wrapper) never echo server text, keys, or values.', _p_sse_reader_contract),
     ("`timings.cached_prefix_tokens` is required in workloads, prefix probe Turn 2, and every context-sweep request", _p_cached_prefix_required),
     ("`timings.prefill_ms` and cold `timings.cached_prefix_tokens` (`0`, or `0`/`68` for Muse) are required in every prefill request, recording `cached_prefix_tokens` and `prefill_tps = 1000 * (prompt_tokens - cached_prefix_tokens) / prefill_ms`", _p_prefill_ms_required),
-    ('Thinking On `finish_reason != "stop"` stops in workloads, prefix probe (checking Turn 1 before Turn 2 is sent), and context-sweep trials', _p_thinking_finish_reason_stop),
+    ("Thinking On sends manifest decoding and fixed seeds, preserves length and at-budget stops without retry, keeps missing visible timing null, and records clock holds only between independent units", probe_sampled_speed),
     ("prefix probe Turn 2 sends the full Turn 1 answer", _p_prefix_full_turn2),
     ("`ds1214_head_to_head.py` enforces the `--conc-tokens` budget per request before summing and records it as `conc_tokens` (diagnostic budgets are allowed, publication requires `128` in `validate.py`)", _p_h2h_conc_tokens_recorded),
     # Row 5
@@ -4321,8 +4384,10 @@ class TestProtocolTableClaims(unittest.TestCase):
                     continue
                 if sp == "int":
                     out[k] = 1
-                elif sp == "number":
+                elif sp in ("number", "nonnegative_number"):
                     out[k] = 1.0
+                elif sp == "nullable_number":
+                    out[k] = None
                 elif sp == "bool":
                     out[k] = False
                 elif sp == "short_text":
@@ -4347,7 +4412,7 @@ class TestProtocolTableClaims(unittest.TestCase):
                         if spec == "short_text":
                             with self.assertRaisesRegex(ValueError, r"expected short text"):
                                 validate.check_artifact_schema({**base, field: "x" * (validate.MAX_SHORT_TEXT + 1)}, schema_name, schema_name)
-                        elif spec in ("int", "number"):
+                        elif spec in ("int", "number", "nullable_number", "nonnegative_number"):
                             with self.assertRaisesRegex(ValueError, r"expected .*, got bool"):
                                 validate.check_artifact_schema({**base, field: True}, schema_name, schema_name)
 
@@ -4705,7 +4770,7 @@ class TestProtocolTableClaims(unittest.TestCase):
 
             # 3. Workload timings.completion_tokens > completion+reasoning+32 (uncounted header tokens <= cap) passes.
             w = env.speed_med_art["workloads"]["code_python"]
-            w["timings"]["completion_tokens"] = w["completion_tokens"] + w["reasoning_tokens"] + 48
+            w["generated_tokens"] = w["timings"]["completion_tokens"] = w["completion_tokens"] + w["reasoning_tokens"] + 48
 
             # 4. Tuning Google cloud entry is allowed (only "ready" Google entries are refused).
             env.cloud["models"]["gemini-tuning-none"] = {

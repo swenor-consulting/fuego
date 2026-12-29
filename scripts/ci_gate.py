@@ -33,6 +33,7 @@ GATE_FILES = {
     "scripts/test_ci_gate.py",
     "bench/ds1214_head_to_head.py",
     "bench/sse_reader.py",
+    "bench/stage3.py",
     "bench/test_engine_contract.py",
     "bench/results/validate.py",
     "bench/results/test_validate.py",

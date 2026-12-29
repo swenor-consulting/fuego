@@ -15,7 +15,6 @@ Needs a Fuego server (Fuego serve-ds1214 Switch/Ring), because it reads Fuego's 
 
 import argparse
 import concurrent.futures
-import json
 import math
 import re
 import sys
@@ -23,6 +22,9 @@ import time
 import urllib.request
 
 from sse_reader import detect_model_info, sse_chat
+from stage3 import (PREFILL_SEEDS, PREFIX_SEEDS, SAMPLED_TRIAL_FIELDS, TRIAL_FIELDS,
+                    WORKLOAD_SEEDS, add_clock_args, check_reasoning_budget, clock_from_args,
+                    concurrency_seed, metric, run_stage, sampled_chat, sampled_metadata)
 
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
 ZERO_SHA = "0" * 40
@@ -78,6 +80,7 @@ def main():
     ap.add_argument("--label", required=True)
     ap.add_argument("--model", default=None)
     ap.add_argument("--out", required=True)
+    add_clock_args(ap)
     ap.add_argument("--skip-ar", action="store_true")
     ap.add_argument("--concurrency", default="1,4,8", help="Comma-separated multi-user concurrency levels (e.g. 1,4,8,16)")
     ap.add_argument("--conc-tokens", type=int, default=128)
@@ -87,19 +90,17 @@ def main():
     ap.add_argument("--topology", default=None)
     ap.add_argument("--api-key", default=None)
     args = ap.parse_args()
+    check_reasoning_budget(args)
+    run_stage(args, clock_from_args(ap, args), run)
+
+
+def run(args, clock, results):
     if not HEX40.match(args.engine_revision) or args.engine_revision == ZERO_SHA:
         raise ValueError(f"--engine-revision must be a non-zero 40-char lowercase git SHA, got {args.engine_revision!r}")
     import os
     api_key = args.api_key or os.environ.get("OPENAI_API_KEY")
     base_extra = {"reasoning_effort": args.reasoning_effort} if args.reasoning_effort else None
-    if args.reasoning_effort == "none":
-        if args.max_reasoning_tokens is not None:
-            raise ValueError("--max-reasoning-tokens must not be set when --reasoning-effort is 'none'")
-        max_rsn = None
-    else:
-        if args.max_reasoning_tokens is None or not (1 <= args.max_reasoning_tokens <= 16384):
-            raise ValueError("--max-reasoning-tokens (int in 1..16384) is required when --reasoning-effort != 'none'")
-        max_rsn = args.max_reasoning_tokens
+    max_rsn = args.max_reasoning_tokens
     workload_extra = dict(base_extra) if base_extra else {}
     if max_rsn is not None:
         workload_extra["max_reasoning_tokens"] = max_rsn
@@ -112,13 +113,21 @@ def main():
         raise ValueError(f"--reasoning-effort {args.reasoning_effort!r} is not supported by the server")
     print(f"=== Benchmarking [{args.label}] url={args.url} model={model} max_seq={max_seq} ===", flush=True)
 
+    sampling = sampled_metadata(args.reasoning_effort)
+
+    def trial(messages, budget, seed):
+        if sampling:
+            return sampled_chat(args.url, model, messages, budget, extra=workload_extra,
+                                decoding=sampling["decoding"], seed=seed, clock=clock, api_key=api_key)
+        return sse_chat(args.url, model, messages, budget, extra=workload_extra, api_key=api_key)
+
     # Warmup (short 16-tok request so CUDA graphs & caches are warm; unmeasured, may end without visible text)
     _ = sse_chat(
         args.url, model, [{"role": "user", "content": "Say hello in five words."}], 16,
         extra={"reasoning_effort": "none"}, api_key=api_key, allow_empty_completion=True,
     )
 
-    results = {
+    results.update({
         "label": args.label,
         "url": args.url,
         "model": model,
@@ -130,23 +139,23 @@ def main():
         "prefill": {},
         "prefix_cache": {},
         "concurrency": {},
-    }
+    })
     if max_rsn is not None:
         results["max_reasoning_tokens"] = max_rsn
     if args.topology:
         results["topology"] = args.topology
+    results.update(sampling)
 
     # 1. 5 Decode workloads
     tps_list = []
     for name, prompt, max_tok in WORKLOADS:
-        res = sse_chat(args.url, model, [{"role": "user", "content": prompt}], max_tok, extra=workload_extra, api_key=api_key)
+        if clock is not None:
+            clock.before(name)
+        res = trial([{"role": "user", "content": prompt}], max_tok, WORKLOAD_SEEDS[name])
         res.pop("_text", None)
-        if max_rsn is not None and res["finish_reason"] != "stop":
-            raise RuntimeError(
-                f"Workload {name} ended with finish_reason={res['finish_reason']!r} (must be 'stop' for thinking runs; budget reached)"
-            )
         results["workloads"][name] = res
-        tps_list.append(res["decode_tps"])
+        if not res.get("cut"):
+            tps_list.append(res["decode_tps"])
         tm = res.get("timings") or {}
         extra = ""
         if tm:
@@ -155,18 +164,25 @@ def main():
                 f"draft={tm.get('draft_ms_avg', 0):.2f}ms ver={tm.get('verify_ms_avg', 0):.2f}ms"
             )
         print(
-            f"  [{name:12s}] {res['completion_tokens']:3d} tok | TTFT={res['ttft_ms']:6.1f}ms | "
-            f"decode={res['decode_tps']:6.2f} tok/s{extra}",
+            f"  [{name:12s}] {res['completion_tokens']:3d} tok | TTFT={metric(res['ttft_ms'], '6.1f')}ms | "
+            f"decode={metric(res['decode_tps'], '6.2f')} tok/s{extra}" + (" | CUT" if res.get("cut") else ""),
             flush=True,
         )
-    results["avg_decode_tps"] = round(sum(tps_list) / len(tps_list), 2)
-    print(f"  >>> 5-Workload Mean Decode: {results['avg_decode_tps']:.2f} tok/s", flush=True)
+    results["avg_decode_tps"] = (
+        round(sum(tps_list) / len(tps_list), 2) if len(tps_list) == len(WORKLOADS) else None
+    )
+    if results["avg_decode_tps"] is None:
+        print(f"  >>> 5-Workload Mean Decode: not measurable ({len(WORKLOADS) - len(tps_list)}/5 cut)", flush=True)
+    else:
+        print(f"  >>> 5-Workload Mean Decode: {results['avg_decode_tps']:.2f} tok/s", flush=True)
 
     # 2. Cold Prefill (512, 1024, 2048, 4096 approx tokens, distinct leading digit per length!)
     allowed_cold_cached = (0, 68) if model.startswith("muse") else (0,)
     for target_len in [512, 1024, 2048, 4096]:
+        if clock is not None:
+            clock.before(f"prefill-{target_len}")
         p_txt = f"{target_len} [COLD_RUN_{args.label}_{target_len}_{int(time.time())}]\n" + make_filler_prompt(target_len)
-        res = sse_chat(args.url, model, [{"role": "user", "content": p_txt}], 4, extra=workload_extra, api_key=api_key)
+        res = trial([{"role": "user", "content": p_txt}], 4, PREFILL_SEEDS[target_len])
         ptok = res["prompt_tokens"]
         if ptok <= 0:
             raise RuntimeError(f"Prefill ~{target_len} missing measured prompt_tokens")
@@ -193,38 +209,32 @@ def main():
             "prefill_ms": round(pf_ms, 2),
             "prefill_tps": pf_tps,
         }
+        if sampling:
+            results["prefill"][str(target_len)].update({k: res[k] for k in (*TRIAL_FIELDS, *SAMPLED_TRIAL_FIELDS)})
         print(
-            f"  [prefill ~{target_len:4d}] actual={ptok:4d} tok | TTFT={res['ttft_ms']:7.1f}ms | {pf_tps:7.1f} tok/s",
+            f"  [prefill ~{target_len:4d}] actual={ptok:4d} tok | TTFT={metric(res['ttft_ms'], '7.1f')}ms | {pf_tps:7.1f} tok/s"
+            + (" | CUT" if res.get("cut") else ""),
             flush=True,
         )
 
     # 3. Multi-turn Prefix KV Cache Reuse (~1024-tok shared doc)
+    if clock is not None:
+        clock.before("prefix")
     shared_doc = f"[PREFIX_TEST_{int(time.time())}]\n" + make_filler_prompt(1024)
-    t1 = sse_chat(args.url, model, [{"role": "user", "content": shared_doc}], 32, extra=workload_extra, api_key=api_key)
+    t1 = trial([{"role": "user", "content": shared_doc}], 32, PREFIX_SEEDS["turn1"])
     t1_text = t1.pop("_text", None)
-    if max_rsn is not None and t1["finish_reason"] != "stop":
-        raise RuntimeError(
-            f"Prefix probe turn1 ended with finish_reason={t1['finish_reason']!r} (must be 'stop' for thinking runs; budget reached)"
-        )
-    if not isinstance(t1_text, str) or not t1_text:
+    if not isinstance(t1_text, str) or (not t1_text and not t1.get("cut")):
         raise RuntimeError("Prefix probe turn1 missing full assistant text")
-    t2 = sse_chat(
-        args.url,
-        model,
+    t2 = trial(
         [
             {"role": "user", "content": shared_doc},
             {"role": "assistant", "content": t1_text},
             {"role": "user", "content": "Now list three bullet points on RoCEv2 overlap."},
         ],
         32,
-        extra=workload_extra,
-        api_key=api_key,
+        PREFIX_SEEDS["turn2"],
     )
     t2.pop("_text", None)
-    if max_rsn is not None and t2["finish_reason"] != "stop":
-        raise RuntimeError(
-            f"Prefix probe turn2 ended with finish_reason={t2['finish_reason']!r} (must be 'stop' for thinking runs; budget reached)"
-        )
     t2_cached = t2["timings"]["cached_prefix_tokens"]
     pc_rec = {
         "turn1_ttft_ms": t1["ttft_ms"],
@@ -238,12 +248,19 @@ def main():
         "turn1_reasoning_tokens": t1["reasoning_tokens"],
         "turn2_reasoning_tokens": t2["reasoning_tokens"],
         "turn2_cached_tokens": t2_cached,
-        "speedup_x": round(t1["ttft_ms"] / max(t2["ttft_ms"], 0.1), 2),
+        "speedup_x": (
+            None if t1.get("cut") or t2.get("cut")
+            else round(t1["ttft_ms"] / max(t2["ttft_ms"], 0.1), 2)
+        ),
     }
+    if sampling:
+        for turn, row in (("turn1", t1), ("turn2", t2)):
+            pc_rec.update({f"{turn}_{k}": row[k] for k in (*TRIAL_FIELDS, *SAMPLED_TRIAL_FIELDS)})
     results["prefix_cache"] = pc_rec
+    gain = pc_rec["speedup_x"]
     print(
-        f"  [prefix_cache] Turn1 TTFT={t1['ttft_ms']:.1f}ms -> Turn2 TTFT={t2['ttft_ms']:.1f}ms "
-        f"({results['prefix_cache']['speedup_x']:.2f}x faster, cached={results['prefix_cache']['turn2_cached_tokens']})",
+        f"  [prefix_cache] Turn1 TTFT={metric(t1['ttft_ms'], '.1f')}ms -> Turn2 TTFT={metric(t2['ttft_ms'], '.1f')}ms "
+        f"({f'{gain:.2f}x faster' if gain is not None else 'cut; speedup not measurable'}, cached={t2_cached})",
         flush=True,
     )
 
@@ -262,7 +279,9 @@ def main():
         c = int(c_str)
         def run_one(i):
             prompt = f"[CONC_C{c}_U{i}_{int(time.time())}] " + conc_prompts[i % len(conc_prompts)]
-            return sse_chat(args.url, model, [{"role": "user", "content": prompt}], args.conc_tokens, extra=workload_extra, api_key=api_key)
+            return trial([{"role": "user", "content": prompt}], args.conc_tokens, concurrency_seed(c, i))
+        if clock is not None:
+            clock.before(f"concurrency-{c}")
         t_c0 = time.perf_counter()
         with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
             outs = list(ex.map(run_one, range(c)))
@@ -275,11 +294,13 @@ def main():
                     f"Concurrency c={c} request {idx} used {used} tokens, exceeding per-request budget {per_req_cap}"
                 )
         tot_toks = sum(o["completion_tokens"] for o in outs)
-        if tot_toks <= 0:
+        if not sampling and tot_toks <= 0:
             raise RuntimeError(f"Concurrency c={c} produced 0 visible tokens across {c} requests")
         agg_tps = round(tot_toks / wall_s, 2)
-        avg_user_tps = round(sum(o["decode_tps"] for o in outs) / len(outs), 2)
-        avg_ttft = round(sum(o["ttft_ms"] for o in outs) / len(outs), 1)
+        rates = [o["decode_tps"] for o in outs]
+        firsts = [o["ttft_ms"] for o in outs]
+        avg_user_tps = None if None in rates else round(sum(rates) / len(outs), 2)
+        avg_ttft = None if None in firsts else round(sum(firsts) / len(outs), 1)
         accs = [o.get("timings", {}).get("avg_tok_per_round", 0) for o in outs if o.get("timings", {}).get("avg_tok_per_round", 0) > 0]
         avg_acc = round(sum(accs) / len(accs), 2) if accs else 0.0
         drs = [o.get("timings", {}).get("draft_ms_avg", 0) for o in outs if o.get("timings", {}).get("draft_ms_avg", 0) > 0]
@@ -297,17 +318,17 @@ def main():
             "avg_draft_ms": avg_dr,
             "avg_verify_ms": avg_vr,
         }
+        if sampling:
+            results["concurrency"][str(c)]["trials"] = [
+                {k: o[k] for k in ("prompt_tokens", *TRIAL_FIELDS, *SAMPLED_TRIAL_FIELDS)} for o in outs
+            ]
         acc_str = f" | acc={avg_acc:.2f}" if avg_acc > 0 else ""
         dv_str = f" | dr={avg_dr:.1f}ms ver={avg_vr:.1f}ms" if (avg_dr > 0 or avg_vr > 0) else ""
         print(
             f"  [concurrency c={c:2d}] {tot_toks:4d} tok in {wall_s:5.2f}s | agg={agg_tps:6.1f} tok/s | "
-            f"per_user={avg_user_tps:5.1f} tok/s | avg_TTFT={avg_ttft:6.1f}ms{acc_str}{dv_str}",
+            f"per_user={metric(avg_user_tps, '5.1f')} tok/s | avg_TTFT={metric(avg_ttft, '6.1f')}ms{acc_str}{dv_str}",
             flush=True,
         )
-
-    with open(args.out, "w") as f:
-        json.dump(results, f, indent=2)
-    print(f"Saved -> {args.out}", flush=True)
 
 
 if __name__ == "__main__":
