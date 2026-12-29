@@ -148,7 +148,7 @@ static int init_rail(
     }
     if (!chosen) {
         ibv_free_device_list(devs);
-        fprintf(stderr, "[spark-rdma] RDMA device not found: %s\n", dev_name);
+        fprintf(stderr, "[spark-rdma] RDMA device not found (name not shown)\n");
         return -2;
     }
     R->ctx = ibv_open_device(chosen);
@@ -163,7 +163,7 @@ static int init_rail(
     R->mr_tx = ibv_reg_mr(R->pd, tx_buf, buf_bytes, access);
     R->mr_rx = ibv_reg_mr(R->pd, rx_buf, buf_bytes, access);
     if (!R->mr_tx || !R->mr_rx) {
-        fprintf(stderr, "[spark-rdma] ibv_reg_mr failed on %s: %s\n", dev_name, strerror(errno));
+        fprintf(stderr, "[spark-rdma] ibv_reg_mr failed: %s\n", strerror(errno));
         return -5;
     }
 
