@@ -1141,12 +1141,12 @@ class TestScript(unittest.TestCase):
         self.change(path, text)
         self.git("switch", "-q", "work")
 
-    def carry(self, proven, *, valid, reason):
+    def carry(self, proven, *, valid, reason, repo=None):
         trusted = self.tmp / "trusted_gate.py"
         trusted.write_text(self.git("show", "main:scripts/ci_gate.py") + "\n", encoding="utf-8")
         run = subprocess.run(
             [sys.executable, "-I", str(trusted), "crate-proof", "--base", "main", "--proven", proven],
-            cwd=self.repo, env=GIT_ENV, capture_output=True, text=True,
+            cwd=repo or self.repo, env=GIT_ENV, capture_output=True, text=True,
         )
         self.assertEqual(run.returncode, 0 if valid else 1, run.stdout + run.stderr)
         result = json.loads(run.stdout)
@@ -1166,7 +1166,81 @@ class TestScript(unittest.TestCase):
         self.assertEqual((result["proven"], result["head"], result["base"], result["crate"]),
                          (proven, self.git("rev-parse", "HEAD"), self.git("rev-parse", "main"), "crates/h3"))
         self.assertEqual(result["changed_paths"], ["CONTRIBUTING.md", "crates/drama3/build.rs", "scripts/ci_gate.py"])
-        self.assertEqual(result["not_checked"], ["same pull request", "Spark receipt"])
+        self.assertEqual(result["not_checked"],
+                         ["same pull request", "Spark receipt", "build inputs outside Git"])
+
+    def test_crate_proof_refuses_unchanged_crate_symlink(self):
+        path = "crates/h3/alias.cu"
+        (self.repo / path).symlink_to("block.cu")
+        proven = self.proven_h3()
+        self.carry(proven, valid=False, reason=f"{path!r} is not a regular committed file at {proven}")
+
+    def test_crate_proof_refuses_unchanged_dependency_symlink(self):
+        path = "crates/cuda-build/alias.rs"
+        (self.repo / path).symlink_to("src/lib.rs")
+        proven = self.proven_h3(h3_dependencies='[build-dependencies]\nhelper = { path = "../cuda-build" }\n')
+        self.carry(proven, valid=False, reason=f"{path!r} is not a regular committed file at {proven}")
+
+    def test_crate_proof_identifies_the_commit_with_a_one_sided_symlink(self):
+        path = "crates/h3/input.cu"
+        original = self.proven_h3()
+        for side in ("proven", "final"):
+            with self.subTest(side=side):
+                self.git("reset", "-q", "--hard", original)
+                (self.repo / path).unlink()
+                (self.repo / path).symlink_to("block.cu")
+                self.commit()
+                linked = self.git("rev-parse", "HEAD")
+                if side == "proven":
+                    (self.repo / path).unlink()
+                    self.change(path, "proof input\n")
+                self.carry(original if side == "final" else linked, valid=False,
+                           reason=f"{path!r} is not a regular committed file at {linked}")
+
+    def test_crate_proof_refuses_unchanged_submodule(self):
+        path = "crates/h3/nested"
+        parent = self.proven_h3()
+        self.git("update-index", "--add", "--cacheinfo", f"160000,{parent},{path}")
+        self.git("commit", "-q", "-m", "Record nested repository")
+        proven = self.git("rev-parse", "HEAD")
+        self.git("commit", "-q", "--allow-empty", "-m", "New head")
+        self.carry(proven, valid=False, reason=f"{path!r} is not a regular committed file at {proven}")
+
+    def test_crate_proof_identifies_workspace_config_symlink(self):
+        path = ".cargo/config.toml"
+        (self.repo / ".cargo").mkdir()
+        (self.repo / path).symlink_to("../Cargo.toml")
+        proven = self.proven_h3()
+        self.carry(proven, valid=False, reason=f"{path!r} is not a regular committed file at {proven}")
+
+    def test_crate_proof_refuses_missing_blobs_without_hydrating_partial_clone(self):
+        proven = self.proven_h3()
+        self.main_change("README.md", "unrelated main change\n")
+        self.git("merge", "-q", "--no-edit", "main")
+        bare = self.tmp / "origin.git"
+        self.git("clone", "-q", "--bare", str(self.repo), str(bare))
+        self.git("--git-dir", str(bare), "config", "uploadpack.allowFilter", "true")
+        files = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "scripts/ci_gate.py", "CONTRIBUTING.md",
+                 "crates/h3/Cargo.toml", "crates/h3/block.cu", "crates/h3/input.cu", "crates/engine/Cargo.toml",
+                 "crates/model/Cargo.toml", "crates/kernels/Cargo.toml", "crates/cuda-build/Cargo.toml"}
+        for n, (path, reason) in enumerate((
+                ("crates/h3/input.cu", "cannot verify proof-input blobs"),
+                ("crates/engine/Cargo.toml", "cannot read committed blob"))):
+            with self.subTest(path=path):
+                partial = self.tmp / f"partial-{n}"
+                self.git("clone", "-q", "--no-checkout", "--filter=blob:none", "--branch", "work",
+                         bare.as_uri(), str(partial))
+                self.git("-C", str(partial), "branch", "main", "origin/main")
+                self.git("-C", str(partial), "restore", "--source=HEAD", "--worktree", "--", *sorted(files - {path}))
+                oid = self.git("rev-parse", f"HEAD:{path}")
+
+                def missing():
+                    return self.git("-C", str(partial), "rev-list", "--objects", "--all", "--missing=print").splitlines()
+
+                self.assertIn(f"?{oid}", missing())
+                result = self.carry(proven, valid=False, reason=reason, repo=partial)
+                self.assertIn(oid, result["reason"])
+                self.assertIn(f"?{oid}", missing())
 
     def test_crate_proof_refuses_changed_main_inputs(self):
         proven = self.proven_h3(h3_dependencies='[target."cfg(unix)".dev-dependencies]\n'

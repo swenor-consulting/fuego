@@ -118,9 +118,9 @@ Before updating the branch, post the clean proven head's SHA and Spark receipt o
 python3 -I "$trusted/ci_gate.py" crate-proof --proven "$proven" --base "$base"
 ```
 
-A Spark proof from an earlier head of this same PR can carry only if the command returns `VALID`: the final head must still be isolated, contain the proven commit, and match its crate, local dependencies, build inputs and proof requirements. Include the two head SHAs and the command's full output in the PR with the original Spark proof.
+A Spark proof from an earlier head of this same PR can carry only if the command returns `VALID`: the final head must still be isolated, contain the proven commit, and match its crate, local dependencies, build inputs and proof requirements. The input files compared by the gate must be regular committed files at both heads; it refuses symlinks, submodules, and missing objects without fetching. Include the two head SHAs and the command's full output in the PR with the original Spark proof.
 
-`VALID` alone does not authorize carry. Before approval to merge, the reviewer and maintainer must verify that the proven commit was a published head of this PR and that the Spark receipt recorded on this PR names that commit and the required commands. Review and required CI still run on the exact final head. The reviewer also reads the changes between the proven and final heads. Text-model proofs cannot carry over under this rule.
+`VALID` alone does not authorize carry. Before approval to merge, the reviewer and maintainer must verify that the proven commit was a published head of this PR and that the Spark receipt recorded on this PR names that commit and the required commands. They must also check that the crate build reads only committed files, including where nothing changed: the gate cannot see inputs such as generated headers or files read by build scripts. Review and required CI still run on the exact final head. The reviewer also reads the changes between the proven and final heads. Text-model proofs cannot carry over under this rule.
 
 ### H3 isolated-crate proof
 

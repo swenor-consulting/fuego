@@ -98,10 +98,12 @@ def classify(files):
     return {"scope": scope, "required_models": required, "changed_files": len(files)}
 
 
-def git(*args):
+def git(*args, input=None):
     r = subprocess.run(
         ["git", "--no-replace-objects", "--literal-pathspecs", *args],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        # Older Git may still attempt a lazy fetch; deny every transport there too.
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+        input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     if r.returncode != 0:
         raise GateError(f"git {' '.join(args)}: {os.fsdecode(r.stderr).strip()}")
@@ -111,12 +113,16 @@ def git(*args):
 def committed_blob(head, path):
     entry = git("ls-tree", "--full-tree", head, "--", path)
     if not entry.startswith(("100644 blob ", "100755 blob ")):
-        raise ValueError(f"{path} is not a regular committed file")
+        raise ValueError(f"{path!r} is not a regular committed file at {head}")
     return entry.split(maxsplit=3)[2]
 
 
 def committed_file(head, path):
-    return git("cat-file", "blob", committed_blob(head, path))
+    oid = committed_blob(head, path)
+    try:
+        return git("cat-file", "blob", oid)
+    except GateError as e:
+        raise GateError(f"cannot read committed blob for {path!r} at {head}: {e}") from None
 
 
 def committed_manifest(head, folder):
@@ -182,13 +188,15 @@ def local_crates(head, crate):
     return seen
 
 
-def server_isolated(head, crate):
+def server_isolated(head, crate, *, explain_git_error=False):
     """Prove non-reachability in the committed local graph, not in Cargo's active feature set."""
     try:
         if not isinstance(committed_manifest(head, crate)["package"]["name"], str):
             return False
         return not any(path == crate or path.startswith(crate + "/") for path in local_crates(head, SERVER_CRATE))
-    except (GateError, ValueError, TypeError, KeyError, AttributeError):
+    except (GateError, ValueError, TypeError, KeyError, AttributeError) as e:
+        if explain_git_error and isinstance(e, GateError):
+            raise
         return False
 
 
@@ -196,7 +204,7 @@ def is_documentation(path):
     return path != "CONTRIBUTING.md" and path.endswith(".md") and ("/" not in path or path.startswith("docs/"))
 
 
-def diff_scope(base, *, head=None):
+def diff_scope(base, *, head=None, explain_git_error=False):
     try:
         base_commit = git("rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").strip()
     except GateError as e:
@@ -226,13 +234,15 @@ def diff_scope(base, *, head=None):
             return result
         if merge_base != base_commit or base_source != Path(__file__).read_text(encoding="utf-8"):
             return result
-    except (GateError, OSError, SyntaxError, UnicodeError):
+    except (GateError, OSError, SyntaxError, UnicodeError) as e:
+        if explain_git_error and isinstance(e, GateError):
+            raise
         return {**result, "scope": "shared", "required_models": ["muse", "deepseek"]}
     for crate, (scope, proof) in ISOLATED_CRATES.items():
         prefix = crate + "/"
         if (any(f.startswith(prefix) for f in files)
                 and all(f.startswith(prefix) or is_documentation(f) for f in files)
-                and server_isolated(head, crate)):
+                and server_isolated(head, crate, explain_git_error=explain_git_error)):
             result.update(scope=scope, required_models=[], required_crate_proof=proof)
             break
     return result
@@ -286,9 +296,35 @@ def proof_input(path, crates):
             or any(path == crate or path.startswith(crate + "/") for crate in crates))
 
 
+def check_proof_modes(commit, entries, crates):
+    for entry in entries:
+        if entry and not entry.startswith(("100644 blob ", "100755 blob ")):
+            path = entry.split("\t", 1)[1]
+            if proof_input(path, crates):
+                raise ValueError(f"{path!r} is not a regular committed file at {commit}")
+
+
+def check_proof_blobs(commit, entries, crates):
+    # With no proof-input diff, checking the final tree also covers the proven blobs.
+    blobs = {}
+    for entry in entries:
+        if entry:
+            metadata, path = entry.split("\t", 1)
+            if proof_input(path, crates):
+                blobs.setdefault(metadata.rsplit(" ", 1)[1], path)
+    try:
+        checks = git("cat-file", "--batch-check=%(objecttype) %(objectname)",
+                     input="".join(f"{oid}\n" for oid in blobs).encode("ascii"))
+    except GateError as e:
+        raise GateError(f"cannot verify proof-input blobs at {commit}: {e}") from None
+    for (oid, path), check in zip(blobs.items(), checks.splitlines(), strict=True):
+        if check != f"blob {oid}":
+            raise ValueError(f"cannot verify proof-input blobs at {commit}: missing or invalid {oid} for {path!r}")
+
+
 def crate_proof(proven, base):
     result = dict(proven=None, head=None, base=None, crate=None, changed_paths=None, status="NOT VALID",
-                  not_checked=["same pull request", "Spark receipt"])
+                  not_checked=["same pull request", "Spark receipt", "build inputs outside Git"])
     try:
         for key, ref in (("proven", proven), ("head", "HEAD"), ("base", base)):
             result[key] = git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").strip()
@@ -296,7 +332,13 @@ def crate_proof(proven, base):
         paths = git("diff", "-z", "--no-renames", "--no-relative", "--ignore-submodules=none",
                     "--name-only", p, h).split("\0")[:-1]
         result["changed_paths"] = paths
-        scope = diff_scope(b, head=h)
+        proven_tree = git("ls-tree", "-r", "-z", "--full-tree", p).split("\0")
+        head_tree = proven_tree if p == h else git("ls-tree", "-r", "-z", "--full-tree", h).split("\0")
+        # Give a path and commit for workspace inputs before Cargo can reject isolation.
+        check_proof_modes(p, proven_tree, ())
+        if p != h:
+            check_proof_modes(h, head_tree, ())
+        scope = diff_scope(b, head=h, explain_git_error=True)
         if scope["merge_base"] != b:
             raise ValueError("head is not up to date with base")
         crate = next((path for path, (name, _) in ISOLATED_CRATES.items() if name == scope["scope"]), None)
@@ -305,14 +347,20 @@ def crate_proof(proven, base):
         result["crate"] = crate
         try:
             git("merge-base", "--is-ancestor", p, h)
-        except GateError:
-            raise ValueError("proven commit is not a verified ancestor of head") from None
-        crates = local_crates(p, crate) | local_crates(h, crate)
+        except GateError as e:
+            raise ValueError(f"proven commit is not a verified ancestor of head ({e})") from None
+        crates = local_crates(p, crate)
+        if p != h:
+            crates |= local_crates(h, crate)
+        check_proof_modes(p, proven_tree, crates)
+        if p != h:
+            check_proof_modes(h, head_tree, crates)
         for path in paths:
             if proof_input(path, crates):
                 raise ValueError(f"proof input changed: {path}")
-        # The workspace lockfile must exist even when it did not appear in the diff.
-        git("cat-file", "-e", committed_blob(h, "Cargo.lock"))
+        # The lockfile must be present in the tree as well as readable without a fetch.
+        committed_blob(h, "Cargo.lock")
+        check_proof_blobs(h, head_tree, crates)
         entry = ISOLATED_CRATES[crate]
         if proof_entry(p, crate) != entry:
             raise ValueError(f"{crate} entry changed in {SCOPE_GATE}")
