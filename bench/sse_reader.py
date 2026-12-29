@@ -100,7 +100,7 @@ def http_open(req, *, timeout: float, ctx: str):
 EVENT_TEXT_KEYS = frozenset({"id", "object", "model", "choices"})
 EVENT_LAST_KEYS = frozenset({"id", "object", "model", "choices", "usage", "timings"})
 CHOICE_KEYS = frozenset({"index", "delta", "finish_reason"})
-RAW_CHOICE_KEYS = frozenset({"text", "finish_reason"})
+RAW_CHOICE_KEYS = frozenset({"index", "text", "finish_reason"})
 TEXT_DELTA_KEYS = frozenset({"content", "reasoning_content"})
 USAGE_KEYS = frozenset({
     "prompt_tokens",
@@ -448,14 +448,14 @@ def read_sse_stream(
         if type(choices) is not list or len(choices) != 1:
             raise RuntimeError(f"{ev_ctx}: event.choices must be list of length 1, got {type(choices).__name__}")
         ch = _require_closed_dict(choices[0], RAW_CHOICE_KEYS if raw_completion else CHOICE_KEYS, "choice", ev_ctx)
+        idx = ch["index"]
+        if type(idx) is not int or idx != 0:
+            raise RuntimeError(f"{ev_ctx}: choice.index must be 0, got {type(idx).__name__}")
         if raw_completion:
             val = ch["text"]
             if type(val) is not str:
                 raise RuntimeError(f"{ev_ctx}: choice.text must be str, got {type(val).__name__}")
         else:
-            idx = ch["index"]
-            if type(idx) is not int or idx != 0:
-                raise RuntimeError(f"{ev_ctx}: choice.index must be 0, got {type(idx).__name__}")
             delta = ch["delta"]
             if type(delta) is not dict:
                 raise RuntimeError(f"{ev_ctx}: choice.delta must be dict, got {type(delta).__name__}")
@@ -465,7 +465,11 @@ def read_sse_stream(
             for key in ("usage", "timings"):
                 if key in obj:
                     raise RuntimeError(f"{ev_ctx}: unexpected {key} in TEXT event")
-            if not raw_completion:
+            if raw_completion:
+                # Muse raw SSE sends one delta per token, including an empty delta for skipped control tokens.
+                if not val:
+                    raise RuntimeError(f"{ev_ctx}: token without visible text: control token or incomplete character")
+            else:
                 if not delta:
                     raise RuntimeError(f"{ev_ctx}: TEXT choice.delta must not be empty")
                 if not delta.keys() <= TEXT_DELTA_KEYS:
@@ -519,8 +523,11 @@ def read_sse_stream(
         allow_empty_completion=allow_empty_completion or sampled_trial,
         ctx=f"event {last_ev_no}",
     )
-    if raw_completion and (reasoning_toks != 0 or comp_toks != valid_timings["completion_tokens"]):
-        raise RuntimeError(f"event {last_ev_no}: raw completion usage must count all generated tokens and no reasoning")
+    if raw_completion:
+        if reasoning_toks != 0 or comp_toks != valid_timings["completion_tokens"]:
+            raise RuntimeError(f"event {last_ev_no}: raw completion usage must count all generated tokens and no reasoning")
+        if last_ev_no - 1 != valid_timings["completion_tokens"]:
+            raise RuntimeError(f"event {last_ev_no}: raw TEXT event count does not match generated tokens")
 
     ttft_ms = ((t_first - t0) * 1e3) if t_first is not None else ((t_end - t0) * 1e3)
     total_ms = (t_end - t0) * 1e3

@@ -3649,6 +3649,56 @@ mod tests {
         worker.join().unwrap();
     }
 
+    #[tokio::test]
+    async fn muse_sse_wire_fixtures() {
+        let model = tokenizers::models::wordlevel::WordLevel::builder()
+            .vocab([("[UNK]".into(), 0), ("answer".into(), 30), ("line".into(), 31)].into_iter().collect())
+            .unk_token("[UNK]".into()).build().unwrap();
+        let (job_tx, job_rx) = mpsc::channel::<GenerateJob>();
+        let state = AppState {
+            job_tx, tokenizer: Tokenizer::new(model).into(),
+            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512,
+        };
+        let worker = std::thread::spawn(move || {
+            for job in job_rx {
+                let stream = job.stream_tx.unwrap();
+                let token_ids = vec![30, 31];
+                for &id in &token_ids {
+                    stream.send(StreamItem::Token(id)).unwrap();
+                }
+                stream.send(StreamItem::Done(GenerateOut {
+                    token_ids,
+                    finish_reason: "length".into(),
+                    timings: Timings {
+                        prompt_tokens: job.prompt_ids.len(), cached_prefix_tokens: 0, completion_tokens: 2,
+                        prefill_ms: 4.0, decode_ms: 10.0, tok_per_sec: 200.0, rounds: 1,
+                        avg_tok_per_round: 2.0, draft_ms_avg: 1.0, verify_ms_avg: 2.0,
+                        saguaro_hits: 0, saguaro_misses: 0, mode: "tp1-dflash2".into(),
+                    },
+                })).unwrap();
+            }
+        });
+        let chat = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "test"}], "reasoning_effort": "none",
+            "stream": true, "max_tokens": 2
+        })).unwrap();
+        let completion = serde_json::from_value(serde_json::json!({
+            "prompt": [30], "stream": true, "max_tokens": 2
+        })).unwrap();
+        let chat = handle_chat(State(state.clone()), Json(chat)).await;
+        let raw = handle_completions(State(state.clone()), Json(completion)).await;
+        for (response, fixture) in [
+            (chat, &include_bytes!("../../../scripts/fixtures/muse_chat.sse")[..]),
+            (raw, &include_bytes!("../../../scripts/fixtures/muse_raw.sse")[..]),
+        ] {
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            assert_eq!(std::str::from_utf8(&bytes).unwrap(), std::str::from_utf8(fixture).unwrap());
+        }
+        drop(state);
+        worker.join().unwrap();
+    }
+
     fn mock_decode(ids: &[u32]) -> String {
         let mut s = String::new();
         for &id in ids {

@@ -147,7 +147,10 @@ def muse_transport_parity(url):
             if transport == "chat":
                 reply = speed_chat(url, model, text, budget)
             else:
-                reply = sse_muse_raw(url, model, muse_speed_prompt(text), budget)
+                try:
+                    reply = sse_muse_raw(url, model, muse_speed_prompt(text), budget)
+                except RuntimeError as exc:
+                    raise GateError(f"raw {name}: {exc}") from None
             check_reply(reply, budget)
             if server_pid() != pid:
                 raise GateError("the server changed during the parity check")
@@ -203,7 +206,10 @@ def measure(url, build, commit):
     for pass_no in range(WARMUP_ROUNDS if thermal else ROUNDS + 1):
         reset_cache(url, model)
         for name, prompt, max_tokens, prompt_sha256 in workloads:
-            r = request(url, model, prompt, max_tokens)
+            try:
+                r = request(url, model, prompt, max_tokens)
+            except RuntimeError as exc:
+                raise GateError(f"{build} pass {pass_no} {name}: {exc}") from None
             t = r["timings"]
             check_reply(r, max_tokens)
             if server_pid() != pid:
