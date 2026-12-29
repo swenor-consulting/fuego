@@ -201,6 +201,79 @@ fn help_never_starts_or_reads_configuration() {
     }
 }
 
+#[test]
+fn help_shows_the_same_defaults_as_startup() {
+    fn check_help(mode: Mode, expected: &[(&str, String)]) {
+        let (status, out, err) = invoke(&[mode.name(), "--help"], |_| None, no_start);
+        assert_eq!(status, 0, "{err}");
+        for (name, value) in expected {
+            let suffix = format!(" (default: {value})");
+            assert!(
+                out.lines().any(|line| {
+                    line.trim_start()
+                        .strip_prefix(name)
+                        .is_some_and(|rest| rest.starts_with([' ', ',']) && rest.ends_with(&suffix))
+                }),
+                "{name} lacks {suffix:?} in {out}"
+            );
+        }
+    }
+
+    let c = Config::new(Serve);
+    check_help(
+        Serve,
+        &[
+            ("--model-dir", c.model_dir.into_owned()),
+            ("--draft-dir", c.draft_dir.into_owned()),
+            ("--tp", c.tp_size.to_string()),
+            ("--max-seq", c.max_seq.to_string()),
+            ("--http-bind", c.http_bind.unwrap().to_string()),
+            ("--addr", c.addr.into_owned()),
+            ("--port", c.port.to_string()),
+            ("--dev0", c.dev0.to_string()),
+            ("--gid0", c.gid0.to_string()),
+            ("--dev1", c.dev1.to_string()),
+            ("--gid1", c.gid1.to_string()),
+            (
+                "--saguaro-addr",
+                c.sag_addr.unwrap_or("disabled").to_string(),
+            ),
+            ("--saguaro-port", c.sag_port.to_string()),
+            ("--saguaro-dev0", c.sag_dev0.to_string()),
+            ("--saguaro-gid0", c.sag_gid0.to_string()),
+            ("--saguaro-dev1", c.sag_dev1.to_string()),
+            ("--saguaro-gid1", c.sag_gid1.to_string()),
+        ],
+    );
+
+    let c = Config::new(DsTp4);
+    check_help(
+        DsTp4,
+        &[
+            ("--rank", c.rank.to_string()),
+            ("--tokens", c.n_gen.to_string()),
+            ("--topo", c.topo.to_string()),
+            ("--prompt", format!("{:?}", c.prompt)),
+            (
+                "--no-dspark",
+                if c.use_dspark { "enabled" } else { "disabled" }.to_string(),
+            ),
+            (
+                "--no-engram",
+                if c.use_engram { "enabled" } else { "disabled" }.to_string(),
+            ),
+        ],
+    );
+    let c = Config::new(DsParity);
+    check_help(
+        DsParity,
+        &[
+            ("--layers", format!("{:?}", c.layers)),
+            ("--out-bin", c.out_bin.unwrap_or("none").to_string()),
+        ],
+    );
+}
+
 fn starts(args: &[&str], check: impl FnOnce(Config<'_>)) {
     let mut started = false;
     let (status, out, err) = invoke(

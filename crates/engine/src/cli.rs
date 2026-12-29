@@ -153,7 +153,7 @@ impl Config<'_> {
             tp_size: 1,
             rank: 0,
             max_seq: 16384,
-            http_bind: None,
+            http_bind: mode.uses(HTTP).then_some(HTTP_DEFAULT),
             addr: ADDR_DEFAULT.into(),
             port: 29500,
             dev0: "rocep1s0f1",
@@ -202,6 +202,7 @@ impl Requirement {
 }
 
 type SetOption = for<'a> fn(&mut Config<'a>, &'a str) -> Result<(), &'static str>;
+type WriteDefault = fn(&Config<'_>, &mut dyn Write) -> std::io::Result<()>;
 
 struct OptionSpec {
     names: &'static [&'static str],
@@ -210,69 +211,73 @@ struct OptionSpec {
     requirement: Requirement,
     help: &'static str,
     set: SetOption,
+    write_default: WriteDefault,
 }
 
 // One entry per option (aliases share an entry), used for parsing and help.
 macro_rules! options {
-    ($( $names:expr, $value:expr, $modes:expr, $requires:ident, $help:expr, $set:expr; )+) => {
+    ($( $names:expr, $value:expr, $modes:expr, $requires:ident, $help:expr,
+        $set:expr, $fmt:literal, |$cfg:ident| $default:expr; )+) => {
         const OPTIONS: &[OptionSpec] = &[$(OptionSpec {
             names: $names, value: $value, modes: $modes, requirement: Requirement::$requires,
             help: $help, set: $set,
+            write_default: |$cfg, out| writeln!(out, concat!(" (default: ", $fmt, ")"), $default),
         }),+];
     };
 }
 
 options! {
     &["--model-dir"], Some("PATH"), MUSE | DEEP | DsParity.bit(), None, "Model directory (overrides FUEGO_MODEL_DIR)",
-        |c, v| { c.model_dir = v.into(); Ok(()) };
+        |c, v| { c.model_dir = v.into(); Ok(()) }, "{}", |c| c.model_dir;
     &["--draft-dir"], Some("PATH"), MUSE, None, "Draft model directory (overrides FUEGO_DRAFT_DIR)",
-        |c, v| { c.draft_dir = v.into(); Ok(()) };
+        |c, v| { c.draft_dir = v.into(); Ok(()) }, "{}", |c| c.draft_dir;
     &["--prompt"], Some("TOKEN_IDS"), PROMPT, None, "Comma-separated token IDs",
-        |c, v| { c.prompt = csv(v)?.into(); Ok(()) };
+        |c, v| { c.prompt = csv(v)?.into(); Ok(()) }, "{:?}", |c| c.prompt;
     &["--layers"], Some("LAYER_IDS"), DsParity.bit(), None, "Comma-separated layer indices",
-        |c, v| { c.layers = csv(v)?.into(); Ok(()) };
+        |c, v| { c.layers = csv(v)?.into(); Ok(()) }, "{:?}", |c| c.layers;
     &["--out-bin"], Some("PATH"), DsParity.bit(), None, "Write the parity output to this file",
-        |c, v| { c.out_bin = Some(v); Ok(()) };
+        |c, v| { c.out_bin = Some(v); Ok(()) }, "{}", |c| c.out_bin.unwrap_or("none");
     &["--topo"], Some("switch|ring"), DEEP | RdmaBench4.bit(), None, "Four-rank RDMA topology",
-        |c, v| match v { "ring" | "switch" => { c.topo = v; Ok(()) }, _ => Err("expected switch or ring") };
+        |c, v| match v { "ring" | "switch" => { c.topo = v; Ok(()) }, _ => Err("expected switch or ring") },
+        "{}", |c| c.topo;
     &["--no-dspark"], None, DEEP, None, "Disable DSpark speculation",
-        |c, _| { c.use_dspark = false; Ok(()) };
+        |c, _| { c.use_dspark = false; Ok(()) }, "{}", |c| if c.use_dspark { "enabled" } else { "disabled" };
     &["--no-engram"], None, DEEP, None, "Disable Engram",
-        |c, _| { c.use_engram = false; Ok(()) };
+        |c, _| { c.use_engram = false; Ok(()) }, "{}", |c| if c.use_engram { "enabled" } else { "disabled" };
     &["--tokens", "--n-gen"], Some("N"), TOKENS, None, "Generation token count",
-        |c, v| { c.n_gen = number(v)?; Ok(()) };
+        |c, v| { c.n_gen = number(v)?; Ok(()) }, "{}", |c| c.n_gen;
     &["--tp"], Some("N"), Serve.bit(), None, "Muse tensor-parallel size (1–4)",
-        |c, v| { c.tp_size = bounded(v, 1..=4, "expected a size from 1 to 4")?; Ok(()) };
+        |c, v| { c.tp_size = bounded(v, 1..=4, "expected a size from 1 to 4")?; Ok(()) }, "{}", |c| c.tp_size;
     &["--rank"], Some("N"), RANK, None, "Zero-based rank",
-        |c, v| { c.rank = bounded(v, 0..c.mode.ranked(), "rank is outside this mode's rank count")?; Ok(()) };
+        |c, v| { c.rank = bounded(v, 0..c.mode.ranked(), "rank is outside this mode's rank count")?; Ok(()) }, "{}", |c| c.rank;
     &["--max-seq"], Some("N"), SEQ, None, "Maximum sequence length",
-        |c, v| { c.max_seq = bounded(v, 1.., "expected a positive sequence length")?; Ok(()) };
+        |c, v| { c.max_seq = bounded(v, 1.., "expected a positive sequence length")?; Ok(()) }, "{}", |c| c.max_seq;
     &["--http-bind"], Some("HOST:PORT"), HTTP, Http, "HTTP listener address (rank 0 only)",
-        |c, v| { check_http_addr(v)?; c.http_bind = Some(v); Ok(()) };
+        |c, v| { check_http_addr(v)?; c.http_bind = Some(v); Ok(()) }, "{}", |c| c.http_bind.unwrap_or("none");
     &["--addr"], Some("IPV4"), RDMA, Rdma, "RDMA address (serve: TP2 only; overrides FUEGO_ADDR)",
-        |c, v| { check_ipv4(v)?; c.addr = v.into(); Ok(()) };
+        |c, v| { check_ipv4(v)?; c.addr = v.into(); Ok(()) }, "{}", |c| c.addr;
     &["--port"], Some("PORT"), RDMA, Rdma, "RDMA port (serve: TP2 only)",
-        |c, v| { c.port = number(v)?; Ok(()) };
+        |c, v| { c.port = number(v)?; Ok(()) }, "{}", |c| c.port;
     &["--dev0"], Some("DEVICE"), RDMA, Rdma, "RDMA rail 0 device (serve: TP2 only)",
-        |c, v| { c.dev0 = v; Ok(()) };
+        |c, v| { c.dev0 = v; Ok(()) }, "{}", |c| c.dev0;
     &["--gid0"], Some("INDEX"), RDMA, Rdma, "RDMA rail 0 GID index (serve: TP2 only)",
-        |c, v| { c.gid0 = number(v)?; Ok(()) };
+        |c, v| { c.gid0 = number(v)?; Ok(()) }, "{}", |c| c.gid0;
     &["--dev1"], Some("DEVICE"), RDMA, Rdma, "RDMA rail 1 device (serve: TP2 only)",
-        |c, v| { c.dev1 = v; Ok(()) };
+        |c, v| { c.dev1 = v; Ok(()) }, "{}", |c| c.dev1;
     &["--gid1"], Some("INDEX"), RDMA, Rdma, "RDMA rail 1 GID index (serve: TP2 only)",
-        |c, v| { c.gid1 = number(v)?; Ok(()) };
+        |c, v| { c.gid1 = number(v)?; Ok(()) }, "{}", |c| c.gid1;
     &["--saguaro-addr"], Some("IPV4"), SAGUARO, Saguaro, "Enable Saguaro at this address (tp2: rank 0 only)",
-        |c, v| { check_ipv4(v)?; c.sag_addr = Some(v); Ok(()) };
+        |c, v| { check_ipv4(v)?; c.sag_addr = Some(v); Ok(()) }, "{}", |c| c.sag_addr.unwrap_or("disabled");
     &["--saguaro-port"], Some("PORT"), SAGUARO, SaguaroAddr, "Saguaro port (requires --saguaro-addr)",
-        |c, v| { c.sag_port = number(v)?; Ok(()) };
+        |c, v| { c.sag_port = number(v)?; Ok(()) }, "{}", |c| c.sag_port;
     &["--saguaro-dev0"], Some("DEVICE"), SAGUARO, SaguaroAddr, "Saguaro rail 0 device (requires --saguaro-addr)",
-        |c, v| { c.sag_dev0 = v; Ok(()) };
+        |c, v| { c.sag_dev0 = v; Ok(()) }, "{}", |c| c.sag_dev0;
     &["--saguaro-gid0"], Some("INDEX"), SAGUARO, SaguaroAddr, "Saguaro rail 0 GID index (requires --saguaro-addr)",
-        |c, v| { c.sag_gid0 = number(v)?; Ok(()) };
+        |c, v| { c.sag_gid0 = number(v)?; Ok(()) }, "{}", |c| c.sag_gid0;
     &["--saguaro-dev1"], Some("DEVICE"), SAGUARO, SaguaroAddr, "Saguaro rail 1 device (requires --saguaro-addr)",
-        |c, v| { c.sag_dev1 = v; Ok(()) };
+        |c, v| { c.sag_dev1 = v; Ok(()) }, "{}", |c| c.sag_dev1;
     &["--saguaro-gid1"], Some("INDEX"), SAGUARO, SaguaroAddr, "Saguaro rail 1 GID index (requires --saguaro-addr)",
-        |c, v| { c.sag_gid1 = number(v)?; Ok(()) };
+        |c, v| { c.sag_gid1 = number(v)?; Ok(()) }, "{}", |c| c.sag_gid1;
 }
 
 fn number<T: FromStr>(text: &str) -> Result<T, &'static str> {
@@ -396,8 +401,8 @@ fn parse<'a>(
                 .map_err(|error| format!("option {arg:?} {error}"))?;
         }
     }
-    if cfg.serves_http() {
-        cfg.http_bind.get_or_insert(HTTP_DEFAULT);
+    if !cfg.serves_http() {
+        cfg.http_bind = None;
     }
     // Explicit options take precedence over their environment fallback.
     let provided = |name| seen.contains(&Some(name));
@@ -449,12 +454,10 @@ fn print_help(out: &mut impl Write, mode: Option<Mode>) -> std::io::Result<()> {
                 ""
             }
         )?;
-        if mode.uses(HTTP) {
-            writeln!(out, "Default HTTP bind (rank 0): {HTTP_DEFAULT}")?;
-        }
+        let defaults = Config::new(mode);
         writeln!(out, "Options:")?;
         for spec in OPTIONS.iter().filter(|spec| mode.uses(spec.modes)) {
-            writeln!(
+            write!(
                 out,
                 "  {}{}{}  {}",
                 spec.names.join(", "),
@@ -462,6 +465,7 @@ fn print_help(out: &mut impl Write, mode: Option<Mode>) -> std::io::Result<()> {
                 spec.value.unwrap_or(""),
                 spec.help
             )?;
+            (spec.write_default)(&defaults, out)?;
         }
     } else {
         writeln!(out, "Usage: fuego <MODE> [OPTIONS]\nModes:")?;
