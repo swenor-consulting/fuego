@@ -601,7 +601,7 @@ fn transport_preflight_follows_the_mode_and_rank() {
         (
             "FUEGO_TP4_IPS",
             &["rdma-bench4"],
-            "192.0.2.1,192.0.2.2,192.0.2.3,not-ipv4",
+            "not-ipv4,192.0.2.2,192.0.2.3,192.0.2.4",
         ),
         (
             "FUEGO_TP4_DEVS",
@@ -665,6 +665,89 @@ fn transport_preflight_follows_the_mode_and_rank() {
             assert_eq!(code, 0, "{err}");
             assert!(started);
         }
+    }
+}
+
+#[test]
+fn tp4_preflight_checks_only_rank_used_addresses() {
+    let topologies: &[(&str, &[(usize, usize)])] = &[
+        ("ring", &[(0usize, 1usize), (1, 2), (2, 3), (0, 3)]),
+        (
+            "switch",
+            &[(0usize, 1usize), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)],
+        ),
+    ];
+    for (topo, edges) in topologies {
+        for rank in 0..4 {
+            let used: Vec<usize> = edges
+                .iter()
+                .filter_map(|&(lo, hi)| (rank == lo || rank == hi).then_some(lo))
+                .collect();
+            for bad_index in used.iter().copied() {
+                let mut ips = ["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"];
+                ips[bad_index] = "not-an-ipv4";
+                let value = ips.join(",");
+                let args = ["rdma-bench4", "--topo", topo, "--rank", &rank.to_string()];
+                let err = rejected_with(
+                    &args,
+                    |name| (name == "FUEGO_TP4_IPS").then(|| value.clone().into()),
+                    "FUEGO_TP4_IPS",
+                );
+                assert!(!err.contains("not-an-ipv4"), "{err}");
+            }
+            for unused in (0..4).filter(|index| !used.contains(index)) {
+                let mut ips = ["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"];
+                ips[unused] = "unused-entry";
+                let value = ips.join(",");
+                let args = ["rdma-bench4", "--topo", topo, "--rank", &rank.to_string()];
+                let mut started = false;
+                let (status, _, err) = invoke(
+                    &args,
+                    |name| (name == "FUEGO_TP4_IPS").then(|| value.clone().into()),
+                    |_| started = true,
+                );
+                assert_eq!(status, 0, "{err}");
+                assert!(started);
+            }
+        }
+    }
+}
+
+#[test]
+fn worker_ranks_reject_ignored_benchmark_inputs_and_long_prompts() {
+    for (mode, ranks) in [
+        ("tp2", &["1"][..]),
+        ("tp3", &["1", "2"][..]),
+        ("tp4", &["1", "2", "3"][..]),
+    ] {
+        for rank in ranks {
+            for flag in ["--prompt", "--tokens"] {
+                let err = rejected_with(
+                    &[mode, flag, "1", "--rank", rank],
+                    |_| None,
+                    "requires --rank 0",
+                );
+                assert!(!err.contains("1"), "{err}");
+            }
+            let err = rejected_with(
+                &[mode, "1,2,3", "--rank", rank],
+                |_| None,
+                "token list requires --rank 0",
+            );
+            assert!(!err.contains("1,2,3"), "{err}");
+        }
+    }
+    let prompt_2048 = std::iter::repeat_n("1", 2048).collect::<Vec<_>>().join(",");
+    let prompt_2049 = std::iter::repeat_n("1", 2049).collect::<Vec<_>>().join(",");
+    for mode in ["tp2", "tp3", "tp4"] {
+        let args = [mode, "--prompt", prompt_2048.as_str(), "--rank", "0"];
+        let mut started = false;
+        let (status, _, err) = invoke(&args, |_| None, |_| started = true);
+        assert_eq!(status, 0, "{err}");
+        assert!(started);
+        let args = [mode, "--prompt", prompt_2049.as_str(), "--rank", "0"];
+        let err = rejected_with(&args, |_| None, "prompt exceeds 2048 token limit");
+        assert!(!err.contains(&prompt_2049), "{err}");
     }
 }
 

@@ -13,6 +13,8 @@ use fuego_rdma::{RdmaGroup, RdmaPeer, Topology};
 use fuego_spec::DraftTree;
 use std::time::Instant;
 
+type TpTokens = [u32; 2048];
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TpCtrl {
@@ -21,7 +23,12 @@ pub struct TpCtrl {
     pub prefix_len: i32,
     pub capture_dflash: u32,
     pub segs: [[u32; 4]; 16],
-    pub tokens: [u32; 2048],
+    pub tokens: TpTokens,
+}
+
+impl TpCtrl {
+    pub const MAX_PROMPT_TOKENS: usize =
+        std::mem::size_of::<TpTokens>() / std::mem::size_of::<u32>();
 }
 
 impl TpCtrl {
@@ -1064,19 +1071,17 @@ fn connect_tp4_switch_group(rank: usize, max_payload: usize) -> RdmaGroup {
     ];
     let (my_d0, my_d1) = devs[rank];
     let mut peers: Vec<Option<RdmaPeer>> = vec![None, None, None, None];
-    for lo in 0..4 {
-        for hi in (lo + 1)..4 {
-            if rank == lo {
-                let port = 29800 + (lo * 10 + hi) as u16;
-                let p = RdmaPeer::connect(true, &ips[lo], port, my_d0, 5, Some((my_d1, 5)), max_payload)
-                    .unwrap_or_else(|e| panic!("TP4 rank {} server->{} failed: {}", rank, hi, e));
-                peers[hi] = Some(p);
-            } else if rank == hi {
-                let port = 29800 + (lo * 10 + hi) as u16;
-                let p = RdmaPeer::connect(false, &ips[lo], port, my_d0, 5, Some((my_d1, 5)), max_payload)
-                    .unwrap_or_else(|e| panic!("TP4 rank {} client->{} failed: {}", rank, lo, e));
-                peers[lo] = Some(p);
-            }
+    for &(lo, hi) in crate::cli::tp4_edges("switch") {
+        if rank == lo {
+            let port = 29800 + (lo * 10 + hi) as u16;
+            let p = RdmaPeer::connect(true, &ips[lo], port, my_d0, 5, Some((my_d1, 5)), max_payload)
+                .unwrap_or_else(|e| panic!("TP4 rank {} server->{} failed: {}", rank, hi, e));
+            peers[hi] = Some(p);
+        } else if rank == hi {
+            let port = 29800 + (lo * 10 + hi) as u16;
+            let p = RdmaPeer::connect(false, &ips[lo], port, my_d0, 5, Some((my_d1, 5)), max_payload)
+                .unwrap_or_else(|e| panic!("TP4 rank {} client->{} failed: {}", rank, lo, e));
+            peers[lo] = Some(p);
         }
     }
     RdmaGroup::new(rank, 4, Topology::Switch, peers)
@@ -1429,14 +1434,14 @@ pub(crate) fn connect_tp4_flex_group(rank: usize, topo: Topology, max_payload: u
         (default_devs[rank].0.to_string(), default_devs[rank].1.to_string())
     };
 
-    let edges: Vec<(usize, usize)> = if topo == Topology::DirectRing {
-        vec![(0, 1), (1, 2), (2, 3), (0, 3)]
+    let edges = crate::cli::tp4_edges(if topo == Topology::DirectRing {
+        "ring"
     } else {
-        vec![(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
-    };
+        "switch"
+    });
 
     let mut peers: Vec<Option<RdmaPeer>> = vec![None, None, None, None];
-    for &(lo, hi) in &edges {
+    for &(lo, hi) in edges {
         let port = 29850 + (lo * 10 + hi) as u16;
         if rank == lo {
             let p = RdmaPeer::connect(true, &ips[lo], port, &my_d0, gid, Some((&my_d1, gid)), max_payload)

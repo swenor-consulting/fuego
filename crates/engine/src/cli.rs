@@ -365,17 +365,25 @@ fn env_value(
     Ok(Some(value))
 }
 
-fn check_four(
-    text: &str,
-    check: impl Fn(&str) -> bool,
-    error: &'static str,
-) -> Result<(), &'static str> {
-    let mut parts = text.split(',').map(str::trim);
-    if (0..4).all(|_| parts.next().is_some_and(&check)) && parts.next().is_none() {
-        Ok(())
+pub(crate) fn tp4_edges(topo: &str) -> &'static [(usize, usize)] {
+    if topo == "ring" {
+        &[(0, 1), (1, 2), (2, 3), (0, 3)]
     } else {
-        Err(error)
+        &[(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
     }
+}
+
+fn check_tp4_ips(text: &str, rank: usize, topo: &str) -> Result<(), &'static str> {
+    let parts: Vec<_> = text.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err("expected four comma-separated IPv4 addresses");
+    }
+    for &(lo, hi) in tp4_edges(topo) {
+        if rank == lo || rank == hi {
+            check_ipv4(parts[lo])?;
+        }
+    }
+    Ok(())
 }
 
 fn check_transport_env(
@@ -385,11 +393,7 @@ fn check_transport_env(
     let flex_tp4 = cfg.mode.uses(DEEP | RdmaBench4.bit());
     if flex_tp4 || cfg.mode == Tp4 || (cfg.mode == Serve && cfg.tp_size == 4) {
         env_value("FUEGO_TP4_IPS", env, |value| {
-            check_four(
-                value,
-                |ip| check_ipv4(ip).is_ok(),
-                "expected four comma-separated IPv4 addresses",
-            )
+            check_tp4_ips(value, cfg.rank, cfg.topo)
         })?;
     }
     if flex_tp4 {
@@ -442,6 +446,7 @@ fn parse<'a>(
 ) -> Result<Config<'a>, String> {
     let mut cfg = Config::new(mode);
     let mut seen = [None; OPTIONS.len()];
+    let mut ignored_worker_arg = None;
     let mut args = args.iter().map(AsRef::as_ref).zip(2..);
     while let Some((arg, position)) = args.next() {
         if let Some((index, spec)) = OPTIONS
@@ -460,6 +465,10 @@ fn parse<'a>(
             } else {
                 ""
             };
+            if matches!(mode, Tp2 | Tp3 | Tp4) && matches!(arg, "--prompt" | "--tokens" | "--n-gen")
+            {
+                ignored_worker_arg = Some(arg);
+            }
             let set = if spec.value.is_some() && value.is_empty() {
                 Err("expected a nonempty value")
             } else {
@@ -470,6 +479,9 @@ fn parse<'a>(
         } else if arg.starts_with('-') {
             return Err(unknown_argument("option", arg, position));
         } else if mode.uses(PROMPT) && arg.contains(',') {
+            if matches!(mode, Tp2 | Tp3 | Tp4) {
+                ignored_worker_arg = Some("token list");
+            }
             cfg.prompt = csv(arg)
                 .map_err(|err| format!("invalid prompt at argument {position}: {err}"))?
                 .into();
@@ -483,6 +495,20 @@ fn parse<'a>(
                 .check(&cfg)
                 .map_err(|error| format!("option {arg:?} {error}"))?;
         }
+    }
+    if matches!(mode, Tp2 | Tp3 | Tp4) && cfg.rank > 0 {
+        if let Some(arg) = ignored_worker_arg {
+            return Err(format!("{arg} requires --rank 0"));
+        }
+    }
+    if matches!(mode, Tp2 | Tp3 | Tp4)
+        && cfg.rank == 0
+        && cfg.prompt.len() > crate::TpCtrl::MAX_PROMPT_TOKENS
+    {
+        return Err(format!(
+            "prompt exceeds {} token limit",
+            crate::TpCtrl::MAX_PROMPT_TOKENS
+        ));
     }
     if !cfg.serves_http() {
         cfg.http_bind = None;
