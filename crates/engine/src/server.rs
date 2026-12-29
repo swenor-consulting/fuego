@@ -2681,8 +2681,7 @@ fn remove_abandoned_prefilling_muse(
     let mut removed = 0;
     let mut i = 0;
     while i < prefilling.len() {
-        if prefilling[i].stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
-            || prefilling[i].reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
+        if request_abandoned(&prefilling[i].stream_tx, &prefilling[i].reply_tx)
         {
             let p = prefilling.remove(i);
             slot_busy[p.slot_id] = false;
@@ -3527,14 +3526,27 @@ mod tests {
     }
 
     #[test]
-    fn muse_abandoned_slot_zero_saves_prefix_before_same_pass_admission() {
+    fn muse_cleanup_offers_only_a_complete_slot_zero_prefix() {
         let mut active = vec![abandoned_muse_seq(0, false)];
+        active[0].cached_prefix = 17;
+        active[0].cache_salt = Some("salt".into());
         let mut slot_busy = vec![true];
         let cleanup = cleanup_abandoned_muse(&mut active, &mut slot_busy);
         let reuse = cleanup.slot0_reuse.expect("completed slot-zero prefix");
         assert_eq!(reuse.sequence, vec![1]);
+        assert_eq!(reuse.cached_prefix, 17);
+        assert_eq!(reuse.cache_salt.as_deref(), Some("salt"));
         assert!(active.is_empty());
         assert!(!slot_busy[0]);
+
+        let mut incomplete = vec![abandoned_muse_seq(0, false)];
+        incomplete[0].committed_seq.pop();
+        let mut slots = vec![true];
+        assert!(cleanup_abandoned_muse(&mut incomplete, &mut slots).slot0_reuse.is_none());
+
+        let mut other_slot = vec![abandoned_muse_seq(1, false)];
+        let mut slots = vec![false, true];
+        assert!(cleanup_abandoned_muse(&mut other_slot, &mut slots).slot0_reuse.is_none());
     }
 
     #[test]
