@@ -235,14 +235,14 @@ fn observe(case: &mut BlockCase, post: u16) {
 
 fn report(case: &BlockCase) -> (Option<Tap>, String) {
     let mut out = Vec::new();
-    let first = case.report(&mut out, "synthetic").unwrap();
+    let first = case.report(&mut out, "synthetic").unwrap().first_over_limit;
     (first, String::from_utf8(out).unwrap())
 }
 
 fn json_report(case: &BlockCase, fixture: &Fixture) -> (Option<Tap>, String) {
     let mut out = Vec::new();
     let digest = sha(&serde_json::to_vec(&fixture.manifest).unwrap());
-    let first = case.report_json(&mut out, "synthetic", &digest).unwrap();
+    let first = case.report_json(&mut out, "synthetic", &digest).unwrap().first_over_limit;
     (first, String::from_utf8(out).unwrap())
 }
 
@@ -326,6 +326,11 @@ fn original_limits_use_larger_scatter_and_bf16_spacing_without_a_pack() {
     assert_eq!(limits["tap.moe.router_wts"], json!({"rel_l2": 0.0, "max_abs": 0.0}));
     assert!(scatter.get("tap.moe.router_scores").is_some());
     assert!(limits.get("tap.moe.router_scores").is_none());
+    let fp32 = &receipt["limits_vs_fp32"];
+    assert_eq!(fp32["tap.mhc_attn.post"], json!({"rel_l2": 0.625, "max_abs": 2.5}));
+    assert_eq!(fp32["tap.mhc_attn.res"], json!({"rel_l2": 0.0, "max_abs": 2.0}));
+    assert_eq!(fp32["tap.moe.router_ids"], json!({"set_mismatch": 0.0, "max_set_mismatch": 0.0}));
+    assert!(fp32.get("tap.moe.router_scores").is_none());
     fixture.pin("pack", "data/block.fpack", b"fixture pack");
     fixture.pin("pack_manifest", "data/manifest.json", b"{}");
     fixture.manifest["limits"] = limits.clone();
@@ -371,6 +376,101 @@ fn original_limits_refuse_candidate_missing_tap_and_nan() {
         .bytes[..2].copy_from_slice(&0x7fc0u16.to_le_bytes());
     fixture.reference("bf16_b_math", other);
     fail(&fixture, "nonfinite bf16_b_math value");
+}
+
+#[test]
+fn independent_limits_report_both_first_failures_and_either_can_fail() {
+    let mut fixture = Fixture::new(0, 96);
+    for (fail_a, fail_fp32) in [(true, false), (false, true), (true, true), (false, false)] {
+        let mut a = limits(0);
+        let mut f = limits(0);
+        a["tap.mhc_attn.post"] = json!({
+            "rel_l2": if fail_a { 0.0 } else { 1.0 }, "max_abs": 2.0,
+        });
+        a["tap.attn.sdpa_out"] = json!({"rel_l2": 1.0, "max_abs": 1.0});
+        f["tap.mhc_attn.post"] = json!({"rel_l2": 0.0, "max_abs": 0.0});
+        f["tap.attn.sdpa_out"] = json!({
+            "rel_l2": 1.0, "max_abs": if fail_fp32 { 0.0 } else { 1.0 },
+        });
+        fixture.manifest["limits"] = a;
+        fixture.manifest["limits_vs_fp32"] = f;
+        let mut case = fixture.open().unwrap();
+        for tap in visible(0).rev() {
+            let mut value = candidate(tap, 0x4080);
+            if tap == Tap::SdpaOut {
+                value[..2].copy_from_slice(&0x3f80u16.to_le_bytes());
+            }
+            case.observe(tap, &value).unwrap();
+        }
+        let mut text = Vec::new();
+        let verdicts = case.report(&mut text, "synthetic").unwrap();
+        assert_eq!(verdicts.first_over_limit, fail_a.then_some(Tap::MhcAttnPost));
+        assert_eq!(verdicts.first_over_limit_vs_fp32, fail_fp32.then_some(Tap::SdpaOut));
+        let (_, receipt) = json_report(&case, &fixture);
+        let receipt: Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(receipt["first_over_limit"], if fail_a { json!("tap.mhc_attn.post") } else { Value::Null });
+        assert_eq!(receipt["first_over_limit_vs_fp32"], if fail_fp32 { json!("tap.attn.sdpa_out") } else { Value::Null });
+        assert_eq!(json_tap(&receipt, Tap::MhcAttnPost)["verdict_vs_fp32"], "pass");
+        assert_eq!(json_tap(&receipt, Tap::SdpaOut)["verdict"], "pass");
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains(if fail_fp32 { "first_over_limit_vs_fp32=tap.attn.sdpa_out" } else { "first_over_limit_vs_fp32=none" }));
+        match (fail_a, fail_fp32) {
+            (false, false) => assert!(verdicts.require_pass("synthetic").is_ok()),
+            _ => {
+                let error = verdicts.require_pass("synthetic").unwrap_err();
+                assert_eq!(error.contains("rule 1 (BF16 A) first tap over limit: tap.mhc_attn.post"), fail_a);
+                assert_eq!(error.contains("rule 2 (FP32) first tap over limit: tap.attn.sdpa_out"), fail_fp32);
+            }
+        }
+    }
+}
+
+#[test]
+fn worst_float_values_use_row_and_flat_column_and_keep_first_tie() {
+    let mut fixture = Fixture::new(0, 96);
+    fixture.manifest["rows"] = json!(2);
+    for (source, role) in REFERENCES.into_iter().enumerate() {
+        let mut capture = entries(0, source, 96);
+        for entry in &mut capture {
+            entry.shape[0] = 2;
+            entry.bytes.resize(2 * entry.bytes.len(), 0);
+        }
+        let x = capture.iter_mut().find(|e| e.name == "tap.mhc_attn.x").unwrap();
+        for offset in [7, 6149, 6150] {
+            if source == 2 {
+                let value: f32 = if offset == 7 { -4.0 } else { 5.0 };
+                x.bytes[4 * offset..4 * offset + 4].copy_from_slice(&value.to_le_bytes());
+            } else {
+                let value: u16 = match (source, offset) {
+                    (0, 7) | (1, 6149 | 6150) => 0x4000, // 2
+                    (1, 7) => 0x4040, // 3
+                    _ => 0x3f80, // 1
+                };
+                x.bytes[2 * offset..2 * offset + 2].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        fixture.reference(role, capture);
+    }
+    let mut case = fixture.open().unwrap();
+    for tap in visible(0) {
+        let mut value = vec![0; tap.candidate_bytes(2)];
+        if tap == Tap::MhcAttnX {
+            for (offset, bits) in [(7, 0x4000u16), (6149, 0x40a0), (6150, 0x40a0)] {
+                value[2 * offset..2 * offset + 2].copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+        case.observe(tap, &value).unwrap();
+    }
+    let (_, receipt) = json_report(&case, &fixture);
+    let receipt: Value = serde_json::from_str(&receipt).unwrap();
+    let x = json_tap(&receipt, Tap::MhcAttnX);
+    assert_eq!(x["worst_vs_a"], json!({
+        "row": 1, "column": 5, "bf16_a": 1.0, "bf16_b_math": 2.0, "fp32": 5.0, "candidate": 5.0,
+    }));
+    assert_eq!(x["worst_vs_fp32"], json!({
+        "row": 0, "column": 7, "bf16_a": 2.0, "bf16_b_math": 3.0, "fp32": -4.0, "candidate": 2.0,
+    }));
+    assert!(report(&case).1.contains("worst_vs_a(row=1, column=5, A=1, MATH=2, FP32=5, candidate=5)"));
 }
 
 #[test]
@@ -615,7 +715,10 @@ fn json_capture_pins_observed_bytes_and_preserves_fused_reference_scatter() {
     for tap in [Tap::RouterScores, Tap::SharedOut, Tap::ModalityOut] {
         let item = json_tap(&receipt, tap);
         assert!(item["not_visible"].as_str().unwrap().starts_with("fused in "));
-        for key in ["candidate_sha256", "candidate_vs_a", "candidate_vs_fp32", "limit", "verdict"] {
+        for key in [
+            "candidate_sha256", "candidate_vs_a", "candidate_vs_fp32", "worst_vs_a", "worst_vs_fp32",
+            "limit", "verdict", "limit_vs_fp32", "verdict_vs_fp32",
+        ] {
             assert!(item.get(key).is_none());
         }
     }

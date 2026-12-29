@@ -149,17 +149,14 @@ fn cmd_check_block(args: &[String]) -> Result<(), String> {
         }
     })?;
     let mut out = io::stdout().lock();
-    let first = if json {
+    let verdicts = if json {
         case.report_json(&mut out, &mode, &args[1])?
     } else {
         writeln!(out, "layer={layer_idx} rows={rows} rope_dim={rope_dim} {mode}")
             .map_err(|e| e.to_string())?;
         case.report(&mut out, &mode)?
     };
-    if let Some(first) = first {
-        return Err(format!("{mode}: first tap over limit: {}", first.name()));
-    }
-    Ok(())
+    verdicts.require_pass(&mode)
 }
 
 fn replay_counts(modality: &[u8], rows: usize) -> ([usize; NUM_MODALITY], [usize; NUM_MODALITY]) {
