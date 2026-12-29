@@ -1128,11 +1128,11 @@ impl EngineWorker {
                         blk = next_blk;
                         rounds += 1;
                     } else {
-                        self.saguaro.as_mut().unwrap().finish_sequence();
                         rounds += 1;
                         break;
                     }
                 }
+                self.saguaro.as_mut().unwrap().finish_sequence();
             }
             self.set_cached_sequence(committed_seq, reuse_len, cache_salt.clone());
             if cancelled {

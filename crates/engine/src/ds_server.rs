@@ -176,6 +176,20 @@ fn batch_draft_width(use_spec: bool, batch_width: usize) -> usize {
     if use_spec { batch_width } else { 0 }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct BatchDecodePlan {
+    use_varlen: bool,
+    draft: bool,
+}
+
+fn batch_decode_plan(batch_width: usize, dspark_loaded: bool, any_opt_in: bool) -> BatchDecodePlan {
+    let use_varlen = dspark_loaded && batch_width > 0;
+    BatchDecodePlan {
+        use_varlen,
+        draft: use_varlen && any_opt_in,
+    }
+}
+
 fn batch_row_plan(use_spec: &[bool], batch_width: usize) -> Vec<(usize, usize, usize)> {
     let mut offset = 0;
     use_spec
@@ -1624,27 +1638,32 @@ fn run_ds1214_worker_loop(
                     let mut pool_opts: Vec<Option<&mut DsKvSlot>> = slot_pool.iter_mut().map(Some).collect();
                     let mut slot_refs: Vec<&mut DsKvSlot> = sids.iter().map(|&sid| pool_opts[sid].take().unwrap()).collect();
 
-                    if bs > 0 && dspark.is_some() && any_batch_spec {
+                    let batch_plan = batch_decode_plan(bs, dspark.is_some(), any_batch_spec);
+                    if batch_plan.use_varlen {
                         // Batched DSpark Speculative Step with Spark-Native Per-User Confidence Trimming!
                         // High-confidence code/JSON users verify up to 6 drafts while low-confidence prose users
                         // trim to 1-2 drafts, cutting total MoE verify T by ~35% while keeping ~98% of accepted tokens!
-                        let ds = dspark.as_mut().unwrap();
-                        let start_poss: Vec<usize> = poss.iter().map(|&p| p - 1).collect();
-                        let td_b = Instant::now();
-                        let (drafts, batch_confs) = ds.draft_batch_greedy(
-                            &mut slot_refs,
-                            &ctoks,
-                            &start_poss,
-                            bs,
-                            runner.embed_w.as_ref().unwrap(),
-                            runner.head_w.as_ref().unwrap(),
-                            runner.cos_win.ptr as *const f32,
-                            runner.sin_win.ptr as *const f32,
-                            &mut runner.scratch,
-                            runner.rdma.as_mut(),
-                            runner.stream,
-                        );
-                        let this_draft_ms = td_b.elapsed().as_secs_f64() * 1e3;
+                        let (drafts, batch_confs, this_draft_ms) = if batch_plan.draft {
+                            let ds = dspark.as_mut().unwrap();
+                            let start_poss: Vec<usize> = poss.iter().map(|&p| p - 1).collect();
+                            let td_b = Instant::now();
+                            let (drafts, batch_confs) = ds.draft_batch_greedy(
+                                &mut slot_refs,
+                                &ctoks,
+                                &start_poss,
+                                bs,
+                                runner.embed_w.as_ref().unwrap(),
+                                runner.head_w.as_ref().unwrap(),
+                                runner.cos_win.ptr as *const f32,
+                                runner.sin_win.ptr as *const f32,
+                                &mut runner.scratch,
+                                runner.rdma.as_mut(),
+                                runner.stream,
+                            );
+                            (drafts, batch_confs, td_b.elapsed().as_secs_f64() * 1e3)
+                        } else {
+                            (vec![Vec::new(); b], vec![vec![0.0; bs]; b], 0.0)
+                        };
                         let batch_ero_max_b: usize = std::env::var("FUEGO_BATCH_ERO_MAX_B")
                             .ok()
                             .and_then(|s| s.parse().ok())
@@ -2899,6 +2918,21 @@ mod tests {
             (0, 0, 1), (1, 1, 1), (2, 2, 1), (3, 3, 1)
         ]);
         assert_eq!(batch_row_plan(&[true, true, true], 5), vec![(0, 0, 6), (1, 6, 6), (2, 12, 6)]);
+    }
+
+    #[test]
+    fn dspark_batch_decode_plan_covers_none_some_all_and_disabled() {
+        let none = batch_decode_plan(5, true, false);
+        assert_eq!(none, BatchDecodePlan { use_varlen: true, draft: false });
+
+        let any = batch_decode_plan(5, true, true);
+        assert_eq!(any, BatchDecodePlan { use_varlen: true, draft: true });
+
+        let no_draft_model = batch_decode_plan(5, false, true);
+        assert_eq!(no_draft_model, BatchDecodePlan { use_varlen: false, draft: false });
+
+        let zero_width = batch_decode_plan(0, true, true);
+        assert_eq!(zero_width, BatchDecodePlan { use_varlen: false, draft: false });
     }
 
     #[test]
