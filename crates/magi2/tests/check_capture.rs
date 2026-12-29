@@ -2,6 +2,7 @@ use std::{
     fs,
     io::Read,
     path::PathBuf,
+    process::{Command, Output},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -185,11 +186,25 @@ impl Fixture {
         );
     }
 
-    fn open(&self) -> Result<BlockCase, String> {
+    fn write_case(&self) -> (PathBuf, String) {
         let path = self.dir.join("case.json");
         let bytes = serde_json::to_vec(&self.manifest).unwrap();
         fs::write(&path, &bytes).unwrap();
-        BlockCase::open(&path, &sha(&bytes))
+        (path, sha(&bytes))
+    }
+
+    fn open(&self) -> Result<BlockCase, String> {
+        let (path, sha) = self.write_case();
+        BlockCase::open(&path, &sha)
+    }
+
+    fn original_limits(&self) -> Output {
+        let (path, sha) = self.write_case();
+        Command::new(env!("CARGO_BIN_EXE_fuego-magi2-original-limits"))
+            .arg(path)
+            .arg(sha)
+            .output()
+            .unwrap()
     }
 }
 
@@ -275,6 +290,85 @@ fn verified_handle_is_rewound_and_still_reads_original_after_path_replacement() 
             .unwrap()
             .contains("SHA-256 mismatch")
     );
+}
+
+#[test]
+fn original_limits_use_larger_scatter_and_bf16_spacing_without_a_pack() {
+    let mut fixture = Fixture::new(2, 96);
+    for (source, role) in REFERENCES.into_iter().enumerate() {
+        let mut capture = entries(2, source, 96);
+        let res = capture.iter_mut().find(|e| e.name == "tap.mhc_attn.res").unwrap();
+        if source == 2 {
+            res.bytes[..4].copy_from_slice(&(-256.0f32).to_le_bytes());
+        } else {
+            res.bytes[..2].copy_from_slice(&0xc380u16.to_le_bytes()); // -256 in BF16
+        }
+        if source == 1 {
+            let ids = capture.iter_mut().find(|e| e.name == "tap.moe.router_ids").unwrap();
+            ids.bytes[..8].copy_from_slice(&255i64.to_le_bytes());
+        }
+        fixture.reference(role, capture);
+    }
+    fs::remove_file(fixture.dir.join("data/block.fpack")).unwrap();
+    fs::remove_file(fixture.dir.join("data/manifest.json")).unwrap();
+    let output = fixture.original_limits();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let scatter = &receipt["scatter"];
+    assert_eq!(scatter["tap.mhc_attn.post"]["b_math_vs_a"], json!({"rel_l2": 0.5, "max_abs": 1.0}));
+    assert_eq!(scatter["tap.mhc_attn.post"]["a_vs_fp32"], json!({"rel_l2": 0.5, "max_abs": 2.0}));
+    let limits = &receipt["limits"];
+    assert_eq!(limits["tap.mhc_attn.post"], json!({"rel_l2": 0.625, "max_abs": 2.5}));
+    assert_eq!(limits["tap.mhc_attn.res"], json!({"rel_l2": 0.0, "max_abs": 2.0}));
+    assert_eq!(limits["tap.moe.router_ids"], json!({"set_mismatch": 0.009765625, "max_set_mismatch": 0.15625}));
+    assert_eq!(limits["tap.moe.router_wts"], json!({"rel_l2": 0.0, "max_abs": 0.0}));
+    assert!(scatter.get("tap.moe.router_scores").is_some());
+    assert!(limits.get("tap.moe.router_scores").is_none());
+    fixture.pin("pack", "data/block.fpack", b"fixture pack");
+    fixture.pin("pack_manifest", "data/manifest.json", b"{}");
+    fixture.manifest["limits"] = limits.clone();
+    let mut case = fixture.open().unwrap();
+    for tap in visible(2) {
+        let mut bytes = candidate(tap, 0x4000);
+        if tap == Tap::MhcAttnRes {
+            bytes[..2].copy_from_slice(&0xc381u16.to_le_bytes()); // -258, one step from A
+        }
+        case.observe(tap, &bytes).unwrap();
+    }
+    // A one-step difference still fails the independent zero relative limit.
+    assert_eq!(report(&case).0, Some(Tap::MhcAttnRes));
+}
+
+#[test]
+fn original_limits_refuse_candidate_missing_tap_and_nan() {
+    let mut fixture = Fixture::new(0, 96);
+    let fail = |fixture: &Fixture, expected: &str| {
+        let output = fixture.original_limits();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(expected), "{error}");
+    };
+
+    let path = fixture.dir.join("data/bf16_b_math.safetensors");
+    let trusted_original = fs::read(&path).unwrap();
+    let mut other = entries(0, 1, 96);
+    other.iter_mut().find(|e| e.name == "tap.mhc_attn.post").unwrap()
+        .bytes[..2].copy_from_slice(&0x4080u16.to_le_bytes());
+    fs::write(&path, safetensors(other)).unwrap(); // Candidate swapped under the original filename.
+    fail(&fixture, "SHA-256 mismatch");
+    fs::write(&path, trusted_original).unwrap();
+
+    let mut other = entries(0, 1, 96);
+    other.retain(|entry| entry.name != "tap.attn.out");
+    fixture.reference("bf16_b_math", other);
+    fail(&fixture, "tap.attn.out: missing tensor");
+
+    let mut other = entries(0, 1, 96);
+    other.iter_mut().find(|e| e.name == "tap.mhc_attn.post").unwrap()
+        .bytes[..2].copy_from_slice(&0x7fc0u16.to_le_bytes());
+    fixture.reference("bf16_b_math", other);
+    fail(&fixture, "nonfinite bf16_b_math value");
 }
 
 #[test]

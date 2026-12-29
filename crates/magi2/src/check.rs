@@ -540,8 +540,8 @@ pub struct BlockCase {
     observations: [Option<Comparison>; TAP_COUNT],
 }
 
-impl BlockCase {
-    pub fn open(path: &Path, sha256: &str) -> Result<Self, String> {
+impl Case {
+    fn open(path: &Path, sha256: &str) -> Result<(Self, PathBuf), String> {
         let mut file = open_verified(path, sha256)?;
         let mut bytes = Vec::new();
         Read::by_ref(&mut file)
@@ -553,16 +553,7 @@ impl BlockCase {
         }
         let case: Case =
             serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))?;
-        let Case {
-            layer,
-            rows,
-            bf16_a,
-            bf16_b_math,
-            fp32,
-            pack,
-            pack_manifest,
-            limits,
-        } = case;
+        let Case { layer, rows, .. } = case;
         if !matches!(layer, 0 | 2) {
             return Err(format!(
                 "unsupported capture layer {layer}; expected 0 or 2"
@@ -575,20 +566,38 @@ impl BlockCase {
         {
             return Err(format!("invalid capture row count {rows}"));
         }
-        let limits = case_limits(layer, limits)?;
         let directory = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."))
             .canonicalize()
             .map_err(|e| format!("resolve case directory: {e}"))?;
+        Ok((case, directory))
+    }
+}
+
+fn open_references(
+    files: [FileSpec; 3],
+    directory: &Path,
+    rows: usize,
+    layer: usize,
+) -> Result<[Capture; 3], String> {
+    let [a, math, fp32] = files;
+    Ok([
+        Capture::open(a.resolve(directory)?, rows, layer, false)?,
+        Capture::open(math.resolve(directory)?, rows, layer, false)?,
+        Capture::open(fp32.resolve(directory)?, rows, layer, true)?,
+    ])
+}
+
+impl BlockCase {
+    pub fn open(path: &Path, sha256: &str) -> Result<Self, String> {
+        let (Case { layer, rows, bf16_a, bf16_b_math, fp32, pack, pack_manifest, limits }, directory) =
+            Case::open(path, sha256)?;
+        let limits = case_limits(layer, limits)?;
         let pack = pack.resolve(&directory)?;
         let pack_manifest = pack_manifest.resolve(&directory)?;
-        let references = [
-            Capture::open(bf16_a.resolve(&directory)?, rows, layer, false)?,
-            Capture::open(bf16_b_math.resolve(&directory)?, rows, layer, false)?,
-            Capture::open(fp32.resolve(&directory)?, rows, layer, true)?,
-        ];
+        let references = open_references([bf16_a, bf16_b_math, fp32], &directory, rows, layer)?;
         Ok(Self {
             rows,
             layer,
@@ -675,7 +684,8 @@ impl BlockCase {
                 candidate.len()
             ));
         }
-        self.observations[tap as usize] = Some(self.compare(tap, Some(candidate))?);
+        self.observations[tap as usize] =
+            Some(Capture::compare(&self.references, self.rows, tap, Some(candidate), false)?);
         Ok(())
     }
 
@@ -686,7 +696,7 @@ impl BlockCase {
             let not_visible = tap.fusion();
             let index = tap as usize;
             let comparison = if not_visible.is_some() {
-                self.compare(tap, None)?
+                Capture::compare(&self.references, self.rows, tap, None, false)?
             } else {
                 self.observations[index]
                     .ok_or_else(|| format!("{}: missing observation", tap.name()))?
@@ -802,16 +812,129 @@ impl BlockCase {
         writeln!(out).map_err(|e| format!("write block comparison: {e}"))?;
         Ok(first_over)
     }
+}
 
-    fn compare(&self, tap: Tap, candidate: Option<&[u8]>) -> Result<Comparison, String> {
+/// Compute limits from a digest pinned independently for the original-only case.
+/// Pack paths are not resolved and there is no candidate input.
+pub fn write_original_limits(
+    path: &Path,
+    sha256: &str,
+    mut out: impl Write,
+) -> Result<(), String> {
+    let (case, directory) = Case::open(path, sha256)?;
+    let Case { layer, rows, bf16_a, bf16_b_math, fp32, limits, .. } = case;
+    if limits.is_some() {
+        return Err("limits require the original, uncalibrated case".into());
+    }
+    let references = open_references([bf16_a, bf16_b_math, fp32], &directory, rows, layer)?;
+    Capture::check_shared_inputs(&references)?;
+    let [a, math, fp32] = &references;
+    let mut scatter = BTreeMap::new();
+    let mut limits = BTreeMap::new();
+    for tap in Tap::ORDER.into_iter().filter(|tap| tap.applies(layer)) {
+        let c = Capture::compare(&references, rows, tap, None, true)?;
+        scatter.insert(
+            tap.name(),
+            OriginalScatter {
+                b_math_vs_a: c.math.metrics(tap),
+                a_vs_fp32: c.fp32.metrics(tap),
+                bf16_max_abs_floor: c.bf16_step,
+            },
+        );
+        if tap.fusion().is_none() {
+            let distance = Distance {
+                relative: 1.25 * c.math.relative.max(c.fp32.relative),
+                maximum: (1.25 * c.math.maximum.max(c.fp32.maximum))
+                    .max(c.bf16_step.unwrap_or(0.0)),
+            };
+            limits.insert(tap.name(), distance.metrics(tap));
+        }
+    }
+    let receipt = OriginalLimits {
+       layer,
+       rows,
+       case_sha256: sha256,
+       bf16_a_sha256: &a.sha256,
+       bf16_b_math_sha256: &math.sha256,
+       fp32_sha256: &fp32.sha256,
+       scatter,
+       limits,
+    };
+    serde_json::to_writer(&mut out, &receipt).map_err(|e| format!("write original limits: {e}"))?;
+    writeln!(out).map_err(|e| format!("write original limits: {e}"))
+}
+
+#[derive(Serialize)]
+struct OriginalLimits<'a> {
+    layer: usize,
+    rows: usize,
+    case_sha256: &'a str,
+    bf16_a_sha256: &'a str,
+    bf16_b_math_sha256: &'a str,
+    fp32_sha256: &'a str,
+    scatter: BTreeMap<&'static str, OriginalScatter>,
+    limits: BTreeMap<&'static str, Metrics>,
+}
+
+#[derive(Serialize)]
+struct OriginalScatter {
+    b_math_vs_a: Metrics,
+    a_vs_fp32: Metrics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bf16_max_abs_floor: Option<f64>,
+}
+
+impl Capture {
+    fn check_shared_inputs(references: &[Self; 3]) -> Result<(), String> {
+        let [a, b, fp32] = references;
+        let mut reference = [0; 64 * 1024];
+        let mut buffer = [0; 64 * 1024];
+        for name in [HIDDEN, MODALITY, "input.coords", ROPE] {
+            let ta = a.tensor(name)?;
+            let tb = b.tensor(name)?;
+            let tf = fp32.tensor(name)?;
+            for (file, tensor) in [(b, tb), (fp32, tf)] {
+                if ta.shape != tensor.shape {
+                    return Err(file.error(name, "input shape differs from BF16 A"));
+                }
+            }
+            let len = ta.bytes() as usize;
+            for offset in (0..len).step_by(reference.len()) {
+                let n = (len - offset).min(reference.len());
+                a.read(name, ta, offset, &mut reference[..n])?;
+                for (file, tensor) in [(b, tb), (fp32, tf)] {
+                    file.read(name, tensor, offset, &mut buffer[..n])?;
+                    if buffer[..n] != reference[..n] {
+                        return Err(file.error(name, "input differs from BF16 A"));
+                    }
+                }
+                if matches!(ta.dtype, Kind::Bf16 | Kind::F32)
+                    && reference[..n].chunks_exact(ta.dtype.bytes()).any(|x| !ta.dtype.float(x).is_finite())
+                {
+                    return Err(a.error(name, "nonfinite input"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn compare(
+        references: &[Capture; 3],
+        rows: usize,
+        tap: Tap,
+        candidate: Option<&[u8]>,
+        include_bf16_step: bool,
+    ) -> Result<Comparison, String> {
         let name = tap.name();
-        let [a, math, fp32] = &self.references;
+        let [a, math, fp32] = references;
         let tensors = [a.tensor(name)?, math.tensor(name)?, fp32.tensor(name)?];
         let [ka, kb, kf] = tensors.map(|t| t.dtype);
         let kc = tap.candidate_kind();
         // Chunk by logical elements, keeping top-k groups whole despite different element sizes.
         const BLOCK: usize = 4096;
-        let count = self.rows * tap.row_shape().iter().product::<usize>();
+        let count = rows * tap.row_shape().iter().product::<usize>();
+        let measure_bf16_step = include_bf16_step && ka == Kind::Bf16;
+        let mut largest_a_bits = 0u16;
         let mut buffers = [[0; BLOCK * 8]; 3];
         let [mut candidate_a, mut candidate_fp32, mut math_a, mut a_fp32] =
             [Accumulator::default(); 4];
@@ -824,7 +947,7 @@ impl BlockCase {
                 &mut vf[..n * kf.bytes()],
             );
             let chunks = [&mut *va, &mut *vb, &mut *vf];
-            for ((capture, tensor), chunk) in self.references.iter().zip(tensors).zip(chunks) {
+            for ((capture, tensor), chunk) in references.iter().zip(tensors).zip(chunks) {
                 capture.read(name, tensor, start * tensor.dtype.bytes(), chunk)?;
             }
             let vc = candidate.map(|bytes| &bytes[start * kc.bytes()..(start + n) * kc.bytes()]);
@@ -864,6 +987,12 @@ impl BlockCase {
                         ))
                     }
                 };
+                if measure_bf16_step {
+                    for word in va.chunks_exact(2) {
+                        let bits = u16::from_le_bytes([word[0], word[1]]) & 0x7fff;
+                        largest_a_bits = largest_a_bits.max(bits);
+                    }
+                }
                 for i in 0..n {
                     let a = decode(va, ka, i, "bf16_a")?;
                     let b = decode(vb, kb, i, "bf16_b_math")?;
@@ -893,6 +1022,11 @@ impl BlockCase {
             }),
             math: finish(math_a),
             fp32: finish(a_fp32),
+            bf16_step: measure_bf16_step.then(|| {
+                // The subnormal and lowest normal binades share the same spacing.
+                let exponent = i32::from((largest_a_bits >> 7).max(1));
+                2f64.powi(exponent - 127 - 7)
+            }),
         })
     }
 }
@@ -1011,6 +1145,7 @@ struct Comparison {
     candidate: Option<Candidate>,
     math: Distance,
     fp32: Distance,
+    bf16_step: Option<f64>,
 }
 
 #[derive(Clone, Copy)]

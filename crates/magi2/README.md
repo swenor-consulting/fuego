@@ -41,9 +41,17 @@ fuego-magi2 check-block "$CASE_JSON" "$CASE_SHA256" --attn snap1-block --experts
 
 The case JSON identifies `layer` (0 or 2), `rows`, and five files, each as `{"path":"relative/file","sha256":"…"}`: `bf16_a`, `bf16_b_math`, `fp32`, `pack`, and `pack_manifest`. Keep the case and its files unchanged during the run. Use a single-rank pack with the selected layer and matching weights; take the case digest from the approved run inputs. `snap1` substitutes only the historical exact SDPA kernel. `snap1-block` also restores the historical unfused mHC projection and BF16 unpack-plus-GEMM for small modality slices, while retaining the current stream-mix kernels. These are diagnostic ablations, not a byte-for-byte reconstruction of the snap1 binary. Use a separate comparison with `--experts int8` to change the expert path without changing attention.
 
-The tool reports candidate vs BF16 A, BF16 MATH vs A, and A vs FP32 in execution order. Unobserved candidate taps are named along with the fused kernel and have no candidate distance. Omit `limits` for development measurements; this is not a pass. For a held-out run, include preapproved limits for every visible tap: `{rel_l2,max_abs}` for float taps; `{set_mismatch,max_set_mismatch}` for router IDs. The first limit exceeded fails the command. Do not tune limits after the held-out run. Made-up random inputs do not prove expert-block parity: tokens near the routing boundary can select different experts.
+The tool reports candidate vs BF16 A, BF16 MATH vs A, A vs FP32, and candidate vs FP32 in execution order. Unobserved candidate taps are named along with the fused kernel and have no candidate distance. Omit `limits` for development measurements; this is not a pass. For a held-out run, include preapproved limits for every visible tap: `{rel_l2,max_abs}` for float taps; `{set_mismatch,max_set_mismatch}` for router IDs. Only the comparison against BF16 A affects the verdict. The first limit exceeded fails the command. Do not tune limits after the held-out run. Made-up random inputs do not prove expert-block parity: tokens near the routing boundary can select different experts.
 
 Add `--json` as the last flag for unrounded comparison metrics and a SHA-256 of every visible candidate tap. Compare those hashes across runs to check byte repeatability; fused taps have no candidate hash. JSON receipts contain no capture paths or tensor data.
+
+Before running the candidate, use the CPU-only limits tool with the independently approved SHA-256 of the uncalibrated case. It reads only the three pinned originals for that input, not the pack or a candidate. It records both scatters and sets each limit to 1.25 times the larger scatter. For a BF16 tap, `max_abs` is at least one BF16 step at the largest absolute BF16 A value. Preserve the receipt and approve the new case digest before the held-out run. Keep both case files in the same directory so their relative capture paths do not change.
+
+```sh
+fuego-magi2-original-limits "$CASE_JSON" "$CASE_SHA256" > "$SCATTER_JSON" &&
+    jq -e '.limits' "$SCATTER_JSON" > "$LIMITS_JSON" &&
+    jq --slurpfile limits "$LIMITS_JSON" '.limits = $limits[0]' "$CASE_JSON" > "$CALIBRATED_CASE_JSON"
+```
 
 `fuego-magi2 time-block "$CASE_JSON" "$CASE_SHA256" 53760 --attn exact --experts exact` times one L02 block on one Spark. It repeats captured input rows and their RoPE values; it does not measure a real 53,760-row clip. The receipt contains one untimed warmup, five synchronized wall times, and their median. Repeat with `--experts int8` for the independent approximation. These timings do not establish parity or measure the complete model.
 
