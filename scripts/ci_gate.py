@@ -287,7 +287,8 @@ def proof_input(path, crates):
 
 
 def crate_proof(proven, base):
-    result = dict(proven=None, head=None, base=None, crate=None, changed_paths=None, status="NOT VALID")
+    result = dict(proven=None, head=None, base=None, crate=None, changed_paths=None, status="NOT VALID",
+                  not_checked=["same pull request", "Spark receipt"])
     try:
         for key, ref in (("proven", proven), ("head", "HEAD"), ("base", base)):
             result[key] = git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").strip()

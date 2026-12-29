@@ -1166,6 +1166,7 @@ class TestScript(unittest.TestCase):
         self.assertEqual((result["proven"], result["head"], result["base"], result["crate"]),
                          (proven, self.git("rev-parse", "HEAD"), self.git("rev-parse", "main"), "crates/h3"))
         self.assertEqual(result["changed_paths"], ["CONTRIBUTING.md", "crates/drama3/build.rs", "scripts/ci_gate.py"])
+        self.assertEqual(result["not_checked"], ["same pull request", "Spark receipt"])
 
     def test_crate_proof_refuses_changed_main_inputs(self):
         proven = self.proven_h3(h3_dependencies='[target."cfg(unix)".dev-dependencies]\n'

@@ -102,9 +102,9 @@ It exits 0 only when every gate your diff needs ran and passed. Otherwise it pri
 
 ### Reusing an isolated-crate proof after updating a PR
 
-After updating the branch to include current `main`, run `python3 -I /path/to/trusted-base/scripts/ci_gate.py crate-proof --proven <proven-commit> --base <main-commit>` from the final head. Use the gate from that `main` commit. A Spark proof from an earlier head of this same PR can carry only if the command returns `VALID`: the final head must still be isolated, contain the proven commit, and match its crate, local dependencies, build inputs and proof requirements. Include the two head SHAs, the original Spark proof and the command's full output in the PR. The comparison does not verify that the Spark run happened.
+After updating the branch to include current `main`, run `python3 -I /path/to/trusted-base/scripts/ci_gate.py crate-proof --proven <proven-commit> --base <main-commit>` from the final head. Use the gate from that `main` commit. A Spark proof from an earlier head of this same PR can carry only if the command returns `VALID`: the final head must still be isolated, contain the proven commit, and match its crate, local dependencies, build inputs and proof requirements. Include the two head SHAs, the original Spark proof and the command's full output in the PR.
 
-Review and required CI still run on the exact final head. The reviewer also reads the changes between the proven and final heads. Text-model proofs cannot carry over under this rule.
+`VALID` alone does not authorize carry. Before approval to merge, the reviewer and maintainer must verify that the proven commit was a published head of this PR and that the Spark receipt recorded on this PR names that commit and the required commands. Review and required CI still run on the exact final head. The reviewer also reads the changes between the proven and final heads. Text-model proofs cannot carry over under this rule.
 
 ### H3 isolated-crate proof
 
