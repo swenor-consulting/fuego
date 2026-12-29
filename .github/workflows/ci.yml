@@ -43,6 +43,7 @@ jobs:
           cargo test --locked -p fuego-rdma
           cargo test --locked -p fuego-bundle
           cargo test --locked -p fuego-h3
+          cargo test --locked -p fuego-magi2
 
       - name: Type-check the Rust workspace without CUDA
         env:
@@ -52,6 +53,7 @@ jobs:
           cargo check --locked --workspace
           cargo check --locked -p fuego-kernels --features bundle --test bundle_spark
           cargo check --locked -p fuego-h3 --features cuda --tests
+          cargo check --locked -p fuego-magi2 --features cuda --all-targets
 
       - name: Test Fuego and Fuego Model pure Rust logic
         env:

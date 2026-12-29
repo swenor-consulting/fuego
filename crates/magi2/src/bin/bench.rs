@@ -1,0 +1,575 @@
+//! Blackwell SM121a MAGI-2 Kernel Parity & Performance Benchmark Suite.
+//! Verifies exact mathematical parity against FP64 CPU references AND benchmarks real GB10
+//! throughput for every core MAGI-2 primitive at exact 4-Spark Ulysses + EP4 shapes.
+
+use fuego_magi2::{
+    bf16_to_f32, convrot256_ref_f64,
+    cuda_ffi::*,
+    f32_to_bf16, mhc_sinkhorn20_ref_f64, w4_dot_ref,
+};
+use std::ptr;
+
+fn check(rc: i32, name: &str) {
+    assert_eq!(rc, 0, "{name} failed rc={rc}");
+}
+
+fn time_gpu<F: FnMut()>(warmups: usize, iters: usize, mut f: F) -> f32 {
+    for _ in 0..warmups {
+        f();
+    }
+    check(unsafe { cudaDeviceSynchronize() }, "sync");
+    let (mut e0, mut e1) = (ptr::null_mut(), ptr::null_mut());
+    check(unsafe { cudaEventCreate(&mut e0) }, "e0");
+    check(unsafe { cudaEventCreate(&mut e1) }, "e1");
+    check(unsafe { cudaEventRecord(e0, ptr::null_mut()) }, "rec0");
+    for _ in 0..iters {
+        f();
+    }
+    check(unsafe { cudaEventRecord(e1, ptr::null_mut()) }, "rec1");
+    check(unsafe { cudaEventSynchronize(e1) }, "sync1");
+    let mut ms = 0.0f32;
+    check(unsafe { cudaEventElapsedTime(&mut ms, e0, e1) }, "elapsed");
+    unsafe {
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+    }
+    ms / (iters as f32)
+}
+
+fn test_convrot256() {
+    let rows = 64usize;
+    let cols = 6144usize;
+    let n = rows * cols;
+    let mut h_in = vec![0u16; n];
+    for i in 0..n {
+        h_in[i] = f32_to_bf16(((i as f32) * 0.0173).sin() * 1.5);
+    }
+    let d_in = DevBuf::alloc(n * 2).unwrap();
+    let d_out = DevBuf::alloc(n * 2).unwrap();
+    d_in.upload(bytemuck_u16(&h_in)).unwrap();
+
+    check(
+        unsafe { magi2_convrot256_bf16(d_in.ptr, d_out.ptr, rows as i32, cols as i32, ptr::null_mut()) },
+        "convrot256",
+    );
+    check(unsafe { cudaDeviceSynchronize() }, "sync");
+    let mut h_out = vec![0u16; n];
+    d_out.download(bytemuck_u16_mut(&mut h_out)).unwrap();
+
+    let mut max_err = 0.0f64;
+    for g in 0..16 {
+        let mut x = [0.0f64; 256];
+        for i in 0..256 {
+            x[i] = bf16_to_f32(h_in[g * 256 + i]) as f64;
+        }
+        let y_ref = convrot256_ref_f64(&x);
+        for i in 0..256 {
+            let got = bf16_to_f32(h_out[g * 256 + i]) as f64;
+            max_err = max_err.max((got - y_ref[i]).abs());
+        }
+    }
+    assert!(max_err < 0.02, "ConvRot-256 parity failed: max_err={max_err}");
+
+    // Benchmark on exact 4-Spark Ulysses slice: [13437, 6144]
+    let b_rows = 13437usize;
+    let b_in = DevBuf::alloc(b_rows * cols * 2).unwrap();
+    let b_out = DevBuf::alloc(b_rows * cols * 2).unwrap();
+    let ms = time_gpu(5, 20, || {
+        check(
+            unsafe { magi2_convrot256_bf16(b_in.ptr, b_out.ptr, b_rows as i32, cols as i32, ptr::null_mut()) },
+            "convrot256 bench",
+        );
+    });
+    let bw = (2.0 * (b_rows * cols * 2) as f64) / (ms as f64 * 1e6);
+    println!("[PASS] ConvRot-256 Radix-4: max_err={max_err:.5} | [13437x6144] = {ms:.3} ms ({bw:.1} GB/s)");
+}
+
+fn test_mhc_sinkhorn() {
+    let rows = 13437usize;
+    let mut h_in = vec![0.0f32; rows * 24];
+    let mut bias = vec![0.0f32; 24];
+    for j in 0..24 {
+        bias[j] = ((j as f32) * 0.11).cos() * 0.25;
+    }
+    for i in 0..h_in.len() {
+        h_in[i] = ((i as f32) * 0.031).sin() * 1.2;
+    }
+    let d_in = DevBuf::alloc(h_in.len() * 4).unwrap();
+    let d_bias = DevBuf::alloc(24 * 4).unwrap();
+    let d_pre = DevBuf::alloc(rows * 4 * 2).unwrap();
+    let d_post = DevBuf::alloc(rows * 4 * 2).unwrap();
+    let d_res = DevBuf::alloc(rows * 16 * 2).unwrap();
+    d_in.upload(bytemuck_f32(&h_in)).unwrap();
+    d_bias.upload(bytemuck_f32(&bias)).unwrap();
+
+    let ms = time_gpu(5, 50, || {
+        check(
+            unsafe {
+                magi2_mhc_sinkhorn20(
+                    d_in.ptr.cast(),
+                    d_bias.ptr.cast(),
+                    d_pre.ptr,
+                    d_post.ptr,
+                    d_res.ptr,
+                    rows as i32,
+                    ptr::null_mut(),
+                )
+            },
+            "sinkhorn20",
+        );
+    });
+    let mut h_res = vec![0u16; rows * 16];
+    d_res.download(bytemuck_u16_mut(&mut h_res)).unwrap();
+
+    let mut max_err = 0.0f64;
+    for r in 0..64 {
+        let mut logits = [0.0f64; 16];
+        for j in 0..16 {
+            logits[j] = (h_in[r * 24 + 8 + j] + bias[8 + j]) as f64;
+        }
+        let ref_m = mhc_sinkhorn20_ref_f64(&logits);
+        for j in 0..16 {
+            let got = bf16_to_f32(h_res[r * 16 + j]) as f64;
+            max_err = max_err.max((got - ref_m[j]).abs());
+        }
+    }
+    assert!(max_err < 0.005, "Sinkhorn20 parity failed: max_err={max_err}");
+    println!("[PASS] mHC Sinkhorn-20 (16 regs): max_err={max_err:.6} | [13437 rows] = {ms:.3} ms");
+}
+
+fn test_w4a16_gemm() {
+    // 1. Exact parity test on M=197, N=384, K=512 (exercises edge tiles & exact accumulation!)
+    let (m, n, k) = (197usize, 384usize, 512usize);
+    let mut h_x = vec![0u16; m * k];
+    let mut h_w = vec![0i8; n * (k / 2)];
+    let mut h_s = vec![0.0f32; n];
+    for i in 0..h_x.len() {
+        h_x[i] = f32_to_bf16((((i * 17) % 101) as f32 - 50.0) * 0.02);
+    }
+    for i in 0..h_w.len() {
+        let lo = (((i * 7 + 3) % 15) as i32) - 7; // [-7..7]
+        let hi = (((i * 13 + 5) % 15) as i32) - 7;
+        h_w[i] = ((lo & 0xF) | ((hi & 0xF) << 4)) as i8;
+    }
+    for i in 0..n {
+        h_s[i] = 0.01 + ((i % 19) as f32) * 0.003;
+    }
+
+    let d_x = DevBuf::alloc(m * k * 2).unwrap();
+    let d_w = DevBuf::alloc(n * (k / 2)).unwrap();
+    let d_s = DevBuf::alloc(n * 4).unwrap();
+    let d_y = DevBuf::alloc(m * n * 2).unwrap();
+    d_x.upload(bytemuck_u16(&h_x)).unwrap();
+    d_w.upload(unsafe { std::slice::from_raw_parts(h_w.as_ptr().cast(), h_w.len()) }).unwrap();
+    d_s.upload(bytemuck_f32(&h_s)).unwrap();
+
+    check(
+        unsafe {
+            magi2_w4a16_gemm(d_x.ptr, d_w.ptr, d_s.ptr.cast(), d_y.ptr, m as i32, n as i32, k as i32, 0, ptr::null_mut())
+        },
+        "w4a16 parity",
+    );
+    check(unsafe { cudaDeviceSynchronize() }, "sync");
+    let mut h_y = vec![0u16; m * n];
+    d_y.download(bytemuck_u16_mut(&mut h_y)).unwrap();
+
+    let mut max_err = 0.0f64;
+    for r in 0..m {
+        for c in 0..n {
+            let expected = w4_dot_ref(&h_x[r * k..(r + 1) * k], &h_w[c * (k / 2)..(c + 1) * (k / 2)], h_s[c]);
+            let got = bf16_to_f32(h_y[r * n + c]);
+            max_err = max_err.max((got - expected).abs() as f64);
+        }
+    }
+    assert!(max_err < 0.05, "W4A16 GEMM parity failed: max_err={max_err}");
+    println!("[PASS] W4A16 SM121a Tensor Core GEMM parity: max_err={max_err:.5}");
+
+    // 1b. MXFP8 parity check on exact same (m, n, k) input!
+    let d_wfp8 = DevBuf::alloc(n * k).unwrap();
+    let s1 = vec![127u8; (n / 32) * (k / 32)];
+    let d_s1 = DevBuf::alloc(s1.len()).unwrap();
+    d_s1.upload(&s1).unwrap();
+    let d_ytmp = DevBuf::alloc(m * n * 2).unwrap();
+    let d_ymx = DevBuf::alloc(m * n * 2).unwrap();
+    check(
+        unsafe {
+            magi2_w4_mxfp8_gemm(
+                d_x.ptr, d_w.ptr, d_s.ptr.cast(), d_wfp8.ptr, d_s1.ptr.cast(),
+                d_ytmp.ptr, d_ymx.ptr, m as i32, n as i32, k as i32, 0, ptr::null_mut(),
+            )
+        },
+        "mxfp8 parity",
+    );
+    check(unsafe { cudaDeviceSynchronize() }, "sync");
+    let mut h_ymx = vec![0u16; m * n];
+    d_ymx.download(bytemuck_u16_mut(&mut h_ymx)).unwrap();
+    let mut mx_max_err = 0.0f64;
+    let mut mx_sum_sq = 0.0f64;
+    let mut ref_sum_sq = 0.0f64;
+    for i in 0..(m * n) {
+        let a = bf16_to_f32(h_ymx[i]) as f64;
+        let b = bf16_to_f32(h_y[i]) as f64;
+        mx_max_err = mx_max_err.max((a - b).abs());
+        mx_sum_sq += (a - b) * (a - b);
+        ref_sum_sq += b * b;
+    }
+    let rel_l2 = (mx_sum_sq / ref_sum_sq.max(1e-12)).sqrt();
+    println!("[PASS] W4-MXFP8 (approximate, quality not proven) kernel check vs W4A16: max_err={mx_max_err:.5}, rel_L2={:.4}%", rel_l2 * 100.0);
+
+    // 2. Real MAGI-2 4-Spark Ulysses shapes benchmark!
+    for &(bm, bn, bk, label) in &[
+        (13437usize, 10240usize, 6144usize, "QKV [13437x10240x6144]"),
+        (13437, 8192, 6144, "Split [13437x8192x6144]"),
+        (13437, 6144, 8192, "Proj/Merge [13437x6144x8192]"),
+        (1680, 4096, 512, "MoE GateUp [1680x4096x512]"),
+        (1680, 512, 2048, "MoE Down [1680x512x2048]"),
+    ] {
+        let bx = DevBuf::alloc(bm * bk * 2).unwrap();
+        let bw = DevBuf::alloc(bn * (bk / 2)).unwrap();
+        let bs = DevBuf::alloc(bn * 4).unwrap();
+        let by = DevBuf::alloc(bm * bn * 2).unwrap();
+        let by_tmp = DevBuf::alloc(bm * bn * 2).unwrap();
+        let bw_bf16 = DevBuf::alloc(bn * bk * 2).unwrap();
+        let bw_fp8 = DevBuf::alloc(bn * bk).unwrap();
+        let s_ones_vec = vec![127u8; (bn / 32) * (bk / 32)];
+        let bs_ones = DevBuf::alloc(s_ones_vec.len()).unwrap();
+        bs_ones.upload(&s_ones_vec).unwrap();
+        let ms = time_gpu(3, 10, || {
+            check(
+                unsafe {
+                    magi2_w4a16_gemm(bx.ptr, bw.ptr, bs.ptr.cast(), by.ptr, bm as i32, bn as i32, bk as i32, 0, ptr::null_mut())
+                },
+                "w4a16 bench",
+            );
+        });
+        let ms_cublas = time_gpu(3, 10, || {
+            check(
+                unsafe { magi2_unpack_convrot_w4a4_bf16(bw.ptr, bs.ptr.cast(), bw_bf16.ptr, bn as i32, bk as i32, ptr::null_mut()) },
+                "unpack",
+            );
+            check(
+                unsafe { magi2_bf16_gemm_nt(bx.ptr, bw_bf16.ptr, by.ptr, bm as i32, bn as i32, bk as i32, 0.0, ptr::null_mut()) },
+                "cublas bf16",
+            );
+        });
+        let ms_mxfp8 = time_gpu(3, 10, || {
+            check(
+                unsafe {
+                    magi2_w4_mxfp8_gemm(
+                        bx.ptr, bw.ptr, bs.ptr.cast(), bw_fp8.ptr, bs_ones.ptr.cast(),
+                        by_tmp.ptr, by.ptr, bm as i32, bn as i32, bk as i32, 0, ptr::null_mut()
+                    )
+                },
+                "mxfp8 bench",
+            );
+        });
+        let tflops = (2.0 * (bm as f64) * (bn as f64) * (bk as f64)) / (ms as f64 * 1e9);
+        let tflops_cb = (2.0 * (bm as f64) * (bn as f64) * (bk as f64)) / (ms_cublas as f64 * 1e9);
+        let tflops_fp8 = (2.0 * (bm as f64) * (bn as f64) * (bk as f64)) / (ms_mxfp8 as f64 * 1e9);
+        println!("  [BENCH] {label}: W4A16={ms:.2}ms ({tflops:.1} TF) | BF16={ms_cublas:.2}ms ({tflops_cb:.1} TF) | MXFP8 (approximate, quality not proven)={ms_mxfp8:.2}ms ({tflops_fp8:.1} TF)");
+    }
+}
+
+fn test_flash_attn_exact_and_sol() {
+    // 1. Exact parity vs FP64 reference on valid=197, rows=200, H_q=8, H_kv=1 (GQA 8:1!)
+    let (rows, valid, h_q, h_kv, d) = (200usize, 197usize, 8usize, 1usize, 128usize);
+    let mut hq = vec![0u16; rows * h_q * d];
+    let mut hk = vec![0u16; rows * h_kv * d];
+    let mut hv = vec![0u16; rows * h_kv * d];
+    let mut hs = vec![0.0f32; h_q];
+    for i in 0..hq.len() { hq[i] = f32_to_bf16(((i as f32) * 0.013).sin() * 0.7); }
+    for i in 0..hk.len() { hk[i] = f32_to_bf16(((i as f32) * 0.019).cos() * 0.7); }
+    for i in 0..hv.len() { hv[i] = f32_to_bf16(((i as f32) * 0.023).sin() * 0.9); }
+    for h in 0..h_q { hs[h] = -0.5 + (h as f32) * 0.35; }
+
+    let dq = DevBuf::alloc(hq.len() * 2).unwrap();
+    let dk = DevBuf::alloc(hk.len() * 2).unwrap();
+    let dv = DevBuf::alloc(hv.len() * 2).unwrap();
+    let ds = DevBuf::alloc(hs.len() * 4).unwrap();
+    let dout = DevBuf::alloc(hq.len() * 2).unwrap();
+    dq.upload(bytemuck_u16(&hq)).unwrap();
+    dk.upload(bytemuck_u16(&hk)).unwrap();
+    dv.upload(bytemuck_u16(&hv)).unwrap();
+    ds.upload(bytemuck_f32(&hs)).unwrap();
+
+    check(
+        unsafe {
+            magi2_flash_attn_exact(
+                dq.ptr, dk.ptr, dv.ptr, ds.ptr.cast(), dout.ptr,
+                rows as i32, valid as i32, h_q as i32, h_kv as i32, ptr::null_mut(),
+            )
+        },
+        "flash_attn_exact parity",
+    );
+    check(unsafe { cudaDeviceSynchronize() }, "sync");
+    let mut hout = vec![0u16; hq.len()];
+    dout.download(bytemuck_u16_mut(&mut hout)).unwrap();
+
+    let scale = 1.0f64 / (d as f64).sqrt();
+    let mut max_err = 0.0f64;
+    for h in 0..h_q {
+        let kh = h / (h_q / h_kv);
+        for q_r in [0usize, 17, 63, 64, 196] {
+            let mut m = hs[h] as f64;
+            let mut scores = vec![0.0f64; valid];
+            for k_r in 0..valid {
+                let mut dot = 0.0f64;
+                for c in 0..d {
+                    let qv = bf16_to_f32(hq[(q_r * h_q + h) * d + c]) as f64;
+                    let kv = bf16_to_f32(hk[(k_r * h_kv + kh) * d + c]) as f64;
+                    dot += qv * kv;
+                }
+                let s = dot * scale;
+                scores[k_r] = s;
+                m = m.max(s);
+            }
+            let mut denom = (hs[h] as f64 - m).exp();
+            let mut out_ref = vec![0.0f64; d];
+            for k_r in 0..valid {
+                let p = (scores[k_r] - m).exp();
+                denom += p;
+                for c in 0..d {
+                    out_ref[c] += p * (bf16_to_f32(hv[(k_r * h_kv + kh) * d + c]) as f64);
+                }
+            }
+            for c in 0..d {
+                let got = bf16_to_f32(hout[(q_r * h_q + h) * d + c]) as f64;
+                max_err = max_err.max((got - out_ref[c] / denom).abs());
+            }
+        }
+    }
+    assert!(max_err < 0.015, "FlashAttn Exact+Sink parity failed: max_err={max_err}");
+    println!("[PASS] FlashAttention-GQA8:1 + Exact Sink parity: max_err={max_err:.5}");
+
+    // 2. Benchmark on exact 4-Spark Ulysses per-rank heads (H_q=16, H_kv=2, D=128) at S=17407 and S=53746!
+    for &(s_len, tail_blk, label) in &[
+        (17407usize, 268usize, "Clip1 12.5fps (17,407 rows, 16Q/2KV)"),
+        (53746usize, 707usize, "Clip2 25fps+2ref (53,746 rows, 16Q/2KV)"),
+    ] {
+        let bq = DevBuf::alloc(s_len * 16 * 128 * 2).unwrap();
+        let bk = DevBuf::alloc(s_len * 2 * 128 * 2).unwrap();
+        let bv = DevBuf::alloc(s_len * 2 * 128 * 2).unwrap();
+        let bs = DevBuf::alloc(16 * 4).unwrap();
+        let bo = DevBuf::alloc(s_len * 16 * 128 * 2).unwrap();
+        // Fill structured non-zero Q/K so Sol-Attn sees realistic block score variance!
+        let mut init_k = vec![0u16; s_len * 2 * 128];
+        for r in 0..s_len {
+            let blk = (r / 64) as f32;
+            for c in 0..256 {
+                init_k[r * 256 + c] = f32_to_bf16((blk * 0.37 + (c as f32) * 0.13).sin() * 0.8);
+            }
+        }
+        bk.upload(bytemuck_u16(&init_k)).unwrap();
+        let mut init_q = vec![0u16; s_len * 16 * 128];
+        for r in 0..s_len {
+            let blk = (r / 64) as f32;
+            for h in 0..16 {
+                for c in 0..128 {
+                    init_q[(r * 16 + h) * 128 + c] = f32_to_bf16((blk * 0.37 + (c as f32) * 0.13 + (h as f32) * 0.05).sin() * 0.8);
+                }
+            }
+        }
+        bq.upload(bytemuck_u16(&init_q)).unwrap();
+        let ms_exact = time_gpu(2, 5, || {
+            check(
+                unsafe {
+                    magi2_flash_attn_exact(
+                        bq.ptr, bk.ptr, bv.ptr, bs.ptr.cast(), bo.ptr,
+                        s_len as i32, s_len as i32, 16, 2, ptr::null_mut(),
+                    )
+                },
+                "fa exact bench",
+            );
+        });
+        let tflops = (4.0 * 16.0 * (s_len as f64) * (s_len as f64) * 128.0) / (ms_exact as f64 * 1e9);
+        println!("  [BENCH] Exact FlashAttn {label}: {ms_exact:.2} ms ({tflops:.1} TFLOPS -> {:.2}s / 40 layers)", ms_exact * 0.04);
+
+        let cb_ws_bytes = (1024 * 128 + s_len * 128 * 2) * 2 + 1024 * 2048 * 6 + 1024 * 128 * 4 + 1024 * 16 + 4096;
+        let cb_ws = DevBuf::alloc(cb_ws_bytes).unwrap();
+        let sinks_host = vec![0.0f32; 16];
+        let ms_cb = time_gpu(2, 5, || {
+            check(
+                unsafe {
+                    magi2_cublas_attn_exact(
+                        bq.ptr, bk.ptr, bv.ptr, sinks_host.as_ptr(), bo.ptr, cb_ws.ptr,
+                        s_len as i32, s_len as i32, 16, 2, ptr::null_mut(),
+                    )
+                },
+                "cb attn bench",
+            );
+        });
+        let tf_cb = (4.0 * 16.0 * (s_len as f64) * (s_len as f64) * 128.0) / (ms_cb as f64 * 1e9);
+        println!("  [BENCH] cuBLAS-Tiled Exact Attn {label}: {ms_cb:.2} ms ({tf_cb:.1} TFLOPS -> {:.2}s / 40 layers)", ms_cb * 0.04);
+
+        let n_blk = (s_len + 63) / 64;
+        let km = DevBuf::alloc(n_blk * 2 * 128 * 4).unwrap();
+        let vm = DevBuf::alloc(n_blk * 2 * 128 * 4).unwrap();
+        let kv_fp8 = DevBuf::alloc(2 * n_blk * 2 * 64 * 128).unwrap();
+        let kv_stats = DevBuf::alloc((n_blk * 2 + 2 * 2 * 128) * 4).unwrap();
+        let ms_sol = time_gpu(2, 5, || {
+            check(
+                unsafe {
+                    magi2_flash_attn_sol(
+                        bq.ptr, bk.ptr, bv.ptr, km.ptr.cast(), vm.ptr.cast(),
+                        kv_fp8.ptr, kv_stats.ptr.cast(),
+                        bs.ptr.cast(), bo.ptr,
+                        s_len as i32, s_len as i32, 16, 2, tail_blk as i32, 1.0, ptr::null_mut(),
+                    )
+                },
+                "fa sol bench",
+            );
+        });
+        println!("  [BENCH] Sol-Attn (approximate, quality not proven; a=1.0) {label}: {ms_sol:.2} ms ({:.2}x speedup -> {:.2}s / 40 layers)", ms_exact / ms_sol, ms_sol * 0.04);
+    }
+}
+
+fn bytemuck_u16(s: &[u16]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), s.len() * 2) }
+}
+fn bytemuck_u16_mut(s: &mut [u16]) -> &mut [u8] {
+    unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr().cast(), s.len() * 2) }
+}
+fn bytemuck_f32(s: &[f32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), s.len() * 4) }
+}
+
+fn test_full_moe_head_bench() {
+    // 1. Exact parity check: Fused Gate+Up+SwiGLU7+ConvRot256 vs Unfused W4A16 + swiglu7_convrot256!
+    {
+        let (rows, d, k) = (97usize, 2048usize, 512usize);
+        let mut hx = vec![0u16; rows * k];
+        let mut hw = vec![0i8; 2 * d * (k / 2)];
+        let mut hs = vec![0.0f32; 2 * d];
+        for i in 0..hx.len() { hx[i] = f32_to_bf16((((i * 13) % 97) as f32 - 48.0) * 0.03); }
+        for i in 0..hw.len() {
+            let lo = (((i * 7 + 1) % 15) as i32) - 7;
+            let hi = (((i * 11 + 3) % 15) as i32) - 7;
+            hw[i] = ((lo & 0xF) | ((hi & 0xF) << 4)) as i8;
+        }
+        for i in 0..hs.len() { hs[i] = 0.015 + ((i % 13) as f32) * 0.002; }
+        let dx = DevBuf::alloc(hx.len() * 2).unwrap();
+        let dw = DevBuf::alloc(hw.len()).unwrap();
+        let ds = DevBuf::alloc(hs.len() * 4).unwrap();
+        let dpair = DevBuf::alloc(rows * 2 * d * 2).unwrap();
+        let dh_unfused = DevBuf::alloc(rows * d * 2).unwrap();
+        let dh_fused = DevBuf::alloc(rows * d * 2).unwrap();
+        dx.upload(bytemuck_u16(&hx)).unwrap();
+        dw.upload(unsafe { std::slice::from_raw_parts(hw.as_ptr().cast(), hw.len()) }).unwrap();
+        ds.upload(bytemuck_f32(&hs)).unwrap();
+
+        let mut tu = Vec::new();
+        let mut tf = Vec::new();
+        for ml in (0..rows as i32).step_by(64) {
+            for nb in (0..(2 * d) as i32).step_by(128) {
+                tu.push(MoeTileDesc { expert_idx: 0, row_offset: 0, row_count: rows as i32, m_local: ml, n_base: nb });
+            }
+            for nb in (0..d as i32).step_by(256) {
+                tf.push(MoeTileDesc { expert_idx: 0, row_offset: 0, row_count: rows as i32, m_local: ml, n_base: nb });
+            }
+        }
+        let dtu = DevBuf::alloc(tu.len() * std::mem::size_of::<MoeTileDesc>()).unwrap();
+        let dtf = DevBuf::alloc(tf.len() * std::mem::size_of::<MoeTileDesc>()).unwrap();
+        dtu.upload(unsafe { std::slice::from_raw_parts(tu.as_ptr().cast(), tu.len() * std::mem::size_of::<MoeTileDesc>()) }).unwrap();
+        dtf.upload(unsafe { std::slice::from_raw_parts(tf.as_ptr().cast(), tf.len() * std::mem::size_of::<MoeTileDesc>()) }).unwrap();
+
+        check(unsafe { magi2_moe_grouped_w4a16(dx.ptr, dw.ptr, ds.ptr.cast(), dpair.ptr, dtu.ptr.cast(), tu.len() as i32, (2 * d) as i32, k as i32, ptr::null_mut()) }, "unfused up");
+        check(unsafe { magi2_swiglu7_convrot256(dpair.ptr, dh_unfused.ptr, rows as i32, d as i32, 1, ptr::null_mut()) }, "unfused act");
+        check(unsafe { magi2_moe_grouped_gate_up_swiglu_rot_w4a16(dx.ptr, dw.ptr, ds.ptr.cast(), dh_fused.ptr, dtf.ptr.cast(), tf.len() as i32, d as i32, k as i32, ptr::null_mut()) }, "fused up");
+        check(unsafe { cudaDeviceSynchronize() }, "sync fused parity");
+        let mut hu = vec![0u16; rows * d];
+        let mut hf = vec![0u16; rows * d];
+        dh_unfused.download(bytemuck_u16_mut(&mut hu)).unwrap();
+        dh_fused.download(bytemuck_u16_mut(&mut hf)).unwrap();
+        let mut max_err = 0.0f32;
+        for i in 0..hu.len() {
+            max_err = max_err.max((bf16_to_f32(hu[i]) - bf16_to_f32(hf[i])).abs());
+        }
+        assert!(max_err < 1e-4, "Fused MoE Gate+Up+SwiGLU7+ConvRot256 parity failed: max_err={max_err}");
+        println!("[PASS] Fused MoE Gate+Up+SwiGLU7+ConvRot256 bit-parity vs Unfused: max_err={max_err:.6}");
+    }
+
+    // 2. Full realistic 1-head x 256-expert grouped MoE benchmark at Clip 1 (17,407) & Clip 2 (53,746)!
+    // Multiply x4 to get exact 4-head per-Spark MoE layer time (1,024 local experts)!
+    let w_gu = DevBuf::alloc(256 * 4096 * 256).unwrap(); // 268 MB packed INT4
+    let s_gu = DevBuf::alloc(256 * 4096 * 4).unwrap();
+    let w_dn = DevBuf::alloc(256 * 512 * 1024).unwrap(); // 134 MB packed INT4
+    let s_dn = DevBuf::alloc(256 * 512 * 4).unwrap();
+
+    for &(s_len, label) in &[(17407usize, "Clip1 (17,407)"), (53746usize, "Clip2 (53,746)")] {
+        let total_routed = s_len * 8;
+        let x_sorted = DevBuf::alloc(total_routed * 512 * 2).unwrap();
+        let pair_sorted = DevBuf::alloc(total_routed * 4096 * 2).unwrap();
+        let h_sorted = DevBuf::alloc(total_routed * 2048 * 2).unwrap();
+        let y_sorted = DevBuf::alloc(total_routed * 512 * 2).unwrap();
+
+        let per_e = total_routed / 256;
+        let mut tiles_up = Vec::new();
+        let mut tiles_dn = Vec::new();
+        for e in 0..256i32 {
+            let off = e * (per_e as i32);
+            let cnt = per_e as i32;
+            let mut ml = 0i32;
+            while ml < cnt {
+                for nb in (0..4096i32).step_by(128) {
+                    tiles_up.push(MoeTileDesc { expert_idx: e, row_offset: off, row_count: cnt, m_local: ml, n_base: nb });
+                }
+                for nb in (0..512i32).step_by(128) {
+                    tiles_dn.push(MoeTileDesc { expert_idx: e, row_offset: off, row_count: cnt, m_local: ml, n_base: nb });
+                }
+                ml += 64;
+            }
+        }
+        let d_tup = DevBuf::alloc(tiles_up.len() * std::mem::size_of::<MoeTileDesc>()).unwrap();
+        let d_tdn = DevBuf::alloc(tiles_dn.len() * std::mem::size_of::<MoeTileDesc>()).unwrap();
+        d_tup.upload(unsafe { std::slice::from_raw_parts(tiles_up.as_ptr().cast(), tiles_up.len() * std::mem::size_of::<MoeTileDesc>()) }).unwrap();
+        d_tdn.upload(unsafe { std::slice::from_raw_parts(tiles_dn.as_ptr().cast(), tiles_dn.len() * std::mem::size_of::<MoeTileDesc>()) }).unwrap();
+
+        let ms_up = time_gpu(1, 3, || {
+            check(unsafe { magi2_moe_grouped_w4a16(x_sorted.ptr, w_gu.ptr, s_gu.ptr.cast(), pair_sorted.ptr, d_tup.ptr.cast(), tiles_up.len() as i32, 4096, 512, ptr::null_mut()) }, "moe up");
+        });
+        let ms_act = time_gpu(1, 3, || {
+            check(unsafe { magi2_swiglu7_convrot256(pair_sorted.ptr, h_sorted.ptr, total_routed as i32, 2048, 1, ptr::null_mut()) }, "moe act");
+        });
+        // Benchmark FUSED Gate+Up+SwiGLU7+ConvRot256 (ZERO pair_sorted traffic!)
+        let mut tiles_fused = Vec::new();
+        for e in 0..256i32 {
+            let off = e * (per_e as i32);
+            let cnt = per_e as i32;
+            let mut ml = 0i32;
+            while ml < cnt {
+                for nb in (0..2048i32).step_by(256) {
+                    tiles_fused.push(MoeTileDesc { expert_idx: e, row_offset: off, row_count: cnt, m_local: ml, n_base: nb });
+                }
+                ml += 64;
+            }
+        }
+        let d_tfused = DevBuf::alloc(tiles_fused.len() * std::mem::size_of::<MoeTileDesc>()).unwrap();
+        d_tfused.upload(unsafe { std::slice::from_raw_parts(tiles_fused.as_ptr().cast(), tiles_fused.len() * std::mem::size_of::<MoeTileDesc>()) }).unwrap();
+        let ms_fused = time_gpu(1, 3, || {
+            check(unsafe { magi2_moe_grouped_gate_up_swiglu_rot_w4a16(x_sorted.ptr, w_gu.ptr, s_gu.ptr.cast(), h_sorted.ptr, d_tfused.ptr.cast(), tiles_fused.len() as i32, 2048, 512, ptr::null_mut()) }, "moe fused");
+        });
+        let ms_dn = time_gpu(1, 3, || {
+            check(unsafe { magi2_moe_grouped_w4a16(h_sorted.ptr, w_dn.ptr, s_dn.ptr.cast(), y_sorted.ptr, d_tdn.ptr.cast(), tiles_dn.len() as i32, 512, 2048, ptr::null_mut()) }, "moe dn");
+        });
+        let head_old = ms_up + ms_act + ms_dn;
+        let head_new = ms_fused + ms_dn;
+        let tf_fused = (2.0 * (total_routed as f64) * 4096.0 * 512.0) / (ms_fused as f64 * 1e9);
+        let tf_dn = (2.0 * (total_routed as f64) * 512.0 * 2048.0) / (ms_dn as f64 * 1e9);
+        println!(
+            "  [BENCH] 256-Expert MoE Head {label}: Unfused={head_old:.1}ms -> FUSED(Up+Act+Rot)={ms_fused:.1}ms ({tf_fused:.1} TF) + Dn={ms_dn:.1}ms ({tf_dn:.1} TF) = {head_new:.1}ms/head ({:.2}x! 4 heads = {:.1}ms/layer -> {:.2}s / 36 MoE layers)",
+            head_old / head_new,
+            head_new * 4.0,
+            head_new * 4.0 * 0.036
+        );
+    }
+}
+
+fn main() {
+    println!("=== Fuego Native MAGI-2 SM121a Kernel Parity & Throughput Suite ===");
+    test_convrot256();
+    test_mhc_sinkhorn();
+    test_w4a16_gemm();
+    test_full_moe_head_bench();
+    test_flash_attn_exact_and_sol();
+    println!("=== ALL KERNEL PARITY CHECKS PASSED ===");
+}

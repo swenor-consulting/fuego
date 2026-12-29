@@ -395,6 +395,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuego-magi2"
+version = "0.2.0"
+dependencies = [
+ "fuego-bundle",
+ "fuego-kernels",
+ "fuego-rdma",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "fuego-model"
 version = "0.2.0"
 dependencies = [
