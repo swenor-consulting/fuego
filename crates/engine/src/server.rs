@@ -2640,13 +2640,52 @@ impl ActiveSeq {
     }
 }
 
-fn remove_abandoned_muse(active: &mut Vec<ActiveSeq>, slot_busy: &mut [bool]) -> usize {
-    let mut removed = 0;
+struct MuseReuse {
+    sequence: Vec<u32>,
+    cached_prefix: usize,
+    cache_salt: Option<String>,
+}
+
+struct MuseCleanup {
+    removed: usize,
+    slot0_reuse: Option<MuseReuse>,
+}
+
+fn cleanup_abandoned_muse(active: &mut Vec<ActiveSeq>, slot_busy: &mut [bool]) -> MuseCleanup {
+    let mut cleanup = MuseCleanup { removed: 0, slot0_reuse: None };
     let mut i = 0;
     while i < active.len() {
         if active[i].is_abandoned() {
             let seq = active.remove(i);
-            slot_busy[seq.slot_id] = false;
+            let slot_id = seq.slot_id;
+            if slot_id == 0 && seq.committed_seq.len() == seq.kv_len {
+                cleanup.slot0_reuse = Some(MuseReuse {
+                    sequence: seq.committed_seq,
+                    cached_prefix: seq.cached_prefix,
+                    cache_salt: seq.cache_salt,
+                });
+            }
+            slot_busy[slot_id] = false;
+            cleanup.removed += 1;
+        } else {
+            i += 1;
+        }
+    }
+    cleanup
+}
+
+fn remove_abandoned_prefilling_muse(
+    prefilling: &mut Vec<PrefillingSeq>,
+    slot_busy: &mut [bool],
+) -> usize {
+    let mut removed = 0;
+    let mut i = 0;
+    while i < prefilling.len() {
+        if prefilling[i].stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+            || prefilling[i].reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
+        {
+            let p = prefilling.remove(i);
+            slot_busy[p.slot_id] = false;
             removed += 1;
         } else {
             i += 1;
@@ -2696,6 +2735,21 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
 
         // An abandoned exclusive job would otherwise hold up everything behind it for its whole run.
         pending.retain(|job| !job.is_abandoned());
+
+        // Free abandoned slots before admitting this pass's drained jobs. Slot 0's completed
+        // prefix is saved before removal so a same-pass replacement can reuse it.
+        let cleanup = cleanup_abandoned_muse(&mut active, &mut slot_busy);
+        if let Some(reuse) = cleanup.slot0_reuse {
+            worker.set_cached_sequence(reuse.sequence, reuse.cached_prefix, reuse.cache_salt);
+        }
+        let removed_prefilling = remove_abandoned_prefilling_muse(&mut prefilling, &mut slot_busy);
+        if cleanup.removed + removed_prefilling > 0 {
+            eprintln!(
+                "[fuego] cancelled {} Muse request(s) before admission",
+                cleanup.removed + removed_prefilling
+            );
+        }
+
         // Stable, so equal priorities keep their arrival order.
         pending.make_contiguous().sort_by(|a, b| b.priority.cmp(&a.priority));
 
@@ -2798,17 +2852,9 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
         // By default drains admitted prefills before batched decode to minimize burst TTFT (set FUEGO_MUSE_INTERLEAVE_PREFILL=1
         // to interleave 1 decode step per prefill chunk).
         while !prefilling.is_empty() {
-            let mut i = 0;
-            while i < prefilling.len() {
-                let abandoned = prefilling[i].stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
-                    || prefilling[i].reply_tx.as_ref().is_some_and(|tx| tx.is_closed());
-                if abandoned {
-                    let p = prefilling.remove(i);
-                    slot_busy[p.slot_id] = false;
-                    eprintln!("[fuego] cancelled Muse request during prefill");
-                } else {
-                    i += 1;
-                }
+            let removed = remove_abandoned_prefilling_muse(&mut prefilling, &mut slot_busy);
+            if removed > 0 {
+                eprintln!("[fuego] cancelled {removed} Muse request(s) during prefill");
             }
             if prefilling.is_empty() {
                 break;
@@ -2955,20 +3001,6 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
             }
         }
 
-        if active.is_empty() {
-            continue;
-        }
-
-        if active.len() == 1 && active[0].slot_id == 0 && active[0].is_abandoned()
-            && active[0].committed_seq.len() == active[0].kv_len
-        {
-            let seq = &active[0];
-            worker.set_cached_sequence(seq.committed_seq.clone(), seq.cached_prefix, seq.cache_salt.clone());
-        }
-        let removed = remove_abandoned_muse(&mut active, &mut slot_busy);
-        if removed > 0 {
-            eprintln!("[fuego] cancelled {removed} Muse request(s)");
-        }
         if active.is_empty() {
             continue;
         }
@@ -3480,16 +3512,29 @@ mod tests {
         for stream in [false, true] {
             let mut active = vec![abandoned_muse_seq(0, stream)];
             let mut slot_busy = vec![true];
-            assert_eq!(remove_abandoned_muse(&mut active, &mut slot_busy), 1);
+            let cleanup = cleanup_abandoned_muse(&mut active, &mut slot_busy);
+            assert_eq!(cleanup.removed, 1);
             assert!(active.is_empty());
             assert!(!slot_busy[0]);
         }
 
         let mut active = vec![abandoned_muse_seq(0, true), abandoned_muse_seq(1, false)];
         let mut slot_busy = vec![true, true];
-        assert_eq!(remove_abandoned_muse(&mut active, &mut slot_busy), 2);
+        let cleanup = cleanup_abandoned_muse(&mut active, &mut slot_busy);
+        assert_eq!(cleanup.removed, 2);
         assert!(active.is_empty());
         assert_eq!(slot_busy, [false, false]);
+    }
+
+    #[test]
+    fn muse_abandoned_slot_zero_saves_prefix_before_same_pass_admission() {
+        let mut active = vec![abandoned_muse_seq(0, false)];
+        let mut slot_busy = vec![true];
+        let cleanup = cleanup_abandoned_muse(&mut active, &mut slot_busy);
+        let reuse = cleanup.slot0_reuse.expect("completed slot-zero prefix");
+        assert_eq!(reuse.sequence, vec![1]);
+        assert!(active.is_empty());
+        assert!(!slot_busy[0]);
     }
 
     #[test]
