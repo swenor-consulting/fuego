@@ -8,8 +8,8 @@
 
 use crate::server::{
     chat_token_usage, check_token_ids, invalid_prompt_response, parse_tool_calls, requested_effort,
-    speculative_finish_reason, zero_max_tokens_response, ChatCompletionReq, ChatMessage, CompletionPrompt, CompletionReq,
-    StreamItem, Timings, TokenizeReq, ToolCall,
+    speculative_finish_reason, zero_max_tokens_response, ChatCompletionReq, ChatMessage,
+    CompletionPrompt, CompletionReq, StreamItem, Timings, TokenizeReq, ToolCall,
 };
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -151,6 +151,25 @@ fn round_action(abandoned: bool, finish_reason: Option<&str>) -> RoundAction {
     } else {
         RoundAction::Continue
     }
+}
+fn broadcast_cancel(rdma: &mut Option<RdmaGroup>, rank: usize, abandoned: bool) -> bool {
+    let mut cancel_buf = [0u8; 4];
+    if rank == 0 && abandoned {
+        cancel_buf = 1u32.to_le_bytes();
+    }
+    if let Some(grp) = rdma {
+        rdma_bcast_bytes(grp, &mut cancel_buf, 4);
+        let _ = grp.allreduce_argmax_f32(0, 0.0, 6);
+    }
+    matches!(round_action(u32::from_le_bytes(cancel_buf) != 0, None), RoundAction::Cancel)
+}
+
+fn ds_request_abandoned(
+    stream_tx: &Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
+    reply_tx: &Option<tokio::sync::oneshot::Sender<DsGenOut>>,
+) -> bool {
+    stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+        || reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
 }
 
 fn batch_draft_width(use_spec: bool, batch_width: usize) -> usize {
@@ -2068,16 +2087,11 @@ fn run_ds1214_worker_loop(
                         finish_reason = reason.to_string();
                         break;
                     }
-                    let mut cancel_buf = [0u8; 4];
-                    if rank == 0 && (stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
-                        || reply_tx.as_ref().is_some_and(|tx| tx.is_closed()))
-                    {
-                        cancel_buf = 1u32.to_le_bytes();
-                    }
-                    if let Some(grp) = &mut runner.rdma {
-                        rdma_bcast_bytes(grp, &mut cancel_buf, 4);
-                    }
-                    if matches!(round_action(u32::from_le_bytes(cancel_buf) != 0, None), RoundAction::Cancel) {
+                    if broadcast_cancel(
+                        &mut runner.rdma,
+                        rank,
+                        ds_request_abandoned(&stream_tx, &reply_tx),
+                    ) {
                         cancelled = true;
                         break;
                     }
@@ -2125,16 +2139,11 @@ fn run_ds1214_worker_loop(
                         emit_tok(&stream_tx, nt);
                     }
                     cur_tok = nt;
-                    let mut cancel_buf = [0u8; 4];
-                    if rank == 0 && (stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
-                        || reply_tx.as_ref().is_some_and(|tx| tx.is_closed()))
-                    {
-                        cancel_buf = 1u32.to_le_bytes();
-                    }
-                    if let Some(grp) = &mut runner.rdma {
-                        rdma_bcast_bytes(grp, &mut cancel_buf, 4);
-                    }
-                    if matches!(round_action(u32::from_le_bytes(cancel_buf) != 0, None), RoundAction::Cancel) {
+                    if broadcast_cancel(
+                        &mut runner.rdma,
+                        rank,
+                        ds_request_abandoned(&stream_tx, &reply_tx),
+                    ) {
                         cancelled = true;
                         break;
                     }

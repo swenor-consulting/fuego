@@ -505,6 +505,14 @@ fn round_action(abandoned: bool, finish_reason: Option<&str>) -> RoundAction {
         RoundAction::Continue
     }
 }
+pub(crate) fn request_abandoned(
+    stream_tx: &Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>,
+    reply_tx: &Option<tokio::sync::oneshot::Sender<GenerateOut>>,
+) -> bool {
+    stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
+        || reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
+}
+
 
 struct MuseSampleRng {
     state: u64,
@@ -732,10 +740,7 @@ impl EngineWorker {
         let prompt_len = prompt_ids.len().min(self.target.max_seq.saturating_sub(max_tokens + 32));
         let prompt = &prompt_ids[..prompt_len];
         let is_tp = self.target.tp_size >= 2;
-        if stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
-            || reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
-        {
-            self.cached_tokens.clear();
+        if request_abandoned(stream_tx, reply_tx) {
             return None;
         }
         let is_sampled = temperature > 1e-4;
@@ -798,8 +803,7 @@ impl EngineWorker {
                         None
                     };
                     match round_action(
-                        stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
-                            || reply_tx.as_ref().is_some_and(|tx| tx.is_closed()),
+                        request_abandoned(stream_tx, reply_tx),
                         round_end,
                     ) {
                         RoundAction::Cancel => {
@@ -940,8 +944,7 @@ impl EngineWorker {
                     rounds += 1;
                     total_acc += n_commit;
                     match round_action(
-                        stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
-                            || reply_tx.as_ref().is_some_and(|tx| tx.is_closed()),
+                        request_abandoned(stream_tx, reply_tx),
                         end,
                     ) {
                         RoundAction::Cancel => {
@@ -958,11 +961,6 @@ impl EngineWorker {
             }
             self.set_cached_sequence(committed_seq, reuse_len, cache_salt.clone());
             if cancelled {
-                return None;
-            }
-            if stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
-                || reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
-            {
                 return None;
             }
             let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
@@ -1091,8 +1089,7 @@ impl EngineWorker {
                     let next_tok = target_preds[n_match];
                     let end = Self::emit_speculative_round(&blk[1..n_commit], next_tok, ignore_eos, max_tokens, &mut out, stream_tx);
                     match round_action(
-                        stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
-                            || reply_tx.as_ref().is_some_and(|tx| tx.is_closed()),
+                        request_abandoned(stream_tx, reply_tx),
                         end,
                     ) {
                         RoundAction::Cancel => {
@@ -1139,11 +1136,6 @@ impl EngineWorker {
             }
             self.set_cached_sequence(committed_seq, reuse_len, cache_salt.clone());
             if cancelled {
-                return None;
-            }
-            if stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
-                || reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
-            {
                 return None;
             }
             let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
