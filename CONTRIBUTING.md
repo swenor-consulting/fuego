@@ -146,10 +146,26 @@ taps that cannot be observed separately. Report the exact commit, hardware, CUDA
 version, case digests, commands and verdicts without publishing the private
 captures or weights.
 
-For a ring change, also compare four ranks with one on the same weights, input
-and modes. Compare the gathered output in the original row order against the
-single-rank output with limits fixed before the run, and include the result
-with the block receipts. Approximate modes do not substitute for either proof.
+For a ring change, also compare four ranks with one for each captured block
+(L00 and L02). Pack with the same model checksum list for both world sizes.
+Run the following separately for each case; the checker always uses exact
+attention and experts:
+
+```sh
+fuego-magi2 check-ring dump "$CASE" "$CASE_SHA" solo.bf16
+# On each of the four ranks with FUEGO_MAGI2_RING set:
+fuego-magi2 check-ring dump "$CASE" "$CASE_SHA" "rank$RANK.dump" "$RANK" "$PACK" "$PACK_SHA" "$MANIFEST"
+# Copy all four dumps to rank 0; SHA0 through SHA3 come from the dump receipts.
+fuego-magi2 check-ring gather "$CASE_SHA" ring.bf16 rank0.dump "$SHA0" rank1.dump "$SHA1" rank2.dump "$SHA2" rank3.dump "$SHA3"
+```
+
+`PACK_SHA` is the independently pinned SHA-256 of that rank's pack. Both
+`.bf16` files are raw little-endian BF16 of shape `[case rows, 24576]` in the
+original capture order. The case row count must be divisible by four; the
+comparison does not pad either run. Keep all dumps private. Compare
+the two files with relative and maximum limits fixed before the run and
+include the result with the block receipts. Creating a dump does not establish
+parity, and approximate modes do not substitute for either proof.
 
 ## Repo Rules & Standards
 
