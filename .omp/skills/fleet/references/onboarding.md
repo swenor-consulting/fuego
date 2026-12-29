@@ -32,12 +32,12 @@ Reconcile intentional changes to vendored files in a reviewed project change.
 Use `fleet.example.yml` as the reference for the private config, not as an
 instruction to overwrite an existing one.
 
-This is the install/update mechanism; no plugin or registry needed. Registry
-publication is planned pending owner access; version metadata is not proof of a
-published package. No registry scope or install spec is assigned yet.
-Commit the entire skill folder (including `references/`) and the unchanged
-review overlay with project policy. A copied skill is version-pinned until
-explicitly updated; no symlink to a moving shared checkout.
+Install/update by copy, not a plugin or registry. Registry publication awaits
+owner access; metadata proves neither publication nor a registry scope or
+install spec. Commit the entire skill (including `references/run-review.sh`,
+`references/check-review.sh` and `references/review-attr-source.sh`), unchanged
+overlay and project policy. Pin the copy until explicitly updated; no symlinks
+to a moving shared checkout.
 Stock omp loads `<repo>/.omp/skills/<name>/SKILL.md`. Prove discovery in a fresh
 session started inside the project: ask a workflow question without naming the
 skill and retain its `SKILL.md` read, the routed reference read, and the answer.
@@ -78,9 +78,10 @@ into `builder.rules_file` or other project instructions. Log mode has no
 [log-mode retirement and separate launch procedure](https://github.com/cswenor/fleet/blob/main/docs/design/lane-event-log.md#disposable-log-mode-retire-and-launch).
 Have the target's `.github/review-policy.md` reference the bundled
 [shared review policy](review-policy.md); record the project's threat model,
-actual CI checks and publication constraints. Land the policy and matching
-recipe on `main` before use. Verify live required CI and use manual publication
-for first adoption; do not enable a Review Bot during bootstrap.
+actual CI checks and publication constraints. Apply [runner and visibility
+checks](#runners-and-visibility) before landing the policy and matching recipe
+on `main`. Verify live required CI and use manual publication for first
+adoption; do not enable a Review Bot during bootstrap.
 
 Check [omp settings](#check-omp-before-starting-sessions), then follow the common
 [bootstrap](#bootstrap-log-mode). Verify there is no prior Fleet state or
@@ -127,7 +128,8 @@ permission for paid resources, a shared-runtime restart or a cross-project rollo
    do not start if an override can spend.
 2. **Seed GitHub.** Create the repo in the confirmed organization and
    visibility, with `main` and the rendered policy as the target.
-   Bring up CI with the real stack build/test
+   Apply [runner and visibility checks](#runners-and-visibility). Bring up CI
+   with the real stack build/test
    commands; no speculative keyword greps. For a docs-only seed with no
    stack yet, check committed changes for whitespace, not a pretend build.
    On PRs check out the PR head (`github.event.pull_request.head.sha` in
@@ -145,6 +147,19 @@ permission for paid resources, a shared-runtime restart or a cross-project rollo
    Keep advisory findings out of the publication gate. Required checks and
    product non-negotiables still apply.
 3. Continue to [bootstrap log mode](#bootstrap-log-mode).
+
+### Runners and visibility
+
+Recheck repository visibility just before rules land on `main`. Treat it as
+current state, not a promise that a project stays private. Keep public-repo
+access off on private runner groups and use GitHub-hosted runners for public
+repos. A fork PR can supply its own workflow, so only runner group settings,
+not workflow conditions, keep forks off private runners. Ask for workflow-run
+approval for all outside contributors.
+
+If a CI or release host lacks the project's build toolchain, specify in the
+review policy what build/test evidence replaces the checks that cannot run
+there. Keep all required publication checks.
 
 ## Bootstrap log mode
 
@@ -164,9 +179,9 @@ cutover or recovery. Do not start a state writer during bootstrap.
    names and destinations. If a destination already exists, stop; do not
    enroll, switch, clean or otherwise touch any existing worktree. A pane-free
    worktree can still contain unpushed commits on a task branch.
-   Record only the two newly created paths as `builder.slots`. Keep the Main
-   shell. In those new lanes, close only proven unused, Run-unbound shells
-   with no child or jobs using
+   Record only the two new paths as `builder.slots`. Keep the Main shell.
+   `orca worktree create` opens one shell per lane; close only those shells
+   after proving they are unused, Run-unbound and have no child or jobs, using
    `orca terminal close --terminal HANDLE --json`. Require complete
    `orca worktree list --repo "id:$REPO_ID" --json` and
    `orca terminal list --limit 1000 --json` inventories showing one exact
@@ -176,7 +191,9 @@ cutover or recovery. Do not start a state writer during bootstrap.
    root, Pad workspace/status mapping, Orca repo ID, Main terminal and Run,
    disk/quota and two lane paths. Set `lane_log: log`, `publication.mode: manual`,
    `builder.max: 2`, and `builder.rules_file` to the project's instructions.
-   Keep the default Sol medium builder. Set `builder.footer: ''` explicitly
+   Keep the default Sol medium builder. If allowing Claude launches, set
+   `builder.allowed_models.anthropic/claude-opus-5-6` to `[high]`.
+   Set `builder.footer: ''` explicitly
    to keep only generated log-mode directions; omitting it selects legacy
    footer text. Omit `hooks.event`. Keep the absolute
    `CONFIG` outside Git, mode 0600, with no credentials. Use the same config
@@ -236,7 +253,7 @@ cutover or recovery. Do not start a state writer during bootstrap.
    Require an active unit and a fresh `snapshot.json` for the configured
    repository in the pinned state directory before starting Main.
 4. **Start Main in its bound terminal.** Run omp at the project root with
-   `--model anthropic/claude-opus-5-5 --thinking high`; do not use agy as
+   `--model anthropic/claude-opus-5-6 --thinking xhigh`; do not use agy as
    orchestrator. Retain the actual startup model/effort and prove the installed
    skill is discovered as above. Log mode is observation-only: Main uses
    native inbox waits and builders arm `watch-pr`; no supervisor wake or

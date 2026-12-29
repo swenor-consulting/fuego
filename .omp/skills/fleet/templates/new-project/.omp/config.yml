@@ -1,6 +1,6 @@
 modelRoleStorage: project
 modelRoles:
-  default: anthropic/claude-opus-5-5:high
+  default: anthropic/claude-opus-5-6:xhigh
   plan: openai-codex/gpt-6.2-sol:medium
   task: openai-codex/gpt-6.2-sol:medium
   good_worker: openai-codex/gpt-6.2-sol:medium
