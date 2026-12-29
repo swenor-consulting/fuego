@@ -1,0 +1,92 @@
+{
+  "label": "muse1-7b66ec15-low",
+  "model": "muse-glimmer-1.5-30b-nvfp4",
+  "mode": "tp1-dflash2",
+  "reasoning_effort": "low",
+  "scores": {
+    "gpqa": [
+      44,
+      60
+    ],
+    "mmlu_pro": [
+      39,
+      60
+    ],
+    "ifeval": [
+      54,
+      60
+    ],
+    "livecodebench": [
+      44,
+      60
+    ],
+    "gsm8k": [
+      39,
+      40
+    ],
+    "humaneval": [
+      20,
+      20
+    ]
+  },
+  "truncated_count": {
+    "gpqa": 0,
+    "mmlu_pro": 0,
+    "ifeval": 0,
+    "livecodebench": 0
+  },
+  "reasoning_usage": {
+    "requests": 240,
+    "reported": 240,
+    "nonzero": 240,
+    "total_tokens": 120196,
+    "max_tokens": 12196
+  },
+  "token_usage": {
+    "requests": 240,
+    "reported": 240,
+    "input_tokens": 72881,
+    "output_tokens": 50015,
+    "max_input_tokens": 1259
+  },
+  "task_ids_sha256": {
+    "gpqa": "d572f7b362f38d327facbfc450323d7d5c0dde9d7f35338bb6929e8330cac611",
+    "mmlu_pro": "3319489cb323aa94893996637ff04e59da0d92fced7f28792a7d2ff32b038884",
+    "ifeval": "46c84837737bdd42ffb8de169f464dff8e5a1e9db10e1899430a1709eeabd613",
+    "livecodebench": "3dad33ce830fb3944414d6bb65c09feaf54632002760db05a06e0776153ac651"
+  },
+  "solve_time": {
+    "clock": "http_submit_to_body",
+    "requests": 240,
+    "reported": 240,
+    "total_ms": 6958100.083,
+    "mean_ms": 28992.084,
+    "median_ms": 11968.766,
+    "p90_ms": 52742.455,
+    "by_suite_mean_ms": {
+      "gpqa": 16826.877,
+      "mmlu_pro": 9201.399,
+      "ifeval": 26081.329,
+      "livecodebench": 63858.73
+    }
+  },
+  "protocol_sha256": "0132936ff952773395ec96884e53382e42cbda22132f581ddacb8203efbb7387",
+  "topology": "local",
+  "gsm8k_correct": 39,
+  "gsm8k_total": 40,
+  "humaneval_pass": 20,
+  "humaneval_total": 20,
+  "exact_match_ar": true,
+  "parity_matched": 5,
+  "parity_total": 5,
+  "index_v1": {
+    "protocol_sha256": "0132936ff952773395ec96884e53382e42cbda22132f581ddacb8203efbb7387",
+    "weights_revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
+    "quantization": "NVFP4"
+  },
+  "engine_revision": "7b66ec15db176de310356ac1b50d2fd189a3b060",
+  "stage1": {
+    "artifact": "bench/results/runs/muse1/stage1_7b66ec15.json",
+    "sha256": "7013b3ae1d0ed17d2664f568b7cf663979f70e10ab57ef86fa8fd4f72eadc19e"
+  }
+}
