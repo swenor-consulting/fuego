@@ -173,6 +173,10 @@ impl Config<'_> {
         self.mode.uses(RDMA) && (self.mode != Serve || self.tp_size == 2)
     }
 
+    fn uses_draft_env(&self) -> bool {
+        self.mode.uses(MUSE) && (!matches!(self.mode, Tp2 | Tp3 | Tp4) || self.rank == 0)
+    }
+
     fn serves_http(&self) -> bool {
         self.mode.uses(HTTP) && self.rank == 0
     }
@@ -244,8 +248,8 @@ options! {
         |c, _| { c.use_dspark = false; Ok(()) }, "{}", |c| if c.use_dspark { "enabled" } else { "disabled" };
     &["--no-engram"], None, DEEP, None, "Disable Engram",
         |c, _| { c.use_engram = false; Ok(()) }, "{}", |c| if c.use_engram { "enabled" } else { "disabled" };
-    &["--tokens", "--n-gen"], Some("N"), TOKENS, None, "Generation token count",
-        |c, v| { c.n_gen = number(v)?; Ok(()) }, "{}", |c| c.n_gen;
+    &["--tokens", "--n-gen"], Some("N"), TOKENS, None, "Positive generation token count",
+        |c, v| { c.n_gen = bounded(v, 1.., "expected a positive token count")?; Ok(()) }, "{}", |c| c.n_gen;
     &["--tp"], Some("N"), Serve.bit(), None, "Muse tensor-parallel size (1–4)",
         |c, v| { c.tp_size = bounded(v, 1..=4, "expected a size from 1 to 4")?; Ok(()) }, "{}", |c| c.tp_size;
     &["--rank"], Some("N"), RANK, None, "Zero-based rank",
@@ -343,14 +347,84 @@ fn env_value(
     };
     let value = value
         .into_string()
-        .map_err(|value| format!("invalid {name} value {value:?}: expected UTF-8"))?;
+        .map_err(|_| format!("invalid {name}: expected UTF-8"))?;
     let checked = if value.is_empty() {
         Err("expected a nonempty value")
     } else {
         check(&value)
     };
-    checked.map_err(|error| format!("invalid {name} value {value:?}: {error}"))?;
+    checked.map_err(|error| format!("invalid {name}: {error}"))?;
     Ok(Some(value))
+}
+
+fn check_four(
+    text: &str,
+    check: impl Fn(&str) -> bool,
+    error: &'static str,
+) -> Result<(), &'static str> {
+    let mut parts = text.split(',').map(str::trim);
+    if (0..4).all(|_| parts.next().is_some_and(&check)) && parts.next().is_none() {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+fn check_transport_env(
+    cfg: &Config<'_>,
+    env: &impl Fn(&str) -> Option<OsString>,
+) -> Result<(), String> {
+    let flex_tp4 = cfg.mode.uses(DEEP | RdmaBench4.bit());
+    if flex_tp4 || cfg.mode == Tp4 || (cfg.mode == Serve && cfg.tp_size == 4) {
+        env_value("FUEGO_TP4_IPS", env, |value| {
+            check_four(
+                value,
+                |ip| check_ipv4(ip).is_ok(),
+                "expected four comma-separated IPv4 addresses",
+            )
+        })?;
+    }
+    if flex_tp4 {
+        env_value("FUEGO_TP4_DEVS", env, |value| {
+            check_four(
+                value,
+                |pair| {
+                    pair.split_once(':').is_some_and(|(first, second)| {
+                        !first.is_empty()
+                            && !second.is_empty()
+                            && !second.contains(':')
+                            && !pair.chars().any(char::is_whitespace)
+                    })
+                },
+                "expected four comma-separated DEVICE:DEVICE pairs",
+            )
+        })?;
+        env_value("FUEGO_TP4_GID", env, |value| {
+            number::<i32>(value).map(|_| ())
+        })?;
+    }
+    if matches!(cfg.mode, Tp3 | RdmaTest3) || (cfg.mode == Serve && cfg.tp_size == 3) {
+        if cfg.rank != 2 {
+            env_value("FUEGO_HUB_IP1", env, check_ipv4)?;
+        }
+        if cfg.rank != 1 {
+            env_value("FUEGO_HUB_IP2", env, check_ipv4)?;
+        }
+    }
+    Ok(())
+}
+
+fn unknown_argument(kind: &str, arg: &str, position: usize) -> String {
+    let name = arg.split('=').next().unwrap_or_default();
+    if !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        format!("unknown {kind} {name:?}")
+    } else {
+        format!("unknown {kind} at argument {position}")
+    }
 }
 
 fn parse<'a>(
@@ -360,8 +434,8 @@ fn parse<'a>(
 ) -> Result<Config<'a>, String> {
     let mut cfg = Config::new(mode);
     let mut seen = [None; OPTIONS.len()];
-    let mut args = args.iter().map(AsRef::as_ref);
-    while let Some(arg) = args.next() {
+    let mut args = args.iter().map(AsRef::as_ref).zip(2..);
+    while let Some((arg, position)) = args.next() {
         if let Some((index, spec)) = OPTIONS
             .iter()
             .enumerate()
@@ -372,6 +446,7 @@ fn parse<'a>(
             }
             let value = if spec.value.is_some() {
                 args.next()
+                    .map(|(value, _)| value)
                     .filter(|v| !v.starts_with("--"))
                     .ok_or_else(|| format!("missing value for {arg:?}"))?
             } else {
@@ -382,16 +457,16 @@ fn parse<'a>(
             } else {
                 (spec.set)(&mut cfg, value)
             };
-            set.map_err(|error| format!("invalid value {value:?} for {arg:?}: {error}"))?;
+            set.map_err(|error| format!("invalid value for {arg:?}: {error}"))?;
             seen[index] = Some(arg);
         } else if arg.starts_with('-') {
-            return Err(format!("unknown option {arg:?}"));
+            return Err(unknown_argument("option", arg, position));
         } else if mode.uses(PROMPT) && arg.contains(',') {
             cfg.prompt = csv(arg)
-                .map_err(|err| format!("invalid prompt {arg:?}: {err}"))?
+                .map_err(|err| format!("invalid prompt at argument {position}: {err}"))?
                 .into();
         } else {
-            return Err(format!("unexpected argument {arg:?} in {}", mode.name()));
+            return Err(format!("unexpected argument {position} in {}", mode.name()));
         }
     }
     for (spec, arg) in OPTIONS.iter().zip(seen) {
@@ -411,7 +486,7 @@ fn parse<'a>(
             cfg.model_dir = value.into();
         }
     }
-    if mode.uses(MUSE) && !provided("--draft-dir") {
+    if cfg.uses_draft_env() && !provided("--draft-dir") {
         if let Some(value) = env_value("FUEGO_DRAFT_DIR", &env, |_| Ok(()))? {
             cfg.draft_dir = value.into();
         }
@@ -421,6 +496,7 @@ fn parse<'a>(
             cfg.addr = value.into();
         }
     }
+    check_transport_env(&cfg, &env)?;
     Ok(cfg)
 }
 
@@ -488,15 +564,15 @@ pub(crate) fn run(
         let _ = print_help(stderr, None);
         return 2;
     };
-    let (name, help) = if is_help(first.as_ref()) {
+    let (name, help, position) = if is_help(first.as_ref()) {
         // Flags alongside global help do not turn it into a start request.
         let name = rest
             .first()
             .map(AsRef::as_ref)
             .filter(|s| !s.starts_with('-') && !is_help(s));
-        (name, true)
+        (name, true, 2)
     } else {
-        (Some(first.as_ref()), requests_mode_help(rest))
+        (Some(first.as_ref()), requests_mode_help(rest), 1)
     };
     let mode = name.and_then(|name| {
         MODES
@@ -505,7 +581,8 @@ pub(crate) fn run(
             .map(|row| row.0)
     });
     if let (Some(name), None) = (name, mode) {
-        let _ = writeln!(stderr, "unknown mode {name:?}; see 'fuego --help'");
+        let error = unknown_argument("mode", name, position);
+        let _ = writeln!(stderr, "{error}; see 'fuego --help'");
         return 2;
     }
     if help {

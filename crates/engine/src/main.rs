@@ -1872,11 +1872,15 @@ fn run_ds1214_parity(model_dir: &str, layer_ids: &[usize], prompt: &[u32], out_b
 }
 
 fn main() -> std::process::ExitCode {
-    let args = std::env::args_os().skip(1).map(|arg| arg.into_string()).collect::<Result<Vec<_>, _>>();
+    let args = std::env::args_os()
+        .enumerate()
+        .skip(1)
+        .map(|(index, arg)| arg.into_string().map_err(|_| index))
+        .collect::<Result<Vec<_>, _>>();
     let args = match args {
         Ok(args) => args,
-        Err(arg) => {
-            eprintln!("invalid argument {arg:?}: expected UTF-8");
+        Err(index) => {
+            eprintln!("invalid argument {index}: expected UTF-8");
             return std::process::ExitCode::from(2);
         }
     };

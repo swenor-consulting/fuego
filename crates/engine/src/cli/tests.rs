@@ -18,7 +18,7 @@ fn no_start(_: Config<'_>) {
     panic!("start called before successful parsing");
 }
 
-fn rejected_with(args: &[&str], env: impl Fn(&str) -> Option<OsString>, expected: &str) {
+fn rejected_with(args: &[&str], env: impl Fn(&str) -> Option<OsString>, expected: &str) -> String {
     let (status, out, err) = invoke(args, env, no_start);
     assert_eq!(status, 2, "{args:?}: {err}");
     assert!(out.is_empty(), "{args:?}: {out}");
@@ -31,6 +31,7 @@ fn rejected_with(args: &[&str], env: impl Fn(&str) -> Option<OsString>, expected
             .all(|c| !c.is_control()),
         "{err:?}"
     );
+    err
 }
 
 #[test]
@@ -54,11 +55,11 @@ fn invalid_input_never_starts() {
         ),
         (
             &["serve", "--max-seq", "eight"],
-            "invalid value \"eight\" for \"--max-seq\"",
+            "invalid value for \"--max-seq\"",
         ),
         (&["serve", "--max-seq", "0"], "positive sequence length"),
         (&["serve", "--tp", "5"], "size from 1 to 4"),
-        (&["serve", "--tp=1"], "unknown option \"--tp=1\""),
+        (&["serve", "--tp=1"], "unknown option \"--tp\""),
         (&["serve", "--tp", "2", "--port", "65536"], "\"--port\""),
         (&["serve", "--http-bind", "localhost"], "\"--http-bind\""),
         (
@@ -68,16 +69,16 @@ fn invalid_input_never_starts() {
         (&["serve", "--http-bind", "[::1]:bad"], "\"--http-bind\""),
         (&["serve", "--http-bind", ":8080"], "\"--http-bind\""),
         (&["serve", "--draft-dir", ""], "\"--draft-dir\""),
-        (&["serve", "--potato\n\x1b"], "\"--potato\\n\\u{1b}\""),
-        (&["serv\n\x1b"], "unknown mode \"serv\\n\\u{1b}\""),
+        (&["serve", "--potato\n\x1b"], "unknown option at argument 2"),
+        (&["serv\n\x1b"], "unknown mode at argument 1"),
         (
             &["serve", "--no-dspark"],
             "option \"--no-dspark\" is not used by serve",
         ),
-        (&["serve", "1,2"], "unexpected argument \"1,2\""),
+        (&["serve", "1,2"], "unexpected argument 2"),
         (&["longctx", "--prompt", "1,2"], "\"--prompt\" is not used"),
-        (&["rdma-bench4", "1,2"], "unexpected argument \"1,2\""),
-        (&["bench1", "1,broken,2"], "invalid prompt \"1,broken,2\""),
+        (&["rdma-bench4", "1,2"], "unexpected argument 2"),
+        (&["bench1", "1,broken,2"], "invalid prompt at argument 2"),
         (&["bench1", "--prompt", "1,,3"], "\"--prompt\""),
         (&["ds1214-parity", "--layers", ","], "\"--layers\""),
         (
@@ -97,6 +98,58 @@ fn invalid_input_never_starts() {
         ("serve-ds1214", "4"),
     ] {
         rejected_with(&[mode, "--rank", first_bad_rank], |_| None, "\"--rank\"");
+    }
+}
+
+#[test]
+fn diagnostics_do_not_echo_rejected_values() {
+    for value in [
+        "192.0.2.19:not-a-port",
+        "operator.example.invalid",
+        "/synthetic/private/path",
+    ] {
+        let cases = [
+            (
+                &["serve", "--http-bind", value][..],
+                "invalid value for \"--http-bind\"",
+            ),
+            (
+                &["serve", &format!("--unknown={value}")],
+                "unknown option \"--unknown\"",
+            ),
+            (
+                &["serve", &format!("--{value}")],
+                "unknown option at argument 2",
+            ),
+            (&["serve", value], "unexpected argument 2"),
+            (
+                &["bench1", &format!("1,{value}")],
+                "invalid prompt at argument 2",
+            ),
+            (&["help", value], "unknown mode at argument 2"),
+        ];
+        for (args, reason) in cases {
+            assert!(!rejected_with(args, |_| None, reason).contains(value));
+        }
+        let err = rejected_with(
+            &["serve", "--tp", "2"],
+            |name| (name == "FUEGO_ADDR").then(|| value.into()),
+            "invalid FUEGO_ADDR",
+        );
+        assert!(!err.contains(value));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let err = rejected_with(
+            &["serve"],
+            |name| {
+                (name == "FUEGO_MODEL_DIR")
+                    .then(|| OsString::from_vec(b"\xffsynthetic-private".to_vec()))
+            },
+            "invalid FUEGO_MODEL_DIR: expected UTF-8",
+        );
+        assert!(!err.contains("synthetic-private"));
     }
 }
 
@@ -419,12 +472,21 @@ fn prompt_aliases_and_saguaro_values_reach_start() {
     for name in ["bench1", "tp2", "tp3", "tp4", "ds1214-tp4"] {
         starts(
             &[
-                name, "--prompt", "4", "1, 2,3", "--tokens", "5", "--n-gen", "0",
+                name, "--prompt", "4", "1, 2,3", "--tokens", "5", "--n-gen", "1",
             ],
             |c| {
-                assert_eq!((c.prompt.as_ref(), c.n_gen), (&[1, 2, 3][..], 0));
+                assert_eq!((c.prompt.as_ref(), c.n_gen), (&[1, 2, 3][..], 1));
             },
         );
+    }
+    for name in ["bench1", "tp2", "tp3", "tp4", "ds1214-tp4"] {
+        for flag in ["--tokens", "--n-gen"] {
+            rejected_with(
+                &[name, flag, "0"],
+                |_| None,
+                "expected a positive token count",
+            );
+        }
     }
     starts(
         &[
@@ -491,6 +553,67 @@ fn prompt_aliases_and_saguaro_values_reach_start() {
 }
 
 #[test]
+fn transport_preflight_follows_the_mode_and_rank() {
+    for (name, args, bad) in [
+        (
+            "FUEGO_TP4_IPS",
+            &["serve", "--tp", "4"][..],
+            "192.0.2.1,192.0.2.2,192.0.2.3",
+        ),
+        (
+            "FUEGO_TP4_IPS",
+            &["tp4", "--rank", "3"],
+            "192.0.2.1,192.0.2.2,192.0.2.3,192.0.2.4,192.0.2.5",
+        ),
+        (
+            "FUEGO_TP4_IPS",
+            &["rdma-bench4"],
+            "192.0.2.1,192.0.2.2,192.0.2.3,not-ipv4",
+        ),
+        (
+            "FUEGO_TP4_DEVS",
+            &["ds1214-tp4", "--topo", "ring"],
+            "d0:d1,d2:d3,d4:d5,d6:d7:d8",
+        ),
+        (
+            "FUEGO_TP4_DEVS",
+            &["serve-ds1214", "--rank", "3"],
+            "d0:d1,d2:d3,d4:d5,:d7",
+        ),
+        ("FUEGO_TP4_GID", &["ds1214-tp4"], "not-an-integer"),
+        ("FUEGO_HUB_IP1", &["serve", "--tp", "3"], "not-ipv4"),
+        ("FUEGO_HUB_IP2", &["serve", "--tp", "3"], "not-ipv4"),
+    ] {
+        rejected_with(args, |var| (var == name).then(|| bad.into()), name);
+    }
+    for mode in ["tp3", "rdma-test3"] {
+        for (rank, used, unused) in [
+            ("1", "FUEGO_HUB_IP1", "FUEGO_HUB_IP2"),
+            ("2", "FUEGO_HUB_IP2", "FUEGO_HUB_IP1"),
+        ] {
+            let args = [mode, "--rank", rank];
+            rejected_with(
+                &args,
+                |name| (name == used).then(|| "not-ipv4".into()),
+                used,
+            );
+            let mut started = false;
+            let (code, _, err) = invoke(
+                &args,
+                |name| match name {
+                    n if n == used => Some("192.0.2.1".into()),
+                    n if n == unused => panic!("read transport env that rank {rank} does not use"),
+                    _ => None,
+                },
+                |_| started = true,
+            );
+            assert_eq!(code, 0, "{err}");
+            assert!(started);
+        }
+    }
+}
+
+#[test]
 fn environment_is_checked_only_when_used() {
     for (args, var, invalid) in [
         (&["bench1"][..], "FUEGO_MODEL_DIR", ""),
@@ -498,6 +621,29 @@ fn environment_is_checked_only_when_used() {
         (&["serve", "--tp", "2"], "FUEGO_ADDR", "bad\naddr"),
     ] {
         rejected_with(args, |name| (name == var).then(|| invalid.into()), var);
+    }
+    for (mode, rank) in [("tp2", "1"), ("tp3", "2"), ("tp4", "3")] {
+        let mut started = false;
+        let (code, _, err) = invoke(
+            &[mode, "--rank", rank],
+            |name| {
+                assert_ne!(
+                    name, "FUEGO_DRAFT_DIR",
+                    "worker should not read the draft fallback"
+                );
+                None
+            },
+            |_| started = true,
+        );
+        assert_eq!(code, 0, "{err}");
+        assert!(started);
+    }
+    for mode in ["tp2", "tp3", "tp4", "saguaro-worker"] {
+        rejected_with(
+            &[mode],
+            |name| (name == "FUEGO_DRAFT_DIR").then(OsString::new),
+            "FUEGO_DRAFT_DIR",
+        );
     }
     let env = |name: &str| match name {
         "FUEGO_ADDR" => Some("192.0.2.5".into()),
@@ -527,7 +673,13 @@ fn environment_is_checked_only_when_used() {
     assert_eq!(status, 0, "{err}");
     let (status, _, err) = invoke(
         &["rdma-test3"],
-        |_| panic!("unused environment lookup"),
+        |name| {
+            assert!(
+                matches!(name, "FUEGO_HUB_IP1" | "FUEGO_HUB_IP2"),
+                "unused environment lookup: {name}"
+            );
+            None
+        },
         |_| {},
     );
     assert_eq!(status, 0, "{err}");
