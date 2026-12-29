@@ -15,7 +15,7 @@ Supply the model directory and a trusted `sha256sum` list with bare filenames fo
 fuego-magi2-pack "$MODEL_DIR" "$PACK_DIR" 0 1 "$SHA256SUMS" --layers 0,2
 ```
 
-For a resident four-rank deployment, pack ranks 0 through 3 with world size 4, without `--layers`.
+For a resident four-rank deployment, pack ranks 0 through 3 with world size 4, without `--layers`. Rebuild legacy packs: the daemon now requires a pack whose header identity matches the manifest. The daemon checks the identity at startup without hashing all tensor bytes. For a full-file integrity check, run `fuego-magi2-pack verify "$PACK_FILE" "$MANIFEST_FILE"` before deployment.
 
 ## Run on a Spark
 
@@ -25,9 +25,9 @@ cargo build --locked --release -p fuego-magi2 --features cuda --bin fuego-magi2 
 
 Attention and routed expert modes are independent. `--attn exact --experts exact` is the default and the pair in scope for fidelity checks; the names do not assert reference parity. `--experts exact` uses the snap1 BF16-activation W4A16 expert path, while `--experts int8` uses the snap2 W4A8 expert path. `--attn fp8`, `--attn sol`, and `--experts int8` are **approximate, quality not proven**. The film workflow retains the snap2 fast paths with `--attn fp8 --experts int8` (`ATTN_MODE=fp8`, `EXPERT_MODE=int8` in the launcher).
 
-For four ranks, copy [the topology example](scripts/ring.example.json) outside the checkout, set the bootstrap IPv4 address and port for each edge, and fill in each endpoint's two local RDMA devices and GID indices. The edges are in order `0–1`, `1–2`, `2–3`, `3–0`; even ranks listen and odd ranks connect. Copy the completed file to the ranks and set `FUEGO_MAGI2_RING` to the local path on each rank. `bench-ring <rank>` uses the same topology.
+For four ranks, copy [the topology example](scripts/ring.example.json) outside the checkout, set the bootstrap IPv4 address and port for each edge, and fill in each endpoint's two local RDMA devices and GID indices. The edges are in order `0–1`, `1–2`, `2–3`, `3–0`; even ranks listen and odd ranks connect. Copy the completed file to the ranks and set `FUEGO_MAGI2_RING` to the local path on each rank. For a synthetic ring check, use `bench-ring <rank> --device` on all four ranks. `--device-no-credits` is the negative control: it deliberately restores the old racy exchange and must never be used for inference. Do not mix flags or run the probe alongside a resident daemon.
 
-To start the daemon, fill in a private copy of [the launcher config](scripts/launch_4spark_serve.example.sh) and run `bash crates/magi2/scripts/launch_4spark_serve.sh "$LAUNCH_CONFIG"`. The script uses the same modes on every rank, starts ranks 1–3, then rank 0; inspect the per-rank logs for readiness. The request's attention mode must match the resident daemon. `MAX_ROWS` caps the request rows and the permissible tensor frame sizes. The launcher does not stop existing processes. The coordinator and worker TCP ports have no authentication or TLS. Bind them only on an isolated, trusted operator network; never expose them to the Internet.
+To start the daemon, fill in a private copy of [the launcher config](scripts/launch_4spark_serve.example.sh) and run `bash crates/magi2/scripts/launch_4spark_serve.sh "$LAUNCH_CONFIG"`. The script uses the same modes on every rank, starts ranks 1–3, then rank 0, and creates a new owner-only log for each rank. The request's attention mode must match the resident daemon. `MAX_ROWS` caps the request rows and tensor frame sizes. A client has 60 seconds to send a complete request and, separately, 60 seconds to receive its response; those deadlines exclude inference. The launcher does not stop existing processes. The coordinator and worker TCP ports have no authentication or TLS. Bind them only on an isolated, trusted operator network; never expose them to the Internet.
 
 ## Check a captured block
 
@@ -41,4 +41,8 @@ The case JSON identifies `layer` (0 or 2), `rows`, and five files, each as `{"pa
 
 The tool reports candidate vs BF16 A, BF16 MATH vs A, and A vs FP32 in execution order. Unobserved candidate taps are named along with the fused kernel and have no candidate distance. Omit `limits` for development measurements; this is not a pass. For a held-out run, include preapproved limits for every visible tap: `{rel_l2,max_abs}` for float taps; `{set_mismatch,max_set_mismatch}` for router IDs. The first limit exceeded fails the command. Do not tune limits after the held-out run. Made-up random inputs do not prove expert-block parity: tokens near the routing boundary can select different experts.
 
-The CPU tests exercise capture comparison, packer inputs, INT4 order and scale, rotation, routing, and the sampler grid. They do not execute CUDA. Four-rank versus one-rank parity, performance work, and encoders are outside this takeover.
+Add `--json` as the last flag for unrounded comparison metrics and a SHA-256 of every visible candidate tap. Compare those hashes across runs to check byte repeatability; fused taps have no candidate hash. JSON receipts contain no capture paths or tensor data.
+
+`fuego-magi2 time-block "$CASE_JSON" "$CASE_SHA256" 53760 --attn exact --experts exact` times one L02 block on one Spark. It repeats captured input rows and their RoPE values; it does not measure a real 53,760-row clip. The receipt contains one untimed warmup, five synchronized wall times, and their median. Repeat with `--experts int8` for the independent approximation. These timings do not establish parity or measure the complete model.
+
+The CPU tests exercise capture comparison, packer inputs, INT4 order and scale, rotation, routing, the sampler grid, and a model of ring-slot reuse. They do not execute CUDA. Four-rank versus one-rank parity, performance work, and encoders are outside this takeover.

@@ -1,11 +1,13 @@
 //! `fuego-magi2`: Native 4-Ring-Spark Blackwell SM121a MAGI-2 Transformer Runtime.
 //!
 //! Subcommands:
-//!   1. `check-block <case.json> <sha256> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8]`
+//!   1. `check-block <case.json> <sha256> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8] [--json]`
 //!      Compares single-layer taps to digest-verified original block captures.
-//!   2. `bench-ring <rank>`
+//!   2. `time-block <case.json> <sha256> <total_rows> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8]`
+//!      Times the L02 block on synthetic repeats of captured rows.
+//!   3. `bench-ring <rank>`
 //!      Checks 4-Spark dual-rail RoCEv2 RingAllToAll correctness and bandwidth.
-//!   3. `serve <pack.fpack> <manifest.json> <rank> <world_size> <max_rows> <bind> [worker endpoints]`
+//!   4. `serve <pack.fpack> <manifest.json> <rank> <world_size> <max_rows> <bind> [worker endpoints]`
 //!      Keeps all 40 layers resident in GB10 unified memory for denoising requests.
 //!
 //! Four-rank commands read the RDMA topology file named by `FUEGO_MAGI2_RING`.
@@ -23,14 +25,11 @@ use fuego_magi2::{
 use fuego_rdma::RdmaPeer;
 use serde::Deserialize;
 use std::{
-    env, fs, io,
+    env, fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
-
-fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
-    fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))
-}
 
 #[derive(Deserialize)]
 struct RingEdge {
@@ -52,10 +51,12 @@ fn connect_ring4(rank: usize, max_payload: usize) -> Result<RingAllToAll, String
     }
     let path = env::var_os("FUEGO_MAGI2_RING")
         .ok_or("set FUEGO_MAGI2_RING to the path of a four-rank topology JSON file")?;
-    let edges: [RingEdge; 4] = serde_json::from_slice(&read_bytes(Path::new(&path))?)
-        .map_err(|e| format!("invalid ring topology: {e}"))?;
+    let topology = fs::read(path).map_err(|_| format!("rank {rank}: cannot read ring topology"))?;
+    let edges: [RingEdge; 4] = serde_json::from_slice(&topology)
+        .map_err(|_| format!("rank {rank}: invalid ring topology"))?;
     let is_server = rank % 2 == 0;
-    let connect = |edge: &RingEdge| {
+    let connect = |edge_idx: usize| {
+        let edge = &edges[edge_idx];
         let [first, second] = if is_server { &edge.even } else { &edge.odd };
         RdmaPeer::connect(
             is_server,
@@ -66,25 +67,40 @@ fn connect_ring4(rank: usize, max_payload: usize) -> Result<RingAllToAll, String
             Some((&second.device, second.gid)),
             max_payload,
         )
+        .map_err(|_| format!("rank {rank}: failed to connect ring edge {edge_idx}"))
     };
-    let cw = &edges[rank];
-    let ccw = &edges[(rank + 3) % 4];
+    let back_edge = (rank + 3) % 4;
 
     // Start both sides of each bootstrap edge in the same order as the original ring.
     let (cw, ccw) = if rank == 0 {
-        (connect(cw)?, connect(ccw)?)
+        (connect(rank)?, connect(back_edge)?)
     } else {
-        let back = connect(ccw)?;
-        (connect(cw)?, back)
+        let back = connect(back_edge)?;
+        (connect(rank)?, back)
     };
     RingAllToAll::new_ring4(rank, cw, ccw)
 }
 
+fn load_checked_block(case: &BlockCase, command: &str) -> Result<ResidentWeights, String> {
+    let manifest = open_verified(&case.pack_manifest.path, &case.pack_manifest.sha256)?;
+    let manifest = RankPackManifest::read(io::BufReader::new(manifest))?;
+    if manifest.rank != 0 || manifest.world_size != 1 {
+        return Err(format!("{command} requires a single-rank pack"));
+    }
+    manifest.verify_pack_sha256(&case.pack.sha256)?;
+    let pack = open_verified(&case.pack.path, &case.pack.sha256)?;
+    ResidentWeights::load_pack(pack, manifest, Some(case.layer))
+}
+
 fn cmd_check_block(args: &[String]) -> Result<(), String> {
     if args.len() < 2 {
-        return Err("Usage: fuego-magi2 check-block <case.json> <sha256> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8]".into());
+        return Err("Usage: fuego-magi2 check-block <case.json> <sha256> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8] [--json]".into());
     }
-    let (attn, experts) = parse_modes(&args[2..])?;
+    let (flags, json) = match &args[2..] {
+        [flags @ .., last] if last == "--json" => (flags, true),
+        flags => (flags, false),
+    };
+    let (attn, experts) = parse_modes(flags)?;
     let mode = format!("attn={} experts={}", attn.label(), experts.label());
     let mut case = BlockCase::open(Path::new(&args[0]), &args[1])?;
     let rows = case.rows;
@@ -101,14 +117,7 @@ fn cmd_check_block(args: &[String]) -> Result<(), String> {
         sizes[usize::from(m)] += 1;
     }
 
-    let manifest = open_verified(&case.pack_manifest.path, &case.pack_manifest.sha256)?;
-    let manifest: RankPackManifest = serde_json::from_reader(io::BufReader::new(manifest))
-        .map_err(|e| format!("parse checked pack manifest: {e}"))?;
-    if manifest.rank != 0 || manifest.world_size != 1 {
-        return Err("check-block requires a single-rank pack".into());
-    }
-    let pack = open_verified(&case.pack.path, &case.pack.sha256)?;
-    let weights = ResidentWeights::load_pack(pack, manifest, Some(layer_idx))?;
+    let weights = load_checked_block(&case, "check-block")?;
     let layer = *weights.layers.first().ok_or("pack lacks the selected block")?;
     let mut engine = Magi2Engine::new(weights, rows, RingAllToAll::single_rank(), attn, experts)?;
     let ctx = identity_context(rows, rows, sizes, &rope, rope_dim)?;
@@ -138,12 +147,181 @@ fn cmd_check_block(args: &[String]) -> Result<(), String> {
         }
     })?;
     let mut out = io::stdout().lock();
-    use io::Write as _;
-    writeln!(out, "layer={layer_idx} rows={rows} rope_dim={rope_dim} {mode}").map_err(|e| e.to_string())?;
-    if let Some(first) = case.report(&mut out, &mode)? {
+    let first = if json {
+        case.report_json(&mut out, &mode, &args[1])?
+    } else {
+        writeln!(out, "layer={layer_idx} rows={rows} rope_dim={rope_dim} {mode}")
+            .map_err(|e| e.to_string())?;
+        case.report(&mut out, &mode)?
+    };
+    if let Some(first) = first {
         return Err(format!("{mode}: first tap over limit: {}", first.name()));
     }
     Ok(())
+}
+
+fn replay_counts(modality: &[u8], rows: usize) -> ([usize; NUM_MODALITY], [usize; NUM_MODALITY]) {
+    let mut source_counts = [0; NUM_MODALITY];
+    let mut output_counts = [0; NUM_MODALITY];
+    let cycles = rows / modality.len();
+    let remainder = rows % modality.len();
+    // Take whole passes over the capture and a prefix of the last pass, then bucket by modality.
+    for (row, &m) in modality.iter().enumerate() {
+        let m = usize::from(m);
+        source_counts[m] += 1;
+        output_counts[m] += cycles + usize::from(row < remainder);
+    }
+    (source_counts, output_counts)
+}
+
+fn replay_inputs(
+    modality: &[u8],
+    source_counts: [usize; NUM_MODALITY],
+    output_counts: [usize; NUM_MODALITY],
+    inputs: [(&[u8], &DevBuf); 2],
+) -> Result<(), String> {
+    let inputs = inputs.map(|(src, dst)| (src, dst, src.len() / modality.len()));
+    let mut start = 0;
+    for (m, (&source_count, &output_count)) in source_counts.iter().zip(&output_counts).enumerate() {
+        if output_count == 0 {
+            continue;
+        }
+        // Upload only the first pass, coalescing adjacent source rows. Hidden and RoPE use the
+        // same ranges so repeated tokens retain their captured rotations.
+        let first = source_count.min(output_count);
+        let mut written = 0;
+        let mut src_start = 0;
+        for run in modality.chunk_by(|a, b| a == b) {
+            if usize::from(run[0]) == m {
+                let count = run.len().min(first - written);
+                for (src, dst, stride) in inputs {
+                    dst.upload_at(
+                        (start + written) * stride,
+                        &src[src_start * stride..(src_start + count) * stride],
+                    )?;
+                }
+                written += count;
+                if written == first {
+                    break;
+                }
+            }
+            src_start += run.len();
+        }
+        // Double the initialized part in-place with nonoverlapping device copies.
+        while written < output_count {
+            let count = written.min(output_count - written);
+            for (_, dst, stride) in inputs {
+                dst.copy_from((start + written) * stride, dst, start * stride, count * stride)?;
+            }
+            written += count;
+        }
+        start += output_count;
+    }
+    Ok(())
+}
+
+fn cmd_time_block(args: &[String]) -> Result<(), String> {
+    let [case_path, case_sha256, rows, flags @ ..] = args else {
+        return Err("Usage: fuego-magi2 time-block <case.json> <sha256> <total_rows> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8]".into());
+    };
+    let rows: usize = rows.parse().map_err(|_| "bad total_rows")?;
+    if rows == 0 || rows > i32::MAX as usize / WIDE_HIDDEN {
+        return Err("total_rows must be positive and fit i32 wide-hidden indexing".into());
+    }
+    let (attn, experts) = parse_modes(flags)?;
+    let case = BlockCase::open(Path::new(case_path), case_sha256)?;
+    if case.layer != 2 {
+        return Err("time-block requires an L02 capture".into());
+    }
+    let hidden = case.read_hidden()?;
+    let rope = case.read_rope()?;
+    let modality = case.read_modality()?;
+    let (source_counts, output_counts) = replay_counts(&modality, rows);
+    let hidden_seed = DevBuf::alloc(rows * (hidden.len() / case.rows))?;
+    let rope_stride = rope.len() / case.rows;
+    let rope_seed = DevBuf::alloc(rows * rope_stride)?;
+    replay_inputs(
+        &modality,
+        source_counts,
+        output_counts,
+        [(&hidden, &hidden_seed), (&rope, &rope_seed)],
+    )?;
+    drop((hidden, rope, modality));
+
+    let weights = load_checked_block(&case, "time-block")?;
+    let layer = *weights.layers.first().ok_or("pack lacks the selected block")?;
+    let mut engine = Magi2Engine::new(weights, rows, RingAllToAll::single_rank(), attn, experts)?;
+    let ctx = identity_device_context(rows, rows, output_counts, rope_seed, rope_stride / size_of::<f32>())?;
+    let sync = || {
+        let rc = unsafe { cudaDeviceSynchronize() };
+        if rc == 0 { Ok(()) } else { Err(format!("time-block cudaDeviceSynchronize failed rc={rc}")) }
+    };
+    let restore = |engine: &Magi2Engine| {
+        engine.ws.hidden_a.copy_from(0, &hidden_seed, 0, hidden_seed.bytes)?;
+        sync()
+    };
+
+    restore(&engine)?;
+    engine.run_layer(layer, &ctx)?;
+    sync()?;
+
+    let mut wall_ms = [0.0; 5];
+    for ms in &mut wall_ms {
+        restore(&engine)?;
+        let start = Instant::now();
+        engine.run_layer(layer, &ctx)?;
+        sync()?;
+        *ms = start.elapsed().as_secs_f64() * 1e3;
+    }
+    // Validate the final output after the warm sequence, outside all timed windows.
+    let output = &engine.ws.hidden_a;
+    let mut validation = vec![0_u8; output.bytes.min(4 * 1024 * 1024)];
+    for offset in (0..output.bytes).step_by(validation.len()) {
+        let bytes = (output.bytes - offset).min(validation.len());
+        let window = &mut validation[..bytes];
+        output.download_at(offset, window)?;
+        if let Some(i) = window.chunks_exact(2)
+            .position(|b| u16::from_le_bytes([b[0], b[1]]) & 0x7f80 == 0x7f80)
+        {
+            return Err(format!("time-block nonfinite output at BF16 element {}", offset / 2 + i));
+        }
+    }
+
+    let mut ordered = wall_ms;
+    ordered.sort_unstable_by(f64::total_cmp);
+
+    let receipt = serde_json::json!({
+        "input_kind": "synthetic_repeated_captured_rows",
+        "case_sha256": case_sha256.to_ascii_lowercase(),
+        "pack_sha256": case.pack.sha256.to_ascii_lowercase(),
+        "pack_manifest_sha256": case.pack_manifest.sha256.to_ascii_lowercase(),
+        "layer": case.layer,
+        "source_rows": case.rows,
+        "rows": rows,
+        "source_modality_counts": source_counts,
+        "output_modality_counts": output_counts,
+        "attn": match attn {
+            AttentionTier::Exact => "exact",
+            AttentionTier::Snap1 => "snap1",
+            AttentionTier::Snap1Block => "snap1-block",
+            AttentionTier::ExactFp8 => "fp8",
+            AttentionTier::SolSparse { .. } => "sol",
+        },
+        "experts": match experts {
+            ExpertTier::Exact => "exact",
+            ExpertTier::Int8 => "int8",
+        },
+        "attn_label": attn.label(),
+        "experts_label": experts.label(),
+        "warmup_count": 1,
+        "repeat_count": wall_ms.len(),
+        "final_output_finite": true,
+        "wall_ms": wall_ms,
+        "median_ms": ordered[ordered.len() / 2],
+    });
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, &receipt).map_err(|e| e.to_string())?;
+    writeln!(out).map_err(|e| e.to_string())
 }
 
 mod ring_probe;
@@ -233,13 +411,23 @@ fn identity_context(
     rope: &[u8],
     rope_dim: usize,
 ) -> Result<SeqContext, String> {
+    let rope_dev = DevBuf::alloc(rope.len())?;
+    rope_dev.upload(rope)?;
+    identity_device_context(total, local, sizes, rope_dev, rope_dim)
+}
+
+fn identity_device_context(
+    total: usize,
+    local: usize,
+    sizes: [usize; NUM_MODALITY],
+    rope_dev: DevBuf,
+    rope_dim: usize,
+) -> Result<SeqContext, String> {
     let permutation: Vec<u8> = (0..local as i32).flat_map(i32::to_le_bytes).collect();
     let perm_dev = DevBuf::alloc(permutation.len())?;
     perm_dev.upload(&permutation)?;
     let inv_perm_dev = DevBuf::alloc(permutation.len())?;
     inv_perm_dev.upload(&permutation)?;
-    let rope_dev = DevBuf::alloc(rope.len())?;
-    rope_dev.upload(rope)?;
     Ok(SeqContext {
         total_rows: total,
         local_rows: local,
@@ -291,7 +479,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     }
 
     let t0 = Instant::now();
-    println!("[rank {rank}/{world} {mode}] Loading resident MAGI-2 pack {}...", pack.display());
+    println!("[rank {rank}/{world} {mode}] Loading resident MAGI-2 pack...");
     let weights = ResidentWeights::load(&pack, &manifest, None)?;
     if weights.plan.rank != rank || weights.plan.world_size != world {
         return Err("pack rank/world does not match the serve options".into());
@@ -350,11 +538,12 @@ fn cmd_profile_layer(args: &[String]) -> Result<(), String> {
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: fuego-magi2 <check-block|profile-layer|bench-ring|serve> ...");
+        eprintln!("Usage: fuego-magi2 <check-block|time-block|profile-layer|bench-ring|serve> ...");
         std::process::exit(2);
     }
     let res = match args[1].as_str() {
         "check-block" => cmd_check_block(&args[2..]),
+        "time-block" => cmd_time_block(&args[2..]),
         "profile-layer" => cmd_profile_layer(&args[2..]),
         "bench-ring" => cmd_bench_ring(&args[2..]),
         "serve" => cmd_serve(&args[2..]),

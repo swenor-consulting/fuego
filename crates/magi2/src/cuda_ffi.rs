@@ -518,18 +518,48 @@ impl DevBuf {
         Ok(())
     }
 
+    fn at(&self, offset: usize, bytes: usize) -> *mut c_void {
+        assert!(offset <= self.bytes && bytes <= self.bytes - offset);
+        unsafe { self.ptr.cast::<u8>().add(offset).cast() }
+    }
+
     pub fn upload(&self, data: &[u8]) -> Result<(), String> {
-        assert!(data.len() <= self.bytes);
-        let rc = unsafe { cudaMemcpy(self.ptr, data.as_ptr().cast(), data.len(), CUDA_MEMCPY_H2D) };
+        self.upload_at(0, data)
+    }
+
+    pub fn upload_at(&self, offset: usize, data: &[u8]) -> Result<(), String> {
+        let dst = self.at(offset, data.len());
+        let rc = unsafe { cudaMemcpy(dst, data.as_ptr().cast(), data.len(), CUDA_MEMCPY_H2D) };
         if rc != 0 {
             return Err(format!("cudaMemcpy H2D failed rc={rc}"));
         }
         Ok(())
     }
 
+    pub fn copy_from(
+        &self,
+        dst_offset: usize,
+        src: &Self,
+        src_offset: usize,
+        bytes: usize,
+    ) -> Result<(), String> {
+        let dst_ptr = self.at(dst_offset, bytes);
+        let src_ptr = src.at(src_offset, bytes);
+        assert!(self.ptr != src.ptr || dst_offset.abs_diff(src_offset) >= bytes);
+        let rc = unsafe { cudaMemcpy(dst_ptr, src_ptr, bytes, CUDA_MEMCPY_D2D) };
+        if rc != 0 {
+            return Err(format!("cudaMemcpy D2D failed rc={rc}"));
+        }
+        Ok(())
+    }
+
     pub fn download(&self, dst: &mut [u8]) -> Result<(), String> {
-        assert!(dst.len() <= self.bytes);
-        let rc = unsafe { cudaMemcpy(dst.as_mut_ptr().cast(), self.ptr, dst.len(), CUDA_MEMCPY_D2H) };
+        self.download_at(0, dst)
+    }
+
+    pub fn download_at(&self, offset: usize, dst: &mut [u8]) -> Result<(), String> {
+        let src = self.at(offset, dst.len());
+        let rc = unsafe { cudaMemcpy(dst.as_mut_ptr().cast(), src, dst.len(), CUDA_MEMCPY_D2H) };
         if rc != 0 {
             return Err(format!("cudaMemcpy D2H failed rc={rc}"));
         }

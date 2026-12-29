@@ -113,28 +113,27 @@ impl Drop for ResidentWeights {
 }
 
 impl ResidentWeights {
-    /// Load a rank pack into GB10 unified GPU memory (`max_layers`: pass `None` for all 40 layers,
-    /// or `Some(only_layer)` to load just adapters + one layer for fast single-block parity tests!).
+    /// Check the rank pack's header against its manifest before loading into GB10
+    /// unified GPU memory. Pass `None` for all layers or `Some(only_layer)` for one layer.
     pub fn load(
         pack_data_path: &Path,
         manifest_path: &Path,
         only_layer: Option<usize>,
     ) -> Result<Self, String> {
-        let manifest = File::open(manifest_path)
-            .map_err(|e| format!("open manifest {}: {e}", manifest_path.display()))?;
-        let manifest =
-            serde_json::from_reader(BufReader::new(manifest)).map_err(|e| format!("parse manifest: {e}"))?;
-        let file = File::open(pack_data_path)
-            .map_err(|e| format!("open pack {}: {e}", pack_data_path.display()))?;
+        let manifest = File::open(manifest_path).map_err(|e| format!("open pack manifest: {e}"))?;
+        let manifest = RankPackManifest::read(BufReader::new(manifest))?;
+        let file = File::open(pack_data_path).map_err(|e| format!("open rank pack: {e}"))?;
         Self::load_pack(file, manifest, only_layer)
     }
 
-    /// Take an open pack handle so diagnostic callers can hash it before loading it.
+    /// Check the open handle's header against the manifest and load from that handle.
+    /// Callers with a pinned full-file digest can verify it before calling this method.
     pub fn load_pack(
         mut file: File,
         manifest: RankPackManifest,
         only_layer: Option<usize>,
     ) -> Result<Self, String> {
+        manifest.verify_pack_header(&mut file)?;
         let plan = ShardPlan::new(manifest.rank, manifest.world_size)?;
 
         // Filter which tensors we load (either all 40 layers or adapters + single target layer)

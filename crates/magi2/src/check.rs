@@ -9,7 +9,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use serde::{Deserialize, Deserializer, de};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -148,12 +148,14 @@ impl Tap {
 
     const fn fusion(self) -> Option<&'static str> {
         match self {
-            Self::RouterScores => Some("magi2_moe_router_top8 (sigmoid and bias feed selection)"),
+            Self::RouterScores => {
+                Some("fused in magi2_moe_router_top8 (sigmoid and bias feed selection)")
+            }
             Self::SharedOut => Some(
-                "magi2_w4a16_gemm / magi2_bf16_gemm_nt (shared down projection accumulates into branch output)",
+                "fused in magi2_w4a16_gemm / magi2_bf16_gemm_nt (shared down projection accumulates into branch output)",
             ),
             Self::ModalityOut => Some(
-                "magi2_w4a16_gemm / magi2_bf16_gemm_nt (modality down projection accumulates into branch output)",
+                "fused in magi2_w4a16_gemm / magi2_bf16_gemm_nt (modality down projection accumulates into branch output)",
             ),
             _ => None,
         }
@@ -282,12 +284,12 @@ struct Case {
     fp32: FileSpec,
     pack: FileSpec,
     pack_manifest: FileSpec,
-    limits: Option<UniqueMap<Limit>>,
+    limits: Option<UniqueMap<Metrics>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
-enum Limit {
+enum Metrics {
     Float {
         rel_l2: f64,
         max_abs: f64,
@@ -300,7 +302,7 @@ enum Limit {
 
 fn case_limits(
     layer: usize,
-    limits: Option<UniqueMap<Limit>>,
+    limits: Option<UniqueMap<Metrics>>,
 ) -> Result<Option<[Distance; TAP_COUNT]>, String> {
     let Some(UniqueMap(mut limits)) = limits else {
         return Ok(None);
@@ -317,12 +319,12 @@ fn case_limits(
         let (relative, maximum) = match (tap, limit) {
             (
                 Tap::RouterIds,
-                Limit::Ids {
+                Metrics::Ids {
                     set_mismatch,
                     max_set_mismatch,
                 },
             ) => (set_mismatch, max_set_mismatch),
-            (tap, Limit::Float { rel_l2, max_abs }) if tap != Tap::RouterIds => (rel_l2, max_abs),
+            (tap, Metrics::Float { rel_l2, max_abs }) if tap != Tap::RouterIds => (rel_l2, max_abs),
             _ => return Err(format!("wrong limit metrics for {name}")),
         };
         if ![relative, maximum]
@@ -399,6 +401,7 @@ impl Tensor {
 struct Capture {
     file: File,
     path: PathBuf,
+    sha256: String,
     data_base: u64,
     tensors: BTreeMap<String, Tensor>,
 }
@@ -411,8 +414,8 @@ const MODALITY: &str = "input.modality";
 
 impl Capture {
     fn open(spec: FileSpec, rows: usize, layer: usize, fp32: bool) -> Result<Self, String> {
-        let path = spec.path;
-        let mut file = open_verified(&path, &spec.sha256)?;
+        let FileSpec { path, sha256 } = spec;
+        let mut file = open_verified(&path, &sha256)?;
         let error = |e: &dyn fmt::Display| format!("{}: {e}", path.display());
         let len = file.metadata().map_err(|e| error(&e))?.len();
         let mut prefix = [0; 8];
@@ -469,6 +472,7 @@ impl Capture {
         let capture = Self {
             file,
             path,
+            sha256,
             data_base,
             tensors,
         };
@@ -675,54 +679,81 @@ impl BlockCase {
         Ok(())
     }
 
-    pub fn report(&self, mut out: impl Write, mode: &str) -> Result<Option<Tap>, String> {
-        let mut results = self.observations;
-        for tap in Tap::ORDER.into_iter().filter(|tap| tap.applies(self.layer)) {
-            let slot = &mut results[tap as usize];
-            if tap.fusion().is_some() {
-                *slot = Some(self.compare(tap, None)?);
-            } else if slot.is_none() {
-                return Err(format!("{}: missing observation", tap.name()));
-            }
-        }
+    fn comparison_results(&self) -> Result<([Option<TapResult>; TAP_COUNT], Option<Tap>), String> {
+        let mut results = [None; TAP_COUNT];
         let mut first_over = None;
-        let mut write = || -> std::io::Result<()> {
-            let policy = if self.limits.is_some() {
-                "limits configured"
+        for tap in Tap::ORDER.into_iter().filter(|tap| tap.applies(self.layer)) {
+            let not_visible = tap.fusion();
+            let index = tap as usize;
+            let comparison = if not_visible.is_some() {
+                self.compare(tap, None)?
             } else {
-                "measure-only"
+                self.observations[index]
+                    .ok_or_else(|| format!("{}: missing observation", tap.name()))?
             };
+            let limit = comparison
+                .candidate
+                .as_ref()
+                .zip(self.limits.as_ref())
+                .map(|(candidate, limits)| {
+                    let distance = limits[index];
+                    let over = candidate.distance.relative > distance.relative
+                        || candidate.distance.maximum > distance.maximum;
+                    if over && first_over.is_none() {
+                        first_over = Some(tap);
+                    }
+                    LimitResult { distance, over }
+                });
+            results[index] = Some(TapResult {
+                tap,
+                not_visible,
+                comparison,
+                limit,
+            });
+        }
+        Ok((results, first_over))
+    }
+
+    fn policy(&self) -> &'static str {
+        if self.limits.is_some() {
+            "limits configured"
+        } else {
+            "measure-only"
+        }
+    }
+
+    pub fn report(&self, mut out: impl Write, mode: &str) -> Result<Option<Tap>, String> {
+        let (results, first_over) = self.comparison_results()?;
+        let mut write = || -> std::io::Result<()> {
             writeln!(
                 out,
-                "block L{:02} rows={} mode={mode} ({policy})",
-                self.layer, self.rows
+                "block L{:02} rows={} mode={mode} ({})",
+                self.layer,
+                self.rows,
+                self.policy()
             )?;
-            for tap in Tap::ORDER {
-                let Some(result) = results[tap as usize] else {
-                    continue;
-                };
+            for result in results.iter().flatten() {
+                let tap = result.tap;
                 write!(out, "{}: ", tap.name())?;
-                if let Some(kernel) = tap.fusion() {
-                    write!(out, "not visible, fused in {kernel}")?;
+                if let Some(reason) = result.not_visible {
+                    write!(out, "not visible, {reason}")?;
                 }
-                if let Some(candidate) = result.candidate {
-                    write!(out, "candidate_vs_a({})", candidate.display(tap))?;
+                if let Some(candidate) = &result.comparison.candidate {
+                    write!(out, "candidate_vs_a({})", candidate.distance.metrics(tap))?;
                 }
                 write!(
                     out,
                     " | b_math_vs_a({}) | a_vs_fp32({})",
-                    result.math.display(tap),
-                    result.fp32.display(tap),
+                    result.comparison.math.metrics(tap),
+                    result.comparison.fp32.metrics(tap),
                 )?;
-                if let (Some(candidate), Some(limits)) = (result.candidate, &self.limits) {
-                    let limit = limits[tap as usize];
-                    let over =
-                        candidate.relative > limit.relative || candidate.maximum > limit.maximum;
-                    if over && first_over.is_none() {
-                        first_over = Some(tap);
-                    }
-                    let status = if over { "OVER" } else { "pass" };
-                    write!(out, " | limit({}) {status}", limit.display(tap))?;
+                if let Some(limit) = result.limit {
+                    write!(
+                        out,
+                        " | limit({}) {}",
+                        limit.distance.metrics(tap),
+                        limit.verdict()
+                    )?;
                 }
                 writeln!(out, " | {mode}")?;
             }
@@ -736,6 +767,36 @@ impl BlockCase {
             Ok(())
         };
         write().map_err(|e| format!("write block comparison: {e}"))?;
+        Ok(first_over)
+    }
+
+    /// Write one JSON comparison receipt containing only metadata, digests and metrics.
+    pub fn report_json(
+        &self,
+        mut out: impl Write,
+        mode: &str,
+        case_sha256: &str,
+    ) -> Result<Option<Tap>, String> {
+        check_digest(case_sha256)?;
+        let (results, first_over) = self.comparison_results()?;
+        let [a, math, fp32] = &self.references;
+        let receipt = JsonReport {
+            layer: self.layer,
+            rows: self.rows,
+            mode,
+            policy: self.policy(),
+            case_sha256,
+            bf16_a_sha256: &a.sha256,
+            bf16_b_math_sha256: &math.sha256,
+            fp32_sha256: &fp32.sha256,
+            pack_sha256: &self.pack.sha256,
+            pack_manifest_sha256: &self.pack_manifest.sha256,
+            first_over_limit: first_over.map(Tap::name),
+            taps: JsonTaps(&results),
+        };
+        serde_json::to_writer(&mut out, &receipt)
+            .map_err(|e| format!("write block comparison: {e}"))?;
+        writeln!(out).map_err(|e| format!("write block comparison: {e}"))?;
         Ok(first_over)
     }
 
@@ -819,7 +880,10 @@ impl BlockCase {
         };
         let [candidate_distance, math, fp32] = distances.map(finish);
         Ok(Comparison {
-            candidate: candidate.map(|_| candidate_distance),
+            candidate: candidate.map(|bytes| Candidate {
+                distance: candidate_distance,
+                sha256: fuego_bundle::digest_hex(Sha256::digest(bytes).as_ref()),
+            }),
             math,
             fp32,
         })
@@ -903,28 +967,126 @@ struct Distance {
 }
 
 impl Distance {
-    fn display(self, tap: Tap) -> impl fmt::Display {
-        struct Metrics(Distance, Tap);
-        impl fmt::Display for Metrics {
-            fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-                let Distance { relative, maximum } = self.0;
-                if self.1 == Tap::RouterIds {
-                    write!(
-                        out,
-                        "set_mismatch={relative:.6e}, max_set_mismatch={maximum:.6e}"
-                    )
-                } else {
-                    write!(out, "rel_l2={relative:.6e}, max_abs={maximum:.6e}")
-                }
+    fn metrics(self, tap: Tap) -> Metrics {
+        if tap == Tap::RouterIds {
+            Metrics::Ids {
+                set_mismatch: self.relative,
+                max_set_mismatch: self.maximum,
+            }
+        } else {
+            Metrics::Float {
+                rel_l2: self.relative,
+                max_abs: self.maximum,
             }
         }
-        Metrics(self, tap)
+    }
+}
+
+impl fmt::Display for Metrics {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Float { rel_l2, max_abs } => {
+                write!(out, "rel_l2={rel_l2:.6e}, max_abs={max_abs:.6e}")
+            }
+            Self::Ids {
+                set_mismatch,
+                max_set_mismatch,
+            } => write!(
+                out,
+                "set_mismatch={set_mismatch:.6e}, max_set_mismatch={max_set_mismatch:.6e}"
+            ),
+        }
     }
 }
 
 #[derive(Clone, Copy)]
 struct Comparison {
-    candidate: Option<Distance>,
+    candidate: Option<Candidate>,
     math: Distance,
     fp32: Distance,
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    distance: Distance,
+    sha256: [u8; 64],
+}
+
+#[derive(Clone, Copy)]
+struct LimitResult {
+    distance: Distance,
+    over: bool,
+}
+
+impl LimitResult {
+    fn verdict(self) -> &'static str {
+        if self.over { "OVER" } else { "pass" }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TapResult {
+    tap: Tap,
+    not_visible: Option<&'static str>,
+    comparison: Comparison,
+    limit: Option<LimitResult>,
+}
+
+#[derive(Serialize)]
+struct JsonReport<'a> {
+    layer: usize,
+    rows: usize,
+    mode: &'a str,
+    policy: &'static str,
+    case_sha256: &'a str,
+    bf16_a_sha256: &'a str,
+    bf16_b_math_sha256: &'a str,
+    fp32_sha256: &'a str,
+    pack_sha256: &'a str,
+    pack_manifest_sha256: &'a str,
+    first_over_limit: Option<&'static str>,
+    taps: JsonTaps<'a>,
+}
+
+struct JsonTaps<'a>(&'a [Option<TapResult>; TAP_COUNT]);
+
+impl Serialize for JsonTaps<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().flatten().map(JsonTap::from))
+    }
+}
+
+#[derive(Serialize)]
+struct JsonTap<'a> {
+    name: &'static str,
+    b_math_vs_a: Metrics,
+    a_vs_fp32: Metrics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_visible: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_sha256: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_vs_a: Option<Metrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit: Option<Metrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verdict: Option<&'static str>,
+}
+
+impl<'a> From<&'a TapResult> for JsonTap<'a> {
+    fn from(result: &'a TapResult) -> Self {
+        let tap = result.tap;
+        let candidate = result.comparison.candidate.as_ref();
+        Self {
+            name: tap.name(),
+            b_math_vs_a: result.comparison.math.metrics(tap),
+            a_vs_fp32: result.comparison.fp32.metrics(tap),
+            not_visible: result.not_visible,
+            candidate_sha256: candidate
+                .map(|c| std::str::from_utf8(&c.sha256).expect("digest_hex produces ASCII")),
+            candidate_vs_a: candidate.map(|c| c.distance.metrics(tap)),
+            limit: result.limit.map(|limit| limit.distance.metrics(tap)),
+            verdict: result.limit.map(LimitResult::verdict),
+        }
+    }
 }

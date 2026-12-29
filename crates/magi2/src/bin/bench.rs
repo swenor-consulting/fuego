@@ -209,12 +209,13 @@ fn test_w4a16_gemm() {
     for i in 0..(m * n) {
         let a = bf16_to_f32(h_ymx[i]) as f64;
         let b = bf16_to_f32(h_y[i]) as f64;
+        assert!(a.is_finite() && b.is_finite(), "nonfinite W4-MXFP8 comparison at {i}");
         mx_max_err = mx_max_err.max((a - b).abs());
         mx_sum_sq += (a - b) * (a - b);
         ref_sum_sq += b * b;
     }
     let rel_l2 = (mx_sum_sq / ref_sum_sq.max(1e-12)).sqrt();
-    println!("[PASS] W4-MXFP8 (approximate, quality not proven) kernel check vs W4A16: max_err={mx_max_err:.5}, rel_L2={:.4}%", rel_l2 * 100.0);
+    println!("[MEASURE] W4-MXFP8 (approximate, quality not proven) vs W4A16: max_err={mx_max_err:.5}, rel_L2={:.4}%", rel_l2 * 100.0);
 
     // 2. Real MAGI-2 4-Spark Ulysses shapes benchmark!
     for &(bm, bn, bk, label) in &[
@@ -460,7 +461,7 @@ fn test_full_moe_head_bench() {
         let mut tu = Vec::new();
         let mut tf = Vec::new();
         for ml in (0..rows as i32).step_by(64) {
-            for nb in (0..(2 * d) as i32).step_by(128) {
+            for nb in (0..(2 * d) as i32).step_by(256) {
                 tu.push(MoeTileDesc { expert_idx: 0, row_offset: 0, row_count: rows as i32, m_local: ml, n_base: nb });
             }
             for nb in (0..d as i32).step_by(256) {
@@ -482,7 +483,10 @@ fn test_full_moe_head_bench() {
         dh_fused.download(bytemuck_u16_mut(&mut hf)).unwrap();
         let mut max_err = 0.0f32;
         for i in 0..hu.len() {
-            max_err = max_err.max((bf16_to_f32(hu[i]) - bf16_to_f32(hf[i])).abs());
+            let a = bf16_to_f32(hu[i]);
+            let b = bf16_to_f32(hf[i]);
+            assert!(a.is_finite() && b.is_finite(), "nonfinite fused MoE comparison at {i}");
+            max_err = max_err.max((a - b).abs());
         }
         assert!(max_err < 1e-4, "Fused MoE Gate+Up+SwiGLU7+ConvRot256 parity failed: max_err={max_err}");
         println!("[PASS] Fused MoE Gate+Up+SwiGLU7+ConvRot256 bit-parity vs Unfused: max_err={max_err:.6}");
@@ -510,10 +514,10 @@ fn test_full_moe_head_bench() {
             let cnt = per_e as i32;
             let mut ml = 0i32;
             while ml < cnt {
-                for nb in (0..4096i32).step_by(128) {
+                for nb in (0..4096i32).step_by(256) {
                     tiles_up.push(MoeTileDesc { expert_idx: e, row_offset: off, row_count: cnt, m_local: ml, n_base: nb });
                 }
-                for nb in (0..512i32).step_by(128) {
+                for nb in (0..512i32).step_by(256) {
                     tiles_dn.push(MoeTileDesc { expert_idx: e, row_offset: off, row_count: cnt, m_local: ml, n_base: nb });
                 }
                 ml += 64;

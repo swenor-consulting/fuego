@@ -5,7 +5,8 @@
 //!   - Stores ONLY the tensors owned by `rank`:
 //!     - Replicated: adapters, 4 dense layers, non-MoE weights of 36 MoE layers, routers (10.21 GB)
 //!     - Sharded 4-way: local 4 MoE heads (`1024` experts of `W_gate_up`, `W_down`, and scales: 58.66 GB)
-//!   - Total per rank: 68.87 GB, verified by SHA-256 manifest.
+//!   - Total per rank: 68.87 GB, bound to its manifest by a header identity;
+//!     the manifest also records a full SHA-256 for offline verification.
 
 use crate::config::{ShardPlan, NUM_LAYERS};
 use serde::{Deserialize, Serialize};
@@ -20,8 +21,12 @@ use std::{
 const INDEX: &str = "model.safetensors.index.json";
 const AUDIO_STATS: &str = "audio_latent_stats.safetensors";
 
-pub const PACK_MAGIC: &[u8; 8] = b"FMAGI2P1";
+pub const PACK_MAGIC: &[u8; 8] = b"FMAGI2P2";
+const LEGACY_MAGIC: &[u8; 8] = b"FMAGI2P1";
+const PACK_HEADER_BYTES: u64 = (PACK_MAGIC.len() + 32) as u64;
 pub const ALIGN: u64 = 4096;
+pub const REPACK_COMMAND: &str =
+    "fuego-magi2-pack <model_dir> <out_dir> <rank> <world_size> <sha256sums> [--layers 0,2]";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PackTensorEntry {
@@ -40,7 +45,130 @@ pub struct RankPackManifest {
     pub expert_start: usize,
     pub local_experts: usize,
     pub total_bytes: u64,
+    /// SHA-256 of the verified model input checksum list.
+    pub source_checksums_sha256: String,
+    /// SHA-256 of the canonical layout and source identity, also stored in the pack header.
+    pub pack_id: String,
+    /// SHA-256 of the entire .fpack file, including its header and alignment padding.
+    pub pack_sha256: String,
     pub tensors: Vec<PackTensorEntry>,
+}
+
+/// Serialize the canonical layout directly into a digest without buffering it.
+struct DigestWriter(Sha256);
+
+impl Write for DigestWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hex_string(digest: &[u8; 32]) -> String {
+    String::from_utf8(fuego_bundle::digest_hex(digest).to_vec()).expect("hex is ASCII")
+}
+
+impl RankPackManifest {
+    pub fn read(reader: impl Read) -> Result<Self, String> {
+        serde_json::from_reader(reader)
+            .map_err(|e| format!("parse rank pack manifest: {e}; regenerate with `{REPACK_COMMAND}`"))
+    }
+
+    fn canonical_id(&self) -> Result<[u8; 32], String> {
+        let mut writer = DigestWriter(Sha256::new());
+        writer.0.update(PACK_MAGIC);
+        // Keep this encoding stable for this version of PACK_MAGIC. Tensor entries
+        // are ordered as written, with descriptor fields in PackTensorEntry order.
+        serde_json::to_writer(
+            &mut writer,
+            &(
+                &self.source_checksums_sha256,
+                self.rank,
+                self.world_size,
+                self.num_layers,
+                self.expert_start,
+                self.local_experts,
+                self.total_bytes,
+                &self.tensors,
+            ),
+        )
+        .map_err(|e| format!("encode pack identity: {e}"))?;
+        Ok(*writer.0.finalize().as_ref())
+    }
+
+    /// Check that an independently verified file digest is the one named by this manifest.
+    pub fn verify_pack_sha256(&self, sha256: &str) -> Result<(), String> {
+        if self.pack_sha256.eq_ignore_ascii_case(sha256) {
+            return Ok(());
+        }
+        Err(format!(
+            "pack SHA-256 mismatch for manifest rank {}/{}: expected {}, got {sha256}",
+            self.rank, self.world_size, self.pack_sha256
+        ))
+    }
+
+    /// Verify the entire file and rewind the same handle.
+    pub fn verify_pack(&self, file: &mut File) -> Result<(), String> {
+        let id = self.verify_pack_header(file)?;
+        let mut hasher = Sha256::new();
+        hasher.update(PACK_MAGIC);
+        hasher.update(id);
+        let mut buf = [0; 128 * 1024];
+        loop {
+            let count = file.read(&mut buf).map_err(|e| format!("read pack: {e}"))?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buf[..count]);
+        }
+        let actual = fuego_bundle::digest_hex(hasher.finalize().as_ref());
+        self.verify_pack_sha256(std::str::from_utf8(&actual).expect("hex is ASCII"))?;
+        file.rewind().map_err(|e| format!("rewind pack: {e}"))
+    }
+
+    /// Check the open pack's size, format, and manifest binding without reading tensor data.
+    /// On success the handle is positioned immediately after the header.
+    pub fn verify_pack_header(&self, file: &mut File) -> Result<[u8; 32], String> {
+        let metadata = file.metadata().map_err(|e| format!("stat pack: {e}"))?;
+        if !metadata.is_file() {
+            return Err("pack is not a regular file".into());
+        }
+        file.rewind().map_err(|e| format!("rewind pack: {e}"))?;
+        let mut magic = [0; PACK_MAGIC.len()];
+        file.read_exact(&mut magic)
+            .map_err(|e| format!("read pack magic: {e}"))?;
+        if &magic == LEGACY_MAGIC {
+            return Err(format!("legacy pack has no identity; regenerate with `{REPACK_COMMAND}`"));
+        }
+        if &magic != PACK_MAGIC {
+            return Err("invalid pack magic".into());
+        }
+        if metadata.len() != self.total_bytes {
+            return Err(format!(
+                "pack size mismatch for manifest rank {}/{}: expected {} bytes, got {}",
+                self.rank, self.world_size, self.total_bytes, metadata.len()
+            ));
+        }
+
+        let mut id = [0; 32];
+        file.read_exact(&mut id)
+            .map_err(|e| format!("read pack identity: {e}"))?;
+        let expected = self.canonical_id()?;
+        if self.pack_id.as_bytes() != &fuego_bundle::digest_hex(&expected) {
+            return Err("pack identity mismatch: manifest ID does not match its layout".into());
+        }
+        if id != expected {
+            return Err(format!(
+                "pack identity mismatch for manifest rank {}/{}",
+                self.rank, self.world_size
+            ));
+        }
+        Ok(id)
+    }
 }
 
 #[derive(Deserialize)]
@@ -139,6 +267,7 @@ pub fn build_rank_pack(
 ) -> Result<RankPackManifest, String> {
     let checksums = fs::read_to_string(checksums).map_err(|e| format!("read checksums: {e}"))?;
     let mut files = checked_model_files(model_dir, &checksums)?;
+    let source_checksums_sha256 = hex_string(Sha256::digest(checksums.as_bytes()).as_ref());
     let index = files.remove(INDEX).ok_or("missing checksum for model index")?;
     let idx: SafetensorsIndex = serde_json::from_reader(std::io::BufReader::new(index))
         .map_err(|e| format!("parse index: {e}"))?;
@@ -172,19 +301,17 @@ pub fn build_rank_pack(
             .push(tensor_name.clone());
     }
 
-    let mut out_file = File::create(out_data_path)
-        .map_err(|e| format!("create {}: {e}", out_data_path.display()))?;
-    out_file.write_all(PACK_MAGIC).map_err(|e| e.to_string())?;
-    let mut cursor: u64 = PACK_MAGIC.len() as u64;
-
+    // Finalize the rank layout before writing the header, retaining the checked
+    // shard handles and planned source offsets for the single payload pass.
+    let mut end = PACK_HEADER_BYTES;
     let mut entries = Vec::new();
-    let mut buf = vec![0u8; 16 * 1024 * 1024];
-    let pad_zeros = vec![0u8; ALIGN as usize];
-
+    let mut sources = Vec::with_capacity(by_shard.len());
+    let mut source_offsets = Vec::new();
     for (shard_name, mut tensor_names) in by_shard {
         tensor_names.sort();
         let mut sf = files.remove(&shard_name).expect("checked indexed shard");
         let (data_base, header) = read_st_header(&mut sf)?;
+        let first = entries.len();
 
         for name in tensor_names {
             let meta = header
@@ -215,51 +342,73 @@ pub fn build_rank_pack(
                 (0u64, orig_bytes, meta.shape.clone())
             };
 
-            let aligned = align_up(cursor, ALIGN);
-            if aligned > cursor {
-                out_file
-                    .write_all(&pad_zeros[..(aligned - cursor) as usize])
-                    .map_err(|e| e.to_string())?;
-                cursor = aligned;
-            }
-
-            let abs_src = data_base + meta.data_offsets[0] + src_rel_off;
-            sf.seek(SeekFrom::Start(abs_src))
-                .map_err(|e| e.to_string())?;
-
-            let mut remaining = copy_bytes;
-            while remaining > 0 {
-                let chunk = (remaining as usize).min(buf.len());
-                sf.read_exact(&mut buf[..chunk])
-                    .map_err(|e| e.to_string())?;
-                out_file
-                    .write_all(&buf[..chunk])
-                    .map_err(|e| e.to_string())?;
-                remaining -= chunk as u64;
-            }
-
+            let offset = align_up(end, ALIGN);
+            source_offsets.push(data_base + meta.data_offsets[0] + src_rel_off);
             entries.push(PackTensorEntry {
                 name,
                 dtype: meta.dtype.clone(),
                 shape: new_shape,
-                offset: cursor,
+                offset,
                 nbytes: copy_bytes,
             });
-            cursor += copy_bytes;
+            end = offset + copy_bytes;
         }
+        sources.push((sf, first..entries.len()));
     }
 
-    out_file.flush().map_err(|e| e.to_string())?;
-
-    let manifest = RankPackManifest {
+    let mut manifest = RankPackManifest {
         rank: plan.rank,
         world_size: plan.world_size,
         num_layers: NUM_LAYERS,
         expert_start: plan.expert_start,
         local_experts: plan.local_experts,
-        total_bytes: cursor,
+        total_bytes: end,
+        source_checksums_sha256,
+        pack_id: String::new(),
+        pack_sha256: String::new(),
         tensors: entries,
     };
+    let id = manifest.canonical_id()?;
+    manifest.pack_id = hex_string(&id);
+
+    let mut out_file = File::create(out_data_path)
+        .map_err(|e| format!("create {}: {e}", out_data_path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut write_pack = |bytes: &[u8]| -> Result<(), String> {
+        out_file
+            .write_all(bytes)
+            .map_err(|e| format!("write {}: {e}", out_data_path.display()))?;
+        hasher.update(bytes);
+        Ok(())
+    };
+    write_pack(PACK_MAGIC)?;
+    write_pack(&id)?;
+
+    let mut cursor = PACK_HEADER_BYTES;
+    let mut buf = vec![0u8; 16 * 1024 * 1024];
+    const PAD_ZEROS: [u8; ALIGN as usize] = [0; ALIGN as usize];
+    for (mut sf, range) in sources {
+        for (entry, &src_offset) in manifest.tensors[range.clone()].iter().zip(&source_offsets[range])
+        {
+            if entry.offset > cursor {
+                write_pack(&PAD_ZEROS[..(entry.offset - cursor) as usize])?;
+            }
+            sf.seek(SeekFrom::Start(src_offset))
+                .map_err(|e| format!("seek source tensor {}: {e}", entry.name))?;
+            let mut remaining = entry.nbytes;
+            while remaining > 0 {
+                let chunk = (remaining as usize).min(buf.len());
+                sf.read_exact(&mut buf[..chunk])
+                    .map_err(|e| format!("read source tensor {}: {e}", entry.name))?;
+                write_pack(&buf[..chunk])?;
+                remaining -= chunk as u64;
+            }
+            cursor = entry.offset + entry.nbytes;
+        }
+    }
+    out_file.flush().map_err(|e| e.to_string())?;
+    manifest.pack_sha256 = hex_string(hasher.finalize().as_ref());
+
     let manifest_json =
         serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
     fs::write(out_manifest_path, manifest_json)

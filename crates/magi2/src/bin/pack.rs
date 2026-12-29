@@ -1,10 +1,38 @@
-use fuego_magi2::{config::ShardPlan, pack::build_rank_pack};
-use std::{env, path::PathBuf, time::Instant};
+use fuego_magi2::{
+    config::ShardPlan,
+    pack::{REPACK_COMMAND, RankPackManifest, build_rank_pack},
+};
+use std::{env, fs::File, io::BufReader, path::PathBuf, time::Instant};
+
+const VERIFY_COMMAND: &str = "fuego-magi2-pack verify <pack.fpack> <manifest.json>";
+
+fn verify(pack_path: &str, manifest_path: &str) -> Result<(), String> {
+    let manifest = File::open(manifest_path).map_err(|e| format!("open {manifest_path}: {e}"))?;
+    let manifest = RankPackManifest::read(BufReader::new(manifest))
+        .map_err(|e| format!("{manifest_path}: {e}"))?;
+    let mut pack = File::open(pack_path).map_err(|e| format!("open {pack_path}: {e}"))?;
+    manifest
+        .verify_pack(&mut pack)
+        .map_err(|e| format!("{pack_path}: {e}"))?;
+    println!("Verified {pack_path}: SHA-256 {}", manifest.pack_sha256);
+    Ok(())
+}
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.get(1).is_some_and(|arg| arg == "verify") {
+        if args.len() != 4 {
+            eprintln!("Usage: {VERIFY_COMMAND}");
+            std::process::exit(2);
+        }
+        if let Err(e) = verify(&args[2], &args[3]) {
+            eprintln!("ERROR: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.len() != 6 && (args.len() != 8 || args[6] != "--layers") {
-        eprintln!("Usage: fuego-magi2-pack <model_dir> <out_dir> <rank> <world_size> <sha256sums> [--layers 0,2]");
+        eprintln!("Usage: {REPACK_COMMAND}\n       {VERIFY_COMMAND}");
         std::process::exit(2);
     }
     let model_dir = PathBuf::from(&args[1]);

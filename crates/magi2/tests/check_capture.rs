@@ -224,6 +224,22 @@ fn report(case: &BlockCase) -> (Option<Tap>, String) {
     (first, String::from_utf8(out).unwrap())
 }
 
+fn json_report(case: &BlockCase, fixture: &Fixture) -> (Option<Tap>, String) {
+    let mut out = Vec::new();
+    let digest = sha(&serde_json::to_vec(&fixture.manifest).unwrap());
+    let first = case.report_json(&mut out, "synthetic", &digest).unwrap();
+    (first, String::from_utf8(out).unwrap())
+}
+
+fn json_tap(report: &Value, tap: Tap) -> &Value {
+    report["taps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["name"] == tap.name())
+        .unwrap()
+}
+
 fn limits(layer: usize) -> Value {
     let mut limits = json!({});
     for tap in visible(layer) {
@@ -288,9 +304,30 @@ fn dense_capture_reports_literal_distances_and_reads_inputs() {
             .contains("tap.mhc_attn.post: missing observation")
     );
 
+    let mut json = Vec::new();
+    let digest = sha(&fs::read(fixture.dir.join("case.json")).unwrap());
+    assert!(
+        case.report_json(&mut json, "synthetic", &digest)
+            .unwrap_err()
+            .contains("tap.mhc_attn.post: missing observation")
+    );
+    assert!(json.is_empty());
+
     observe(&mut case, 0x4080); // 4 vs A's 2
     let (first, out) = report(&case);
     assert_eq!(first, None);
+    let (json_first, raw) = json_report(&case, &fixture);
+    assert_eq!(json_first, first);
+    let receipt: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(receipt["policy"], "measure-only");
+    assert_eq!(receipt["first_over_limit"], Value::Null);
+    let tap = json_tap(&receipt, Tap::MhcAttnPost);
+    assert_eq!(
+        tap["candidate_vs_a"],
+        json!({"rel_l2": 1.0, "max_abs": 2.0})
+    );
+    assert!(tap.get("limit").is_none());
+    assert!(tap.get("verdict").is_none());
     assert!(out.contains("mode=synthetic (measure-only)"));
     assert!(out.contains("tap.mhc_attn.post: candidate_vs_a(rel_l2=1.000000e0, max_abs=2.000000e0) | b_math_vs_a(rel_l2=5.000000e-1, max_abs=1.000000e0) | a_vs_fp32(rel_l2=5.000000e-1, max_abs=2.000000e0)"));
     let names: Vec<_> = out
@@ -327,20 +364,43 @@ fn either_float_limit_can_fail_and_first_failure_is_in_pipeline_order() {
     assert_eq!(first, None);
     assert!(out.contains("first_over_limit=none"));
 
-    for (relative, maximum) in [(1.0, 1.5), (0.9, 2.0)] {
+    for (relative, maximum, expected) in [
+        (1.0, 1.5, Tap::MhcAttnPost),
+        (0.99999997, 2.0, Tap::MhcAttnPost),
+        (1.0, 2.0, Tap::OutputHidden),
+    ] {
         fixture.manifest["limits"]["tap.mhc_attn.post"] =
             json!({"rel_l2": relative, "max_abs": maximum});
         let mut case = fixture.open().unwrap();
         for tap in visible(0).rev() {
             let mut value = candidate(tap, 0x4080);
             if tap == Tap::OutputHidden {
-                value[..2].copy_from_slice(&0x3f80u16.to_le_bytes());
+                value[..4].copy_from_slice(&[0x80, 0x3f, 0, 0x40]); // 1, 2 vs zero
             }
             case.observe(tap, &value).unwrap();
         }
         let (first, out) = report(&case);
-        assert_eq!(first, Some(Tap::MhcAttnPost));
-        assert!(out.contains("first_over_limit=tap.mhc_attn.post"));
+        assert_eq!(first, Some(expected));
+        assert!(out.contains(&format!("first_over_limit={}", expected.name())));
+        let (json_first, raw) = json_report(&case, &fixture);
+        assert_eq!(json_first, first);
+        let receipt: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(receipt["first_over_limit"], expected.name());
+        let post = json_tap(&receipt, Tap::MhcAttnPost);
+        assert!((post["limit"]["rel_l2"].as_f64().unwrap() - relative).abs() < 1e-15);
+        assert_eq!(post["limit"]["max_abs"], maximum);
+        assert_eq!(
+            post["verdict"],
+            if expected == Tap::MhcAttnPost {
+                "OVER"
+            } else {
+                "pass"
+            }
+        );
+        let hidden = json_tap(&receipt, Tap::OutputHidden);
+        assert_eq!(hidden["verdict"], "OVER");
+        let relative = hidden["candidate_vs_a"]["rel_l2"].as_f64().unwrap();
+        assert!((relative - 5.0_f64.sqrt()).abs() < 1e-14);
     }
 }
 
@@ -376,7 +436,121 @@ fn expert_capture_uses_id_sets_and_skips_only_fused_candidates() {
     let (first, out) = report(&changed);
     assert_eq!(first, Some(Tap::RouterIds));
     assert!(out.contains("candidate_vs_a(set_mismatch=7.812500e-3, max_set_mismatch=1.250000e-1)"));
+    let (json_first, raw) = json_report(&changed, &fixture);
+    assert_eq!(json_first, first);
+    let receipt: Value = serde_json::from_str(&raw).unwrap();
+    let ids = json_tap(&receipt, Tap::RouterIds);
+    assert_eq!(
+        ids["candidate_vs_a"],
+        json!({"set_mismatch": 0.0078125, "max_set_mismatch": 0.125})
+    );
+    assert_eq!(
+        ids["limit"],
+        json!({"set_mismatch": 0.01, "max_set_mismatch": 0.0625})
+    );
+    assert_eq!(ids["verdict"], "OVER");
     print!("{out}");
+}
+
+#[test]
+fn json_capture_pins_observed_bytes_and_preserves_fused_reference_scatter() {
+    let mut fixture = Fixture::new(2, 96);
+    fixture.manifest["limits"] = limits(2);
+    for (source, value) in [(1, 1.0_f32), (2, 2.0_f32)] {
+        let mut reference = entries(2, source, 96);
+        let scores = reference
+            .iter_mut()
+            .find(|entry| entry.name == Tap::RouterScores.name())
+            .unwrap();
+        scores.bytes[..4].copy_from_slice(&value.to_le_bytes());
+        fixture.reference(REFERENCES[source], reference);
+    }
+
+    let mut case = fixture.open().unwrap();
+    observe(&mut case, 0x4000);
+    let (first, raw) = json_report(&case, &fixture);
+    assert_eq!(first, None);
+    let receipt: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(raw.lines().count(), 1);
+    assert_eq!(receipt["layer"], 2);
+    assert_eq!(receipt["rows"], 1);
+    assert_eq!(receipt["mode"], "synthetic");
+    assert_eq!(receipt["policy"], "limits configured");
+    assert_eq!(receipt["first_over_limit"], Value::Null);
+    assert_eq!(
+        receipt["case_sha256"],
+        sha(&fs::read(fixture.dir.join("case.json")).unwrap())
+    );
+    assert!(!raw.contains(fixture.dir.to_str().unwrap()));
+    assert!(!raw.contains("case.json"));
+    for label in REFERENCES.into_iter().chain(["pack", "pack_manifest"]) {
+        assert_eq!(
+            receipt[format!("{label}_sha256")],
+            fixture.manifest[label]["sha256"]
+        );
+        assert!(!raw.contains(fixture.manifest[label]["path"].as_str().unwrap()));
+    }
+    let names: Vec<_> = receipt["taps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tap| tap["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, taps(2).map(|(_, name, _)| name).collect::<Vec<_>>());
+
+    let scores = json_tap(&receipt, Tap::RouterScores);
+    assert_eq!(
+        scores["not_visible"],
+        "fused in magi2_moe_router_top8 (sigmoid and bias feed selection)"
+    );
+    assert_eq!(
+        scores["b_math_vs_a"],
+        json!({"rel_l2": 1.0, "max_abs": 1.0})
+    );
+    assert_eq!(scores["a_vs_fp32"], json!({"rel_l2": 1.0, "max_abs": 2.0}));
+    for tap in [Tap::RouterScores, Tap::SharedOut, Tap::ModalityOut] {
+        let item = json_tap(&receipt, tap);
+        assert!(item["not_visible"].as_str().unwrap().starts_with("fused in "));
+        for key in ["candidate_sha256", "candidate_vs_a", "limit", "verdict"] {
+            assert!(item.get(key).is_none());
+        }
+    }
+    assert_eq!(
+        json_tap(&receipt, Tap::RouterIds)["candidate_sha256"],
+        "adb2145c85503e34934772d6c2dc6ad437c7f3a647b8b215d875dfa0ab8d7061"
+    );
+    let hidden = json_tap(&receipt, Tap::OutputHidden);
+    assert_eq!(
+        hidden["candidate_sha256"],
+        "2aae7dc846aaf25f1cadf55f1666862046c6db9d65d84bdc07fa039dac405606"
+    );
+    assert_eq!(hidden["verdict"], "pass");
+
+    let mut repeat = fixture.open().unwrap();
+    observe(&mut repeat, 0x4000);
+    assert_eq!(json_report(&repeat, &fixture), (first, raw));
+
+    let mut changed = fixture.open().unwrap();
+    for tap in visible(2).rev() {
+        let mut value = candidate(tap, 0x4000);
+        if tap == Tap::OutputHidden {
+            value[0] = 1;
+        }
+        changed.observe(tap, &value).unwrap();
+    }
+    let (first, raw) = json_report(&changed, &fixture);
+    assert_eq!(first, Some(Tap::OutputHidden));
+    let changed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        json_tap(&changed, Tap::OutputHidden)["candidate_sha256"],
+        "f0b7137d641a066b976b412ec57293b101b390bb45312b7e0af263819a3b30f5"
+    );
+    for tap in visible(2).filter(|&tap| tap != Tap::OutputHidden) {
+        assert_eq!(
+            json_tap(&changed, tap)["candidate_sha256"],
+            json_tap(&receipt, tap)["candidate_sha256"]
+        );
+    }
 }
 
 #[test]

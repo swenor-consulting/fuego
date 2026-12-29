@@ -16,9 +16,9 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    io::Write,
+    io::{self, Read, Write},
     net::{TcpListener, TcpStream},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -48,11 +48,63 @@ pub struct SampleResponse {
     pub out_floats: usize,
 }
 
-fn write_msg(stream: &mut TcpStream, bytes: &[u8]) -> Result<(), String> {
+// Bound each complete ingress/egress exchange, not just idle time between chunks.
+const CLIENT_IO_LIMIT: Duration = Duration::from_secs(60);
+
+struct ClientIo<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl<'a> ClientIo<'a> {
+    fn new(stream: &'a mut TcpStream) -> Self {
+        Self { stream, deadline: Instant::now() + CLIENT_IO_LIMIT }
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "client exchange deadline expired"))
+        } else {
+            Ok(remaining)
+        }
+    }
+}
+
+impl Read for ClientIo<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for ClientIo<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn write_msg(stream: &mut impl Write, bytes: &[u8]) -> Result<(), String> {
     let len = (bytes.len() as u64).to_le_bytes();
     stream.write_all(&len).map_err(|e| e.to_string())?;
     stream.write_all(bytes).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn write_client_response(stream: &mut TcpStream, mode: &str, json: &[u8], output: Option<&[u8]>) {
+    let mut client = ClientIo::new(stream);
+    let response = write_msg(&mut client, json).and_then(|()| match output {
+        Some(bytes) => write_msg(&mut client, bytes),
+        None => Ok(()),
+    });
+    if let Err(error) = response {
+        eprintln!("[rank 0 {mode}] Client response not delivered: {error}");
+    }
 }
 
 const REQUEST_BYTES: usize = 64 * 1024;
@@ -190,8 +242,9 @@ pub fn run_daemon(
     if rank == 0 {
         // Connect persistent TCP control channels to workers 1..world-1
         let mut workers: Vec<TcpStream> = Vec::new();
-        for addr in worker_addrs {
-            println!("[rank 0 {mode}] Connecting control channel to worker {addr}...");
+        for (index, addr) in worker_addrs.iter().enumerate() {
+            let worker_rank = index + 1;
+            println!("[rank 0 {mode}] Connecting control channel to rank {worker_rank}");
             let mut connected = None;
             for _ in 0..120 {
                 if let Ok(s) = TcpStream::connect(addr) {
@@ -201,20 +254,22 @@ pub fn run_daemon(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
-            workers.push(connected.ok_or_else(|| format!("timeout connecting worker {addr}"))?);
+            workers.push(connected.ok_or_else(|| format!("timeout connecting control channel to rank {worker_rank}"))?);
         }
-        println!("[rank 0 {mode}] All {world} ranks ready; listening for jobs on {client_bind}");
-        let listener = TcpListener::bind(client_bind).map_err(|e| e.to_string())?;
+        let listener = TcpListener::bind(client_bind).map_err(|e| format!("bind job listener: {e}"))?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        println!("[rank 0 {mode}] All {world} ranks ready; listening for jobs on port {port}");
         for incoming in listener.incoming() {
             let mut stream = incoming.map_err(|e| e.to_string())?;
             let _ = stream.set_nodelay(true);
             let accepted = (|| {
-                let bytes = read_frame(&mut stream, "request", FrameSize::AtMost(REQUEST_BYTES))?;
+                let mut client = ClientIo::new(&mut stream);
+                let bytes = read_frame(&mut client, "request", FrameSize::AtMost(REQUEST_BYTES))?;
                 if bytes == b"SHUTDOWN" {
                     return Ok(None);
                 }
                 let req = read_request(&bytes, world, max_rows, engine.attn_tier)?;
-                let input = read_inputs(&mut stream, req.total_rows, req.text_rows)?;
+                let input = read_inputs(&mut client, req.total_rows, req.text_rows)?;
                 Ok::<_, String>(Some((bytes, req, input)))
             })();
             let (req_bytes, req, input) = match accepted {
@@ -227,10 +282,10 @@ pub fn run_daemon(
                     break;
                 }
                 Err(error) => {
-                    eprintln!("[rank 0 {mode}] Refused request: {error}");
+                    eprintln!("[rank 0 {mode}] Refused request");
                     let response = SampleResponse { ok: false, error: Some(error), elapsed_s: 0.0, step_times_s: Vec::new(), out_floats: 0 };
                     let json = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
-                    let _ = write_msg(&mut stream, &json);
+                    write_client_response(&mut stream, &mode, &json, None);
                     continue;
                 }
             };
@@ -338,14 +393,14 @@ pub fn run_daemon(
                 out_floats: full_out.len(),
             };
             let resp_json = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
-            write_msg(&mut stream, &resp_json)?;
-            write_msg(&mut stream, f32_to_bytes(&full_out))?;
+            write_client_response(&mut stream, &mode, &resp_json, Some(f32_to_bytes(&full_out)));
         }
         Ok(())
     } else {
         // Worker ranks 1..world-1
-        println!("[rank {rank} {mode}] Listening for rank 0 control channel on {ctrl_addr}...");
-        let listener = TcpListener::bind(ctrl_addr).map_err(|e| e.to_string())?;
+        let listener = TcpListener::bind(ctrl_addr).map_err(|e| format!("bind rank {rank} control listener: {e}"))?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        println!("[rank {rank} {mode}] Listening for rank 0 control channel on port {port}");
         let (mut ctrl, _) = listener.accept().map_err(|e| e.to_string())?;
         let _ = ctrl.set_nodelay(true);
         println!("[rank {rank} {mode}] Control channel connected; ready for jobs");
@@ -419,6 +474,56 @@ fn build_local_raw_t(req: &SampleRequest, row_start: usize, lr: usize, step: usi
         }
     }
     raw_t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Shutdown};
+
+    fn listener() -> TcpListener {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
+    }
+
+    fn connect(listener: &TcpListener) -> TcpStream {
+        TcpStream::connect(listener.local_addr().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn incomplete_request_expires_while_peer_is_still_connected() {
+        let listener = listener();
+        let mut peer = connect(&listener);
+        peer.write_all(&3u64.to_le_bytes()).unwrap();
+        peer.write_all(b"a").unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut client = ClientIo {
+            stream: &mut stream,
+            deadline: Instant::now() + Duration::from_millis(40),
+        };
+
+        // The socket is still open; the missing body bytes do not block beyond the deadline.
+        let error = read_frame(&mut client, "request", FrameSize::AtMost(REQUEST_BYTES)).unwrap_err();
+        assert!(error.starts_with("request body:"), "{error}");
+        assert!(Instant::now() >= client.deadline);
+        peer.write_all(b"bc").unwrap();
+        assert_eq!(client.remaining().unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn failed_client_response_does_not_prevent_next_response() {
+        let listener = listener();
+        let _first = connect(&listener);
+        let (mut closed, _) = listener.accept().unwrap();
+        closed.shutdown(Shutdown::Write).unwrap();
+        write_client_response(&mut closed, "test", b"first", Some(b"ignored"));
+
+        let mut healthy = connect(&listener);
+        healthy.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        write_client_response(&mut stream, "test", b"second", Some(b"data"));
+        assert_eq!(read_frame(&mut healthy, "json", FrameSize::Exactly(6)).unwrap(), b"second");
+        assert_eq!(read_frame(&mut healthy, "data", FrameSize::Exactly(4)).unwrap(), b"data");
+    }
 }
 
 fn apply_euler_local(

@@ -28,14 +28,15 @@ for rank in 1 2 3 0; do
   fi
   args+=(--attn "${ATTN_MODE:-exact}" --experts "${EXPERT_MODE:-exact}")
   {
-    printf 'set -e\n'
+    printf 'set -e\numask 077\n'
     printf 'test -x %q && test -r %q && test -r %q && test -r %q || { echo "Missing rank inputs or executable" >&2; exit 1; }\n' \
       "$MAGI2_BIN" "$RING_FILE" "$stem.fpack" "$stem.manifest.json"
     printf 'mkdir -p -- %q\n' "$LOG_DIR"
+    printf 'log=$(mktemp -- %q)\n' "${LOG_DIR}/rank${rank}.XXXXXXXX"
     printf 'export FUEGO_MAGI2_RING=%q\n' "$RING_FILE"
     printf 'nohup'
     printf ' %q' "${args[@]}"
-    printf ' </dev/null >%q 2>&1 &\n' "${LOG_DIR}/rank${rank}.log"
+    printf ' </dev/null >"$log" 2>&1 &\n'
   } | ssh -o ConnectTimeout=5 -- "${HOSTS[rank]}" bash -s
-  printf 'Submitted rank %s; inspect its log for readiness.\n' "$rank"
+  printf 'Submitted rank %s; inspect its newest rank log for readiness.\n' "$rank"
 done
