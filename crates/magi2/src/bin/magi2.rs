@@ -146,15 +146,23 @@ fn cmd_check_block(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+mod ring_probe;
+
 fn cmd_bench_ring(args: &[String]) -> Result<(), String> {
-    if args.len() < 1 {
-        return Err("Usage: fuego-magi2 bench-ring <rank>".into());
-    }
-    let rank: usize = args[0].parse().map_err(|_| "bad rank")?;
+    let (rank, device_credits) = match args {
+        [rank] => (rank, None),
+        [rank, flag] if flag == "--device" => (rank, Some(true)),
+        [rank, flag] if flag == "--device-no-credits" => (rank, Some(false)),
+        _ => return Err("Usage: fuego-magi2 bench-ring <rank> [--device | --device-no-credits]".into()),
+    };
+    let rank: usize = rank.parse().map_err(|_| "bad rank")?;
     let max_slot = 32 * 1024 * 1024; // 32 MiB RDMA slot (Clip1 Q fits in 1 round-trip, Clip2 Q in 2!)
     println!("[rank {rank}] Connecting 4-Ring dual-rail 200 GbE RoCEv2...");
     let mut ring = connect_ring4(rank, max_slot)?;
     println!("[rank {rank}] Connected!");
+    if let Some(credits) = device_credits {
+        return ring_probe::run(&mut ring, rank, max_slot, credits);
+    }
 
     // Test exact MAGI-2 All-to-All payload sizes:
     //   Clip 1 Q: 4352 * 16 * 128 * 2 = 17.8 MB/chunk
