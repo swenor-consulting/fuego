@@ -14,9 +14,11 @@ DEFAULT_MAX_DROP_PCT = 2.0
 TIERS = "spark-tiers.toml"
 RESULTS = "bench/results/v1.json"
 FIRST_INSTALL = "first installation: profile definitions from this change, to be confirmed by the reviewer"
-GATE_FILES = {"scripts/ci_spark.sh", "scripts/spark_speed.py", "scripts/spark_parity.py", "scripts/test_ci_gate.py"}
+GATE_FILES = {"scripts/spark_speed.py", "scripts/spark_parity.py", "scripts/test_ci_gate.py", "scripts/eval_broad.py"}
 SCOPE_GATE = "scripts/ci_gate.py"
+SHARED_FILES = {"Cargo.toml", "Cargo.lock", ".cargo", SCOPE_GATE, "scripts/ci_spark.sh"}
 SHARED_PREFIXES = (".cargo/", "rust-toolchain", ".github/spark-proofs/", "crates/cuda-build/")
+HARNESS_PREFIXES = ("bench/", "scripts/fixtures/")
 DEPENDENCY_TABLES = ("dependencies", "build-dependencies", "dev-dependencies", "build_dependencies", "dev_dependencies")
 
 HOST_GATES = ("registry", "cargo")
@@ -250,10 +252,6 @@ def changed_paths(base, head):
     return list(dict.fromkeys(path for before, after, _ in changes(base, head) for path in (before, after)))
 
 
-def crate_name(path):
-    return "/".join(path.split("/")[:2]) if path.startswith("crates/") else None
-
-
 def classify_commits(base, head, files, policy, *, fallback=None):
     tiers, exceptions, proofs = policy
     primary = next(iter(tiers.values()))["profile"]
@@ -263,7 +261,7 @@ def classify_commits(base, head, files, policy, *, fallback=None):
     try:
         blobs = set()
         for before, after, blobs_and_modes in changes(base, head):
-            if crate_name(before) != crate_name(after):
+            if (before.startswith("crates/") or after.startswith("crates/")) and before.split("/", 2)[:2] != after.split("/", 2)[:2]:
                 fallback = fallback or f"rename across crates: {before} -> {after}"
             for mode, blob in blobs_and_modes:
                 if mode not in ("000000", "100644", "100755"):
@@ -276,35 +274,34 @@ def classify_commits(base, head, files, policy, *, fallback=None):
             fallback = fallback or "unreadable changed object"
         if fallback:
             raise ValueError(fallback)
-        members, proposed = (committed_manifest(commit, ".")["workspace"].get("members", []) for commit in (base, head))
-        if members != proposed or (members and not strings(members)):
-            raise ValueError("workspace membership changed or is invalid")
-        manifests = {f"{crate}/Cargo.toml": crate for crate in members}
+        members = [committed_manifest(c, ".")["workspace"]["members"] for c in (base, head)]
+        if any(m != [] and not strings(m) for m in members):
+            raise ValueError("invalid workspace members in Cargo.toml")
+        known = set(members[0]) | set(members[1])
+        shared = "workspace membership changed in Cargo.toml" if members[0] != members[1] else ""
         for path in files:
-            if path.startswith(SHARED_PREFIXES) or PurePosixPath(path).name == ".gitattributes":
-                raise ValueError(f"shared build input: {path}")
-            if path in GATE_FILES or path == TIERS or is_documentation(path) or path.startswith("bench/"):
-                continue
-            if not any(under(path, crate) for crate in members):
-                raise ValueError(f"shared or unknown input: {path}")
-            if path in manifests:
-                committed_manifest(head, manifests[path])
-        same_binary = all(not path.startswith("crates/") for path in files)
-        reach = {}
-        for crate, name in {(t["crate"], t["package"]) for t in tiers.values()}:
-            reach[crate, name] = local_crates(base, crate, package_name=name) | local_crates(head, crate, package_name=name)
+            if path in SHARED_FILES or path.startswith(SHARED_PREFIXES) or PurePosixPath(path).name == ".gitattributes":
+                shared = shared or f"shared build input: {path}"
+            elif not (path in GATE_FILES or path == TIERS or is_documentation(path)
+                      or path.startswith(HARNESS_PREFIXES) or any(under(path, crate) for crate in known)):
+                raise ValueError(f"unknown input: {path}")
+            if path.endswith("/Cargo.toml") and (folder := path.removesuffix("/Cargo.toml")) in members[1]:
+                committed_manifest(head, folder)
+        same_binary = not shared and all(not path.startswith("crates/") for path in files)
+        reach = {(crate, name): local_crates(base, crate, package_name=name) | local_crates(head, crate, package_name=name)
+                 for crate, name in {(t["crate"], t["package"]) for t in tiers.values()}} if not shared else {}
         for key, tier in tiers.items():
             if any(path == glob or (glob.endswith("/") and under(path, glob[:-1]))
                    for glob in tier.get("requires_on", ()) for path in files):
                 required.add(tier["profile"])
-            if "requires_on" not in tier and any(
-                    key in exceptions.get(path, tiers)
-                    and any(under(path, crate) for crate in reach[tier["crate"], tier["package"]])
-                    for path in files):
+            if "requires_on" not in tier and (shared or any(
+                    key in exceptions.get(path, tiers) and any(under(path, crate) for crate in reach[tier["crate"], tier["package"]])
+                    for path in files)):
                 required.add(tier["profile"])
-        if any(path in GATE_FILES or path.startswith("bench/") for path in files):
+        if any(path in GATE_FILES or path.startswith(HARNESS_PREFIXES) for path in files):
             required.add(primary)
             reason = "gate harness changed"
+        reason = shared or reason
         if TIERS in files:
             required.update(t["profile"] for t in tiers.values())
             reason = "tier policy changed"
@@ -643,7 +640,7 @@ def report(a):
         print(f"- {key.replace('_', ' ').capitalize()}: `{', '.join(receipt[key]) or 'none'}`")
     if profile:
         print(f"- Profile definition: {scope['profile_sources'][profile]}; {server['topology_check']}")
-    if "max_drop_pct" in receipt:
+    if a.max_drop_pct != DEFAULT_MAX_DROP_PCT:
         print(f"- non-default `--max-drop-pct {a.max_drop_pct:g}`")
     print(f"- Receipt: `{a.out}` (sha256 prefix `{digest}`)")
 

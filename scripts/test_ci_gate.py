@@ -1414,8 +1414,7 @@ def read_sse_stream(raw_lines, **options):
         self.assert_refused(f"use the DGX Spark proof in {proof}")
 
     def test_h3_mixed_changes_stay_shared(self):
-        for path in ("crates/kernels/old.cu", "Cargo.lock", "Cargo.toml", "scripts/eval_broad.py",
-                     "crates/new_crate/src/lib.rs"):
+        for path in ("crates/kernels/old.cu", "Cargo.lock", "Cargo.toml", "crates/new_crate/src/lib.rs"):
             with self.subTest(path=path):
                 self.git("reset", "-q", "--hard", "main")
                 self.change("crates/h3/block.cu")
@@ -1423,11 +1422,14 @@ def read_sse_stream(raw_lines, **options):
                 self.assert_scope("shared", BOTH)
 
     def test_harness_and_isolated_changes_require_both_proof_types(self):
-        self.change("crates/h3/block.cu")
-        self.change("bench/TESTING_PROTOCOL.md")
-        result = self.scope()
-        self.assertEqual((result["required_profiles"], result["required_crate_proofs"]),
-                         (["muse1"], [".github/spark-proofs/h3.md"]))
+        for path in ("bench/TESTING_PROTOCOL.md", "scripts/eval_broad.py"):
+            with self.subTest(path=path):
+                self.git("reset", "-q", "--hard", "main")
+                self.change("crates/h3/block.cu")
+                self.change(path)
+                result = self.scope()
+                self.assertEqual((result["required_profiles"], result["required_crate_proofs"]),
+                                 (["muse1"], [".github/spark-proofs/h3.md"]))
 
     def test_h3_rename_and_delete_use_both_sides_of_the_diff(self):
         self.git("mv", "crates/kernels/old.cu", "crates/h3/moved.cu")
@@ -1940,17 +1942,27 @@ def read_sse_stream(raw_lines, **options):
                 proven = self.proven_h3(h3_dependencies=dependencies)
                 self.carry(proven, valid=False, reason="Cargo.toml")
 
-    def test_root_manifests_and_new_workspace_members_require_all_profiles(self):
+    def test_known_shared_inputs_require_the_primary_profiles_until_a_rank_trigger_changes(self):
         main = self.git("rev-parse", "main")
         for path, text in (
             ("Cargo.lock", "updated lock\n"),
             ("Cargo.toml", (self.repo / "Cargo.toml").read_text(encoding="utf-8")
              .replace('"crates/model"', '"crates/model", "crates/extra"')),
+            ("scripts/ci_gate.py", (self.repo / "scripts/ci_gate.py").read_text(encoding="utf-8") + "\n# scope change\n"),
         ):
             with self.subTest(path=path):
                 self.git("reset", "-q", "--hard", main)
                 self.change(path, text)
-                self.assertEqual(self.scope()["required_profiles"], ["muse1", "muse2", "deep4-switch"])
+                if path == "scripts/ci_gate.py":
+                    trusted = self.tmp / "trusted_gate.py"
+                    trusted.write_text(self.git("show", "main:scripts/ci_gate.py") + "\n", encoding="utf-8")
+                else:
+                    trusted = None
+                result = self.scope(trusted)
+                self.assertEqual(result["required_profiles"], ["muse1", "deep4-switch"])
+                self.assertFalse(result["same_binary_ok"])
+                self.change("crates/kernels/csrc/muse_ops.cu")
+                self.assertEqual(self.scope(trusted)["required_profiles"], ["muse1", "muse2", "deep4-switch"])
 
     def test_tp1_receipt_leaves_tp2_pending_for_the_same_model(self):
         self.change("crates/model/src/tp.rs")
@@ -1988,7 +2000,7 @@ def read_sse_stream(raw_lines, **options):
     def test_rename_out_of_crates_and_non_ascii_name(self):
         self.git("mv", "crates/kernels/old.cu", "moved.txt")
         self.commit()
-        self.assertEqual(self.run_gate()[2]["diff_scope"], "shared")
+        self.assertEqual(self.scope()["required_profiles"], ["muse1", "muse2", "deep4-switch"])
         self.git("reset", "-q", "--hard", "main")
         self.change("crates/kernels/ø.cu")
         self.assertEqual(self.run_gate()[2]["diff_scope"], "shared")

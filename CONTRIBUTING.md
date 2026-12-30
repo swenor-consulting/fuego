@@ -77,7 +77,7 @@ python3 -I "$trusted/ci_gate.py" scope --base "$base"
 
 Read the proof and any instructions it references from that same base. Run the checks on the exact candidate head, or reuse an earlier isolated-crate proof as described below.
 
-Scope uses [the trusted base's Spark tier file](spark-tiers.toml). A crate change requires the profiles that reach the crate through committed Cargo path dependencies (including build, dev and target dependencies on either side), plus any registered proof for the crate itself. The tier file also names changes that require two Sparks. Root Cargo files, toolchain changes, build or policy inputs that cannot be classified, and stale bases require all ready profiles. A passing run credits only the selected profile.
+Scope uses [the trusted base's Spark tier file](spark-tiers.toml). A crate change requires the profiles that reach it through committed Cargo path dependencies (including build, dev and target dependencies on either side), plus its registered proof. Known shared changes, including root Cargo files and toolchain changes, require profiles without rank triggers; two Sparks are required when a listed network or split path changes. A shared dependency could still affect only the two-Spark path without triggering that proof. Unclassifiable inputs, stale bases and edits to the tier file require all ready profiles. A passing run credits only the selected profile.
 
 The trusted base defines its existing profiles. To change a tier winner, replace its entry with a new profile name. The swapping pull request needs proof of both the old and new profiles; opening a tier still needs proof of the old one. A new recommendation is identified in the receipt as defined by the change.
 
