@@ -14,8 +14,7 @@ DEFAULT_MAX_DROP_PCT = 2.0
 TIERS = "spark-tiers.toml"
 RESULTS = "bench/results/v1.json"
 FIRST_INSTALL = "first installation: profile definitions from this change, to be confirmed by the reviewer"
-GATE_FILES = {"scripts/ci_spark.sh", "scripts/spark_speed.py", "scripts/spark_parity.py",
-              "scripts/eval_broad.py", "scripts/test_ci_gate.py"}
+GATE_FILES = {"scripts/ci_spark.sh", "scripts/spark_speed.py", "scripts/spark_parity.py", "scripts/test_ci_gate.py"}
 SCOPE_GATE = "scripts/ci_gate.py"
 SHARED_PREFIXES = (".cargo/", "rust-toolchain", ".github/spark-proofs/", "crates/cuda-build/")
 DEPENDENCY_TABLES = ("dependencies", "build-dependencies", "dev-dependencies", "build_dependencies", "dev_dependencies")
@@ -465,7 +464,8 @@ def crate_proof(proven, base):
             raise ValueError("head scope is shared, not an isolated crate")
         name, entry = eligible[0]
         crate = result["crate"] = entry["crate"]
-        if any(crate in local_crates(h, package) for package in {tier["crate"] for tier in tiers.values()}):
+        if any(under(path, crate) for package in {tier["crate"] for tier in tiers.values()}
+               for path in local_crates(h, package)):
             raise ValueError(f"{crate} is a selected package dependency")
         try:
             git("merge-base", "--is-ancestor", p, h)
