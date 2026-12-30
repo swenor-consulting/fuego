@@ -34,7 +34,7 @@ For one user with DeepSeek Thinking On, the first visible text took about 30 s i
 
 One-user speed is the mean across the five decode workloads in the [results registry](bench/results/v1.json). To replace a recommendation, measure the candidate's quality and speed on that Spark count using the [published protocols](bench/TESTING_PROTOCOL.md), publish its own proof, and change only that tier's entry.
 
-On four Sparks, DeepSeek scored higher than Muse (164/240 off on 2026-12-26) at similar one-user speed (88.01 tok/s for Muse). For many requests at once, Muse's 2026-12-26 run measured 340.11 tok/s in aggregate at 16 simultaneous requests; DeepSeek on the switch has only been measured up to four simultaneous requests. Muse TP4 still works, but is no longer recommended or retested. Its dated results stay in the registry.
+On four Sparks, we recommend DeepSeek 1214 for its higher quality than Muse (164/240 off on 2026-12-26) at similar one-user speed (88.01 tok/s for Muse). For many requests at once with Thinking Off, Muse was faster at four simultaneous requests (161.02 tok/s in aggregate versus 117.63 for DeepSeek 1214 on the switch) and reached 340.11 tok/s at 16; the 1214 runs stopped at four, and the older 1017 runs above four used different weights. Muse TP4 still works but is no longer recommended or retested; its dated results remain in the registry.
 
 ## Quick Start
 
