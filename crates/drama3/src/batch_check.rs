@@ -647,10 +647,16 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
     verdict(&format!("1. lines {family:?} read their common voice once and give their own bytes, also when one of them is dropped in the middle; wrong: {wrong:?}"), good && wrong.is_empty());
 
     // The text of one of them is not finite, and the pass ends in the step that finds it: that line ends without the
-    // voice, also if it is the one that the voice is read for, and the others have the voice and their own bytes.
-    let (mut good, mut wrong) = (true, BTreeSet::new());
-    for parts in [3, layers + 1] {
-        for bad in [0, 1] {
+    // voice, also if it is the one that the voice is read for, and the others have the voice and their own bytes. The
+    // same if only the first draw finds it, in the tower's row 0 of a line that shares the voice, or in the first row of
+    // the text of the line that it is read for. The towers come in the order of `admit_new_voice`, voices first.
+    let text = all.lines[family[0]].prompt.reference_rows;
+    for (what, cases) in [
+        ("text", [(3, 0, None), (3, 1, None), (layers + 1, 0, None), (layers + 1, 1, None)].as_slice()),
+        ("first draw", &[(layers + 2, 1, Some(0)), (layers + 3, 0, Some(text))]),
+    ] {
+        let (mut good, mut wrong) = (true, BTreeSet::new());
+        for &(parts, bad, tower) in cases {
             let (mut ids, mut made) = (vec![(all.admit(&mut batch, speaker)?, speaker)], BTreeMap::new());
             while !made.contains_key(&speaker) { step(&mut batch, &mut made, &mut ids)? }
             for i in [family[0], twelve[0], family[1], family[2]] {
@@ -660,7 +666,11 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
             let mut kept = Vec::new();
             for _ in 0..parts { step_keeping(&mut batch, &mut made, &mut ids, Duration::ZERO, &mut kept)? }
             let spoiled = ids.iter().find(|x| x.1 == family[bad]).ok_or("the line has left")?.0;
-            good &= kept.is_empty() && batch.spoil_text(spoiled);
+            good &= kept.is_empty();
+            match tower {
+                Some(row) => batch.spoil_tower(spoiled, row),
+                None => good &= batch.spoil_text(spoiled),
+            }
             step_keeping(&mut batch, &mut made, &mut ids, Duration::from_secs(60), &mut kept)?;
             good &= made[&family[bad]].last == Some(StepOut::Fault) && made[&family[bad]].frames.is_empty();
             let stay: Vec<usize> = [family[0], twelve[0], family[1], family[2]].into_iter().filter(|&i| i != family[bad]).collect();
@@ -670,8 +680,35 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
             good &= kept.len() == 3 && batch.free_slots() == MAX_LINES;
             wrong.extend(stay.into_iter().chain([speaker]).filter(|i| !all.agrees(*i, &made[i])));
         }
+        verdict(&format!("4. a new line whose {what} is not finite ends without the voice, and the lines that share it have it; wrong: {wrong:?}"), good && wrong.is_empty());
     }
-    verdict(&format!("4. a new line whose text is not finite ends without the voice, and the lines that share it have it; wrong: {wrong:?}"), good && wrong.is_empty());
+
+    // Beside a line that speaks, a voice of 1024 rows leaves no room for its text, which is then read in a later pass,
+    // as it is when the memory for the voice is missing. The voice waits for the first draw all the same.
+    let full = {
+        let own = &all.lines[0].prompt;
+        with_clip(own, first_code, |clip| clip.iter().cycle().take(clip.len() + 1024 - own.reference_rows).copied().collect())
+    };
+    let alone = batch.voice_alone(&full)?;
+    let mut good = true;
+    for bad in [false, true] {
+        let (mut ids, mut made, mut kept) = (vec![(all.admit(&mut batch, speaker)?, speaker)], BTreeMap::new(), Vec::new());
+        while !made.contains_key(&speaker) { step(&mut batch, &mut made, &mut ids)? }
+        let new = batch.admit_new_voice(&full, SamplerParams::with_seed(90), 5)?;
+        ids.push((new, 1000));
+        step_keeping(&mut batch, &mut made, &mut ids, Duration::ZERO, &mut kept)?;
+        // There is no state to give until the pass is over.
+        while batch.snapshot(new).is_err() { step_keeping(&mut batch, &mut made, &mut ids, Duration::ZERO, &mut kept)? }
+        good &= !made.contains_key(&1000) && kept.is_empty();
+        if bad { batch.spoil_tower(new, 0) }
+        while !ids.is_empty() { step_keeping(&mut batch, &mut made, &mut ids, PROMPT_TIME, &mut kept)? }
+        let line = &made[&1000];
+        good &= if bad { line.last == Some(StepOut::Fault) && line.frames.is_empty() && kept.is_empty() } else {
+            !line.frames.is_empty() && kept.len() == 1 && kept[0].1.same_state(&alone)
+        };
+        good &= all.agrees(speaker, &made[&speaker]) && batch.free_slots() == MAX_LINES;
+    }
+    verdict("4. a new line whose text is read after its voice gives the voice with its first frame, and none if the first draw is not finite", good);
 
     // Twelve new lines with two voices, and nobody speaks: one step reads everything.
     let (mut ids, mut made, mut kept) = (Vec::new(), BTreeMap::new(), Vec::new());

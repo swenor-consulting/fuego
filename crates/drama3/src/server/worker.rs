@@ -51,8 +51,9 @@ pub trait Engine {
     /// The voice, once a step gave `VoiceRead` for it.
     fn voice(&mut self, id: Self::Id) -> Result<Self::Voice, BatchError>;
     /// A line whose voice is read with its text. `VoiceRead` says that `take_voice` has the voice, until the next
-    /// step; it may never come, and the line speaks all the same. Lines that come before the same step share the
-    /// reading of an equal voice, and each gets it.
+    /// step. It comes right before what the first draw gives, and not if that draw fails; it may also never come, and
+    /// the line speaks all the same. Lines that come before the same step share the reading of an equal voice, and each
+    /// gets it.
     fn admit_new_voice(&mut self, prompt: &Prompt, params: SamplerParams, limit: usize) -> Result<Self::Id, BatchError>;
     fn take_voice(&mut self, id: Self::Id) -> Option<Self::Voice>;
     fn free_slots(&self) -> usize;
@@ -91,7 +92,7 @@ pub enum Ask {
 }
 
 pub enum Reply {
-    /// The line begins, this long after it was sent: it waited for a place and until its voice was read.
+    /// The line begins, this long after it was sent: it waited for a place and, with a new voice, until its first draw.
     Begins(Duration),
     Sound(Vec<f32>),
     /// The last one of a line that spoke.
@@ -234,7 +235,7 @@ struct Speaking<E: Engine> {
     played: Option<Instant>,
     largest_batch: usize,
     new_voice: bool,
-    /// The client was told that it begins: once its voice is read.
+    /// The client was told that it begins: at once with a saved voice, with a new one after its first draw.
     told: bool,
     started: Instant,
     times: Times,
@@ -299,7 +300,7 @@ impl<E: Engine> Speaking<E> {
         }
     }
 
-    /// Its voice is still being read.
+    /// It has a new voice and has not made its first draw: others wait for the voice until then.
     fn reads(&self) -> bool {
         !self.told
     }
