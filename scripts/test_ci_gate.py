@@ -1190,14 +1190,14 @@ class TestScript(unittest.TestCase):
     def test_drama3_only_and_markdown(self):
         self.change("crates/drama3/src/engine.rs")
         self.change("docs/speech.md")
-        proof = "CONTRIBUTING.md#drama-3-isolated-crate-proof"
+        proof = ".github/spark-proofs/drama3.md"
         self.assert_scope("drama3-only", [], proof)
         self.change("crates/h3/block.cu")
         self.assert_scope("shared", BOTH)
 
     def test_h3_only_and_markdown_with_unrelated_server_build_dep(self):
         self.change("crates/h3/build.rs")
-        proof = "CONTRIBUTING.md#h3-isolated-crate-proof"
+        proof = ".github/spark-proofs/h3.md"
         self.assert_scope("h3-only", [], proof)
         self.change("docs/film.md")
         trusted = self.tmp / "base_gate.py"
@@ -1221,7 +1221,7 @@ class TestScript(unittest.TestCase):
         self.git("reset", "-q", "--hard", "main")
         self.git("rm", "crates/h3/block.cu")
         self.commit()
-        self.assert_scope("h3-only", [], "CONTRIBUTING.md#h3-isolated-crate-proof")
+        self.assert_scope("h3-only", [], ".github/spark-proofs/h3.md")
         self.git("rm", "crates/h3/Cargo.toml")
         self.commit()
         self.assert_scope("shared", BOTH)
@@ -1275,8 +1275,9 @@ class TestScript(unittest.TestCase):
         self.write("crates/h3/input.cu", "proof input\n")
         self.write("crates/h3/Cargo.toml", '[package]\nname = "fuego-h3"\n' + h3_dependencies)
         self.write("crates/cuda-build/src/lib.rs", "build helper\n")
-        self.write("CONTRIBUTING.md", "# Contributing\n\n### H3 isolated-crate proof\n\n"
-                   "```bash\n# Run the proof\nh3-check\n```\n\n### Drama 3 isolated-crate proof\n\nspeech-check\n")
+        self.write("CONTRIBUTING.md", "# Contributing\n")
+        self.write(".github/spark-proofs/h3.md", "# H3 Spark proof\n\nRun h3-check.\n")
+        self.write(".github/spark-proofs/drama3.md", "# Drama 3 Spark proof\n\nRun speech-check.\n")
         self.commit()
         self.git("branch", "-f", "main", "HEAD")
         self.change("crates/h3/block.cu")
@@ -1303,15 +1304,15 @@ class TestScript(unittest.TestCase):
     def test_crate_proof_survives_unrelated_main_sync(self):
         proven = self.proven_h3()
         gate = (self.repo / "scripts/ci_gate.py").read_text(encoding="utf-8")
-        doc = (self.repo / "CONTRIBUTING.md").read_text(encoding="utf-8")
         self.main_change("scripts/ci_gate.py", gate.replace("DEFAULT_MAX_DROP_PCT = 2.0", "DEFAULT_MAX_DROP_PCT = 2.1"))
-        self.main_change("CONTRIBUTING.md", doc.replace("speech-check", "speech-check --new-option"))
+        self.main_change(".github/spark-proofs/drama3.md", "# Drama 3 Spark proof\n\nRun speech-check --new-option.\n")
         self.main_change("crates/drama3/build.rs", "fn main() {}\n")
         self.git("merge", "-q", "--no-edit", "main")
         result = self.carry(proven, valid=True, reason="inputs unchanged")
         self.assertEqual((result["proven"], result["head"], result["base"], result["crate"]),
                          (proven, self.git("rev-parse", "HEAD"), self.git("rev-parse", "main"), "crates/h3"))
-        self.assertEqual(result["changed_paths"], ["CONTRIBUTING.md", "crates/drama3/build.rs", "scripts/ci_gate.py"])
+        self.assertEqual(result["changed_paths"],
+                         [".github/spark-proofs/drama3.md", "crates/drama3/build.rs", "scripts/ci_gate.py"])
         self.assertEqual(result["not_checked"],
                          ["same pull request", "Spark receipt", "build inputs outside Git"])
 
@@ -1483,16 +1484,50 @@ class TestScript(unittest.TestCase):
                 self.git("merge", "-q", "--no-edit", "main")
                 self.carry(proven, valid=False, reason="proof input changed: crates/cuda-build/src/lib.rs")
 
-    def test_crate_proof_refuses_changed_proof_definition(self):
+    def test_crate_proof_ignores_contributing_changes_but_compares_whole_proof(self):
+        path = ".github/spark-proofs/h3.md"
+        proof = "# H3 Spark proof\n\n<!--\n### Not a section boundary\n-->\n\nRequire 6/6 passes.\n"
+        self.proven_h3()
+        self.main_change(path, proof)
+        self.git("merge", "-q", "--no-edit", "main")
+        proven = self.git("rev-parse", "HEAD")
+        self.main_change("CONTRIBUTING.md", "# Contributing\n\nGeneral contribution advice.\n")
+        self.git("merge", "-q", "--no-edit", "main")
+        self.carry(proven, valid=True, reason="inputs unchanged")
+        self.main_change(path, proof.replace("6/6", "5/6"))
+        self.git("merge", "-q", "--no-edit", "main")
+        self.carry(proven, valid=False, reason=f"proof file changed: {path}")
+
+    def test_crate_proof_refuses_missing_empty_or_symlink_proof_file(self):
+        path = ".github/spark-proofs/h3.md"
         proven = self.proven_h3()
         old_main = self.git("rev-parse", "main")
-        doc = (self.repo / "CONTRIBUTING.md").read_text(encoding="utf-8")
-        self.main_change("CONTRIBUTING.md", doc.replace("\nh3-check\n", "\nh3-check --new-option\n"))
-        self.git("merge", "-q", "--no-edit", "main")
-        self.carry(proven, valid=False, reason="proof section changed: CONTRIBUTING.md#h3-isolated-crate-proof")
+        for case in ("missing", "empty", "symlink"):
+            with self.subTest(case=case):
+                self.git("reset", "-q", "--hard", proven)
+                self.git("branch", "-f", "main", old_main)
+                self.git("switch", "-q", "main")
+                file = self.repo / path
+                file.unlink()
+                if case == "empty":
+                    file.write_text(" \n", encoding="utf-8")
+                elif case == "symlink":
+                    file.symlink_to("drama3.md")
+                self.commit()
+                self.git("switch", "-q", "work")
+                self.git("merge", "-q", "--no-edit", "main")
+                reason = "empty proof file" if case == "empty" else "not a regular committed file"
+                self.carry(proven, valid=False, reason=reason)
+                self.carry(self.git("rev-parse", "HEAD"), valid=False, reason=reason)
 
-        self.git("reset", "-q", "--hard", proven)
-        self.git("branch", "-f", "main", old_main)
+    def test_proof_file_changes_require_both_models(self):
+        self.change(".github/spark-proofs/h3.md", "# Replacement proof\n")
+        self.assert_scope("shared", BOTH)
+        self.change("crates/h3/block.cu")
+        self.assert_scope("shared", BOTH)
+
+    def test_crate_proof_refuses_changed_proof_entry(self):
+        proven = self.proven_h3()
         gate = (self.repo / "scripts/ci_gate.py").read_text(encoding="utf-8")
         self.main_change("scripts/ci_gate.py", gate.replace('"h3-only"', '"film-only"'))
         self.git("merge", "-q", "--no-edit", "main")

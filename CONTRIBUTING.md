@@ -122,41 +122,15 @@ A Spark proof from an earlier head of this same PR can carry only if the command
 
 `VALID` alone does not authorize carry. Before approval to merge, the reviewer and maintainer must verify that the proven commit was a published head of this PR and that the Spark receipt recorded on this PR names that commit, the required commands, and the Rust and CUDA versions. They must also verify that other inputs have not changed in ways that affect the proof: Git metadata, packages pinned in `Cargo.lock`, installed Rust, C/C++ and CUDA toolchains, system libraries, and any extra files read by build scripts, such as generated headers. Review and required CI still run on the exact final head. The reviewer also reads the changes between the proven and final heads. Text-model proofs cannot carry over under this rule.
 
+The gate compares the entire committed proof file. A proof from a commit without its proof file cannot carry.
+
 ### H3 isolated-crate proof
 
-On an exclusive DGX Spark with CUDA enabled and at the exact, clean PR head:
-
-```bash
-cargo build --locked --release -p fuego-h3 --features cuda --bin h3-block-check
-cargo test --locked --release -p fuego-h3 --features cuda -- --ignored --nocapture --test-threads=1
-```
-
-Run all tests in `crates/h3` marked for a Spark. The synthetic block test
-must pass both recipes against the FP64 scalar oracle.
-Follow the [H3 README](crates/h3/README.md#run-on-a-spark) for the local checker.
-The pinned case records and exchanged reference are private captures; outside contributors run the public tests and request the case run from a maintainer in the PR.
-Use the operator's pinned case records for both recipes at blocks 0, 25 and
-49, with 8,192 MiB and five runs each; require 6/6 parity passes. For the
-wrong-block refusal, use a negative case record with the correct fixture digest
-but a block number whose tensor is absent from that fixture; pass the negative
-record's digest. For the exchanged-reference refusal, keep the valid case
-record and swap in a different FP32 file. Require exit 2 for both, with a
-missing fixture tensor and a SHA-256 mismatch respectively. Record the revision,
-hardware, CUDA version, commands, results and refusal reasons in the PR without
-private captures or measurements. See [PR #40](https://github.com/swenor-consulting/fuego/pull/40) for the reference run.
+Follow the [H3 Spark proof requirements](.github/spark-proofs/h3.md).
 
 ### Drama 3 isolated-crate proof
 
-On an exclusive DGX Spark with CUDA enabled and at the exact, clean PR head:
-
-```bash
-cargo build --locked --release -p fuego-drama3
-cargo test --locked --release -p fuego-drama3
-cargo test --locked --release -p fuego-drama3 -- --ignored --skip clips_get_the_codes_of_sglang --skip server:: --test-threads=1
-cargo test --locked --release -p fuego-drama3 server::tests:: -- --ignored --test-threads=1
-```
-
-With the published weights, `fuego-drama3 drama3-batch-check` must give every line its own bytes alone and together with others, and `crates/drama3/scripts/check_server.py` must pass against the running server. Follow the [Drama 3 README](crates/drama3/README.md) for both. A change that is meant to alter codes or sound says so and shows a comparison with SGLang-Omni. The test skipped by name needs codes made by SGLang-Omni; run it when they are at hand and say so if not. Record the revision, hardware, CUDA version, commands and results in the PR, without voice clips, spoken texts or recordings.
+Follow the [Drama 3 Spark proof requirements](.github/spark-proofs/drama3.md).
 
 ## Repo Rules & Standards
 

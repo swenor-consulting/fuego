@@ -6,7 +6,6 @@ import hashlib
 import json
 import math
 import os
-import re
 import subprocess
 import sys
 import tomllib
@@ -40,11 +39,11 @@ GATE_FILES = {
     "bench/results/test_validate.py",
 }
 BUILD_FILES = {"Cargo.toml", "Cargo.lock"}
-SHARED_PREFIXES = ("crates/", ".cargo/", "rust-toolchain")
+SHARED_PREFIXES = ("crates/", ".cargo/", "rust-toolchain", ".github/spark-proofs/")
 SCOPE_GATE = "scripts/ci_gate.py"
 ISOLATED_CRATES = {
-    "crates/h3": ("h3-only", "CONTRIBUTING.md#h3-isolated-crate-proof"),
-    "crates/drama3": ("drama3-only", "CONTRIBUTING.md#drama-3-isolated-crate-proof"),
+    "crates/h3": ("h3-only", ".github/spark-proofs/h3.md"),
+    "crates/drama3": ("drama3-only", ".github/spark-proofs/drama3.md"),
 }
 SERVER_CRATE = "crates/engine"
 DEPENDENCY_TABLES = (
@@ -278,30 +277,11 @@ def proof_entry(head, crate):
     return values[0]
 
 
-def proof_section(head, proof):
-    path, anchor = proof.split("#")
-    lines = committed_file(head, path).splitlines(keepends=True)
-    headings = []
-    fence = ""
-    for i, line in enumerate(lines):
-        match = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
-        if match:
-            marker, tail = match.groups()
-            if not fence:
-                fence = marker
-            elif marker.startswith(fence) and not tail.strip():
-                fence = ""
-        elif not fence and line.startswith(("# ", "## ", "### ")):
-            headings.append(i)
-    starts = [i for i in headings if lines[i].startswith("### ")
-              and lines[i][4:].strip().lower().replace(" ", "-") == anchor]
-    if fence or len(starts) != 1:
-        raise ValueError(f"cannot read the proof section {proof}")
-    start = starts[0]
-    end = next((i for i in headings if i > start), len(lines))
-    if not any(line.strip() for line in lines[start + 1:end]):
-        raise ValueError(f"empty proof section {proof}")
-    return "".join(lines[start:end]).rstrip()
+def proof_file(head, path):
+    contents = committed_file(head, path)
+    if not contents.strip():
+        raise ValueError(f"empty proof file {path!r} at {head}")
+    return contents
 
 
 def proof_input(path, crates):
@@ -382,11 +362,11 @@ def crate_proof(proven, base):
         committed_blob(h, "Cargo.lock")
         check_proof_blobs(h, head_tree, crates)
         entry = ISOLATED_CRATES[crate]
+        proof = entry[1]
+        if proof_file(p, proof) != proof_file(h, proof):
+            raise ValueError(f"proof file changed: {proof}")
         if proof_entry(p, crate) != entry:
             raise ValueError(f"{crate} entry changed in {SCOPE_GATE}")
-        proof = entry[1]
-        if proof_section(p, proof) != proof_section(h, proof):
-            raise ValueError(f"proof section changed: {proof}")
     except (GateError, ValueError, TypeError, KeyError, AttributeError, SyntaxError, OSError) as e:
         return {**result, "reason": str(e)}
     return {**result, "status": "VALID", "reason": "crate proof inputs unchanged"}
