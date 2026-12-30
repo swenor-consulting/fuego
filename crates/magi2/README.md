@@ -39,7 +39,13 @@ Run the same build on all four Sparks: the routed expert weights alone take 216 
 
 `MAX_ROWS` limits the total padded request rows and tensor frames. For four ranks, set a multiple of four from 4 through 131,008. This is one 64-row tile below Sol attention's 2,048-tile limit so even the routed hidden element count stays below the signed 32-bit boundary. Single-rank block diagnostics still stop at 65,535 rows: the local mHC row count occupies CUDA grid Y. Attention handles partial tiles. These are geometry limits, not guarantees of available memory or throughput.
 
-To stop the deployment, stop submitting jobs and wait for any active job to finish. Send `SIGTERM` to the operator-owned coordinator; workers stop when its control channels close. Confirm all four processes have exited before restarting, and signal any remaining operator-owned processes manually if startup was incomplete. The job protocol cannot stop the deployment, and the launcher does not stop existing processes. Invalid input is refused before dispatch without stopping the daemon. A detected numerical or other rank failure during inference ends that rank with a diagnostic, not a successful job response. When a control peer exits, the other ranks also terminate, even if they are blocked in a collective. This does not detect a hung peer that leaves its TCP connection open.
+To stop the deployment, stop submitting jobs and wait for any active job to finish. Send `SIGTERM` to the operator-owned coordinator; workers stop when its control channels close. Confirm all four processes have exited before restarting, and signal any remaining operator-owned processes manually if startup was incomplete. The job protocol cannot stop the deployment, and the launcher does not stop existing processes.
+
+Invalid input, including a latent or text value that rounds to infinity in BF16, is refused before dispatch. If inference detects a numerical failure, the affected rank finishes the current step's collectives with safe substitute values where needed. All ranks exchange a fixed-size status at the end of the step, including the last step and single-step jobs. If any rank failed, the coordinator returns an error without tensor output and the same deployment accepts the next job.
+
+CUDA, RDMA and worker control channel errors still end the deployment. When a control peer exits, the other ranks also terminate, even if they are blocked in a collective.
+
+Known limits: ring waits and worker control traffic have no job deadline; a hung worker can leave its TCP connection open. Logs can block if their sink stops draining. Text frames are bounded by the admitted row count, not a separate memory budget. cuBLAS setup does not check every initialization status.
 
 ## Check a captured block
 

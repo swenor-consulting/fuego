@@ -11,7 +11,8 @@ use crate::{
     config::*,
     cuda_ffi::DevBuf,
     engine::{Magi2Engine, SeqContext},
-    frame::{read_frame, FrameSize},
+    f32_to_bf16,
+    frame::{read_frame, read_frame_len, FrameSize},
     ring_a2a::RingAllToAll,
     sampler::{step_deltas, step_times},
 };
@@ -177,27 +178,43 @@ fn require_finite(name: &str, values: &[f32]) -> Result<(), String> {
     Ok(())
 }
 
+fn finite_bf16(value: f32) -> bool {
+    value.is_finite() && f32_to_bf16(value) & 0x7f80 != 0x7f80
+}
+
+fn require_bf16_input(name: &str, values: &[f32]) -> Result<(), String> {
+    for (i, &v) in values.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(format!("nonfinite {name} at element {i}"));
+        }
+        if f32_to_bf16(v) & 0x7f80 == 0x7f80 {
+            return Err(format!("{name} rounds to nonfinite BF16 at element {i}"));
+        }
+    }
+    Ok(())
+}
+
 fn read_inputs(
     stream: &mut impl Read,
     rows: usize,
     max_text_rows: usize,
     (position_name, position_width): (&str, usize),
 ) -> Result<SampleInput, String> {
-    let x = bytes_to_f32(&read_frame(stream, "latents", FrameSize::Exactly(rows * LATENT_CH * 4))?);
-    require_finite("latents", &x)?;
-    let text = read_frame(stream, "text", FrameSize::AtMost(max_text_rows * TEXT_IN_CH * 4))?;
-    let positions = bytes_to_f32(&read_frame(stream, position_name, FrameSize::Exactly(rows * position_width * 4))?);
+    let x = read_float_frame(stream, "latents", FrameSize::Exactly(rows * LATENT_CH * 4))?;
+    require_bf16_input("latents", &x)?;
+    let text = read_float_frame(stream, "text", FrameSize::AtMost(max_text_rows * TEXT_IN_CH * 4))?;
+    let positions = read_float_frame(stream, position_name, FrameSize::Exactly(rows * position_width * 4))?;
     let modality = read_frame(stream, "modality", FrameSize::Exactly(rows))?;
     if modality.iter().any(|&m| usize::from(m) >= NUM_MODALITY) {
         return Err("modality must be video, audio or text".into());
     }
     let texts = modality.iter().filter(|&&m| m == MOD_TEXT).count();
     let expected = texts * TEXT_IN_CH * 4;
-    if text.len() != expected {
-        return Err(format!("text frame length {} does not match expected {expected}", text.len()));
+    let actual = text.len() * 4;
+    if actual != expected {
+        return Err(format!("text frame length {actual} does not match expected {expected}"));
     }
-    let text = bytes_to_f32(&text);
-    require_finite("text", &text)?;
+    require_bf16_input("text", &text)?;
     Ok(SampleInput { x, text, positions, modality })
 }
 
@@ -224,11 +241,23 @@ fn f32_to_bytes(v: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), v.len() * 4) }
 }
 
-fn bytes_to_f32(b: &[u8]) -> Vec<f32> {
-    assert_eq!(b.len() % 4, 0);
-    let mut out = vec![0.0f32; b.len() / 4];
-    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), out.as_mut_ptr().cast(), b.len()) };
-    out
+fn read_float_frame(stream: &mut impl Read, label: &str, size: FrameSize) -> Result<Vec<f32>, String> {
+    let len = read_frame_len(stream, label, size)?;
+    if len % 4 != 0 {
+        return Err(format!("{label} frame length must be a multiple of 4"));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(len / 4).map_err(|_| format!("{label} cannot reserve frame"))?;
+    out.resize(len / 4, 0.0f32);
+    read_float_body(stream, label, &mut out)?;
+    Ok(out)
+}
+
+fn read_float_body(stream: &mut impl Read, label: &str, out: &mut [f32]) -> Result<(), String> {
+    // All bit patterns are valid f32 and the byte slice borrows the same
+    // initialized, aligned storage for the duration of the read.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len() * 4) };
+    stream.read_exact(bytes).map_err(|e| format!("{label} body: {e}"))
 }
 
 /// Build modality permutation (`perm`, `inv_perm`, `sizes`) for a rank's local rows.
@@ -275,7 +304,7 @@ fn build_modality_ctx(
     })
 }
 
-const CONTROL_VERSION: u8 = 2;
+const CONTROL_VERSION: u8 = 3;
 // Rank packs are large; a worker may reach its greeting before other ranks finish loading.
 const CONTROL_HELLO_LIMIT: Duration = Duration::from_secs(180);
 
@@ -459,7 +488,7 @@ pub fn run_daemon(
                     continue;
                 }
             };
-            let SampleInput { x: x_all, text: text_all, positions: rope_all, modality: mod_all } = input;
+            let SampleInput { x: x_all, text: mut text_all, positions: rope_all, modality: mod_all } = input;
             let t_job = Instant::now();
 
             // Broadcast request & rank-local slices to workers 1..world-1
@@ -485,69 +514,35 @@ pub fn run_daemon(
             // Local Rank 0 slices
             let mut x_local = x_all;
             x_local.truncate(lr * LATENT_CH);
-            let text_local = &text_all[0..text_offsets[1] * TEXT_IN_CH];
+            text_all.truncate(text_offsets[1] * TEXT_IN_CH);
+            text_all.shrink_to_fit();
             let mod_local = &mod_all[0..lr];
             let ctx = build_modality_ctx(mod_local, &rope_all[..lr * ROPE_CH], req.total_rows, req.valid, req.keep_tail_block)?;
             println!("[rank 0 {mode}] rows(video,audio,text)={:?}; {}", ctx.sizes, engine.projection_report(ctx.sizes));
             drop(rope_all);
 
-            let mut step_times = Vec::new();
-            let mut last_vel_local = Vec::new();
+            let (output, step_times) = run_local_job(
+                engine, &req, &ctx, 0, x_local, &text_all, mod_local, &mode,
+            )?;
+            let Some(mut full_out) = output else {
+                let response = SampleResponse {
+                    ok: false, error: Some("job produced nonfinite activations".into()),
+                    elapsed_s: t_job.elapsed().as_secs_f64(), step_times_s: step_times, out_floats: 0,
+                };
+                let json = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
+                write_client_response(&mut stream, &mode, &json, None);
+                continue;
+            };
 
-            for step in 0..req.steps {
-                let ts = Instant::now();
-                let raw_t = build_local_raw_t(&req, 0, lr, step);
-                let valid_lim = req.valid.min(lr);
-                let tf = compute_time_features(&raw_t, valid_lim);
-
-                run_pre_adapter(
-                    engine.weights.adapters,
-                    &x_local,
-                    text_local,
-                    mod_local,
-                    &tf,
-                    ctx.perm_dev.ptr.cast(),
-                    engine.ws.hidden_b.ptr,
-                    engine.ws.hidden_a.ptr,
-                )?;
-                engine.run_all_layers(&ctx, false)?;
-                let vel = run_post_adapter(
-                    engine.weights.adapters,
-                    mod_local,
-                    ctx.inv_perm_dev.ptr.cast(),
-                    engine.ws.hidden_a.ptr,
-                    engine.ws.hidden_b.ptr,
-                    engine.ws.x_wide_slab_f32.ptr.cast(),
-                )?;
-                require_finite("model velocity", &vel)?;
-
-                if req.single_step_only {
-                    last_vel_local = vel;
-                    step_times.push(ts.elapsed().as_secs_f64());
-                    println!("[rank 0 {mode}] single_step done in {:.2}s", step_times[0]);
-                    break;
-                }
-
-                // Euler update on Rank 0's local video/audio rows
-                apply_euler_local(&mut x_local, &vel, &req, 0, lr, step);
-                require_finite("updated latents", &x_local)?;
-                let dt = ts.elapsed().as_secs_f64();
-                step_times.push(dt);
-                println!("[rank 0 {mode}] step {}/{} in {:.2}s", step + 1, req.steps, dt);
-            }
-
-            // Gather final local outputs from all ranks into [total_rows, 64] FP32
-            let mut full_out = vec![0.0f32; req.total_rows * 64];
-            if req.single_step_only {
-                full_out[0..lr * 64].copy_from_slice(&last_vel_local);
-            } else {
-                full_out[0..lr * 64].copy_from_slice(&x_local);
-            }
+            // All ranks agreed that the last step succeeded. Only now read
+            // worker outputs; on numerical failure workers send no output.
+            full_out.resize(req.total_rows * LATENT_CH, 0.0);
             for (wi, w_stream) in workers.iter_mut().enumerate() {
                 let r = wi + 1;
-                let w_out = bytes_to_f32(&read_frame(w_stream, "worker output", FrameSize::Exactly(lr * LATENT_CH * 4))?);
-                require_finite("worker output", &w_out)?;
-                full_out[r * lr * 64..(r + 1) * lr * 64].copy_from_slice(&w_out);
+                let output = &mut full_out[r * lr * LATENT_CH..(r + 1) * lr * LATENT_CH];
+                read_frame_len(w_stream, "worker output", FrameSize::Exactly(output.len() * 4))?;
+                read_float_body(w_stream, "worker output", output)?;
+                require_finite("worker output", output)?;
             }
 
             let resp = SampleResponse {
@@ -576,54 +571,104 @@ pub fn run_daemon(
             let req_bytes = read_frame(&mut ctrl, "worker request", FrameSize::AtMost(REQUEST_BYTES))?;
             let req = read_request(&req_bytes, world, max_rows, engine.attn_tier)?;
             let lr = req.total_rows / world;
-            let SampleInput { x: mut x_local, text: text_local, positions: rope_local, modality: mod_local } =
+            let SampleInput { x: x_local, text: text_local, positions: rope_local, modality: mod_local } =
                 read_inputs(&mut ctrl, lr, req.text_rows.min(lr), ("RoPE", ROPE_CH))?;
             let row_start = rank * lr;
             let ctx = build_modality_ctx(&mod_local, &rope_local, req.total_rows, req.valid, req.keep_tail_block)?;
             println!("[rank {rank} {mode}] rows(video,audio,text)={:?}; {}", ctx.sizes, engine.projection_report(ctx.sizes));
 
-            let mut last_vel_local = Vec::new();
-            for step in 0..req.steps {
-                let raw_t = build_local_raw_t(&req, row_start, lr, step);
-                let valid_lim = req.valid.saturating_sub(row_start).min(lr);
-                let tf = compute_time_features(&raw_t, valid_lim);
-
-                run_pre_adapter(
-                    engine.weights.adapters,
-                    &x_local,
-                    &text_local,
-                    &mod_local,
-                    &tf,
-                    ctx.perm_dev.ptr.cast(),
-                    engine.ws.hidden_b.ptr,
-                    engine.ws.hidden_a.ptr,
-                )?;
-                engine.run_all_layers(&ctx, false)?;
-                let vel = run_post_adapter(
-                    engine.weights.adapters,
-                    &mod_local,
-                    ctx.inv_perm_dev.ptr.cast(),
-                    engine.ws.hidden_a.ptr,
-                    engine.ws.hidden_b.ptr,
-                    engine.ws.x_wide_slab_f32.ptr.cast(),
-                )?;
-                require_finite("model velocity", &vel)?;
-
-                if req.single_step_only {
-                    last_vel_local = vel;
-                    break;
-                }
-                apply_euler_local(&mut x_local, &vel, &req, row_start, lr, step);
-                require_finite("updated latents", &x_local)?;
-            }
-
-            if req.single_step_only {
-                write_msg(&mut ctrl, f32_to_bytes(&last_vel_local))?;
-            } else {
-                write_msg(&mut ctrl, f32_to_bytes(&x_local))?;
+            drop(rope_local);
+            let (output, _) = run_local_job(
+                engine, &req, &ctx, row_start, x_local, &text_local, &mod_local, &mode,
+            )?;
+            if let Some(output) = output {
+                write_msg(&mut ctrl, f32_to_bytes(&output))?;
             }
         }
     }
+}
+
+fn run_steps(
+    req: &SampleRequest,
+    mut step: impl FnMut(usize) -> Result<bool, String>,
+) -> Result<bool, String> {
+    let count = if req.single_step_only { 1 } else { req.steps };
+    for index in 0..count {
+        if step(index)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn update_latents(
+    x: &mut [f32], vel: &[f32], req: &SampleRequest, row_start: usize, lr: usize, step: usize,
+) -> bool {
+    if !vel.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    if req.single_step_only {
+        return true;
+    }
+    apply_euler_local(x, vel, req, row_start, lr, step);
+    if step + 1 == req.steps {
+        x.iter().all(|v| v.is_finite())
+    } else {
+        x.iter().copied().all(finite_bf16)
+    }
+}
+
+type StepWord = [u8; size_of::<u32>()];
+
+fn exchange_step_failure(
+    failed: bool, exchange: impl FnOnce(&StepWord, &mut [StepWord; 4]),
+) -> bool {
+    let word = u32::from(failed).to_le_bytes();
+    let mut received = [StepWord::default(); 4];
+    exchange(&word, &mut received);
+    received.into_iter().any(|status| u32::from_le_bytes(status) != 0)
+}
+
+fn run_local_job(
+    engine: &mut Magi2Engine, req: &SampleRequest, ctx: &SeqContext,
+    row_start: usize, mut x: Vec<f32>, text: &[f32], modality: &[u8], mode: &str,
+) -> Result<(Option<Vec<f32>>, Vec<f64>), String> {
+    let lr = ctx.local_rows;
+    let valid_lim = req.valid.saturating_sub(row_start).min(lr);
+    let mut step_times = Vec::new();
+    let success = run_steps(req, |step| {
+        let start = Instant::now();
+        let tf = compute_time_features(&build_local_raw_t(req, row_start, lr, step), valid_lim);
+        run_pre_adapter(
+            engine.weights.adapters, &x, text, modality, &tf, ctx.perm_dev.ptr.cast(),
+            engine.ws.hidden_b.ptr, engine.ws.hidden_a.ptr,
+        )?;
+        // Even a rank with a bad route executes every collective. Once
+        // the layers are done, it may skip purely local output work.
+        let mut failed = engine.run_job_layers(ctx)?;
+        if !failed {
+            let vel = run_post_adapter(
+                engine.weights.adapters, modality, ctx.inv_perm_dev.ptr.cast(),
+                engine.ws.hidden_a.ptr, engine.ws.hidden_b.ptr, engine.ws.x_wide_slab_f32.ptr.cast(),
+            )?;
+            failed = !update_latents(&mut x, &vel, req, row_start, lr, step);
+            if !failed && req.single_step_only {
+                x = vel;
+            }
+        }
+        let failed = exchange_step_failure(failed, |word, received| {
+            let [r0, r1, r2, r3] = received;
+            engine.ring.all_to_all(&[word.as_slice(); 4], &mut [r0, r1, r2, r3]);
+        });
+        if row_start == 0 {
+            let elapsed = start.elapsed().as_secs_f64();
+            step_times.push(elapsed);
+            println!("[rank 0 {mode}] step {}/{} in {elapsed:.2}s", step + 1,
+                if req.single_step_only { 1 } else { req.steps });
+        }
+        Ok(failed)
+    })?;
+    Ok((success.then_some(x), step_times))
 }
 
 fn build_local_raw_t(req: &SampleRequest, row_start: usize, lr: usize, step: usize) -> Vec<f32> {
@@ -742,7 +787,7 @@ mod tests {
         let verify = |peer| local.verify(1, &serde_json::to_vec(&peer).unwrap());
         assert_eq!(verify(received), Ok(()));
         for (field, peer) in [
-            ("protocol version", ControlHello { version: 1, ..received }),
+            ("protocol version", ControlHello { version: 2, ..received }),
             ("world size", ControlHello { world: 1, ..received }),
             ("source checksum list", ControlHello { source: "different", ..received }),
             ("attention mode", ControlHello { attention: "fp8", ..received }),
@@ -854,6 +899,95 @@ mod tests {
         coords[7] = f32::MAX;
         coords[1] = 2.0;
         assert_eq!(rejection(&request, &x[..], &text[..], &coords[..]), "nonfinite scaled position at row 0");
+    }
+
+    #[test]
+    fn admission_requires_finite_bf16_after_rounding() {
+        let request = sample_request();
+        let mut x = [0.0; 4 * LATENT_CH];
+        let mut text = [0.0; 2 * TEXT_IN_CH];
+        let mut coords = [0.0; 4 * COORD_CH];
+        for row in coords.chunks_exact_mut(COORD_CH).take(3) {
+            row[4..].fill(1.0);
+        }
+        // BF16's largest finite value is 0x7f7f. The halfway tie rounds
+        // away from it (odd stored LSB) to infinity, symmetrically by sign.
+        x[0] = f32::from_bits(0x7f7f_7fff);
+        text[0] = f32::from_bits(0xff7f_7fff);
+        assert!(admission(&request, &x, &text, &coords).is_ok());
+        x[0] = f32::from_bits(0x7f7f_8000);
+        assert_eq!(admission(&request, &x, &text, &coords).err().unwrap(),
+                   "latents rounds to nonfinite BF16 at element 0");
+        x[0] = 0.0;
+        text[0] = f32::from_bits(0xff7f_8000);
+        assert_eq!(admission(&request, &x, &text, &coords).err().unwrap(),
+                   "text rounds to nonfinite BF16 at element 0");
+    }
+
+    #[test]
+    fn every_rank_stops_a_bad_job_then_completes_the_next_job() {
+        enum Phase { Router, Output }
+        use std::{sync::mpsc::channel, thread};
+        for (rank_with_failure, failed_step, single, phase) in [
+            (2, 0, false, Phase::Output),
+            (0, 0, false, Phase::Output),
+            (1, 1, false, Phase::Router),
+            (3, 2, false, Phase::Output),
+            (2, 0, true, Phase::Output),
+        ] {
+            let request = SampleRequest {
+                single_step_only: single, steps: 3,
+                vt: vec![3.0, 2.0, 1.0, 0.0], at: vec![3.0, 2.0, 1.0, 0.0],
+                ..sample_request()
+            };
+            let (status_tx, status_rx) = channel();
+            thread::scope(|scope| {
+                let mut reply = Vec::new();
+                for rank in 0..4 {
+                    let (tx, rx) = channel();
+                    reply.push(tx);
+                    let status_tx = status_tx.clone();
+                    let req = &request;
+                    let phase = &phase;
+                    scope.spawn(move || {
+                        for job in 0..2 {
+                            let mut completed = 0;
+                            let success = run_steps(req, |step| {
+                                // Inject only at a stage boundary in this CPU test.
+                                let inject = job == 0 && step == failed_step && rank == rank_with_failure;
+                                let bad_route = inject && matches!(phase, Phase::Router);
+                                let mut x = [0.0; LATENT_CH];
+                                let mut vel = [0.25; LATENT_CH];
+                                if inject && matches!(phase, Phase::Output) {
+                                    vel[0] = f32::NAN;
+                                }
+                                let failed = bad_route || !update_latents(&mut x, &vel, req, rank, 1, step);
+                                completed += 1;
+                                Ok(exchange_step_failure(failed, |word, received| {
+                                    status_tx.send((rank, *word)).unwrap();
+                                    *received = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                }))
+                            }).unwrap();
+                            assert_eq!(success, job == 1, "rank {rank}, job {job}");
+                            assert_eq!(completed, if job == 0 { failed_step + 1 } else if single { 1 } else { 3 });
+                        }
+                    });
+                }
+                for _ in 0..failed_step + 1 + if single { 1 } else { 3 } {
+                    let mut received = [StepWord::default(); 4];
+                    let mut ranks = [false; 4];
+                    for _ in 0..4 {
+                        let (rank, word): (usize, StepWord) = status_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        assert!(!ranks[rank]);
+                        ranks[rank] = true;
+                        received[rank] = word;
+                    }
+                    for tx in &reply {
+                        tx.send(received).unwrap();
+                    }
+                }
+            });
+        }
     }
 
     #[test]

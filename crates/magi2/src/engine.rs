@@ -657,7 +657,7 @@ impl Magi2Engine {
 
     /// Execute one full TransformerLayer (attention and MLP, each wrapped by mHC).
     pub fn run_layer(&mut self, layer: LayerWeights, ctx: &SeqContext) -> Result<(), String> {
-        self.run_layer_impl(layer, ctx, None, None)
+        self.run_layer_impl(layer, ctx, None, None, None)
     }
 
     /// Observe tensors in-place before workspace reuse. The callback must consume
@@ -671,7 +671,7 @@ impl Magi2Engine {
         if self.weights.plan.world_size != 1 {
             return Err("activation taps require a single rank".into());
         }
-        self.run_layer_impl(layer, ctx, Some(observe), None)
+        self.run_layer_impl(layer, ctx, Some(observe), None, None)
     }
 
     fn run_layer_impl(
@@ -680,6 +680,7 @@ impl Magi2Engine {
         ctx: &SeqContext,
         mut observe: Option<&mut TapObserver<'_>>,
         mut profile: Option<&mut LayerProfile>,
+        mut invalid_route: Option<&mut bool>,
     ) -> Result<(), String> {
         macro_rules! tap {
             ($tap:ident, $buffer:ident) => {
@@ -1177,8 +1178,23 @@ impl Magi2Engine {
                         phase!("moe_cpu_sort+transfer");
                     }
                     let ids_h = &self.ws.host_moe_ids[h * head_routed..(h + 1) * head_routed];
-                    let (counts, offsets) = expert_order(ids_h, &mut order, &mut inv_order)
-                        .map_err(|error| format!("MoE layer {} local head {h}: {error}", layer.layer_idx))?;
+                    let (counts, offsets) = match expert_order(ids_h, &mut order, &mut inv_order) {
+                        Ok(layout) => layout,
+                        // The router uses -1 for a row with nonfinite scores. No
+                        // collectives occur inside this head loop. Do not feed
+                        // invalid IDs into gather: substitute a zero head and
+                        // still send the full, fixed-size MoE exchange below.
+                        Err(-1) if let Some(invalid_route) = invalid_route.as_deref_mut() => {
+                            *invalid_route = true;
+                            let bytes = tr * MOE_HEAD_DIM * 2;
+                            let output = unsafe { self.ws.moe_in_rot.ptr.cast::<u8>().add(h * bytes).cast() };
+                            check(unsafe { cudaMemset(output, 0, bytes) }, "zero failed MoE head")?;
+                            continue;
+                        }
+                        Err(id) => {
+                            return Err(format!("MoE layer {} local head {h}: invalid router expert ID {id}", layer.layer_idx));
+                        }
+                    };
 
                     tiles_up.clear();
                     tiles_dn.clear();
@@ -1489,7 +1505,7 @@ impl Magi2Engine {
         );
         check(unsafe { cudaDeviceSynchronize() }, "profile initial sync")?;
         let mut profile = LayerProfile::default();
-        self.run_layer_impl(layer, ctx, None, Some(&mut profile))?;
+        self.run_layer_impl(layer, ctx, None, Some(&mut profile), None)?;
         profile.finish_phase()?;
         let mut total = 0.0;
         let mode = format!("attn={} experts={}", self.attn_tier.label(), self.expert_tier().label());
@@ -1501,27 +1517,14 @@ impl Magi2Engine {
         Ok(())
     }
 
-    /// Run all loaded layers in sequence (with optional per-layer timing).
-    pub fn run_all_layers(&mut self, ctx: &SeqContext, log_layers: bool) -> Result<f64, String> {
-        let layers = self.weights.layers.clone();
-        let t0 = Instant::now();
-        for layer in layers {
-            let lt = Instant::now();
-            self.run_layer(layer, ctx)?;
-            if log_layers {
-                check(unsafe { cudaDeviceSynchronize() }, "sync layer")?;
-                println!(
-                    "  [rank {}] L{:02} ({}, attn={} experts={}) = {:.1} ms",
-                    self.weights.plan.rank,
-                    layer.layer_idx,
-                    if is_moe_layer(layer.layer_idx) { "MoE" } else { "Dense" },
-                    self.attn_tier.label(),
-                    self.expert_tier().label(),
-                    lt.elapsed().as_secs_f64() * 1e3
-                );
-            }
+    /// A daemon step always completes all shape-driven layer collectives.
+    pub(crate) fn run_job_layers(&mut self, ctx: &SeqContext) -> Result<bool, String> {
+        let mut invalid_route = false;
+        for index in 0..self.weights.layers.len() {
+            let layer = self.weights.layers[index];
+            self.run_layer_impl(layer, ctx, None, None, Some(&mut invalid_route))?;
         }
         check(unsafe { cudaDeviceSynchronize() }, "sync all layers")?;
-        Ok(t0.elapsed().as_secs_f64())
+        Ok(invalid_route)
     }
 }

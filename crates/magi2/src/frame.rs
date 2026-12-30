@@ -6,11 +6,11 @@ pub(crate) enum FrameSize {
 }
 
 /// Check the declared length before reserving any payload memory or reading the payload.
-pub(crate) fn read_frame(
+pub(crate) fn read_frame_len(
     stream: &mut impl Read,
     label: &str,
     size: FrameSize,
-) -> Result<Vec<u8>, String> {
+) -> Result<usize, String> {
     let mut prefix = [0; 8];
     stream
         .read_exact(&mut prefix)
@@ -27,7 +27,18 @@ pub(crate) fn read_frame(
         }
         _ => {}
     }
-    let mut bytes = vec![0; len as usize];
+    Ok(len as usize)
+}
+
+pub(crate) fn read_frame(
+    stream: &mut impl Read,
+    label: &str,
+    size: FrameSize,
+) -> Result<Vec<u8>, String> {
+    let len = read_frame_len(stream, label, size)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_| format!("{label} cannot reserve frame"))?;
+    bytes.resize(len, 0);
     stream
         .read_exact(&mut bytes)
         .map_err(|e| format!("{label} body: {e}"))?;

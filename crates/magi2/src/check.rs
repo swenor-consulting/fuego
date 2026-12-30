@@ -530,6 +530,18 @@ impl Capture {
     }
 }
 
+/// Pinned block case metadata. Opening it does not touch the capture files.
+pub struct BlockCaseMetadata {
+    pub rows: usize,
+    pub layer: usize,
+    pub pack: FileSpec,
+    pub pack_manifest: FileSpec,
+    directory: PathBuf,
+    references: [FileSpec; 3],
+    limits: Option<[Distance; TAP_COUNT]>,
+    limits_vs_fp32: Option<[Distance; TAP_COUNT]>,
+}
+
 /// Verified reference files for one dense or expert block, plus comparisons of observed taps.
 pub struct BlockCase {
     pub rows: usize,
@@ -590,7 +602,7 @@ fn open_references(
     ])
 }
 
-impl BlockCase {
+impl BlockCaseMetadata {
     pub fn open(path: &Path, sha256: &str) -> Result<Self, String> {
         let (case, directory) = Case::open(path, sha256)?;
         let Case {
@@ -601,8 +613,24 @@ impl BlockCase {
             .map_err(|error| format!("FP32 limits: {error}"))?;
         let pack = pack.resolve(&directory)?;
         let pack_manifest = pack_manifest.resolve(&directory)?;
-        let references = open_references([bf16_a, bf16_b_math, fp32], &directory, rows, layer)?;
         Ok(Self {
+            rows,
+            layer,
+            pack,
+            pack_manifest,
+            directory,
+            references: [bf16_a, bf16_b_math, fp32],
+            limits,
+            limits_vs_fp32,
+        })
+    }
+
+    pub fn open_captures(self) -> Result<BlockCase, String> {
+        let Self {
+            rows, layer, pack, pack_manifest, directory, references, limits, limits_vs_fp32,
+        } = self;
+        let references = open_references(references, &directory, rows, layer)?;
+        Ok(BlockCase {
             rows,
             layer,
             pack,
@@ -612,6 +640,12 @@ impl BlockCase {
             limits_vs_fp32,
             observations: [None; TAP_COUNT],
         })
+    }
+}
+
+impl BlockCase {
+    pub fn open(path: &Path, sha256: &str) -> Result<Self, String> {
+        BlockCaseMetadata::open(path, sha256)?.open_captures()
     }
 
     fn read_input(&self, name: &str) -> Result<Vec<u8>, String> {

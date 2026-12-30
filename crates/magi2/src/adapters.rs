@@ -262,6 +262,17 @@ pub fn run_post_adapter(
     wide_slab_f32: *mut f32, // [4096, 24576] FP32 scratch
 ) -> Result<Vec<f32>, String> {
     let lr = modality_local.len();
+    let mut out = vec![0.0f32; lr * 64];
+    let mut vid_rows = Vec::new();
+    let mut aud_rows = Vec::new();
+    for (r, &m) in modality_local.iter().enumerate() {
+        if m == MOD_VIDEO { vid_rows.push(r); }
+        else if m == MOD_AUDIO { aud_rows.push(r); }
+    }
+    if vid_rows.is_empty() && aud_rows.is_empty() {
+        return Ok(out);
+    }
+
     check(
         unsafe {
             magi2_permute_rows_bf16(
@@ -275,14 +286,6 @@ pub fn run_post_adapter(
         },
         "unpermute post_adapter",
     )?;
-
-    let mut out = vec![0.0f32; lr * 64];
-    let mut vid_rows = Vec::new();
-    let mut aud_rows = Vec::new();
-    for (r, &m) in modality_local.iter().enumerate() {
-        if m == MOD_VIDEO { vid_rows.push(r); }
-        else if m == MOD_AUDIO { aud_rows.push(r); }
-    }
 
     let project_subset = |rows: &[usize], out_ch: usize, w: *const f32, out_slice: &mut [f32]| -> Result<(), String> {
         if rows.is_empty() {

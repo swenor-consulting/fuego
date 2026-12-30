@@ -8,10 +8,10 @@ pub(crate) fn expert_order(
     ids: &[i32],
     order: &mut [i32],
     inverse: &mut [i32],
-) -> Result<ExpertBuckets, String> {
+) -> Result<ExpertBuckets, i32> {
     let mut counts = [0; MOE_EXPERTS_PER_HEAD];
     for &e in ids {
-        let count = counts.get_mut(e as usize).ok_or_else(|| format!("invalid router expert ID {e}"))?;
+        let count = counts.get_mut(e as usize).ok_or(e)?;
         *count += 1;
     }
     let mut offsets = [0; MOE_EXPERTS_PER_HEAD + 1];
@@ -83,7 +83,7 @@ mod tests {
             let mut order = [-1; 2];
             let mut inverse = [-1; 2];
             let error = expert_order(&[255, id], &mut order, &mut inverse).unwrap_err();
-            assert_eq!(error, format!("invalid router expert ID {id}"));
+            assert_eq!(error, id);
             assert_eq!((order, inverse), ([-1; 2], [-1; 2]));
         }
     }

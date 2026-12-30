@@ -13,14 +13,14 @@
 //! Four-rank commands read the RDMA topology file named by `FUEGO_MAGI2_RING`.
 
 use fuego_magi2::{
-    check::{open_verified, BlockCase, CheckStatus, Tap},
+    check::{open_verified, BlockCase, BlockCaseMetadata, CheckStatus, Tap},
     config::*,
     cuda_ffi::*,
     engine::{Magi2Engine, SeqContext},
     pack::RankPackManifest,
     ring_a2a::RingAllToAll,
     serve::run_daemon,
-    weights::{CheckedRankPack, ResidentWeights},
+    weights::CheckedRankPack,
 };
 use fuego_rdma::RdmaPeer;
 use serde::Deserialize;
@@ -83,15 +83,28 @@ fn connect_ring4(rank: usize, max_payload: usize) -> Result<RingAllToAll, String
     RingAllToAll::new_ring4(rank, cw, ccw)
 }
 
-fn load_checked_block(case: &BlockCase, command: &str) -> Result<ResidentWeights, String> {
+fn read_case_pack_manifest(case: &BlockCaseMetadata, command: &str) -> Result<RankPackManifest, String> {
     let manifest = open_verified(&case.pack_manifest.path, &case.pack_manifest.sha256)?;
     let manifest = RankPackManifest::read(io::BufReader::new(manifest))?;
     if manifest.rank != 0 || manifest.world_size != 1 {
         return Err(format!("{command} requires a single-rank pack"));
     }
     manifest.verify_pack_sha256(&case.pack.sha256)?;
+    Ok(manifest)
+}
+
+fn check_block_pack(case: &BlockCaseMetadata, command: &str) -> Result<CheckedRankPack, String> {
+    let manifest = read_case_pack_manifest(case, command)?;
     let pack = open_verified(&case.pack.path, &case.pack.sha256)?;
-    ResidentWeights::load_pack(pack, manifest, Some(case.layer))
+    CheckedRankPack::new(pack, manifest)
+}
+
+fn bind_case(
+    case: BlockCaseMetadata,
+    check_pack: impl FnOnce(&BlockCaseMetadata) -> Result<CheckedRankPack, String>,
+) -> Result<(BlockCase, CheckedRankPack), String> {
+    let pack = check_pack(&case)?;
+    Ok((case.open_captures()?, pack))
 }
 
 fn cmd_check_block(args: &[String]) -> Result<CheckStatus, String> {
@@ -104,7 +117,8 @@ fn cmd_check_block(args: &[String]) -> Result<CheckStatus, String> {
     };
     let (attn, experts) = parse_modes(flags)?;
     let mode = format!("attn={} experts={}", attn.label(), experts.label());
-    let mut case = BlockCase::open(Path::new(&args[0]), &args[1])?;
+    let case = BlockCaseMetadata::open(Path::new(&args[0]), &args[1])?;
+    let (mut case, pack) = bind_case(case, |case| check_block_pack(case, "check-block"))?;
     let rows = case.rows;
     let layer_idx = case.layer;
     let hidden = case.read_hidden()?;
@@ -119,7 +133,7 @@ fn cmd_check_block(args: &[String]) -> Result<CheckStatus, String> {
         sizes[usize::from(m)] += 1;
     }
 
-    let weights = load_checked_block(&case, "check-block")?;
+    let weights = pack.load(Some(layer_idx))?;
     let layer = *weights.layers.first().ok_or("pack lacks the selected block")?;
     let mut engine = Magi2Engine::new(weights, rows, RingAllToAll::single_rank(), attn, experts)?;
     let ctx = identity_context(rows, rows, sizes, &rope, rope_dim)?;
@@ -235,10 +249,11 @@ fn cmd_time_block(args: &[String]) -> Result<(), String> {
     };
     let rows = checked_rows(rows, 1, "total_rows")?;
     let (attn, experts) = parse_modes(flags)?;
-    let case = BlockCase::open(Path::new(case_path), case_sha256)?;
+    let case = BlockCaseMetadata::open(Path::new(case_path), case_sha256)?;
     if case.layer != 2 {
         return Err("time-block requires an L02 capture".into());
     }
+    let (case, pack) = bind_case(case, |case| check_block_pack(case, "time-block"))?;
     let hidden = case.read_hidden()?;
     let rope = case.read_rope()?;
     let modality = case.read_modality()?;
@@ -254,7 +269,7 @@ fn cmd_time_block(args: &[String]) -> Result<(), String> {
     )?;
     drop((hidden, rope, modality));
 
-    let weights = load_checked_block(&case, "time-block")?;
+    let weights = pack.load(Some(case.layer))?;
     let layer = *weights.layers.first().ok_or("pack lacks the selected block")?;
     let mut engine = Magi2Engine::new(weights, rows, RingAllToAll::single_rank(), attn, experts)?;
     let ctx = identity_device_context(rows, rows, output_counts, rope_seed, rope_stride / size_of::<f32>())?;
@@ -558,6 +573,51 @@ fn cmd_profile_layer(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fuego_magi2::pack::PACK_MAGIC;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn diagnostic_preflight_rejects_bad_pack_before_opening_captures() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = env::temp_dir().join(format!("fuego-check-pack-{}-{stamp}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let pin = |name: &str, bytes: &[u8]| {
+            fs::write(dir.join(name), bytes).unwrap();
+            let sha = fuego_bundle::digest_hex(Sha256::digest(bytes).as_ref());
+            serde_json::json!({"path": name, "sha256": std::str::from_utf8(&sha).unwrap()})
+        };
+        let mut pack = [0; 40];
+        pack[..PACK_MAGIC.len()].copy_from_slice(PACK_MAGIC);
+        let pack = pin("pack.fpack", &pack);
+        let manifest = RankPackManifest {
+            rank: 0,
+            world_size: 1,
+            num_layers: NUM_LAYERS,
+            expert_start: 0,
+            local_experts: MOE_TOTAL_EXPERTS,
+            total_bytes: 41,
+            source_checksums_sha256: "1".repeat(64),
+            pack_id: "2".repeat(64),
+            pack_sha256: pack["sha256"].as_str().unwrap().to_owned(),
+            tensors: vec![],
+        };
+        let manifest = pin("manifest.json", &serde_json::to_vec(&manifest).unwrap());
+        let missing = serde_json::json!({"path": "missing.safetensors", "sha256": "3".repeat(64)});
+        let case = pin("case.json", &serde_json::to_vec(&serde_json::json!({
+            "rows": 4,
+            "layer": 2,
+            "pack": pack,
+            "pack_manifest": manifest,
+            "bf16_a": missing,
+            "bf16_b_math": missing,
+            "fp32": missing,
+        })).unwrap());
+        let metadata = BlockCaseMetadata::open(&dir.join("case.json"), case["sha256"].as_str().unwrap()).unwrap();
+        let result = bind_case(metadata, |case| check_block_pack(case, "check-block"));
+        fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(result.err().unwrap(), "pack size mismatch for manifest rank 0/1: expected 41 bytes, got 40");
+    }
 
     #[test]
     fn diagnostic_row_count_stops_at_kernel_grid_limit() {
