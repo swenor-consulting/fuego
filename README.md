@@ -6,27 +6,24 @@ Fuego is an opinionated, Blackwell-native (`sm_121a`) LLM inference engine writt
 
 Most inference stacks hand you fifty knobs and leave you to guess which model, quantization, drafter, and transport actually work well together. Fuego takes the opposite stance: we benchmark the hardware, pick the best stack for your Spark count, and tell you what to run, with full proof published live at [enfuego.dev](https://enfuego.dev).
 
-Our rule is simple: **fastest real value from the models, not chasing synthetic numbers.** We tune defaults so models feel fast, stay coherent, avoid repetition loops, and handle real work reliably out of the box.
-
-- **You have 1 Spark:** run this.
-- **You have 2 Sparks:** run this.
-- **You have 4 Sparks:** run this.
-- **You have 8 Sparks:** coming next.
+Our rule is simple: **useful answers and measured speed, not synthetic numbers.** We tune defaults so models stay coherent, avoid repetition loops, and handle real work reliably out of the box.
 
 Power users can still override flags, swap thinking levels, or dig into raw latency traces. Everyone else gets our best tested setup on the first command.
 
 ## Pick Your Sparks
 
-Live Quality Score (FIRE) and Speed Score comparisons against frontier cloud models are published at [enfuego.dev](https://enfuego.dev).
+Fuego recommends one model per measured Spark count. Thinking is a per-request choice within that model, not a separate recommendation.
 
-| Cluster | Recommended Setup | Notes |
-| --- | --- | --- |
-| **1 Spark** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP1) | Single-node desktop cluster, 36K verified context, exact greedy speculative decoding for a request running alone |
-| **2 Sparks** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP2, 200GbE RoCEv2) | Faster solo replies and higher shared throughput over dual-rail RDMA |
-| **4 Sparks** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP4, Switch 1-Hop) | Fastest overall Muse setup; `DeepSeek-V4.1-Flash` (FP8+MXFP4 + DSpark) also supported on 4 Sparks |
-| **8 Sparks** | Coming next | Single-switch `TP = 8` lane in development |
+| Cluster | Recommended Setup | FIRE quality (correct out of 240) | One user (tok/s, Thinking Off) |
+| --- | --- | --- | ---: |
+| **1 Spark** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP1) | 158/240 off; 188/240 with medium thinking | 45.38 |
+| **2 Sparks** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP2, dual-rail 200GbE RoCEv2) | 157/240 off | 61.52 |
+| **4 Sparks** | `DeepSeek-V4.1-Flash-1214` + DSpark (TP4, on a switch) | 185/240 off; 198/240 on | 89.99 |
+| **8 Sparks** | Open until measured | — | — |
 
-Published DeepSeek speeds used an MXFP4 copy of the dense weights. The current engine keeps the checkpoint's FP8 attention and shared-expert projections and BF16 output head; routed experts remain MXFP4.
+One-user speed is the mean across the five decode workloads in the [results registry](bench/results/v1.json). To replace a recommendation, measure the candidate's quality and speed on that Spark count using the [published protocols](bench/TESTING_PROTOCOL.md), publish its own proof, and change only that tier's entry.
+
+On four Sparks, DeepSeek scored higher than Muse (164/240 off on 2026-12-26) at similar one-user speed (88.01 tok/s for Muse). For many requests at once, Muse's 2026-12-26 run measured 340.11 tok/s in aggregate at 16 simultaneous requests; DeepSeek on the switch has only been measured up to four simultaneous requests. Muse TP4 still works, but is no longer recommended or retested. Its dated results stay in the registry.
 
 ## Quick Start
 
@@ -69,27 +66,6 @@ cargo test -p fuego
   --draft-dir /path/to/muse-glimmer-1.5-dflash2 \
   --addr 10.0.0.11 --port 29500 \
   --max-seq 36864
-```
-
-### 4 Sparks (Switch 1-Hop Direct)
-
-```bash
-export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
-
-# Ranks 1..3 (workers):
-./target/release/fuego tp4 \
-  --rank 1 \
-  --model-dir /path/to/muse-glimmer-1.5-nvfp4 \
-  --draft-dir /path/to/muse-glimmer-1.5-dflash2 \
-  --max-seq 36864
-
-# Rank 0 (coordinator + HTTP API):
-./target/release/fuego serve \
-  --tp 4 \
-  --model-dir /path/to/muse-glimmer-1.5-nvfp4 \
-  --draft-dir /path/to/muse-glimmer-1.5-dflash2 \
-  --max-seq 36864 \
-  --http-bind 0.0.0.0:18080
 ```
 
 ### 4 Sparks (DeepSeek-V4.1-Flash-1214, Switch 1-Hop Direct)
@@ -188,6 +164,32 @@ ranks are up, check `/health` on rank 0: `engram` should be `true` and
 pinned above. A launch using linked tables or unverified inputs without
 release attestation is not a verified 1214 run.
 
+Direct ring is also possible, but the verified 1214 results and the
+recommendation are for the switch, not direct ring.
+
+### 4 Sparks (Muse TP4, legacy setup)
+
+This still works, but is not recommended and is no longer retested.
+
+```bash
+export FUEGO_TP4_IPS="10.0.0.11,10.0.0.12,10.0.0.13,10.0.0.14"
+
+# Ranks 1..3 (workers):
+./target/release/fuego tp4 \
+  --rank 1 \
+  --model-dir /path/to/muse-glimmer-1.5-nvfp4 \
+  --draft-dir /path/to/muse-glimmer-1.5-dflash2 \
+  --max-seq 36864
+
+# Rank 0 (coordinator + HTTP API):
+./target/release/fuego serve \
+  --tp 4 \
+  --model-dir /path/to/muse-glimmer-1.5-nvfp4 \
+  --draft-dir /path/to/muse-glimmer-1.5-dflash2 \
+  --max-seq 36864 \
+  --http-bind 0.0.0.0:18080
+```
+
 ### HTTP API
 
 Both servers listen on `127.0.0.1:8080` by default. If you relied on the
@@ -213,11 +215,11 @@ The DeepSeek contract harness expects Engram by default; pass `--no-engram` to t
 
 Every number published on [enfuego.dev](https://enfuego.dev) is tied to a 40-character git revision and SHA-256 checksummed benchmark artifacts under `bench/results/`.
 
-The [results registry](bench/results/v1.json) marks `deep4-switch` ready for
-single-user Thinking Off on the verified `DeepSeek-V4.1-Flash-1214` pack with
-Engram enabled. The counted run scored 185/240 on FIRE and averaged 89.99
-tokens/s across the five single-user decode workloads. This does not cover
-Thinking On or shared use.
+The [results registry](bench/results/v1.json) records separate one-user Thinking
+Off (`deep4-switch`) and Thinking On (`deep4-switch-enabled`) runs on the
+verified `DeepSeek-V4.1-Flash-1214` pack with Engram enabled. The older 1017
+speed runs used an MXFP4 copy of the dense weights; the 1214 pack keeps FP8
+attention and shared-expert projections and a BF16 output head.
 
 **[DeepSeek benchmark erratum (2026-12-27)](bench/results/runs/deep4-switch/ERRATUM.md):**
 The December 24–25 runs used
