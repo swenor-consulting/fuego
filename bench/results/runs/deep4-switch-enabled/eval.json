@@ -1,0 +1,92 @@
+{
+  "label": "deep4-switch-enabled",
+  "model": "deepseek-v4.1-flash",
+  "mode": "ds1214-tp4-switch-dspark",
+  "reasoning_effort": "enabled",
+  "scores": {
+    "gpqa": [
+      51,
+      60
+    ],
+    "mmlu_pro": [
+      47,
+      60
+    ],
+    "ifeval": [
+      58,
+      60
+    ],
+    "livecodebench": [
+      42,
+      60
+    ],
+    "gsm8k": [
+      40,
+      40
+    ],
+    "humaneval": [
+      19,
+      20
+    ]
+  },
+  "truncated_count": {
+    "gpqa": 3,
+    "mmlu_pro": 0,
+    "ifeval": 0,
+    "livecodebench": 5
+  },
+  "reasoning_usage": {
+    "requests": 240,
+    "reported": 240,
+    "nonzero": 240,
+    "total_tokens": 491955,
+    "max_tokens": 16384
+  },
+  "token_usage": {
+    "requests": 240,
+    "reported": 240,
+    "input_tokens": 57793,
+    "output_tokens": 39915,
+    "max_input_tokens": 1215
+  },
+  "task_ids_sha256": {
+    "gpqa": "d572f7b362f38d327facbfc450323d7d5c0dde9d7f35338bb6929e8330cac611",
+    "mmlu_pro": "3319489cb323aa94893996637ff04e59da0d92fced7f28792a7d2ff32b038884",
+    "ifeval": "46c84837737bdd42ffb8de169f464dff8e5a1e9db10e1899430a1709eeabd613",
+    "livecodebench": "3dad33ce830fb3944414d6bb65c09feaf54632002760db05a06e0776153ac651"
+  },
+  "solve_time": {
+    "clock": "http_submit_to_body",
+    "requests": 240,
+    "reported": 240,
+    "total_ms": 10651613.534,
+    "mean_ms": 44381.723,
+    "median_ms": 14150.072,
+    "p90_ms": 117568.215,
+    "by_suite_mean_ms": {
+      "gpqa": 48425.791,
+      "mmlu_pro": 39386.806,
+      "ifeval": 20224.611,
+      "livecodebench": 69489.684
+    }
+  },
+  "protocol_sha256": "550c13ef23bf0930337820447cd94ddce66a31fcac59ebb1e44842da138f8e51",
+  "topology": "switch",
+  "gsm8k_correct": 40,
+  "gsm8k_total": 40,
+  "humaneval_pass": 19,
+  "humaneval_total": 20,
+  "exact_match_ar": true,
+  "parity_matched": 5,
+  "parity_total": 5,
+  "index_v1": {
+    "protocol_sha256": "550c13ef23bf0930337820447cd94ddce66a31fcac59ebb1e44842da138f8e51",
+    "weights_revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+    "quantization": "FP8+MXFP4"
+  },
+  "engine_revision": "044dba853ca7c0c5a9e7d4dc80f72dd8177c9f83",
+  "stage1": {
+    "artifact": "bench/results/runs/deep4-switch/1214/stage1.json",
+    "sha256": "42835defd58a4f0ce996ce49636d9a7952a123c4924eb91bfef714c512616c5f"
+  }
+}
