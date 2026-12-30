@@ -218,7 +218,7 @@ def local_crates(head, crate, *, check_targets=False, manifests=None, verify_nam
 
 
 def is_documentation(path):
-    return path != "CONTRIBUTING.md" and path.endswith(".md") and ("/" not in path or path.startswith("docs/"))
+    return path.endswith(".md") and not path.startswith(("crates/", ".github/spark-proofs/"))
 
 
 def changed_paths(base, head):
@@ -374,7 +374,7 @@ def compare_inputs(base, head, files, policy, proof_hits):
     changed_members = members[0] ^ members[1]
     if any(under(crate, member) or under(member, crate) for crate in local for member in changed_members):
         raise ValueError("selected workspace membership changed")
-    # Count registered contracts, but retain the existing both-model fallback
+    # Count registered crate changes, but retain the existing both-model fallback
     # when more than one proof or mixed isolated/non-isolated work is required.
     isolated = None
     if proof_hits:
@@ -408,7 +408,7 @@ def compare_inputs(base, head, files, policy, proof_hits):
             owners.intersection_update(exceptions.get(path, owners))
             affected.update(owners)
             reasons.append(path)
-        elif not (path in BUILD_FILES or is_documentation(path) or path in {".gitignore", "CONTRIBUTING.md"}
+        elif not (path in BUILD_FILES or is_documentation(path) or path == ".gitignore"
                   or path.startswith(("bench/", ".omp/", ".github/workflows/"))
                   or path == "scripts/eval_broad.py" or any(under(path, folder) for folder in known_members)
                   or (isolated and under(path, proof_hits[isolated[0]]["crate"]))):
@@ -435,7 +435,7 @@ SCOPE_ERRORS = (GateError, ValueError, TypeError, KeyError, AttributeError, OSEr
 
 def changed_proofs(proofs, files):
     return {key: entry for key, entry in proofs.items()
-            if any(under(path, entry["crate"]) or path in entry["documents"] for path in files)}
+            if any(under(path, entry["crate"]) for path in files)}
 
 
 def classify_commits(base, head, files, policy):
@@ -573,9 +573,6 @@ def crate_proof(proven, base):
         _, _, proven_proofs = tier_policy(committed_file(p, TIERS))
         if proven_proofs.get(name) != entry:
             raise ValueError(f"{crate} entry changed in {TIERS}")
-        for path in entry["documents"]:
-            if committed_file(p, path) != committed_file(h, path):
-                raise ValueError(f"proof document changed: {path}")
     except SCOPE_ERRORS as e:
         return {**result, "reason": str(e)}
     return {**result, "status": "VALID", "reason": "crate proof inputs unchanged"}

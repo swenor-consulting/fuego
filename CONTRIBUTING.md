@@ -124,7 +124,7 @@ A Spark proof from an earlier head of this same PR can carry only if the command
 
 `VALID` alone does not authorize carry. Before approval to merge, the reviewer and maintainer must verify that the proven commit was a published head of this PR and that the Spark receipt recorded on this PR names that commit, the required commands, and the Rust and CUDA versions. They must also verify that other inputs have not changed in ways that affect the proof: Git metadata, packages pinned in `Cargo.lock`, installed Rust, C/C++ and CUDA toolchains, system libraries, and any extra files read by build scripts, such as generated headers. Review and required CI still run on the exact final head. The reviewer also reads the changes between the proven and final heads. Text-model proofs cannot carry over under this rule.
 
-The gate compares the entire committed proof file and the contract documents listed for that crate in the Spark tier file. A proof from a commit without those inputs cannot carry.
+The gate compares the entire committed proof file and files in each counted crate, including its contract documentation. A proof from a commit without those inputs cannot carry.
 
 ### H3 isolated-crate proof
 

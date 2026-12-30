@@ -801,7 +801,7 @@ class TestScript(unittest.TestCase):
                      "bench/ds1214_head_to_head.py", "bench/sse_reader.py", "bench/stage3.py", "bench/results/v1.json",
                      "spark-tiers.toml"):
             self.write(name, (ROOT / name).read_text(encoding="utf-8"))
-        self.write("DESIGN.md", "# H3 bundle contract\n")
+        self.write("DESIGN.md", "# Design\n")
         self.write("bench/results/validate.py", "")
         for test in ("bench/results/test_validate.py", "scripts/test_ci_gate.py"):
             self.write(test, "import unittest\nclass T(unittest.TestCase):\n    def test(self): pass\n")
@@ -1199,7 +1199,7 @@ class TestScript(unittest.TestCase):
 
     def test_h3_mixed_changes_stay_shared(self):
         for path in ("crates/kernels/old.cu", "Cargo.lock", "Cargo.toml", "scripts/eval_broad.py",
-                     "crates/new_crate/src/lib.rs", "bench/results/v1.json", "CONTRIBUTING.md"):
+                     "crates/new_crate/src/lib.rs", "bench/results/v1.json"):
             with self.subTest(path=path):
                 self.git("reset", "-q", "--hard", "main")
                 self.change("crates/h3/block.cu")
@@ -1561,25 +1561,32 @@ class TestScript(unittest.TestCase):
         self.assert_scope("shared", BOTH)
 
     def test_crate_proof_refuses_changed_proof_entry(self):
+        path = ".github/spark-proofs/h3.md"
+        self.main_change(".github/spark-proofs/h3-new.md", "# H3 Spark proof\n\nRun h3-check.\n")
+        self.git("merge", "-q", "--no-edit", "main")
         proven = self.proven_h3()
         policy = (self.repo / "spark-tiers.toml").read_text(encoding="utf-8")
-        self.main_change("docs/h3.md", "# Proof inputs\n")
-        self.main_change("spark-tiers.toml", policy.replace('"DESIGN.md"', '"docs/h3.md"'))
+        self.main_change("spark-tiers.toml", policy.replace(path, ".github/spark-proofs/h3-new.md"))
         self.git("merge", "-q", "--no-edit", "main")
         self.carry(proven, valid=False, reason="crates/h3 entry changed in spark-tiers.toml")
 
-    def test_crate_proof_counts_referenced_document(self):
-        self.change("DESIGN.md", "# New H3 contract\n")
+    def test_docs_only_change_does_not_require_sparks(self):
+        for path in (".github/review-policy.md", "DESIGN.md", "CONTRIBUTING.md", "bench/notes.md"):
+            self.change(path, "# Editorial revision\n")
+            result = self.scope()
+            self.assertEqual((result["scope"], result["required_profiles"], result["required_crate_proofs"]),
+                             ("non-engine", [], []), result)
+        self.change("crates/h3/block.cu")
         self.assert_scope("h3-only", [], ".github/spark-proofs/h3.md")
-        self.change("crates/kernels/old.cu", "new shared input\n")
-        mixed = self.scope()
-        self.assertEqual((mixed["required_profiles"], mixed["required_crate_proofs"]),
-                         (["muse1", "deep4-switch"], [".github/spark-proofs/h3.md"]))
-        self.git("reset", "-q", "--hard", "main")
-        proven = self.proven_h3()
-        self.main_change("DESIGN.md", "# New H3 contract\n")
+
+    def test_crate_proof_counts_dependency_contract(self):
+        self.write("crates/bundle/Cargo.toml", '[package]\nname = "fuego-bundle"\n')
+        contract = "crates/bundle/README.md"
+        self.write(contract, "# Bundle contract\n")
+        proven = self.proven_h3(h3_dependencies='[dependencies]\nfuego-bundle = { path = "../bundle" }\n')
+        self.main_change(contract, "# Revised bundle contract\n")
         self.git("merge", "-q", "--no-edit", "main")
-        self.carry(proven, valid=False, reason="proof document changed: DESIGN.md")
+        self.carry(proven, valid=False, reason=f"proof input changed: {contract}")
 
     def test_crate_proof_refuses_renames_on_main_into_and_out_of_crate(self):
         proven = self.proven_h3()
