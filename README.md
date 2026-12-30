@@ -28,7 +28,9 @@ Fuego recommends one model per measured Spark count. Thinking is a per-request c
 | **4 Sparks** | `DeepSeek-V4.1-Flash-1214` + DSpark (TP4, on a switch) | 185/240 off; 198/240 on | 89.99 |
 | **8 Sparks** | Open until measured | — | — |
 
-With Thinking On, DeepSeek answers more questions correctly, but for one user the first visible text arrives later (2.79 s on vs. 0.11 s off), and mean FIRE solve time rises from 6.71 s off to 44.38 s on.
+The measured setups used context limits of 36,864 tokens for Muse on one and two Sparks, and 40,960 with Thinking Off or 69,632 with Thinking On for DeepSeek on four Sparks.
+
+For one user with DeepSeek Thinking On, the first visible text took about 30 s in new conversations: the medians of three trials each at 1K, 8K and 32K were 30.2, 28.5 and 34.5 s, versus 0.43, 2.09 and 8.96 s with Thinking Off. Individual waits varied widely, and follow-ups took longer with Thinking On; mean FIRE solve time was 6.71 s off and 44.38 s on.
 
 One-user speed is the mean across the five decode workloads in the [results registry](bench/results/v1.json). To replace a recommendation, measure the candidate's quality and speed on that Spark count using the [published protocols](bench/TESTING_PROTOCOL.md), publish its own proof, and change only that tier's entry.
 
