@@ -83,6 +83,7 @@ V15_ACCEPTED_EVALS = {
     "426c27ed984b0671b722c4ffb4b03f3c37d50768615f569b1d811ae3ea8b76e5",  # deep4-switch 1214 Thinking Off
     "cf838ca509868294d88b5d8ea084fde1fc378dda31356d5f99e5f59ea30f36a8",  # muse1-low frozen v1.5
     "b914d2ea75bdd5b9a4ae18c16c52144485690a6c6feffa3b0d46bf879e19f9ed",  # muse1-medium frozen v1.5
+    "a2e2827c76318cce177d1a11de952f73c610a0da337cc3b7fd1e4b13495c6ee9",  # deep4-switch-enabled frozen v1.5
 }
 
 MAX_SHORT_TEXT = 128

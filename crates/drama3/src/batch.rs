@@ -31,7 +31,8 @@ pub enum StepOut {
     Frame(Frame),
     /// The voice of `admit_voice` or `admit_new_voice` is read; this comes once. For the first,
     /// `Drama3Batch::snapshot` gives it, and the slot stays taken until `drop_line`. For the second,
-    /// `Drama3Batch::take_voice` gives it until the next step, and the line goes on.
+    /// `Drama3Batch::take_voice` gives it until the next step. There it comes right before what the first draw gives,
+    /// and not at all if that is a `Fault`.
     VoiceRead,
     /// The model chose the end of speech.
     End,
@@ -91,8 +92,9 @@ struct Line {
     limit: usize,
     /// Whether a step has said that the voice is read.
     told: bool,
-    /// Whether its voice is to be kept for `take_voice`.
+    /// Whether its voice is to be kept for `take_voice`, and the voice from when it is read until the first draw.
     keep: bool,
+    voice: Option<Arc<Snapshot>>,
 }
 
 impl Line {
@@ -243,7 +245,7 @@ pub struct Drama3Batch {
     d_pass: DeviceBuf,
     d_result: DeviceBuf,
     prompts: [Prompts; 2],
-    /// Voices that the last step kept.
+    /// Voices that the last step gave.
     kept: Vec<(LineId, Arc<Snapshot>)>,
     /// What the prompts of the last step were to take beside lines that spoke, in microseconds.
     planned: usize,
@@ -380,7 +382,8 @@ impl Drama3Batch {
     /// the same step read an equal voice once, and each has it; a voice of more than 1024 rows, which takes several
     /// passes, is read by each line for itself. `StepOut::VoiceRead` says that `take_voice` has it; the line goes on
     /// by itself. If the memory for the voice is missing, that never comes, and the line speaks all the same. Nor
-    /// does it come for a line that ends with `StepOut::Fault`.
+    /// does it come for a line that ends with `StepOut::Fault` before its first frame: only the first draw reads the
+    /// tower's caches.
     pub fn admit_new_voice(&mut self, prompt: &Prompt, params: SamplerParams, max_frames: usize) -> Result<LineId, BatchError> {
         if prompt.reference_rows == 0 {
             return Err(BatchError::Caller("the prompt has no voice".into()));
@@ -424,6 +427,17 @@ impl Drama3Batch {
     #[doc(hidden)]
     pub fn planned(&self) -> usize {
         self.planned
+    }
+
+    /// Makes a row of a line's tower caches not a number. The backbone does not read them, so the prompt stays finite
+    /// and the next draw does not. For checks.
+    #[doc(hidden)]
+    pub fn spoil_tower(&mut self, id: LineId, row: usize) {
+        let (slot, r) = (self.slot_of(id).unwrap(), &self.runner);
+        for cache in r.caches() - 2 * TOWER_LAYERS..r.caches() {
+            let rc = unsafe { spark_cuda_memset(at(&self.kv, slot * r.kv.bytes + (cache * r.max_seq + row) * KV_ROW), 0xFF, KV_ROW) };
+            assert_eq!(rc, 0, "cudaMemset failed: {rc}");
+        }
     }
 
     /// Reads the voice of a prompt in a free slot, as `Drama3Runner::voice` does and with the same bytes, but
@@ -519,7 +533,7 @@ impl Drama3Batch {
         let id = LineId(NEXT_ID.fetch_add(1, Ordering::Relaxed));
         let mut rows = Vec::with_capacity(prompt.rows.len() + limit);
         rows.extend(&prompt.rows);
-        self.lines[slot] = Some(Line { id, rows, done, cut: prompt.reference_rows, sampled, params, made: 0, limit, told: false, keep: false, drawn: false, faulty: false });
+        self.lines[slot] = Some(Line { id, rows, done, cut: prompt.reference_rows, sampled, params, made: 0, limit, told: false, keep: false, voice: None, drawn: false, faulty: false });
         id
     }
 
@@ -623,7 +637,6 @@ impl Drama3Batch {
             out.push((self.lines[slot].as_ref().unwrap().id, StepOut::Fault));
             self.leave(slot);
         }
-        out.extend(self.kept.iter().map(|k| (k.0, StepOut::VoiceRead)));
         for line in self.lines.iter_mut().flatten().filter(|l| l.limit == 0 && l.ready() && !l.told) {
             line.told = true;
             out.push((line.id, StepOut::VoiceRead));
@@ -637,6 +650,10 @@ impl Drama3Batch {
         for (i, &slot) in speaking.iter().enumerate() {
             let line = self.lines[slot].as_mut().unwrap();
             let id = line.id;
+            if let Some(voice) = line.voice.take().filter(|_| !faults[i]) {
+                self.kept.push((id, voice));
+                out.push((id, StepOut::VoiceRead));
+            }
             let end = if faults[i] {
                 Some(StepOut::Fault)
             } else if drawn[i][0] == self.runner.cfg.eos {
@@ -768,7 +785,7 @@ impl Drama3Batch {
                         ]).inspect(clear_unwritten),
                     };
                     if let Ok(voice) = voice.map(Arc::new) {
-                        self.kept.extend(lines.iter().map(|&s| (self.lines[s].as_ref().unwrap().id, voice.clone())));
+                        lines.into_iter().for_each(|s| self.lines[s].as_mut().unwrap().voice = Some(voice.clone()));
                     }
                 }
             }

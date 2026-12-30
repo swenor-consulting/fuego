@@ -64,9 +64,9 @@ fn advance(
     if n == 0 {
         return Ok(samples);
     }
-    for (st, _) in lines.iter_mut().filter(|l| l.0.memory.is_none()) {
-        let memory = try_alloc(bytes)?;
-        clear(&memory)?;
+    let new = lines.iter().filter(|l| l.0.memory.is_none()).map(|_| try_alloc(bytes)).collect::<Result<Vec<_>, _>>()?;
+    new.iter().try_for_each(&clear)?;
+    for ((st, _), memory) in lines.iter_mut().filter(|l| l.0.memory.is_none()).zip(new) {
         st.memory = Some(memory);
     }
     lines.iter_mut().for_each(|l| l.0.broken = true);
@@ -109,7 +109,9 @@ impl Codec {
     /// can go on.
     pub fn decode_together(&mut self, lines: &mut [(&mut StreamState, &[[u16; 10]])]) -> Result<Vec<Vec<f32>>, String> {
         let _idle = self.gpu.idle_at_end(); // the caller may drop the streams after an error
-        advance(lines, decoder::stream_bytes(self.decoder.precision()), |m| self.gpu.clear(m), |streams, frames| {
+        // After an error new memory goes at once, and an earlier piece of it may still be being cleared.
+        let clear = |m: &DeviceBuf| self.gpu.clear(m).inspect_err(|_| drop(self.gpu.idle_at_end()));
+        advance(lines, decoder::stream_bytes(self.decoder.precision()), clear, |streams, frames| {
             self.decoder.decode_next(&self.gpu, streams, frames, &mut self.trace)
         })
     }
@@ -186,6 +188,28 @@ mod tests {
         assert_eq!(bits(got_b), alone_b, "the other stream");
         drop(st_a);
         assert_eq!(alone(&a), alone_a, "a new stream after the error");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn an_error_before_the_first_step_gives_no_line_memory() {
+        let gpu = Gpu::new().unwrap();
+        let frames = [[0; 10]; 2];
+        let sound = |streams: Vec<(&DeviceBuf, usize)>, _: &[[u16; 10]]| Ok(vec![0.0; streams.len()]);
+        let (mut old, mut first, mut second) = (StreamState::default(), StreamState::default(), StreamState::default());
+        advance(&mut [(&mut old, &frames)], 4096, |m| gpu.clear(m), sound).unwrap();
+        let cleared = std::cell::Cell::new(0);
+        let fails_later = |m: &DeviceBuf| {
+            cleared.set(cleared.get() + 1);
+            if cleared.get() == 2 { Err("planted".into()) } else { gpu.clear(m) }
+        };
+        let mut lines = [(&mut old, &frames[..]), (&mut first, &frames[..]), (&mut second, &frames[..])];
+        assert_eq!(advance(&mut lines, 4096, fails_later, |_, _| panic!("nothing is to be decoded")), Err("planted".into()));
+        let state = |st: &StreamState| (st.frames(), st.bytes(), st.broken);
+        assert_eq!([&old, &first, &second].map(state), [(2, 4096, false), (0, 0, false), (0, 0, false)]);
+        let mut lines = [(&mut old, &frames[..]), (&mut first, &frames[..]), (&mut second, &frames[..])];
+        advance(&mut lines, 4096, |m| gpu.clear(m), sound).unwrap();
+        assert_eq!([&old, &first, &second].map(state), [(4, 4096, false), (2, 4096, false), (2, 4096, false)]);
     }
 
     #[test]

@@ -19,7 +19,7 @@ const EOS: i32 = 7;
 #[derive(Default)]
 struct Seen { encoded: usize, voices: usize, dropped: usize, most: usize, admitted: Vec<usize>, heard: Vec<usize>, refused: usize, params: Vec<SamplerParams>, earlier: Vec<Vec<i32>>, reading: usize, most_reading: usize, prompts: Vec<Duration>, most_voices: usize, transcripts: Vec<String>, limits: Vec<usize>, first_sounds: Vec<usize>, sounded: Vec<Codes>, hold: Option<usize>, hold_step: bool, hold_whole: bool, hold_reading: bool }
 
-struct Talker { id: u64, voice: i32, text: i32, kind: i32, limit: usize, made: usize, long: bool, odd: Option<&'static str>, reading: usize, new_voice: Option<Duration>, since: usize }
+struct Talker { id: u64, voice: i32, text: i32, kind: i32, limit: usize, made: usize, long: bool, odd: Option<&'static str>, reading: usize, new_voice: Option<Duration>, keeps: bool, since: usize }
 
 struct Fake { step_time: Duration, voice_time: Duration, slots: usize, next: u64, lines: Vec<Talker>, seen: Arc<Mutex<Seen>>, steps: usize, voices: Vec<HalfRead>, kept: Vec<(u64, i32)> }
 
@@ -100,7 +100,7 @@ impl Engine for Fake {
             seen.earlier = prompt.rows[prompt.reference_rows..].iter().filter(|r| r[0] >= 1000).map(|r| r[1..].to_vec()).collect();
         }
         let text = all.rsplit("<|speaker:0|> ").next().unwrap().split("<|im_end|>").next().unwrap();
-        let odd = ["bad-code", "high-code", "fault", "broken", "mute", "panic", "no-room", "wrong", "lost"].into_iter().find(|w| text.contains(w));
+        let odd = ["bad-code", "high-code", "fault", "broken", "mute", "panic", "no-room", "wrong", "lost", "no-start"].into_iter().find(|w| text.contains(w));
         match odd {
             Some("no-room") if self.seen.lock().unwrap().admitted.len() < 2 => {
                 self.seen.lock().unwrap().refused += 1;
@@ -112,7 +112,7 @@ impl Engine for Fake {
         }
         assert!(self.free_slots() > 0);
         self.next += 1;
-        self.lines.push(Talker { id: self.next, voice: *voice, text: mark(text), kind: ["big", "deaf", "crash"].iter().position(|w| text.contains(w)).map_or(0, |at| at as i32 + 1), limit, made: 0, long: text.contains("long"), odd, reading: 3, new_voice: None, since: self.steps });
+        self.lines.push(Talker { id: self.next, voice: *voice, text: mark(text), kind: ["big", "deaf", "crash"].iter().position(|w| text.contains(w)).map_or(0, |at| at as i32 + 1), limit, made: 0, long: text.contains("long"), odd, reading: 3, new_voice: None, keeps: false, since: self.steps });
         let mut seen = self.seen.lock().unwrap();
         seen.most = seen.most.max(self.lines.len());
         seen.admitted.push(self.steps);
@@ -148,9 +148,9 @@ impl Engine for Fake {
                 // One voice in a step, for all who share it.
                 if left.is_zero() && *read.get_or_insert(l.voice) == l.voice {
                     l.new_voice = None;
-                    self.kept.extend((l.voice != 66).then_some((l.id, l.voice)));
                     // For voice 77 the engine has no memory to keep it.
-                    match l.voice { 66 => out.push((l.id, StepOut::Fault)), 77 => {} _ => out.push((l.id, StepOut::VoiceRead)) }
+                    l.keeps = !matches!(l.voice, 66 | 77);
+                    if l.voice == 66 { out.push((l.id, StepOut::Fault)) }
                 }
                 continue;
             }
@@ -158,9 +158,15 @@ impl Engine for Fake {
                 l.reading -= 1;
                 continue;
             }
+            // As in the engine, the voice comes with the first draw, if that is good.
+            if std::mem::take(&mut l.keeps) && l.odd != Some("no-start") {
+                self.kept.push((l.id, l.voice));
+                out.push((l.id, StepOut::VoiceRead));
+            }
             match l.odd {
                 Some("broken") => return Err("CUDA error 999".into()),
                 Some("panic") => panic!("planted"),
+                Some("no-start") => out.push((l.id, StepOut::Fault)),
                 Some("fault") if l.made == 2 => out.push((l.id, StepOut::Fault)),
                 Some("mute") => out.push((l.id, StepOut::End)),
                 _ if l.made == 5 && !l.long => out.push((l.id, StepOut::End)),
@@ -667,6 +673,18 @@ fn a_fault_ends_only_its_own_line() {
     until("the long line still speaks", || health(&h).json()["speaking"] == 1);
     long.read_exact(&mut [0; 200]).unwrap();
     assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+}
+
+#[test]
+fn a_line_that_fails_in_its_first_draw_leaves_no_voice() {
+    let h = host();
+    let voices = || h.seen.lock().unwrap().voices;
+    let a = post(&h, line("no-start", 20));
+    assert_eq!((a.status, a.code().as_str(), voices()), (500, "engine_error", 1));
+    assert_eq!(post(&h, line("Hello.", 20)).spoken(5).0, 20);
+    assert_eq!(voices(), 2, "the next line has to read it again");
+    assert_eq!(post(&h, line("Hello.", 20)).spoken(5).0, 20);
+    assert_eq!(voices(), 2, "and that one was saved");
 }
 
 #[test]
