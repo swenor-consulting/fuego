@@ -140,9 +140,7 @@ class TestProfile(unittest.TestCase):
     def test_profile_must_match_server(self):
         policy = tomllib.loads((ROOT / "spark-tiers.toml").read_text(encoding="utf-8"))
         speed = json.loads((ROOT / "bench/results/v1.json").read_text(encoding="utf-8"))["speed"]
-        scope = {"required_profiles": [], "profile_models": {}}
-        ci_gate.attach_profiles(scope, policy, ci_gate.tier_policy(policy)[0], speed, None, False)
-        profiles = scope["profile_definitions"]
+        profiles, _, _ = ci_gate.profile_definitions(policy, ci_gate.tier_policy(policy)[0], speed)
         settings = {"max_model_len": 36864, "default_reasoning_effort": "none",
                     "supported_reasoning_efforts": ["none"]}
         muse = {**settings, "model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 1, "saguaro": False}
