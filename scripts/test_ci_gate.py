@@ -1540,8 +1540,7 @@ def read_sse_stream(raw_lines, **options):
                          [".github/spark-proofs/drama3.md", "crates/drama3/build.rs", "scripts/ci_gate.py"])
         self.assertEqual(result["not_checked"],
                          ["same pull request", "Spark receipt", "build inputs outside Git",
-                          "The reviewer checks external sources reached by #[path], include!, include_bytes!,"
-                          " include_str!, or build scripts; the gate does not follow them."])
+                          "computed or indirect build-script inputs; review follows the actual build commands"])
 
     def test_crate_proof_refuses_unchanged_crate_symlink(self):
         path = "crates/h3/alias.cu"

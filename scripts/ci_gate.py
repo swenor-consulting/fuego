@@ -250,15 +250,18 @@ def external_inputs(commit, crates, *, manifests=None):
         build = manifest["package"].get("build", True)
         if build is not False:
             builds.add(f"{crate}/{build if isinstance(build, str) else 'build.rs'}")
+    sources = [path for path in git("ls-tree", "-r", "--name-only", "-z", "--full-tree", commit,
+                                    "--", *sorted(crates)).split("\0")
+               if path.endswith(".rs") or path in builds]
+    if not sources:
+        return {}
     refs = git("grep", "-l", "-z", "-I", "-E",
                "-e", r'include(_str|_bytes)?[[:space:]]*!|#[[:space:]]*\[[[:space:]]*path[[:space:]]*=',
-               "-e", r'\.\./', commit, "--", *sorted(crates), allow_no_match=True)
+               "-e", r'\.\./', commit, "--", *sources, allow_no_match=True)
     inputs = defaultdict(set)
     locations = sorted(crates, key=lambda crate: (-len(crate), crate))
-    for ref in refs.split("\0"):
+    for ref in refs.split("\0")[:-1]:
         source = ref.removeprefix(commit + ":")
-        if not (source.endswith(".rs") or source in builds):
-            continue
         owner = next(crate for crate in locations if under(source, crate))
         directory = PurePosixPath(source).parent.as_posix()
         contents = committed_file(commit, source)
