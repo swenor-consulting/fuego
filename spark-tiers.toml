@@ -45,6 +45,11 @@ topology = "switch"
 [tiers."8"]
 status = "open"
 
+# Existing opt-in benchmark profile, not a required Spark tier. The Muse
+# TP4 server has a single switch path; report topology before adding a choice.
+[auxiliary_profiles.muse4]
+topology_source = "fixed"
+
 # Temporary until the model crates are split. Only these exact files can
 # narrow a shared crate change to the named tiers; manifests never can.
 [shared_crate_exceptions]

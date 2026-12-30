@@ -179,6 +179,8 @@ def measure(url, build, commit):
     pid = server_pid()
     health = get_health(url)
     model = detect_model_info(url)[0]
+    if health.get("model") != model:
+        raise GateError(f"/health model {health.get('model')!r} differs from /v1/models {model!r}")
     muse = model_family(model) == "muse"
     request = sse_muse_raw if muse else speed_chat
     workloads = []

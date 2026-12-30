@@ -134,10 +134,13 @@ class TestProfile(unittest.TestCase):
         deep = {**settings, "model": "deepseek-v4.1-flash", "tp_size": 4, "topology": "switch"}
         self.assertIn("not applicable", ci_gate.check_server("muse1", profiles, muse))
         self.assertIn("not reported", ci_gate.check_server("muse2", profiles, {**muse, "tp_size": 2}))
+        self.assertIn("not reported", ci_gate.check_server("muse4", profiles, {**muse, "tp_size": 4}))
         self.assertEqual(ci_gate.check_server("deep4-switch", profiles, deep), "switch (observed)")
+        self.assertEqual(ci_gate.check_server("deep4-ring", profiles, {**deep, "topology": "ring"}), "ring (observed)")
         for profile, health in (("muse2", muse), ("muse4", deep), ("deep4-ring", deep), ("muse1", {}),
                                 ("deep4-switch", {**deep, "model": "other-deepseek-v4.1"}),
-                                ("deep4-switch", {**deep, "tp_size": 4.0})):
+                                ("deep4-switch", {**deep, "tp_size": 4.0}),
+                                ("muse2", {**muse, "tp_size": 2, "topology": "ring"})):
             with self.assertRaises(ci_gate.GateError):
                 ci_gate.check_server(profile, profiles, health)
 
@@ -440,7 +443,7 @@ class TestSpeed(unittest.TestCase):
                                             raw=raw, prompt_tokens=16 if raw else chat_tokens))
 
         with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
-             mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
+             mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}) as health, \
              mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])) as model_info, \
              mock.patch.object(spark_speed, "host_activity", side_effect=[
                  (None, None), (None, None), ((0.1, 0.2, 0.3), 1000), ((1.1, 1.2, 1.3), 1750),
@@ -459,7 +462,12 @@ class TestSpeed(unittest.TestCase):
             muse_request_count = len(raw_requests)
             served_model = "deepseek-v4.1-flash-1214"
             model_info.return_value = (served_model, 36864, ["none"])
+            with self.assertRaisesRegex(ci_gate.GateError, "/health model 'muse' differs from /v1/models"):
+                spark_speed.measure("http://127.0.0.1:18080", "base", "b" * 40)
+            health.return_value = {"model": served_model, "tp_size": 4, "topology": "switch"}
             _, deep = spark_speed.measure("http://127.0.0.1:18080", "base", "b" * 40)
+        self.assertEqual((deep["model"], deep["tp_size"], deep["topology"]),
+                         ("deepseek-v4.1-flash-1214", 4, "switch"))
         self.assertEqual(len(raw_requests), muse_request_count)
         self.assertEqual(deep["samples"][0]["prompt_sha256"],
                          hashlib.sha256(spark_speed.WORKLOADS[0][1].encode()).hexdigest())

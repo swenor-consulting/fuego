@@ -62,8 +62,7 @@ def check_reply(reply, budget):
                      visible=reply["completion_tokens"], rounds=timings["rounds"], has_text=bool(reply["_text"]))
 
 
-def tier_policy(text):
-    policy = tomllib.loads(text)
+def tier_policy(policy):
     tiers = {key: policy["tiers"][key] for key in sorted(policy["tiers"], key=int)
              if policy["tiers"][key]["status"] != "open"}
     for key, tier in tiers.items():
@@ -467,7 +466,7 @@ def diff_scope(base, *, head=None):
         installed = bool(git("ls-tree", "--full-tree", base_commit, "--", TIERS))
         # While first installing this rule the old trusted gate is authoritative.
         # The new receipt can describe the new tiers but may never grant relief.
-        policy = tier_policy(committed_file(base_commit if installed else head, TIERS))
+        policy = tier_policy(tomllib.loads(committed_file(base_commit if installed else head, TIERS)))
         if not installed or merge_base != base_commit or (
                 committed_file(base_commit, SCOPE_GATE) != Path(__file__).read_text(encoding="utf-8")):
             decision = scope_result(policy[0], files, policy[0], reason="trusted current base policy unavailable")
@@ -547,7 +546,7 @@ def crate_proof(proven, base):
             raise ValueError("head is not up to date with base")
         if not scope.get("required_crate_proof"):
             raise ValueError(f"head scope is {scope['scope']}, not an isolated crate: {scope['reason']}")
-        _, _, proofs = tier_policy(committed_file(b, TIERS))
+        _, _, proofs = tier_policy(tomllib.loads(committed_file(b, TIERS)))
         name = scope["scope"].removesuffix("-only")
         entry = proofs[name]
         crate = result["crate"] = entry["crate"]
@@ -570,7 +569,7 @@ def crate_proof(proven, base):
         proof = entry["proof"]
         if proof_file(p, proof) != proof_file(h, proof):
             raise ValueError(f"proof file changed: {proof}")
-        _, _, proven_proofs = tier_policy(committed_file(p, TIERS))
+        _, _, proven_proofs = tier_policy(tomllib.loads(committed_file(p, TIERS)))
         if proven_proofs.get(name) != entry:
             raise ValueError(f"{crate} entry changed in {TIERS}")
     except SCOPE_ERRORS as e:
@@ -585,14 +584,19 @@ def model_family(model_id):
 
 def load_profiles():
     speed = json.loads(V1_PATH.read_text(encoding="utf-8"))["speed"]
-    tiers, _, _ = tier_policy((V1_PATH.parents[2] / TIERS).read_text(encoding="utf-8"))
+    policy = tomllib.loads((V1_PATH.parents[2] / TIERS).read_text(encoding="utf-8"))
+    tiers, _, _ = tier_policy(policy)
+    auxiliary = policy.get("auxiliary_profiles", {})
     active = {tier["profile"]: {"sparks": int(key), **tier} for key, tier in tiers.items()}
     models = {tier["model"]: tier["model_id"] for tier in tiers.values()}
     profiles = {}
     for name, result in speed.items():
         family = {"deep": "deepseek"}.get(result["model"], result["model"])
         if family in models and (result.get("decode") or {}).get("code_python"):
-            profiles[name] = {**result, "model_id": models[family]}
+            profiles[name] = {
+                "model_id": models[family], "sparks": result["sparks"],
+                "topology": result.get("topology"), **auxiliary.get(name, {}),
+            }
     return profiles | active
 
 
@@ -624,6 +628,8 @@ def check_server(profile, profiles, health, *, source="/health"):
     if sparks == 1:
         topology = "not applicable (one Spark)"
     elif rule.get("topology_source") == "fixed":
+        if seen is not None:
+            raise GateError(f"--profile {profile} expected no topology report, but {source} reports {seen!r}")
         topology = f"topology not reported by the server; this engine has one path for {sparks} Sparks"
     else:
         if not expected or seen != expected:
