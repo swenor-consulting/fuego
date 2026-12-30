@@ -44,6 +44,7 @@ SCOPE_GATE = "scripts/ci_gate.py"
 ISOLATED_CRATES = {
     "crates/h3": ("h3-only", ".github/spark-proofs/h3.md"),
     "crates/drama3": ("drama3-only", ".github/spark-proofs/drama3.md"),
+    "crates/magi2": ("magi2-only", ".github/spark-proofs/magi2.md"),
 }
 SERVER_CRATE = "crates/engine"
 DEPENDENCY_TABLES = (

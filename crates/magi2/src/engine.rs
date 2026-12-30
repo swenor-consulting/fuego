@@ -10,7 +10,8 @@ use crate::{
     cuda_ffi::*,
     ring_a2a::RingAllToAll,
     routing::expert_order,
-    weights::{LayerMlpWeights, LayerWeights, MhcWeights, ResidentWeights, W4Tensor},
+    stage::StageOutput,
+    weights::{LayerMlpWeights, LayerWeights, MhcWeights, MoeMlpWeights, ResidentWeights, W4Tensor},
 };
 use std::{collections::BTreeMap, ffi::c_void, fmt::Write as _, num::NonZeroUsize, ops::Range, ptr, time::Instant};
 
@@ -721,7 +722,7 @@ impl Magi2Engine {
         ctx: &SeqContext,
         mut observe: Option<&mut TapObserver<'_>>,
         mut profile: Option<&mut LayerProfile>,
-        mut invalid_route: Option<&mut bool>,
+        invalid_route: Option<&mut bool>,
     ) -> Result<(), String> {
         macro_rules! tap {
             ($tap:ident, $buffer:ident) => {
@@ -1065,351 +1066,10 @@ impl Magi2Engine {
                 // 2a. Split linear -> EP4 Ring All-to-All -> 4 local MoE heads
                 self.run_w4_grouped(self.ws.x_rot.ptr, moe.split_linear, self.ws.dense_pair.ptr, ctx.sizes, 1, false)?;
                 tap!(MlpSplit, dense_pair);
-                phase!("moe_seq_to_head");
-                self.seq_to_head(self.ws.dense_pair.ptr, self.ws.moe_in.ptr, lr, plan.local_moe_heads * MOE_HEAD_DIM)?;
-
-                // Router logits for all local heads (in FP32, matching magi2.py!)
-                phase!("moe_router");
-                let lh = plan.local_moe_heads;
-                check(
-                    unsafe {
-                        magi2_pack_seq_to_head(
-                            self.ws.moe_in.ptr,
-                            self.ws.a2a_pack.ptr,
-                            tr as i32,
-                            lh as i32,
-                            MOE_HEAD_DIM as i32,
-                            ptr::null_mut(),
-                        )
-                    },
-                    "moe transpose heads",
-                )?;
-                for h in 0..lh {
-                    check(
-                        unsafe {
-                            magi2_bf16_to_f32(
-                                (self.ws.a2a_pack.ptr as *const u8).add(h * tr * MOE_HEAD_DIM * 2).cast(),
-                                self.ws.moe_head_f32.ptr.cast(),
-                                tr * MOE_HEAD_DIM,
-                                ptr::null_mut(),
-                            )
-                        },
-                        "moe head bf16->f32",
-                    )?;
-                    check(
-                        unsafe {
-                            magi2_f32_gemm_nt(
-                                self.ws.moe_head_f32.ptr.cast(),
-                                moe.router_weight.add(h * MOE_EXPERTS_PER_HEAD * MOE_HEAD_DIM),
-                                (self.ws.moe_logits.ptr as *mut f32).add(h * tr * MOE_EXPERTS_PER_HEAD),
-                                tr as i32,
-                                MOE_EXPERTS_PER_HEAD as i32,
-                                MOE_HEAD_DIM as i32,
-                                0.0,
-                                ptr::null_mut(),
-                            )
-                        },
-                        "moe router gemm",
-                    )?;
-                }
-                check(
-                    unsafe {
-                        magi2_moe_router_top8(
-                            self.ws.moe_logits.ptr.cast(),
-                            moe.router_bias,
-                            self.ws.moe_ids.ptr.cast(),
-                            self.ws.moe_probs.ptr.cast(),
-                            tr as i32,
-                            lh as i32,
-                            MOE_ROUTE_SCALE,
-                            ptr::null_mut(),
-                        )
-                    },
-                    "moe router top8",
-                )?;
-
-                // Bias and scores stay inside the top-8 kernel; only IDs and weights are materialized.
+                self.run_moe_router(moe, lr, tr, &mut profile, None)?;
                 tap!(RouterIds, moe_ids);
                 tap!(RouterWeights, moe_probs);
-
-                phase!("moe_input_rotation+pack");
-                if let Some(int8) = &self.ws.moe_int8 {
-                    check(
-                        unsafe {
-                            magi2_convrot512_transpose_quant_i8(
-                                self.ws.moe_in.ptr,
-                                int8.rotated.ptr,
-                                int8.rotated_scales.ptr.cast(),
-                                tr as i32,
-                                lh as i32,
-                                ptr::null_mut(),
-                            )
-                        },
-                        "moe_in convrot+transpose+quant_i8",
-                    )?;
-                } else {
-                    check(
-                        unsafe {
-                            magi2_snap1_convrot256_bf16(
-                                self.ws.moe_in.ptr,
-                                self.ws.moe_in_rot.ptr,
-                                tr as i32,
-                                (lh * MOE_HEAD_DIM) as i32,
-                                ptr::null_mut(),
-                            )
-                        },
-                        "moe_in convrot BF16",
-                    )?;
-                    // Save head-major rotated inputs before moe_in_rot is reused for reduced outputs.
-                    check(
-                        unsafe {
-                            magi2_pack_seq_to_head(
-                                self.ws.moe_in_rot.ptr,
-                                self.ws.a2a_pack.ptr,
-                                tr as i32,
-                                lh as i32,
-                                MOE_HEAD_DIM as i32,
-                                ptr::null_mut(),
-                            )
-                        },
-                        "moe transpose rotated BF16",
-                    )?;
-                }
-
-                // Download router IDs once; process one head at a time.
-                phase!("moe_cpu_sort+transfer");
-                let ids_count = lh * tr * MOE_TOP_K;
-                check(unsafe { cudaDeviceSynchronize() }, "sync router")?;
-                self.ws.moe_ids.download(unsafe {
-                    std::slice::from_raw_parts_mut(self.ws.host_moe_ids.as_mut_ptr().cast(), ids_count * 4)
-                })?;
-
-                let head_routed = tr * MOE_TOP_K;
-                let mut order = vec![0i32; head_routed];
-                let mut inv_order = vec![0i32; head_routed];
-                let mut tiles_up: Vec<MoeTileDesc> = Vec::with_capacity(8192);
-                let mut tiles_dn: Vec<MoeTileDesc> = Vec::with_capacity(2048);
-
-                for h in 0..lh {
-                    if h != 0 {
-                        phase!("moe_cpu_sort+transfer");
-                    }
-                    let ids_h = &self.ws.host_moe_ids[h * head_routed..(h + 1) * head_routed];
-                    let (counts, offsets) = match expert_order(ids_h, &mut order, &mut inv_order) {
-                        Ok(layout) => layout,
-                        // The router uses -1 for a row with nonfinite scores. No
-                        // collectives occur inside this head loop. Do not feed
-                        // invalid IDs into gather: substitute a zero head and
-                        // still send the full, fixed-size MoE exchange below.
-                        Err(-1) if let Some(invalid_route) = invalid_route.as_deref_mut() => {
-                            *invalid_route = true;
-                            let bytes = tr * MOE_HEAD_DIM * 2;
-                            let output = unsafe { self.ws.moe_in_rot.ptr.cast::<u8>().add(h * bytes).cast() };
-                            check(unsafe { cudaMemset(output, 0, bytes) }, "zero failed MoE head")?;
-                            continue;
-                        }
-                        Err(id) => {
-                            return Err(format!("MoE layer {} local head {h}: invalid router expert ID {id}", layer.layer_idx));
-                        }
-                    };
-
-                    tiles_up.clear();
-                    tiles_dn.clear();
-                    for e in 0..MOE_EXPERTS_PER_HEAD {
-                        let cnt = counts[e];
-                        if cnt == 0 {
-                            continue;
-                        }
-                        let row_off = offsets[e];
-                        let local_e = (h * MOE_EXPERTS_PER_HEAD + e) as i32;
-                        let mut m_loc = 0i32;
-                        while m_loc < cnt {
-                            // One ConvRot group per gate/up N-tile.
-                            for nb in (0..MOE_EXPERT_INTER).step_by(CONVROT_GROUPSIZE) {
-                                tiles_up.push(MoeTileDesc {
-                                    expert_idx: local_e,
-                                    row_offset: row_off,
-                                    row_count: cnt,
-                                    m_local: m_loc,
-                                    n_base: nb as i32,
-                                });
-                            }
-                            // Both routed backends use 128-column down tiles.
-                            for nb in (0..MOE_HEAD_DIM).step_by(128) {
-                                tiles_dn.push(MoeTileDesc {
-                                    expert_idx: local_e,
-                                    row_offset: row_off,
-                                    row_count: cnt,
-                                    m_local: m_loc,
-                                    n_base: nb as i32,
-                                });
-                            }
-                            m_loc += 64;
-                        }
-                    }
-
-                    self.ws.moe_order.upload(unsafe {
-                        std::slice::from_raw_parts(order.as_ptr().cast(), order.len() * 4)
-                    })?;
-                    self.ws.moe_inv_order.upload(unsafe {
-                        std::slice::from_raw_parts(inv_order.as_ptr().cast(), inv_order.len() * 4)
-                    })?;
-
-                    let int8 = self.ws.moe_int8.as_ref();
-                    phase!("moe_gather");
-                    check(
-                        unsafe {
-                            if let Some(int8) = int8 {
-                                magi2_moe_gather_tokens_i8(
-                                    (int8.rotated.ptr as *const u8).add(h * tr * MOE_HEAD_DIM).cast(),
-                                    (int8.rotated_scales.ptr as *const f32).add(h * tr),
-                                    self.ws.moe_order.ptr.cast(),
-                                    self.ws.moe_x_sorted.ptr,
-                                    int8.x_scales.ptr.cast(),
-                                    tr as i32,
-                                    MOE_HEAD_DIM as i32,
-                                    ptr::null_mut(),
-                                )
-                            } else {
-                                magi2_snap1_moe_gather_tokens(
-                                    (self.ws.a2a_pack.ptr as *const u8).add(h * tr * MOE_HEAD_DIM * 2).cast(),
-                                    self.ws.moe_order.ptr.cast(),
-                                    self.ws.moe_x_sorted.ptr,
-                                    tr as i32,
-                                    1,
-                                    MOE_HEAD_DIM as i32,
-                                    ptr::null_mut(),
-                                )
-                            }
-                        },
-                        "moe gather",
-                    )?;
-
-                    phase!("moe_gate_up+swiglu+rot");
-                    self.ws.moe_tiles.upload(unsafe {
-                        std::slice::from_raw_parts(
-                            tiles_up.as_ptr().cast(),
-                            tiles_up.len() * std::mem::size_of::<MoeTileDesc>(),
-                        )
-                    })?;
-                    check(
-                        unsafe {
-                            if let Some(int8) = int8 {
-                                magi2_moe_grouped_gate_up_swiglu_rot_w4a8(
-                                    self.ws.moe_x_sorted.ptr,
-                                    int8.x_scales.ptr.cast(),
-                                    moe.w_gate_up,
-                                    moe.s_gate_up,
-                                    self.ws.moe_h_sorted.ptr,
-                                    int8.h_scales.ptr.cast(),
-                                    self.ws.moe_tiles.ptr.cast(),
-                                    tiles_up.len() as i32,
-                                    MOE_EXPERT_INTER as i32,
-                                    MOE_HEAD_DIM as i32,
-                                    ptr::null_mut(),
-                                )
-                            } else {
-                                magi2_snap1_moe_grouped_gate_up_swiglu_rot_w4a16(
-                                    self.ws.moe_x_sorted.ptr,
-                                    moe.w_gate_up,
-                                    moe.s_gate_up,
-                                    self.ws.moe_h_sorted.ptr,
-                                    self.ws.moe_tiles.ptr.cast(),
-                                    tiles_up.len() as i32,
-                                    MOE_EXPERT_INTER as i32,
-                                    MOE_HEAD_DIM as i32,
-                                    ptr::null_mut(),
-                                )
-                            }
-                        },
-                        "moe grouped gate_up+swiglu+rot",
-                    )?;
-
-                    phase!("moe_down");
-                    self.ws.moe_tiles.upload(unsafe {
-                        std::slice::from_raw_parts(
-                            tiles_dn.as_ptr().cast(),
-                            tiles_dn.len() * std::mem::size_of::<MoeTileDesc>(),
-                        )
-                    })?;
-                    check(
-                        unsafe {
-                            if let Some(int8) = int8 {
-                                magi2_moe_grouped_down_w4a8(
-                                    self.ws.moe_h_sorted.ptr,
-                                    int8.h_scales.ptr.cast(),
-                                    moe.w_down,
-                                    moe.s_down,
-                                    self.ws.moe_y_sorted.ptr,
-                                    self.ws.moe_tiles.ptr.cast(),
-                                    tiles_dn.len() as i32,
-                                    MOE_HEAD_DIM as i32,
-                                    MOE_EXPERT_INTER as i32,
-                                    ptr::null_mut(),
-                                )
-                            } else {
-                                magi2_snap1_moe_grouped_w4a16(
-                                    self.ws.moe_h_sorted.ptr,
-                                    moe.w_down,
-                                    moe.s_down,
-                                    self.ws.moe_y_sorted.ptr,
-                                    self.ws.moe_tiles.ptr.cast(),
-                                    tiles_dn.len() as i32,
-                                    MOE_HEAD_DIM as i32,
-                                    MOE_EXPERT_INTER as i32,
-                                    ptr::null_mut(),
-                                )
-                            }
-                        },
-                        "moe grouped down",
-                    )?;
-
-                    // Deterministic weighted reduce into contiguous [lh, tr, 512] in moe_in_rot (reused!)
-                    phase!("moe_weighted_reduce");
-                    let reduce = if int8.is_some() {
-                        magi2_moe_weighted_reduce
-                    } else {
-                        magi2_snap1_moe_weighted_reduce
-                    };
-                    let out_head_ptr = unsafe {
-                        (self.ws.moe_in_rot.ptr as *mut u8).add(h * tr * MOE_HEAD_DIM * 2).cast()
-                    };
-                    let probs_head_ptr = unsafe {
-                        (self.ws.moe_probs.ptr as *const f32).add(h * head_routed)
-                    };
-                    check(
-                        unsafe {
-                            reduce(
-                                self.ws.moe_y_sorted.ptr,
-                                self.ws.moe_inv_order.ptr.cast(),
-                                probs_head_ptr,
-                                out_head_ptr,
-                                tr as i32,
-                                1,
-                                MOE_HEAD_DIM as i32,
-                                ptr::null_mut(),
-                            )
-                        },
-                        "moe weighted reduce",
-                    )?;
-                }
-
-                // Unpack [lh, tr, 512] -> [tr, lh, 512] into moe_out -> EP4 Ring All-to-All head_to_seq!
-                phase!("moe_unpack+head_to_seq");
-                check(
-                    unsafe {
-                        magi2_unpack_head_to_seq(
-                            self.ws.moe_in_rot.ptr,
-                            self.ws.moe_out.ptr,
-                            tr as i32,
-                            lh as i32,
-                            MOE_HEAD_DIM as i32,
-                            ptr::null_mut(),
-                        )
-                    },
-                    "moe unpack heads",
-                )?;
-                self.head_to_seq(self.ws.moe_out.ptr, self.ws.dense_pair.ptr, lr, lh * MOE_HEAD_DIM)?;
+                self.run_moe_routed(layer.layer_idx, moe, lr, tr, &mut profile, invalid_route)?;
                 tap!(RoutedOut, dense_pair);
 
                 // ConvRot-256 + merge_linear -> branch_out
@@ -1510,6 +1170,408 @@ impl Magi2Engine {
         tap!(OutputHidden, hidden_a);
 
         Ok(())
+    }
+
+    fn run_moe_router(
+        &mut self, moe: MoeMlpWeights, lr: usize, tr: usize, profile: &mut Option<&mut LayerProfile>,
+        capture: Option<(&DevBuf, &DevBuf)>,
+    ) -> Result<(), String> {
+        macro_rules! phase {
+            ($label:literal) => {
+                if let Some(profile) = profile.as_mut() {
+                    profile.start($label)?;
+                }
+            };
+        }
+        let lh = self.weights.plan.local_moe_heads;
+        phase!("moe_seq_to_head");
+        self.seq_to_head(self.ws.dense_pair.ptr, self.ws.moe_in.ptr, lr, lh * MOE_HEAD_DIM)?;
+
+        // Router logits for all local heads in FP32.
+        phase!("moe_router");
+        check(
+            unsafe {
+                magi2_pack_seq_to_head(
+                    self.ws.moe_in.ptr,
+                    self.ws.a2a_pack.ptr,
+                    tr as i32,
+                    lh as i32,
+                    MOE_HEAD_DIM as i32,
+                    ptr::null_mut(),
+                )
+            },
+            "moe transpose heads",
+        )?;
+        for h in 0..lh {
+            check(
+                unsafe {
+                    magi2_bf16_to_f32(
+                        (self.ws.a2a_pack.ptr as *const u8).add(h * tr * MOE_HEAD_DIM * 2).cast(),
+                        self.ws.moe_head_f32.ptr.cast(),
+                        tr * MOE_HEAD_DIM,
+                        ptr::null_mut(),
+                    )
+                },
+                "moe head bf16->f32",
+            )?;
+            check(
+                unsafe {
+                    magi2_f32_gemm_nt(
+                        self.ws.moe_head_f32.ptr.cast(),
+                        moe.router_weight.add(h * MOE_EXPERTS_PER_HEAD * MOE_HEAD_DIM),
+                        (self.ws.moe_logits.ptr as *mut f32).add(h * tr * MOE_EXPERTS_PER_HEAD),
+                        tr as i32,
+                        MOE_EXPERTS_PER_HEAD as i32,
+                        MOE_HEAD_DIM as i32,
+                        0.0,
+                        ptr::null_mut(),
+                    )
+                },
+                "moe router gemm",
+            )?;
+        }
+        check(
+            unsafe {
+                let logits = self.ws.moe_logits.ptr.cast();
+                let ids = self.ws.moe_ids.ptr.cast();
+                let probs = self.ws.moe_probs.ptr.cast();
+                if let Some((scores, sigmoid)) = capture {
+                    magi2_moe_router_top8_capture(
+                        logits, moe.router_bias, ids, probs, scores.ptr.cast(), sigmoid.ptr.cast(),
+                        tr as i32, lh as i32, MOE_ROUTE_SCALE, ptr::null_mut(),
+                    )
+                } else {
+                    magi2_moe_router_top8(
+                        logits, moe.router_bias, ids, probs,
+                        tr as i32, lh as i32, MOE_ROUTE_SCALE, ptr::null_mut(),
+                    )
+                }
+            },
+            "moe router top8",
+        )
+    }
+
+    fn run_moe_routed(
+        &mut self, layer_idx: usize, moe: MoeMlpWeights, lr: usize, tr: usize,
+        profile: &mut Option<&mut LayerProfile>, mut invalid_route: Option<&mut bool>,
+    ) -> Result<(), String> {
+        let lh = self.weights.plan.local_moe_heads;
+        macro_rules! phase {
+            ($label:literal) => {
+                if let Some(profile) = profile.as_mut() {
+                    profile.start($label)?;
+                }
+            };
+        }
+        phase!("moe_input_rotation+pack");
+        if let Some(int8) = &self.ws.moe_int8 {
+            check(
+                unsafe {
+                    magi2_convrot512_transpose_quant_i8(
+                        self.ws.moe_in.ptr,
+                        int8.rotated.ptr,
+                        int8.rotated_scales.ptr.cast(),
+                        tr as i32,
+                        lh as i32,
+                        ptr::null_mut(),
+                    )
+                },
+                "moe_in convrot+transpose+quant_i8",
+            )?;
+        } else {
+            check(
+                unsafe {
+                    magi2_snap1_convrot256_bf16(
+                        self.ws.moe_in.ptr,
+                        self.ws.moe_in_rot.ptr,
+                        tr as i32,
+                        (lh * MOE_HEAD_DIM) as i32,
+                        ptr::null_mut(),
+                    )
+                },
+                "moe_in convrot BF16",
+            )?;
+            // Save head-major rotated inputs before moe_in_rot is reused for reduced outputs.
+            check(
+                unsafe {
+                    magi2_pack_seq_to_head(
+                        self.ws.moe_in_rot.ptr,
+                        self.ws.a2a_pack.ptr,
+                        tr as i32,
+                        lh as i32,
+                        MOE_HEAD_DIM as i32,
+                        ptr::null_mut(),
+                    )
+                },
+                "moe transpose rotated BF16",
+            )?;
+        }
+
+        // Download router IDs once; process one head at a time.
+        phase!("moe_cpu_sort+transfer");
+        let ids_count = lh * tr * MOE_TOP_K;
+        check(unsafe { cudaDeviceSynchronize() }, "sync router")?;
+        self.ws.moe_ids.download(unsafe {
+            std::slice::from_raw_parts_mut(self.ws.host_moe_ids.as_mut_ptr().cast(), ids_count * 4)
+        })?;
+
+        let head_routed = tr * MOE_TOP_K;
+        let mut order = vec![0i32; head_routed];
+        let mut inv_order = vec![0i32; head_routed];
+        let mut tiles_up: Vec<MoeTileDesc> = Vec::with_capacity(8192);
+        let mut tiles_dn: Vec<MoeTileDesc> = Vec::with_capacity(2048);
+
+        for h in 0..lh {
+            if h != 0 {
+                phase!("moe_cpu_sort+transfer");
+            }
+            let ids_h = &self.ws.host_moe_ids[h * head_routed..(h + 1) * head_routed];
+            let (counts, offsets) = match expert_order(ids_h, &mut order, &mut inv_order) {
+                Ok(layout) => layout,
+                // The router uses -1 for a row with nonfinite scores. No
+                // collectives occur inside this head loop. Do not feed
+                // invalid IDs into gather: substitute a zero head and
+                // still send the full, fixed-size MoE exchange below.
+                Err(-1) if let Some(invalid_route) = invalid_route.as_deref_mut() => {
+                    *invalid_route = true;
+                    let bytes = tr * MOE_HEAD_DIM * 2;
+                    let output = unsafe { self.ws.moe_in_rot.ptr.cast::<u8>().add(h * bytes).cast() };
+                    check(unsafe { cudaMemset(output, 0, bytes) }, "zero failed MoE head")?;
+                    continue;
+                }
+                Err(id) => {
+                    return Err(format!("MoE layer {} local head {h}: invalid router expert ID {id}", layer_idx));
+                }
+            };
+
+            tiles_up.clear();
+            tiles_dn.clear();
+            for e in 0..MOE_EXPERTS_PER_HEAD {
+                let cnt = counts[e];
+                if cnt == 0 {
+                    continue;
+                }
+                let row_off = offsets[e];
+                let local_e = (h * MOE_EXPERTS_PER_HEAD + e) as i32;
+                let mut m_loc = 0i32;
+                while m_loc < cnt {
+                    // One ConvRot group per gate/up N-tile.
+                    for nb in (0..MOE_EXPERT_INTER).step_by(CONVROT_GROUPSIZE) {
+                        tiles_up.push(MoeTileDesc {
+                            expert_idx: local_e,
+                            row_offset: row_off,
+                            row_count: cnt,
+                            m_local: m_loc,
+                            n_base: nb as i32,
+                        });
+                    }
+                    // Both routed backends use 128-column down tiles.
+                    for nb in (0..MOE_HEAD_DIM).step_by(128) {
+                        tiles_dn.push(MoeTileDesc {
+                            expert_idx: local_e,
+                            row_offset: row_off,
+                            row_count: cnt,
+                            m_local: m_loc,
+                            n_base: nb as i32,
+                        });
+                    }
+                    m_loc += 64;
+                }
+            }
+
+            self.ws.moe_order.upload(unsafe {
+                std::slice::from_raw_parts(order.as_ptr().cast(), order.len() * 4)
+            })?;
+            self.ws.moe_inv_order.upload(unsafe {
+                std::slice::from_raw_parts(inv_order.as_ptr().cast(), inv_order.len() * 4)
+            })?;
+
+            let int8 = self.ws.moe_int8.as_ref();
+            phase!("moe_gather");
+            check(
+                unsafe {
+                    if let Some(int8) = int8 {
+                        magi2_moe_gather_tokens_i8(
+                            (int8.rotated.ptr as *const u8).add(h * tr * MOE_HEAD_DIM).cast(),
+                            (int8.rotated_scales.ptr as *const f32).add(h * tr),
+                            self.ws.moe_order.ptr.cast(),
+                            self.ws.moe_x_sorted.ptr,
+                            int8.x_scales.ptr.cast(),
+                            tr as i32,
+                            MOE_HEAD_DIM as i32,
+                            ptr::null_mut(),
+                        )
+                    } else {
+                        magi2_snap1_moe_gather_tokens(
+                            (self.ws.a2a_pack.ptr as *const u8).add(h * tr * MOE_HEAD_DIM * 2).cast(),
+                            self.ws.moe_order.ptr.cast(),
+                            self.ws.moe_x_sorted.ptr,
+                            tr as i32,
+                            1,
+                            MOE_HEAD_DIM as i32,
+                            ptr::null_mut(),
+                        )
+                    }
+                },
+                "moe gather",
+            )?;
+
+            phase!("moe_gate_up+swiglu+rot");
+            self.ws.moe_tiles.upload(unsafe {
+                std::slice::from_raw_parts(
+                    tiles_up.as_ptr().cast(),
+                    tiles_up.len() * std::mem::size_of::<MoeTileDesc>(),
+                )
+            })?;
+            check(
+                unsafe {
+                    if let Some(int8) = int8 {
+                        magi2_moe_grouped_gate_up_swiglu_rot_w4a8(
+                            self.ws.moe_x_sorted.ptr,
+                            int8.x_scales.ptr.cast(),
+                            moe.w_gate_up,
+                            moe.s_gate_up,
+                            self.ws.moe_h_sorted.ptr,
+                            int8.h_scales.ptr.cast(),
+                            self.ws.moe_tiles.ptr.cast(),
+                            tiles_up.len() as i32,
+                            MOE_EXPERT_INTER as i32,
+                            MOE_HEAD_DIM as i32,
+                            ptr::null_mut(),
+                        )
+                    } else {
+                        magi2_snap1_moe_grouped_gate_up_swiglu_rot_w4a16(
+                            self.ws.moe_x_sorted.ptr,
+                            moe.w_gate_up,
+                            moe.s_gate_up,
+                            self.ws.moe_h_sorted.ptr,
+                            self.ws.moe_tiles.ptr.cast(),
+                            tiles_up.len() as i32,
+                            MOE_EXPERT_INTER as i32,
+                            MOE_HEAD_DIM as i32,
+                            ptr::null_mut(),
+                        )
+                    }
+                },
+                "moe grouped gate_up+swiglu+rot",
+            )?;
+
+            phase!("moe_down");
+            self.ws.moe_tiles.upload(unsafe {
+                std::slice::from_raw_parts(
+                    tiles_dn.as_ptr().cast(),
+                    tiles_dn.len() * std::mem::size_of::<MoeTileDesc>(),
+                )
+            })?;
+            check(
+                unsafe {
+                    if let Some(int8) = int8 {
+                        magi2_moe_grouped_down_w4a8(
+                            self.ws.moe_h_sorted.ptr,
+                            int8.h_scales.ptr.cast(),
+                            moe.w_down,
+                            moe.s_down,
+                            self.ws.moe_y_sorted.ptr,
+                            self.ws.moe_tiles.ptr.cast(),
+                            tiles_dn.len() as i32,
+                            MOE_HEAD_DIM as i32,
+                            MOE_EXPERT_INTER as i32,
+                            ptr::null_mut(),
+                        )
+                    } else {
+                        magi2_snap1_moe_grouped_w4a16(
+                            self.ws.moe_h_sorted.ptr,
+                            moe.w_down,
+                            moe.s_down,
+                            self.ws.moe_y_sorted.ptr,
+                            self.ws.moe_tiles.ptr.cast(),
+                            tiles_dn.len() as i32,
+                            MOE_HEAD_DIM as i32,
+                            MOE_EXPERT_INTER as i32,
+                            ptr::null_mut(),
+                        )
+                    }
+                },
+                "moe grouped down",
+            )?;
+
+            // Deterministic weighted reduce into contiguous [lh, tr, 512] in moe_in_rot (reused!)
+            phase!("moe_weighted_reduce");
+            let reduce = if int8.is_some() {
+                magi2_moe_weighted_reduce
+            } else {
+                magi2_snap1_moe_weighted_reduce
+            };
+            let out_head_ptr = unsafe {
+                (self.ws.moe_in_rot.ptr as *mut u8).add(h * tr * MOE_HEAD_DIM * 2).cast()
+            };
+            let probs_head_ptr = unsafe {
+                (self.ws.moe_probs.ptr as *const f32).add(h * head_routed)
+            };
+            check(
+                unsafe {
+                    reduce(
+                        self.ws.moe_y_sorted.ptr,
+                        self.ws.moe_inv_order.ptr.cast(),
+                        probs_head_ptr,
+                        out_head_ptr,
+                        tr as i32,
+                        1,
+                        MOE_HEAD_DIM as i32,
+                        ptr::null_mut(),
+                    )
+                },
+                "moe weighted reduce",
+            )?;
+        }
+
+        // Unpack [lh, tr, 512] -> [tr, lh, 512] into moe_out -> EP4 Ring All-to-All head_to_seq!
+        phase!("moe_unpack+head_to_seq");
+        check(
+            unsafe {
+                magi2_unpack_head_to_seq(
+                    self.ws.moe_in_rot.ptr,
+                    self.ws.moe_out.ptr,
+                    tr as i32,
+                    lh as i32,
+                    MOE_HEAD_DIM as i32,
+                    ptr::null_mut(),
+                )
+            },
+            "moe unpack heads",
+        )?;
+        self.head_to_seq(self.ws.moe_out.ptr, self.ws.dense_pair.ptr, lr, lh * MOE_HEAD_DIM)?;
+        Ok(())
+    }
+
+    /// Offline, one-rank replay with fixed reference routes in native head-major layout.
+    pub fn check_l02_stages(
+        &mut self, layer: LayerWeights, rows: usize, split: &[u8], ids: &[u8], weights: &[u8],
+        observe: &mut impl FnMut(StageOutput, &DevBuf) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.weights.plan.world_size != 1 || layer.layer_idx != 2 || rows == 0
+            || rows > self.ws.max_local_rows || split.len() != Tap::MlpSplit.candidate_bytes(rows)
+            || ids.len() != Tap::RouterIds.candidate_bytes(rows)
+            || weights.len() != Tap::RouterWeights.candidate_bytes(rows)
+        {
+            return Err("invalid offline L02 stage inputs".into());
+        }
+        let LayerMlpWeights::Moe(moe) = layer.mlp else {
+            return Err("offline L02 stages require MoE weights".into());
+        };
+        self.ws.dense_pair.upload(split)?;
+        let scores = DevBuf::alloc(Tap::RouterScores.candidate_bytes(rows))?;
+        let sigmoid = DevBuf::alloc(Tap::RouterScores.candidate_bytes(rows))?;
+        self.run_moe_router(moe, rows, rows, &mut None, Some((&scores, &sigmoid)))?;
+        observe(StageOutput::Block(Tap::RouterScores), &scores)?;
+        observe(StageOutput::Sigmoid, &sigmoid)?;
+        drop((scores, sigmoid));
+        observe(StageOutput::Block(Tap::RouterIds), &self.ws.moe_ids)?;
+        observe(StageOutput::Block(Tap::RouterWeights), &self.ws.moe_probs)?;
+        self.ws.moe_ids.upload(ids)?;
+        self.ws.moe_probs.upload(weights)?;
+        self.run_moe_routed(layer.layer_idx, moe, rows, rows, &mut None, None)?;
+        observe(StageOutput::Block(Tap::RoutedOut), &self.ws.dense_pair)
     }
 
     /// Profile the actual layer path with synchronized wall times per phase.

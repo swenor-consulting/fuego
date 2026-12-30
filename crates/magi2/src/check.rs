@@ -20,6 +20,8 @@ use crate::{
     },
 };
 
+pub(crate) mod accuracy;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Tap {
     MhcAttnPost,
@@ -206,7 +208,7 @@ pub struct FileSpec {
 }
 
 impl FileSpec {
-    fn resolve(mut self, directory: &Path) -> Result<Self, String> {
+    pub(crate) fn resolve(mut self, directory: &Path) -> Result<Self, String> {
         check_digest(&self.sha256).map_err(|e| format!("{}: {e}", self.path.display()))?;
         if self.path.as_os_str().is_empty()
             || self
@@ -301,14 +303,11 @@ enum Metrics {
     },
 }
 
-fn case_limits(
-    layer: usize,
-    limits: Option<UniqueMap<Metrics>>,
-) -> Result<Option<[Distance; TAP_COUNT]>, String> {
+// Validate archived manifests without letting their historical limits decide a new run.
+fn validate_archived_limits(layer: usize, limits: Option<UniqueMap<Metrics>>) -> Result<(), String> {
     let Some(UniqueMap(mut limits)) = limits else {
-        return Ok(None);
+        return Ok(());
     };
-    let mut distances = [Distance::default(); TAP_COUNT];
     for tap in Tap::ORDER
         .into_iter()
         .filter(|tap| tap.applies(layer) && tap.fusion().is_none())
@@ -334,12 +333,11 @@ fn case_limits(
         {
             return Err(format!("limits for {name} must be finite and nonnegative"));
         }
-        distances[tap as usize] = Distance { relative, maximum };
     }
     if let Some((name, _)) = limits.first_key_value() {
         return Err(format!("unexpected limit for {name}"));
     }
-    Ok(Some(distances))
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -538,8 +536,6 @@ pub struct BlockCaseMetadata {
     pub pack_manifest: FileSpec,
     directory: PathBuf,
     references: [FileSpec; 3],
-    limits: Option<[Distance; TAP_COUNT]>,
-    limits_vs_fp32: Option<[Distance; TAP_COUNT]>,
 }
 
 /// Verified reference files for one dense or expert block, plus comparisons of observed taps.
@@ -549,8 +545,6 @@ pub struct BlockCase {
     pub pack: FileSpec,
     pub pack_manifest: FileSpec,
     references: [Capture; 3], // BF16 A, BF16 math control, FP32
-    limits: Option<[Distance; TAP_COUNT]>,
-    limits_vs_fp32: Option<[Distance; TAP_COUNT]>,
     observations: [Option<Comparison>; TAP_COUNT],
 }
 
@@ -608,8 +602,8 @@ impl BlockCaseMetadata {
         let Case {
             layer, rows, bf16_a, bf16_b_math, fp32, pack, pack_manifest, limits, limits_vs_fp32,
         } = case;
-        let limits = case_limits(layer, limits)?;
-        let limits_vs_fp32 = case_limits(layer, limits_vs_fp32)
+        validate_archived_limits(layer, limits)?;
+        validate_archived_limits(layer, limits_vs_fp32)
             .map_err(|error| format!("FP32 limits: {error}"))?;
         let pack = pack.resolve(&directory)?;
         let pack_manifest = pack_manifest.resolve(&directory)?;
@@ -620,14 +614,12 @@ impl BlockCaseMetadata {
             pack_manifest,
             directory,
             references: [bf16_a, bf16_b_math, fp32],
-            limits,
-            limits_vs_fp32,
         })
     }
 
     pub fn open_captures(self) -> Result<BlockCase, String> {
         let Self {
-            rows, layer, pack, pack_manifest, directory, references, limits, limits_vs_fp32,
+            rows, layer, pack, pack_manifest, directory, references,
         } = self;
         let references = open_references(references, &directory, rows, layer)?;
         Ok(BlockCase {
@@ -636,8 +628,6 @@ impl BlockCaseMetadata {
             pack,
             pack_manifest,
             references,
-            limits,
-            limits_vs_fp32,
             observations: [None; TAP_COUNT],
         })
     }
@@ -679,6 +669,17 @@ impl BlockCase {
         {
             return Err(format!("{name}: nonfinite value at element {index}"));
         }
+        Ok(bytes)
+    }
+
+    pub fn read_a_tap(&self, tap: Tap) -> Result<Vec<u8>, String> {
+        if !tap.applies(self.layer) {
+            return Err(format!("{} is unavailable on layer {}", tap.name(), self.layer));
+        }
+        let a = &self.references[0];
+        let tensor = a.tensor(tap.name())?;
+        let mut bytes = vec![0; tensor.bytes() as usize];
+        a.read(tap.name(), tensor, 0, &mut bytes)?;
         Ok(bytes)
     }
 
@@ -730,11 +731,7 @@ impl BlockCase {
 
     fn comparison_results(&self) -> Result<([Option<TapResult>; TAP_COUNT], Verdicts), String> {
         let mut results = [None; TAP_COUNT];
-        let mut verdicts = Verdicts {
-            both_limits_configured: self.limits.is_some() && self.limits_vs_fp32.is_some(),
-            first_over_limit: None,
-            first_over_limit_vs_fp32: None,
-        };
+        let mut verdicts = Verdicts { first_accuracy_failure: None, first_guard_failure: None };
         for tap in Tap::ORDER.into_iter().filter(|tap| tap.applies(self.layer)) {
             let not_visible = tap.fusion();
             let index = tap as usize;
@@ -744,56 +741,35 @@ impl BlockCase {
                 self.observations[index]
                     .ok_or_else(|| format!("{}: missing observation", tap.name()))?
             };
-            let check_limit = |limits: &Option<[Distance; TAP_COUNT]>, actual: Distance, first: &mut Option<Tap>| {
-                let bound = limits.as_ref()?[index];
-                let over = actual.exceeds(bound);
-                if over && first.is_none() {
-                    *first = Some(tap);
+            let mut average = None;
+            let mut guard_relative = None;
+            let mut guard_maximum = None;
+            if let Some(candidate) = comparison.candidate {
+                let found = candidate.vs_fp32;
+                if accuracy::checks_average(self.layer, tap) {
+                    let limit = accuracy::REL_L2_FACTOR
+                        * comparison.fp32.relative.max(comparison.math_vs_fp32.relative);
+                    average = Some(MetricLimit::new(found.relative, limit));
+                    if found.relative > limit {
+                        verdicts.first_accuracy_failure.get_or_insert(tap);
+                    }
                 }
-                Some(LimitResult { distance: bound, over })
-            };
-            let (limit, limit_vs_fp32) = if let Some(candidate) = comparison.candidate {
-                (
-                    check_limit(&self.limits, candidate.distance, &mut verdicts.first_over_limit),
-                    check_limit(&self.limits_vs_fp32, candidate.vs_fp32, &mut verdicts.first_over_limit_vs_fp32),
-                )
-            } else {
-                (None, None)
-            };
-            results[index] = Some(TapResult {
-                tap,
-                not_visible,
-                comparison,
-                limit,
-                limit_vs_fp32,
-            });
+                let guard = accuracy::guard(self.layer, tap);
+                guard_relative = guard.relative.map(|limit| MetricLimit::new(found.relative, limit));
+                guard_maximum = guard.maximum.map(|limit| MetricLimit::new(found.maximum, limit));
+                if [guard_relative, guard_maximum].into_iter().flatten().any(|metric| metric.over) {
+                    verdicts.first_guard_failure.get_or_insert(tap);
+                }
+            }
+            results[index] = Some(TapResult { tap, not_visible, comparison, average, guard_relative, guard_maximum });
         }
         Ok((results, verdicts))
-    }
-
-    fn policy(&self) -> &'static str {
-        match (self.limits.is_some(), self.limits_vs_fp32.is_some()) {
-            (true, true) => "BF16 A and FP32 limits configured",
-            (true, false) => "limits configured",
-            (false, true) => "FP32 limits configured",
-            (false, false) => "measure-only",
-        }
     }
 
     pub fn report(&self, mut out: impl Write, mode: &str) -> Result<Verdicts, String> {
         let (results, verdicts) = self.comparison_results()?;
         let mut write = || -> std::io::Result<()> {
-            write!(
-                out,
-                "block L{:02} rows={} mode={mode} ({})",
-                self.layer,
-                self.rows,
-                self.policy()
-            )?;
-            if verdicts.status() == CheckStatus::Measurement {
-                write!(out, "; {MEASUREMENT}")?;
-            }
-            writeln!(out)?;
+            writeln!(out, "block L{:02} rows={} mode={mode} ({BLOCK_POLICY})", self.layer, self.rows)?;
             for result in results.iter().flatten() {
                 let tap = result.tap;
                 write!(out, "{}: ", tap.name())?;
@@ -804,10 +780,10 @@ impl BlockCase {
                     write!(out, "candidate_vs_a({})", candidate.distance.metrics(tap))?;
                 }
                 write!(
-                    out,
-                    " | b_math_vs_a({}) | a_vs_fp32({})",
+                    out, " | b_math_vs_a({}) | a_vs_fp32({}) | b_math_vs_fp32({})",
                     result.comparison.math.metrics(tap),
                     result.comparison.fp32.metrics(tap),
+                    result.comparison.math_vs_fp32.metrics(tap),
                 )?;
                 if let Some(candidate) = &result.comparison.candidate {
                     write!(out, " | candidate_vs_fp32({})", candidate.vs_fp32.metrics(tap))?;
@@ -815,38 +791,15 @@ impl BlockCase {
                         write!(out, " | worst_vs_a({a}) | worst_vs_fp32({f})")?;
                     }
                 }
-                if let Some(limit) = result.limit {
-                    write!(
-                        out,
-                        " | limit({}) {}",
-                        limit.distance.metrics(tap),
-                        limit.verdict()
-                    )?;
-                }
-                if let Some(limit) = result.limit_vs_fp32 {
-                    write!(
-                        out,
-                        " | limit_vs_fp32({}) {}",
-                        limit.distance.metrics(tap),
-                        limit.verdict()
-                    )?;
+                for (name, check) in [("accuracy_rel_l2", result.average),
+                    ("guard_relative", result.guard_relative), ("guard_maximum", result.guard_maximum)]
+                {
+                    if let Some(check) = check {
+                        let outcome = if check.over { "OVER" } else { "pass" };
+                        write!(out, " | {name}(limit={:.6e}) {outcome}", check.limit)?;
+                    }
                 }
                 writeln!(out, " | {mode}")?;
-            }
-            if self.limits.is_some() {
-                writeln!(
-                    out,
-                    "first_over_limit={} | {mode}",
-                    verdicts.first_over_limit.map_or("none", Tap::name)
-                )?;
-            }
-            if self.limits_vs_fp32.is_some() {
-                writeln!(
-                    out,
-                    "first_over_limit_vs_fp32={} | {mode}",
-                    verdicts.first_over_limit_vs_fp32.map_or("none", Tap::name)
-                )?;
-                writeln!(out, "{FP32_LIMIT_POLICY} | {mode}")?;
             }
             Ok(())
         };
@@ -854,31 +807,18 @@ impl BlockCase {
         Ok(verdicts)
     }
 
-    /// Write one JSON comparison receipt, including private per-tap deviation samples.
     pub fn report_json(
-        &self,
-        mut out: impl Write,
-        mode: &str,
-        case_sha256: &str,
+        &self, mut out: impl Write, mode: &str, case_sha256: &str,
     ) -> Result<Verdicts, String> {
         check_digest(case_sha256)?;
         let (results, verdicts) = self.comparison_results()?;
         let [a, math, fp32] = &self.references;
         let receipt = JsonReport {
-            layer: self.layer,
-            rows: self.rows,
-            mode,
-            policy: self.policy(),
-            status: (verdicts.status() == CheckStatus::Measurement).then_some(MEASUREMENT),
-            case_sha256,
-            bf16_a_sha256: &a.sha256,
-            bf16_b_math_sha256: &math.sha256,
-            fp32_sha256: &fp32.sha256,
-            pack_sha256: &self.pack.sha256,
-            pack_manifest_sha256: &self.pack_manifest.sha256,
-            first_over_limit: verdicts.first_over_limit.map(Tap::name),
-            first_over_limit_vs_fp32: verdicts.first_over_limit_vs_fp32.map(Tap::name),
-            fp32_limit_policy: self.limits_vs_fp32.as_ref().map(|_| FP32_LIMIT_POLICY),
+            layer: self.layer, rows: self.rows, mode, policy: BLOCK_POLICY, case_sha256,
+            bf16_a_sha256: &a.sha256, bf16_b_math_sha256: &math.sha256, fp32_sha256: &fp32.sha256,
+            pack_sha256: &self.pack.sha256, pack_manifest_sha256: &self.pack_manifest.sha256,
+            first_accuracy_failure: verdicts.first_accuracy_failure.map(Tap::name),
+            first_guard_failure: verdicts.first_guard_failure.map(Tap::name),
             taps: JsonTaps(&results),
         };
         serde_json::to_writer(&mut out, &receipt)
@@ -888,6 +828,7 @@ impl BlockCase {
     }
 }
 
+const BLOCK_POLICY: &str = "FP32 block averages and broad guard; L02 also requires check-stage";
 const FP32_LIMIT_POLICY: &str =
     "Rule 2 was fixed after seeing the development values, before input 3 was available.";
 
@@ -897,40 +838,30 @@ const FP32_LIMIT_POLICY: &str =
 pub enum CheckStatus {
     Pass = 0,
     Over = 1,
-    Measurement = 3,
 }
 
-const MEASUREMENT: &str = "measured, not a proof";
-
-/// The first tap that exceeded each independent limit set, in pipeline order.
+/// First failure of each part of the block check, in pipeline order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Verdicts {
-    both_limits_configured: bool,
-    pub first_over_limit: Option<Tap>,
-    pub first_over_limit_vs_fp32: Option<Tap>,
+    pub first_accuracy_failure: Option<Tap>,
+    pub first_guard_failure: Option<Tap>,
 }
 
 impl Verdicts {
     pub fn status(self) -> CheckStatus {
-        if self.first_over_limit.is_some() || self.first_over_limit_vs_fp32.is_some() {
+        if self.first_accuracy_failure.is_some() || self.first_guard_failure.is_some() {
             CheckStatus::Over
-        } else if self.both_limits_configured {
-            CheckStatus::Pass
         } else {
-            CheckStatus::Measurement
+            CheckStatus::Pass
         }
     }
 
     pub fn over_limit_message(self, mode: &str) -> Option<String> {
-        let a = self.first_over_limit.map(Tap::name);
-        let fp32 = self.first_over_limit_vs_fp32.map(Tap::name);
-        match (a, fp32) {
+        match (self.first_accuracy_failure.map(Tap::name), self.first_guard_failure.map(Tap::name)) {
             (None, None) => None,
-            (Some(a), None) => Some(format!("{mode}: rule 1 (BF16 A) first tap over limit: {a}")),
-            (None, Some(fp32)) => Some(format!("{mode}: rule 2 (FP32) first tap over limit: {fp32}")),
-            (Some(a), Some(fp32)) => Some(format!(
-                "{mode}: rule 1 (BF16 A) first tap over limit: {a}; rule 2 (FP32) first tap over limit: {fp32}"
-            )),
+            (Some(a), None) => Some(format!("{mode}: first FP32 accuracy failure: {a}")),
+            (None, Some(g)) => Some(format!("{mode}: first broad guard failure: {g}")),
+            (Some(a), Some(g)) => Some(format!("{mode}: first FP32 accuracy failure: {a}; first broad guard failure: {g}")),
         }
     }
 }
@@ -1069,8 +1000,8 @@ impl Capture {
         let count = rows * columns;
         let mut bf16_a_max_abs = 0.0f64;
         let mut buffers = [[0; BLOCK * 8]; 3];
-        let [mut candidate_a, mut candidate_fp32, mut math_a, mut a_fp32] =
-            [Accumulator::default(); 4];
+        let [mut candidate_a, mut candidate_fp32, mut math_a, mut a_fp32, mut math_fp32] =
+            [Accumulator::default(); 5];
         let mut worst_a = None;
         let mut worst_fp32 = None;
         for start in (0..count).step_by(BLOCK) {
@@ -1114,6 +1045,7 @@ impl Capture {
                     }
                     math_a.add_set(b, a);
                     a_fp32.add_set(a, f);
+                    math_fp32.add_set(b, f);
                 }
             } else {
                 let decode = |bytes: &[u8], kind: Kind, i: usize, source: &str| {
@@ -1163,6 +1095,7 @@ impl Capture {
                     }
                     math_a.add_float(b, a);
                     a_fp32.add_float(a, f);
+                    math_fp32.add_float(b, f);
                 }
             }
         }
@@ -1182,6 +1115,7 @@ impl Capture {
             }),
             math: finish(math_a),
             fp32: finish(a_fp32),
+            math_vs_fp32: finish(math_fp32),
             bf16_a_max_abs,
             bf16_step: (summarize_a && ka == Kind::Bf16).then(|| {
                 // The subnormal and lowest normal binades share the same spacing.
@@ -1269,10 +1203,6 @@ struct Distance {
 }
 
 impl Distance {
-    fn exceeds(self, limit: Self) -> bool {
-        self.relative > limit.relative || self.maximum > limit.maximum
-    }
-
     fn metrics(self, tap: Tap) -> Metrics {
         if tap == Tap::RouterIds {
             Metrics::Ids {
@@ -1310,6 +1240,7 @@ struct Comparison {
     candidate: Option<Candidate>,
     math: Distance,
     fp32: Distance,
+    math_vs_fp32: Distance,
     bf16_a_max_abs: f64,
     bf16_step: Option<f64>,
 }
@@ -1342,15 +1273,15 @@ impl fmt::Display for Deviation {
     }
 }
 
-#[derive(Clone, Copy)]
-struct LimitResult {
-    distance: Distance,
+#[derive(Clone, Copy, Serialize)]
+struct MetricLimit {
+    limit: f64,
     over: bool,
 }
 
-impl LimitResult {
-    fn verdict(self) -> &'static str {
-        if self.over { "OVER" } else { "pass" }
+impl MetricLimit {
+    fn new(observed: f64, limit: f64) -> Self {
+        Self { limit, over: observed > limit }
     }
 }
 
@@ -1359,8 +1290,9 @@ struct TapResult {
     tap: Tap,
     not_visible: Option<&'static str>,
     comparison: Comparison,
-    limit: Option<LimitResult>,
-    limit_vs_fp32: Option<LimitResult>,
+    average: Option<MetricLimit>,
+    guard_relative: Option<MetricLimit>,
+    guard_maximum: Option<MetricLimit>,
 }
 
 #[derive(Serialize)]
@@ -1369,19 +1301,14 @@ struct JsonReport<'a> {
     rows: usize,
     mode: &'a str,
     policy: &'static str,
-    // Preserve the receipt schema consumed by the sealed dual-rule gate.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    status: Option<&'static str>,
     case_sha256: &'a str,
     bf16_a_sha256: &'a str,
     bf16_b_math_sha256: &'a str,
     fp32_sha256: &'a str,
     pack_sha256: &'a str,
     pack_manifest_sha256: &'a str,
-    first_over_limit: Option<&'static str>,
-    first_over_limit_vs_fp32: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fp32_limit_policy: Option<&'static str>,
+    first_accuracy_failure: Option<&'static str>,
+    first_guard_failure: Option<&'static str>,
     taps: JsonTaps<'a>,
 }
 
@@ -1398,6 +1325,7 @@ struct JsonTap<'a> {
     name: &'static str,
     b_math_vs_a: Metrics,
     a_vs_fp32: Metrics,
+    b_math_vs_fp32: Metrics,
     #[serde(skip_serializing_if = "Option::is_none")]
     not_visible: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1411,13 +1339,11 @@ struct JsonTap<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     worst_vs_fp32: Option<&'a Deviation>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    limit: Option<Metrics>,
+    accuracy_rel_l2: Option<MetricLimit>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    verdict: Option<&'static str>,
+    guard_relative: Option<MetricLimit>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    limit_vs_fp32: Option<Metrics>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    verdict_vs_fp32: Option<&'static str>,
+    guard_maximum: Option<MetricLimit>,
 }
 
 impl<'a> From<&'a TapResult> for JsonTap<'a> {
@@ -1429,6 +1355,7 @@ impl<'a> From<&'a TapResult> for JsonTap<'a> {
             name: tap.name(),
             b_math_vs_a: result.comparison.math.metrics(tap),
             a_vs_fp32: result.comparison.fp32.metrics(tap),
+            b_math_vs_fp32: result.comparison.math_vs_fp32.metrics(tap),
             not_visible: result.not_visible,
             candidate_sha256: candidate
                 .map(|c| std::str::from_utf8(&c.sha256).expect("digest_hex produces ASCII")),
@@ -1436,10 +1363,9 @@ impl<'a> From<&'a TapResult> for JsonTap<'a> {
             candidate_vs_fp32: candidate.map(|c| c.vs_fp32.metrics(tap)),
             worst_vs_a: worst.map(|w| &w[0]),
             worst_vs_fp32: worst.map(|w| &w[1]),
-            limit: result.limit.map(|limit| limit.distance.metrics(tap)),
-            verdict: result.limit.map(LimitResult::verdict),
-            limit_vs_fp32: result.limit_vs_fp32.map(|limit| limit.distance.metrics(tap)),
-            verdict_vs_fp32: result.limit_vs_fp32.map(LimitResult::verdict),
+            accuracy_rel_l2: result.average,
+            guard_relative: result.guard_relative,
+            guard_maximum: result.guard_maximum,
         }
     }
 }

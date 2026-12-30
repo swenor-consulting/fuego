@@ -346,6 +346,7 @@ fn cmd_time_block(args: &[String]) -> Result<(), String> {
 }
 
 mod check_ring;
+mod check_stage;
 mod ring_probe;
 
 fn cmd_bench_ring(args: &[String]) -> Result<(), String> {
@@ -642,7 +643,7 @@ mod tests {
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: fuego-magi2 <check-block|check-ring|time-block|profile-layer|bench-ring|serve> ...");
+        eprintln!("Usage: fuego-magi2 <check-block|check-stage|check-ring|time-block|profile-layer|bench-ring|serve> ...");
         std::process::exit(2);
     }
     let res = match args[1].as_str() {
@@ -655,6 +656,7 @@ fn main() {
             }
         },
         "check-ring" => check_ring::run(&args[2..]),
+        "check-stage" => check_stage::run(&args[2..]),
         "time-block" => cmd_time_block(&args[2..]),
         "profile-layer" => cmd_profile_layer(&args[2..]),
         "bench-ring" => cmd_bench_ring(&args[2..]),

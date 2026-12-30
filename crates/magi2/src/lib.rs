@@ -1,6 +1,7 @@
 pub mod check;
 pub mod config;
 pub mod pack;
+pub mod stage;
 #[cfg(any(feature = "cuda", test))]
 mod frame;
 #[cfg(any(feature = "cuda", test))]

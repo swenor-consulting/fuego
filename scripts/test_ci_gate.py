@@ -1199,7 +1199,7 @@ class TestScript(unittest.TestCase):
     def test_magi2_only_and_markdown(self):
         self.change("crates/magi2/cuda/magi2_attention.cu")
         self.change("docs/magi2.md")
-        self.assert_scope("magi2-only", [], "CONTRIBUTING.md#magi-2-isolated-crate-proof")
+        self.assert_scope("magi2-only", [], ".github/spark-proofs/magi2.md")
 
     def test_h3_only_and_markdown_with_unrelated_server_build_dep(self):
         self.change("crates/h3/build.rs")

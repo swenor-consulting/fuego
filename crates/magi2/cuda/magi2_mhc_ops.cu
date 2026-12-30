@@ -652,11 +652,14 @@ __global__ void attn_gate_gather_convrot_kernel(
 //    out_ids [lH, S, 8] int32, out_probs [lH, S, 8] FP32
 //    Grid: (S, lH), Block: 256 threads (1 thread = 1 expert!)
 // ---------------------------------------------------------------------------
+template<bool CaptureScores>
 __global__ void moe_router_top8_kernel(
     const float* __restrict__ logits,
     const float* __restrict__ bias,
     int32_t* __restrict__ out_ids,
     float* __restrict__ out_probs,
+    float* __restrict__ out_scores,
+    float* __restrict__ out_sigmoid,
     int S, int lH, float route_scale
 ) {
     int s = blockIdx.x;
@@ -667,6 +670,11 @@ __global__ void moe_router_top8_kernel(
     float raw = logits[(size_t(h) * S + s) * 256 + e];
     float sc = 1.0f / (1.0f + expf(-raw));
     float bsc = sc + bias[h * 256 + e];
+    if constexpr (CaptureScores) {
+        size_t i = (size_t(h) * S + s) * 256 + e;
+        out_scores[i] = bsc;
+        out_sigmoid[i] = sc;
+    }
 
     __shared__ float s_biased[256];
     __shared__ float s_scores[256];
@@ -888,8 +896,21 @@ int magi2_moe_router_top8(
 ) {
     if (S == 0 || lH == 0) return 0;
     dim3 grid(S, lH);
-    magi2::moe_router_top8_kernel<<<grid, 256, 0, stream>>>(
-        logits, bias, out_ids, out_probs, S, lH, route_scale
+    magi2::moe_router_top8_kernel<false><<<grid, 256, 0, stream>>>(
+        logits, bias, out_ids, out_probs, nullptr, nullptr, S, lH, route_scale
+    );
+    return cudaGetLastError() == cudaSuccess ? 0 : -2;
+}
+
+int magi2_moe_router_top8_capture(
+    const float* logits, const float* bias,
+    int32_t* out_ids, float* out_probs, float* out_scores, float* out_sigmoid,
+    int S, int lH, float route_scale, cudaStream_t stream
+) {
+    if (S == 0 || lH == 0) return 0;
+    dim3 grid(S, lH);
+    magi2::moe_router_top8_kernel<true><<<grid, 256, 0, stream>>>(
+        logits, bias, out_ids, out_probs, out_scores, out_sigmoid, S, lH, route_scale
     );
     return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }

@@ -132,6 +132,19 @@ extern "C" {
         stream: *mut c_void,
     ) -> i32;
 
+    pub fn magi2_moe_router_top8_capture(
+        logits: *const f32,
+        bias: *const f32,
+        out_ids: *mut i32,
+        out_probs: *mut f32,
+        out_scores: *mut f32,
+        out_sigmoid: *mut f32,
+        s: i32,
+        lh: i32,
+        route_scale: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
     pub fn magi2_unpack_convrot_w4a4_bf16(
         q: *const c_void,
         scales: *const f32,

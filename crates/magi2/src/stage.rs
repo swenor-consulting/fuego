@@ -1,0 +1,611 @@
+//! Numeric rules for same-input L02 offline replay. No serving entry point.
+use crate::{
+    check::{FileSpec, Tap, accuracy::ROUTER_RADIUS_DIVISOR, open_verified},
+    config::{MOE_EXPERTS_PER_HEAD, MOE_NUM_HEADS, MOE_ROUTE_SCALE, MOE_SPLIT_DIM, MOE_TOP_K},
+};
+use serde::{Deserialize, Serialize};
+use std::{io::Read, path::Path};
+
+pub enum StageOutput {
+    Block(Tap),
+    Sigmoid,
+}
+
+mod routed;
+pub use routed::{RoutedReport, routed_distance};
+
+fn effective_radius(radius: f32) -> f64 {
+    f64::from(radius) / ROUTER_RADIUS_DIVISOR
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    case_sha256: String,
+    a_scores: FileSpec,
+    fp64_scores_f32: FileSpec,
+    fp64_sigmoid_f32: FileSpec,
+    score_radius: FileSpec,
+    fp32_routed: FileSpec,
+}
+
+pub struct StageReference {
+    pub a_scores: Vec<f32>,
+    pub scores: Vec<f32>,
+    pub sigmoid: Vec<f32>,
+    pub radius: Vec<f32>,
+    pub routed: Vec<f32>,
+}
+
+fn read_f32(spec: FileSpec, directory: &Path, elems: usize) -> Result<Vec<f32>, String> {
+    let spec = spec.resolve(directory)?;
+    let mut file = open_verified(&spec.path, &spec.sha256)?;
+    let failure = |error: &dyn std::fmt::Display| format!("{}: {error}", spec.path.display());
+    if file.metadata().map_err(|e| failure(&e))?.len() != elems as u64 * 4 {
+        return Err(failure(&"wrong number of F32 elements"));
+    }
+    let mut values = Vec::with_capacity(elems);
+    let mut bytes = [0; 65536];
+    while values.len() < elems {
+        let n = (elems - values.len()).min(bytes.len() / 4) * 4;
+        file.read_exact(&mut bytes[..n]).map_err(|e| failure(&e))?;
+        values.extend(
+            bytes[..n]
+                .chunks_exact(4)
+                .map(|v| f32::from_le_bytes(v.try_into().unwrap())),
+        );
+    }
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(failure(&"nonfinite stage reference"));
+    }
+    Ok(values)
+}
+
+impl StageReference {
+    pub fn open(path: &Path, digest: &str, case_digest: &str, rows: usize) -> Result<Self, String> {
+        let file = open_verified(path, digest)?;
+        if file.metadata().map_err(|e| e.to_string())?.len() > 65536 {
+            return Err("oversized stage manifest".into());
+        }
+        let spec: Manifest = serde_json::from_reader(file).map_err(|e| e.to_string())?;
+        if !spec.case_sha256.eq_ignore_ascii_case(case_digest) {
+            return Err("stage reference belongs to a different block case".into());
+        }
+        let directory = path.parent().unwrap_or_else(|| Path::new("."));
+        let n = rows
+            .checked_mul(MOE_NUM_HEADS * MOE_EXPERTS_PER_HEAD)
+            .ok_or("stage size overflow")?;
+        Ok(Self {
+            a_scores: read_f32(spec.a_scores, directory, n)?,
+            scores: read_f32(spec.fp64_scores_f32, directory, n)?,
+            sigmoid: read_f32(spec.fp64_sigmoid_f32, directory, n)?,
+            radius: read_f32(spec.score_radius, directory, n)?,
+            routed: read_f32(spec.fp32_routed, directory, rows * MOE_SPLIT_DIM)?,
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct RouterBlindShare {
+    pub overlapping_groups: usize,
+    pub total_groups: usize,
+    pub share: f64,
+}
+
+/// Count groups whose eighth and ninth biased reference score intervals touch or overlap.
+/// The ranking and intervals depend on the independent reference, never on A or native routes.
+pub fn router_blind_share(scores: &[f32], radius: &[f32]) -> Result<RouterBlindShare, String> {
+    let width = MOE_EXPERTS_PER_HEAD;
+    if scores.len() != radius.len()
+        || scores.is_empty()
+        || !scores.len().is_multiple_of(width * MOE_NUM_HEADS)
+        || scores.iter().any(|v| !v.is_finite())
+        || radius.iter().any(|&v| !v.is_finite() || v < 0.0)
+    {
+        return Err("invalid router reference scores or radii for blind share".into());
+    }
+    let mut ids: [usize; MOE_EXPERTS_PER_HEAD] = std::array::from_fn(|i| i);
+    let mut overlapping_groups = 0;
+    for (scores, radii) in scores.chunks_exact(width).zip(radius.chunks_exact(width)) {
+        let rank = |&a: &usize, &b: &usize| {
+            scores[b]
+                .partial_cmp(&scores[a])
+                .unwrap()
+                .then_with(|| a.cmp(&b))
+        };
+        let (top, ninth, _) = ids.select_nth_unstable_by(MOE_TOP_K, rank);
+        let eighth = *top.iter().max_by(|a, b| rank(a, b)).unwrap();
+        let ninth = *ninth;
+        let gap = f64::from(scores[eighth]) - f64::from(scores[ninth]);
+        if gap <= effective_radius(radii[eighth]) + effective_radius(radii[ninth]) {
+            overlapping_groups += 1;
+        }
+    }
+    let total_groups = scores.len() / width;
+    Ok(RouterBlindShare {
+        overlapping_groups,
+        total_groups,
+        share: overlapping_groups as f64 / total_groups as f64,
+    })
+}
+
+/// Exchange the first two axes of a contiguous 3D tensor without touching slots.
+pub fn transpose_heads<T: Copy>(
+    values: &[T],
+    outer: usize,
+    inner: usize,
+) -> impl Iterator<Item = T> + '_ {
+    let width = values.len() / (outer * inner);
+    (0..inner).flat_map(move |i| {
+        (0..outer).flat_map(move |o| {
+            let start = (o * inner + i) * width;
+            values[start..start + width].iter().copied()
+        })
+    })
+}
+
+pub fn validate_routes(ids: &[i32], weights: &[f32]) -> Result<(), String> {
+    if ids.len() != weights.len() || !ids.len().is_multiple_of(MOE_TOP_K) || ids.is_empty() {
+        return Err("invalid route shape".into());
+    }
+    for (group, (ids, weights)) in ids
+        .chunks_exact(MOE_TOP_K)
+        .zip(weights.chunks_exact(MOE_TOP_K))
+        .enumerate()
+    {
+        let mut seen = [false; MOE_EXPERTS_PER_HEAD];
+        for (&id, &weight) in ids.iter().zip(weights) {
+            if !(0..MOE_EXPERTS_PER_HEAD as i32).contains(&id)
+                || !weight.is_finite()
+                || weight < 0.0
+            {
+                return Err(format!("invalid expert ID or weight at group {group}"));
+            }
+            if std::mem::replace(&mut seen[id as usize], true) {
+                return Err(format!("duplicate expert ID at group {group}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Distance {
+    pub a: f64,
+    pub candidate: f64,
+    pub limit: f64,
+}
+
+impl Distance {
+    fn new(a: f64, candidate: f64, limit: f64) -> Self {
+        Self {
+            a,
+            candidate,
+            limit,
+        }
+    }
+
+    pub fn passes(&self) -> bool {
+        self.candidate <= self.limit
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct StageDistance {
+    pub rel_l2: Distance,
+    pub row_q95: Distance,
+    pub a_max_abs: f64,
+    pub candidate_max_abs: f64,
+}
+
+fn relative(error_sq: f64, norm_sq: f64) -> f64 {
+    if norm_sq == 0.0 {
+        error_sq.sqrt()
+    } else {
+        (error_sq / norm_sq).sqrt()
+    }
+}
+
+fn q95(rows: &mut [f64]) -> f64 {
+    let index = (rows.len() * 95).div_ceil(100) - 1;
+    *rows.select_nth_unstable_by(index, f64::total_cmp).1
+}
+
+fn distance(
+    a: &[f32],
+    candidate: &[f32],
+    reference: &[f32],
+    row_width: usize,
+    floor: impl Fn(usize, f32) -> f64,
+) -> Result<StageDistance, String> {
+    if row_width == 0
+        || a.is_empty()
+        || a.len() != candidate.len()
+        || a.len() != reference.len()
+        || !a.len().is_multiple_of(row_width)
+    {
+        return Err("invalid stage distance shape".into());
+    }
+    let mut total = [0.0; 4];
+    let mut maxima = [0.0f64; 2];
+    let rows = a.len() / row_width;
+    let mut q = [(); 3].map(|()| Vec::with_capacity(rows));
+    for start in (0..a.len()).step_by(row_width) {
+        let mut row = [0.0; 4];
+        for i in start..start + row_width {
+            let (a, c, r) = (a[i], candidate[i], reference[i]);
+            let f = floor(i, r);
+            if !a.is_finite() || !c.is_finite() || !r.is_finite() || !f.is_finite() || f < 0.0 {
+                return Err(format!("invalid stage tensor value at {i}"));
+            }
+            let (da, dc) = (f64::from(a) - f64::from(r), f64::from(c) - f64::from(r));
+            maxima[0] = maxima[0].max(da.abs());
+            maxima[1] = maxima[1].max(dc.abs());
+            for (s, v) in row.iter_mut().zip([da, dc, f, f64::from(r)]) {
+                *s += v * v;
+            }
+        }
+        for (sum, v) in total.iter_mut().zip(row) {
+            *sum += v;
+        }
+        for (vals, v) in q.iter_mut().zip(row) {
+            vals.push(relative(v, row[3]));
+        }
+    }
+    let rel = total.map(|v| relative(v, total[3]));
+    let high = q.each_mut().map(|vals| q95(vals));
+    Ok(StageDistance {
+        rel_l2: Distance::new(rel[0], rel[1], rel[2]),
+        row_q95: Distance::new(high[0], high[1], high[2]),
+        a_max_abs: maxima[0],
+        candidate_max_abs: maxima[1],
+    })
+}
+
+pub struct Routes<'a> {
+    pub scores: &'a [f32],
+    pub ids: &'a [i32],
+    pub weights: &'a [f32],
+}
+
+#[derive(Debug, Serialize)]
+pub struct RouterReport {
+    pub scores: StageDistance,
+    pub a_weight_max_abs: f64,
+    pub candidate_weight_max_abs: f64,
+    pub outside_score_bounds: usize,
+    pub outside_sigmoid_bounds: usize,
+    pub harmless_swaps: usize,
+    pub invalid_groups: usize,
+    pub weight_faults: usize,
+}
+
+impl RouterReport {
+    pub fn passes(&self) -> bool {
+        self.outside_score_bounds == 0
+            && self.invalid_groups == 0
+            && self.weight_faults == 0
+            && self.outside_sigmoid_bounds == 0
+    }
+}
+
+fn selected_scores_valid(ids: &[i32], scores: &[f32]) -> bool {
+    let cutoff = ids
+        .iter()
+        .map(|&id| scores[id as usize])
+        .fold(f32::INFINITY, f32::min);
+    scores
+        .iter()
+        .enumerate()
+        .all(|(id, &score)| score <= cutoff || ids.contains(&(id as i32)))
+}
+
+fn score_in_bounds(got: f32, exact: f32, radius: f32) -> bool {
+    (f64::from(got) - f64::from(exact)).abs() <= effective_radius(radius)
+}
+
+fn swaps(old: &[i32], new: &[i32], scores: &[f32], radius: &[f32]) -> Option<usize> {
+    let mut lo = f64::NEG_INFINITY;
+    let mut hi = f64::INFINITY;
+    let mut removed = 0;
+    for (&id, other) in old
+        .iter()
+        .map(|i| (i, new))
+        .chain(new.iter().map(|i| (i, old)))
+    {
+        if !other.contains(&id) {
+            let i = id as usize;
+            lo = lo.max(f64::from(scores[i]) - effective_radius(radius[i]));
+            hi = hi.min(f64::from(scores[i]) + effective_radius(radius[i]));
+            removed += 1;
+        }
+    }
+    (lo <= hi).then_some(removed / 2)
+}
+
+fn weight_intervals(ids: &[i32], sigmoid: &[f32], radii: &[f32]) -> [(f64, f64, f64); MOE_TOP_K] {
+    let mut parts = [(0.0, 0.0, 0.0); MOE_TOP_K];
+    let mut sums = [0.0; 3];
+    for (&id, part) in ids.iter().zip(&mut parts) {
+        let (p, r) = (
+            f64::from(sigmoid[id as usize]),
+            effective_radius(radii[id as usize]),
+        );
+        *part = (p, (p - r).max(0.0), (p + r).min(1.0));
+        sums[0] += part.0;
+        sums[1] += part.1;
+        sums[2] += part.2;
+    }
+    let scale = f64::from(MOE_ROUTE_SCALE);
+    let normalizer_floor = f64::from(1e-12f32);
+    parts.map(|(p, lo, hi)| {
+        let center = scale * p / sums[0].max(normalizer_floor);
+        let lower = scale * lo / (lo + sums[2] - hi).max(normalizer_floor);
+        let upper = scale * hi / (hi + sums[1] - lo).max(normalizer_floor);
+        // FP32 positive sum (8 terms), division and multiply. Allow 16 unit
+        // roundoffs of the output magnitude, also covering per-path reordering.
+        let rel_slack = 8.0 * f64::from(f32::EPSILON);
+        (center, lower * (1.0 - rel_slack), upper * (1.0 + rel_slack))
+    })
+}
+
+pub fn check_router(
+    a: Routes<'_>,
+    candidate: Routes<'_>,
+    candidate_sigmoid: &[f32],
+    reference: &StageReference,
+) -> Result<RouterReport, String> {
+    validate_routes(a.ids, a.weights)?;
+    validate_routes(candidate.ids, candidate.weights)?;
+    let e = MOE_EXPERTS_PER_HEAD;
+    let k = MOE_TOP_K;
+    let expected = a.ids.len() / k * e;
+    if a.ids.len() != candidate.ids.len()
+        || !a.ids.len().is_multiple_of(MOE_NUM_HEADS * k)
+        || [
+            a.scores,
+            candidate.scores,
+            candidate_sigmoid,
+            &reference.scores,
+            &reference.sigmoid,
+            &reference.radius,
+        ]
+        .iter()
+        .any(|b| b.len() != expected)
+        || reference.sigmoid.iter().any(|v| !(0.0..=1.0).contains(v))
+    {
+        return Err("router stage shapes or probabilities invalid".into());
+    }
+    let scores = distance(
+        a.scores,
+        candidate.scores,
+        &reference.scores,
+        MOE_NUM_HEADS * e,
+        |i, _| effective_radius(reference.radius[i]),
+    )?;
+    let mut out = RouterReport {
+        scores,
+        a_weight_max_abs: 0.0,
+        candidate_weight_max_abs: 0.0,
+        outside_score_bounds: 0,
+        outside_sigmoid_bounds: 0,
+        harmless_swaps: 0,
+        invalid_groups: 0,
+        weight_faults: 0,
+    };
+    for group in 0..a.ids.len() / k {
+        let route = group * k..(group + 1) * k;
+        let bounds = group * e..(group + 1) * e;
+        let a_ids = &a.ids[route.clone()];
+        let ids = &candidate.ids[route.clone()];
+        let original = &a.scores[bounds.clone()];
+        let native = &candidate.scores[bounds.clone()];
+        let r = &reference.scores[bounds.clone()];
+        let radius = &reference.radius[bounds.clone()];
+        let native_sigmoid = &candidate_sigmoid[bounds.clone()];
+        let sigmoid = &reference.sigmoid[bounds];
+        if !selected_scores_valid(a_ids, original)
+            || !(0..e).all(|i| score_in_bounds(original[i], r[i], radius[i]))
+        {
+            return Err(format!(
+                "A score intervals or top-8 invalid at group {group}"
+            ));
+        }
+        let outside = (0..e)
+            .filter(|&i| !score_in_bounds(native[i], r[i], radius[i]))
+            .count();
+        out.outside_score_bounds += outside;
+        out.outside_sigmoid_bounds += (0..e)
+            .filter(|&i| {
+                !(0.0..=1.0).contains(&native_sigmoid[i])
+                    || !score_in_bounds(native_sigmoid[i], sigmoid[i], radius[i])
+            })
+            .count();
+        match swaps(a_ids, ids, r, radius) {
+            Some(n) if outside == 0 && selected_scores_valid(ids, native) => {
+                out.harmless_swaps += n
+            }
+            _ => out.invalid_groups += 1,
+        }
+        let old_intervals = weight_intervals(a_ids, sigmoid, radius);
+        let intervals = weight_intervals(ids, sigmoid, radius);
+        for ((&w, &(center, lo, hi)), (&got, &(expected, c_lo, c_hi))) in a.weights[route.clone()]
+            .iter()
+            .zip(&old_intervals)
+            .zip(candidate.weights[route].iter().zip(&intervals))
+        {
+            let w = f64::from(w);
+            let got = f64::from(got);
+            if w < lo || w > hi {
+                return Err(format!("A weight outside FP32 bound at group {group}"));
+            }
+            out.a_weight_max_abs = out.a_weight_max_abs.max((w - center).abs());
+            out.candidate_weight_max_abs = out.candidate_weight_max_abs.max((got - expected).abs());
+            if got < c_lo || got > c_hi {
+                out.weight_faults += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (StageReference, Vec<i32>, Vec<f32>) {
+        let mut scores = vec![0.01; MOE_NUM_HEADS * MOE_EXPERTS_PER_HEAD];
+        for group in scores.chunks_exact_mut(MOE_EXPERTS_PER_HEAD) {
+            group[..8].copy_from_slice(&[0.91, 0.83, 0.75, 0.67, 0.59, 0.51, 0.43, 0.35]);
+            group[8] = 0.3499999;
+        }
+        let ids = (0..8)
+            .cycle()
+            .take(MOE_NUM_HEADS * MOE_TOP_K)
+            .collect::<Vec<_>>();
+        let mut weights = Vec::new();
+        for group in scores.chunks_exact(MOE_EXPERTS_PER_HEAD) {
+            let sum: f32 = group[..8].iter().sum();
+            weights.extend(group[..8].iter().map(|p| p * (MOE_ROUTE_SCALE / sum)));
+        }
+        let reference = StageReference {
+            a_scores: scores.clone(),
+            scores: scores.clone(),
+            sigmoid: scores,
+            radius: vec![0.000125; MOE_NUM_HEADS * MOE_EXPERTS_PER_HEAD],
+            routed: Vec::new(),
+        };
+        (reference, ids, weights)
+    }
+
+    fn routes<'a>(scores: &'a [f32], ids: &'a [i32], weights: &'a [f32]) -> Routes<'a> {
+        Routes {
+            scores,
+            ids,
+            weights,
+        }
+    }
+
+    #[test]
+    fn unchanged_a_passes_at_exactly_a_distance() {
+        let (mut reference, ids, weights) = fixture();
+        reference.a_scores[0] += 0.000001;
+        let a = || routes(&reference.a_scores, &ids, &weights);
+        let report = check_router(a(), a(), &reference.sigmoid, &reference).unwrap();
+        assert!(report.passes(), "{report:?}");
+        assert!(report.scores.rel_l2.a > 0.0);
+        assert_eq!(report.scores.rel_l2.a, report.scores.rel_l2.candidate);
+        assert_eq!(report.a_weight_max_abs, report.candidate_weight_max_abs);
+    }
+
+    #[test]
+    fn wrong_expert_at_clear_margin_fails_but_cutoff_tie_is_counted() {
+        let (reference, ids, weights) = fixture();
+        let a = || routes(&reference.a_scores, &ids, &weights);
+        let mut native_ids = ids.clone();
+        native_ids[7] = 119;
+        let bad = check_router(
+            a(),
+            routes(&reference.scores, &native_ids, &weights),
+            &reference.sigmoid,
+            &reference,
+        )
+        .unwrap();
+        assert!(!bad.passes());
+        assert_eq!((bad.invalid_groups, bad.harmless_swaps), (1, 0));
+
+        let mut scores = reference.scores.clone();
+        scores.swap(7, 8);
+        native_ids[7] = 8;
+        let mut native_weights = weights.clone();
+        let sum: f32 = reference.sigmoid[..7].iter().sum::<f32>() + reference.sigmoid[8];
+        native_weights[7] = reference.sigmoid[8] * (MOE_ROUTE_SCALE / sum);
+        let near = check_router(
+            a(),
+            routes(&scores, &native_ids, &native_weights),
+            &reference.sigmoid,
+            &reference,
+        )
+        .unwrap();
+        assert!(near.passes(), "{near:?}");
+        assert_eq!((near.invalid_groups, near.harmless_swaps), (0, 1));
+    }
+
+    #[test]
+    fn empirical_router_radius_applies_to_scores_and_cutoff() {
+        let (reference, ids, weights) = fixture();
+        let a = || routes(&reference.a_scores, &ids, &weights);
+        let mut scores = reference.scores.clone();
+        scores[MOE_EXPERTS_PER_HEAD - 1] += 0.00001;
+        let outside = check_router(
+            a(),
+            routes(&scores, &ids, &weights),
+            &reference.sigmoid,
+            &reference,
+        )
+        .unwrap();
+        assert_eq!(outside.outside_score_bounds, 1);
+        assert!(!outside.passes());
+        let mut sigmoid = reference.sigmoid.clone();
+        sigmoid[MOE_EXPERTS_PER_HEAD - 1] += 0.00001;
+        let outside = check_router(a(), a(), &sigmoid, &reference).unwrap();
+        assert_eq!(outside.outside_sigmoid_bounds, 1);
+        assert_eq!(outside.outside_score_bounds, 0);
+        assert!(!outside.passes());
+    }
+
+    #[test]
+    fn swapping_distinct_weights_without_ids_fails_even_with_same_sum() {
+        let (reference, ids, weights) = fixture();
+        let mut corrupted = weights.clone();
+        corrupted.swap(0, 1);
+        let bad = check_router(
+            routes(&reference.scores, &ids, &weights),
+            routes(&reference.scores, &ids, &corrupted),
+            &reference.sigmoid,
+            &reference,
+        )
+        .unwrap();
+        assert!(!bad.passes());
+        assert_eq!(bad.weight_faults, 2);
+    }
+
+    #[test]
+    fn row_head_transpose_preserves_expert_weight_slot_alignment() {
+        let row_major = [10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33];
+        let head_major = transpose_heads(&row_major, 3, 2).collect::<Vec<_>>();
+        assert_eq!(head_major, [10, 11, 20, 21, 30, 31, 12, 13, 22, 23, 32, 33]);
+        assert_eq!(
+            transpose_heads(&head_major, 2, 3).collect::<Vec<_>>(),
+            row_major
+        );
+    }
+
+    #[test]
+    fn blind_share_counts_only_reference_rank_eight_nine_intervals() {
+        let width = MOE_EXPERTS_PER_HEAD;
+        let mut scores = vec![0.0; 2 * MOE_NUM_HEADS * width];
+        let mut radii = vec![0.0; scores.len()];
+        for group in scores.chunks_exact_mut(width) {
+            group[140..147].fill(1.0);
+            group[23] = 0.5;
+            group[9] = 0.375;
+        }
+        // Touching intervals on the first row/head, and an exact tie on the second row.
+        radii[23] = 1.5625;
+        radii[9] = 1.5625;
+        scores[MOE_NUM_HEADS * width + 9] = 0.5;
+        // A wide interval much farther down the ranking is not the rank-nine interval.
+        radii[width + 99] = 1.0;
+        assert_eq!(
+            router_blind_share(&scores, &radii).unwrap(),
+            RouterBlindShare {
+                overlapping_groups: 2,
+                total_groups: 32,
+                share: 0.0625
+            },
+        );
+        radii[0] = -1.0;
+        assert!(router_blind_share(&scores, &radii).is_err());
+    }
+}
