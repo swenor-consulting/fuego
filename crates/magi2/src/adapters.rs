@@ -131,12 +131,9 @@ pub fn run_pre_adapter(
         }
     }
 
-    // Zero hidden_seq_dev first
-    let zero_buf = vec![0u8; lr * WIDE_HIDDEN * 2];
-    check(
-        unsafe { cudaMemcpy(hidden_seq_dev, zero_buf.as_ptr().cast(), zero_buf.len(), CUDA_MEMCPY_H2D) },
-        "zero hidden_seq",
-    )?;
+    // Clear on the default stream before the modality scatters, without staging
+    // a full hidden tensor in host memory.
+    check(unsafe { cudaMemset(hidden_seq_dev, 0, lr * WIDE_HIDDEN * 2) }, "zero hidden_seq")?;
 
     // Helper: embed a modality subset in slabs of 4096 rows via FP32 GEMM + bias -> BF16 scatter
     let embed_subset = |rows: &[usize], in_ch: usize, src_flat: &[f32], w: *const f32, b: *const f32| -> Result<(), String> {
