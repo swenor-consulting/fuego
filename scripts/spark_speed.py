@@ -227,6 +227,7 @@ def measure(url, build, commit):
                 "generated_tokens": t["completion_tokens"],
                 "finish_reason": r["finish_reason"],
                 "cached_prefix_tokens": t["cached_prefix_tokens"],
+                "decode_mode": t["mode"],
                 "rounds": rounds,
                 "decode_tps": r["decode_tps"],
                 "rounds_per_s": round(1e3 * rounds / max(r["total_ms"] - r["ttft_ms"], 1e-3), 4),
@@ -477,8 +478,20 @@ def main():
                     for key in ("max_model_len", "default_reasoning_effort", "supported_reasoning_efforts", *OPTIONAL_SERVER_FIELDS):
                         if (key in s) != (key in live) or type(s.get(key)) is not type(live.get(key)) or s.get(key) != live.get(key):
                             raise GateError(f"{source} {key} {s.get(key)!r} differs from live /health {live.get(key)!r}")
+                mode = profiles[a.profile].get("decode_mode")
+                if mode is not None:
+                    suffix = mode.startswith("-")
+                    for s in sessions:
+                        if s["build"] == "warmup":
+                            continue
+                        for kind in ("samples", "warmup_samples"):
+                            for sample in s.get(kind, []):
+                                observed = sample.get("decode_mode")
+                                if not isinstance(observed, str) or not (observed.endswith(mode) if suffix else observed == mode):
+                                    raise GateError(f"{s['build']} speed session {kind} {sample['workload']}: "
+                                                    f"needs decode_mode {mode!r}; observed {observed!r}")
             expected = {"base": scope["merge_base"], "head": a.commit}
-            status, detail = compare(sessions, a.max_drop_pct, expected, scope["scope"] in ("gate-scripts", "non-engine"))
+            status, detail = compare(sessions, a.max_drop_pct, expected, scope["same_binary_ok"])
             print("speed", status, detail, sep="\t")
             return 0
         sessions = run(a.base, a.port, a.out, a.serve_args) if a.cmd == "run" else load(a.file)

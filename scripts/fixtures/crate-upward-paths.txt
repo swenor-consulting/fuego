@@ -1,0 +1,31 @@
+crates/bundle/src/tests.rs:        "../outside",
+crates/bundle/src/tests.rs:    symlink("../LICENSE", &path).unwrap();
+crates/drama3/Cargo.toml:fuego-cuda-build = { path = "../cuda-build" }
+crates/drama3/Cargo.toml:fuego-kernels = { path = "../kernels" }
+crates/drama3/Cargo.toml:fuego-model = { path = "../model" }
+crates/drama3/build-commit/build.rs:const SOURCES: [&str; 3] = ["../..", "../../../Cargo.toml", "../../../Cargo.lock"];
+crates/drama3/scripts/build_bf16_encoder.sh:BUILD=$(cat encoder.cu bf16_lib.h stub/ATen/cuda/PhiloxUtils.cuh stub/c10/util/Exception.h ../../scripts/build_bf16_encoder.sh | sha256sum | cut -d' ' -f1)
+crates/drama3/scripts/build_bf16_encoder.sh:cd "$(dirname "$0")/../csrc/bf16"
+crates/drama3/src/codec/bf16.rs:    include_bytes!("../../csrc/bf16/encoder.cu"), include_bytes!("../../csrc/bf16/bf16_lib.h"), include_bytes!("../../csrc/bf16/stub/ATen/cuda/PhiloxUtils.cuh"),
+crates/drama3/src/codec/bf16.rs:    include_bytes!("../../csrc/bf16/stub/c10/util/Exception.h"), include_bytes!("../../scripts/build_bf16_encoder.sh"),
+crates/drama3/src/codec/mod.rs:        let script = include_str!("../../scripts/drama3_codec_to_safetensors.py");
+crates/drama3/src/commands.rs:        std::os::unix::fs::symlink("../blob", &linked).unwrap();
+crates/drama3/src/commands.rs:        std::os::unix::fs::symlink("../lost", &lost).unwrap();
+crates/drama3/src/files.rs:        for name in ["../one.safetensors", "/one.safetensors", "three.safetensors", "config.json"] {
+crates/drama3/src/spark.rs:        let header = include_str!("../csrc/spark.h");
+crates/engine/Cargo.toml:fuego-kernels = { path = "../kernels" }
+crates/engine/Cargo.toml:fuego-model = { path = "../model" }
+crates/engine/Cargo.toml:fuego-rdma = { path = "../rdma" }
+crates/engine/Cargo.toml:fuego-spec = { path = "../spec" }
+crates/engine/src/server.rs:            (chat, &include_bytes!("../../../scripts/fixtures/muse_chat.sse")[..]),
+crates/engine/src/server.rs:            (raw, &include_bytes!("../../../scripts/fixtures/muse_raw.sse")[..]),
+crates/h3/Cargo.toml:fuego-bundle = { path = "../bundle" }
+crates/h3/Cargo.toml:fuego-kernels = { path = "../kernels", features = ["bundle"], optional = true }
+crates/h3/README.md:- `BUNDLE` follows the [local bundle contract](../../DESIGN.md#local-bundle-format-and-admission):
+crates/kernels/Cargo.toml:fuego-bundle = { path = "../bundle", optional = true }
+crates/kernels/Cargo.toml:fuego-cuda-build = { path = "../cuda-build" }
+crates/model/Cargo.toml:fuego-kernels = { path = "../kernels" }
+crates/model/Cargo.toml:fuego-rdma = { path = "../rdma" }
+crates/model/Cargo.toml:fuego-spec = { path = "../spec" }
+crates/model/src/deepseek_checkpoint.rs:        let manifest: SourceManifest<'_> = serde_json::from_str(include_str!("../deepseek_1214_manifest.json"))
+crates/model/src/deepseek_checkpoint.rs:        serde_json::from_str(include_str!("../deepseek_releases.json")).expect("built-in release table")

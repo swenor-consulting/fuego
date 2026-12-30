@@ -49,7 +49,10 @@ def sse_events(*events):
 
 class TestTierDocs(unittest.TestCase):
     def test_both_published_tier_tables_match_policy(self):
-        tiers = tomllib.loads((ROOT / "spark-tiers.toml").read_text(encoding="utf-8"))["tiers"]
+        policy = tomllib.loads((ROOT / "spark-tiers.toml").read_text(encoding="utf-8"))
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        ci_gate.tier_policy(policy, (head,))
+        tiers = policy["tiers"]
         expected = {
             (key, entry.get("setup", "—"), entry.get("crate", "—"), entry.get("profile", "—"), entry["status"])
             for key, entry in tiers.items()
@@ -81,13 +84,12 @@ class TestTierDocs(unittest.TestCase):
                         self.assertNotRegex(source, rf"\b{stem}(?:\s*(?:::|[,}}])|\s+as\b)",
                                             f"{path} depends on excepted module {other}")
 
-    def test_workspace_crates_do_not_embed_exempt_documents(self):
-        head = ci_gate.git("rev-parse", "HEAD").strip()
-        paths = ci_gate.git("ls-tree", "-r", "--name-only", "-z", head, "--", "crates").split("\0")
-        crates = {str(Path(path).parent) for path in paths if path.endswith("/Cargo.toml")}
-        external = ci_gate.external_inputs(head, crates)
-        self.assertIn("scripts/fixtures/muse_chat.sse", external)
-        self.assertEqual(sorted(path for path in external if ci_gate.is_documentation(path)), [])
+    def test_crate_upward_paths_match_reviewed_inventory(self):
+        grep = subprocess.run(["git", "grep", "-I", "-F", "-e", "../", "--", "crates/"],
+                              cwd=ROOT, env=GIT_ENV, capture_output=True, check=True)
+        inventory = (ROOT / "scripts/fixtures/crate-upward-paths.txt").read_bytes()
+        self.assertEqual(sorted(grep.stdout.splitlines()), inventory.splitlines(),
+                         "review new upward paths as possible cross-crate build inputs")
 
 
 class TestVerdict(unittest.TestCase):
@@ -138,11 +140,14 @@ class TestProfile(unittest.TestCase):
     def test_profile_must_match_server(self):
         policy = tomllib.loads((ROOT / "spark-tiers.toml").read_text(encoding="utf-8"))
         speed = json.loads((ROOT / "bench/results/v1.json").read_text(encoding="utf-8"))["speed"]
-        profiles = ci_gate.registry_profiles(policy, ci_gate.active_profiles(ci_gate.tier_policy(policy)[0]), speed)
+        scope = {"required_profiles": [], "profile_models": {}}
+        ci_gate.attach_profiles(scope, policy, ci_gate.tier_policy(policy)[0], speed, None, False)
+        profiles = scope["profile_definitions"]
         settings = {"max_model_len": 36864, "default_reasoning_effort": "none",
                     "supported_reasoning_efforts": ["none"]}
         muse = {**settings, "model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 1, "saguaro": False}
-        deep = {**settings, "model": "deepseek-v4.1-flash", "tp_size": 4, "topology": "switch"}
+        deep = {**settings, "model": "deepseek-v4.1-flash", "tp_size": 4, "topology": "switch",
+                "weights_checkpoint": CHECKPOINT_1214}
         self.assertIn("not applicable", ci_gate.check_server("muse1", profiles, muse))
         self.assertIn("not reported", ci_gate.check_server("muse2", profiles, {**muse, "tp_size": 2}))
         self.assertIn("not reported", ci_gate.check_server("muse4", profiles, {**muse, "tp_size": 4}))
@@ -156,6 +161,13 @@ class TestProfile(unittest.TestCase):
                 ci_gate.check_server(profile, profiles, health)
 
 
+CHECKPOINT_1214 = {
+    "release": "DeepSeek-V4.1-Flash-1214",
+    "index_sha256": "defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e",
+    "attested_commit": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+}
+
+
 def sessions(commits=None, slow=1.0, order=spark_speed.ORDER):
     """A clean measurement: 1% spread; head runs `slow` times as fast as base."""
     commits = commits or {"base": "b" * 40, "head": "a" * 40}
@@ -167,7 +179,7 @@ def sessions(commits=None, slow=1.0, order=spark_speed.ORDER):
             for name, _, _ in spark_speed.WORKLOADS:
                 samples.append({
                     "workload": name, "prompt_sha256": name, "prompt_tokens": 95, "completion_tokens": 256,
-                    "generated_tokens": 256, "finish_reason": "length",
+                    "generated_tokens": 256, "finish_reason": "length", "decode_mode": "tp1-dflash2",
                     "cached_prefix_tokens": 68, "rounds": 44, "decode_tps": 50.0 * speed, "rounds_per_s": 9.4 * speed,
                 })
         out.append({
@@ -480,6 +492,9 @@ class TestSpeed(unittest.TestCase):
         self.assertEqual((deep["model"], deep["tp_size"], deep["topology"]),
                          ("deepseek-v4.1-flash-1214", 4, "switch"))
         self.assertEqual(len(raw_requests), muse_request_count)
+        for key in ("samples", "warmup_samples"):
+            self.assertEqual({x["decode_mode"] for x in measured[-1][key]}, {"tp1-dflash2"})
+            self.assertEqual({x["decode_mode"] for x in deep[key]}, {"ds1214-tp4-switch-dspark"})
         self.assertEqual(deep["samples"][0]["prompt_sha256"],
                          hashlib.sha256(spark_speed.WORKLOADS[0][1].encode()).hexdigest())
         served_model = "muse"
@@ -650,7 +665,9 @@ class FakeServer(BaseHTTPRequestHandler):
                     health["attention"] = {"index_topk": 512, "compress_ratios": [0, 1, 2], "sliding_window": 128}
                 if self.server.topology is not None:
                     health["topology"] = self.server.topology
-                health.update(engram=True, weights_checkpoint="fixture-1214")
+                health["engram"] = True
+                if self.server.scenario != "no-checkpoint":
+                    health["weights_checkpoint"] = "fixture-1017" if self.server.scenario == "1017" else CHECKPOINT_1214
             if not deep:
                 health.update(prefill_chunk_tokens=1024, draft_history_tokens=2048)
                 if self.server.saguaro is not None:
@@ -902,6 +919,14 @@ def read_sse_stream(raw_lines, **options):
         self.write("crates/h3/Cargo.toml", '[package]\nname = "fuego-h3"\n')
         self.write("crates/h3/block.cu", "block\n")
         self.write("crates/drama3/Cargo.toml", '[package]\nname = "fuego-drama3"\n')
+        for path in (
+            "crates/model/src/tp.rs", "crates/model/src/muse.rs", "crates/model/src/dflash2.rs",
+            "crates/model/src/engram.rs", "crates/engine/src/main.rs", "crates/engine/src/server.rs",
+            "crates/engine/src/cli.rs", "crates/engine/src/saguaro.rs", "crates/engine/src/ds_server.rs",
+            "crates/kernels/csrc/muse_v3_kv.cu", "crates/kernels/csrc/muse_ops.cu", "crates/kernels/src/lib.rs",
+            ".github/spark-proofs/h3.md", ".github/spark-proofs/drama3.md",
+        ):
+            self.write(path, "fixture\n")
         self.write(".gitignore", "__pycache__/\n")
         self.git("init", "-q", "-b", "main")
         self.commit()
@@ -945,7 +970,7 @@ def read_sse_stream(raw_lines, **options):
         self.addCleanup(server.shutdown)
         return ["--url", f"http://127.0.0.1:{server.server_port}"]
 
-    def speed(self, slow=1.0, *, deep=False, topology="switch", tp_size=1, **commits):
+    def speed(self, slow=1.0, *, deep=False, topology="switch", tp_size=1, same_binary=False, **commits):
         """Arguments with a measurement of main against HEAD."""
         built = {"base": self.git("rev-parse", "main"), "head": self.git("rev-parse", "HEAD"), **commits}
         path = self.tmp / "speed.json"
@@ -954,13 +979,19 @@ def read_sse_stream(raw_lines, **options):
             for session in data:
                 session.pop("saguaro")
                 session.update(model=FakeServer.deep_model, tp_size=4, topology=topology, engram=True,
-                               weights_checkpoint="fixture-1214",
+                               weights_checkpoint=CHECKPOINT_1214,
                                default_reasoning_effort="none", supported_reasoning_efforts=["none", "enabled"])
                 if topology is None:
                     del session["topology"]
         else:
             for session in data:
                 session["tp_size"] = tp_size
+        mode = f"ds1214-tp4-{topology}-dspark" if deep else f"tp{tp_size}-dflash2"
+        for session in data:
+            if same_binary:
+                session["binary_sha256"] = "identical-binary"
+            for sample in session["samples"] + session.get("warmup_samples", []):
+                sample["decode_mode"] = mode
         path.write_text(json.dumps({"sessions": data}), encoding="utf-8")
         return ["--speed-file", str(path)]
 
@@ -1179,7 +1210,7 @@ def read_sse_stream(raw_lines, **options):
         for rank, worker in ((1, True), (2, True), (1, None)):
             with self.subTest(rank=rank, saguaro=worker):
                 self.receipt.unlink(missing_ok=True)
-                self.assert_refused("needs saguaro false", *self.serve(tp_size=rank, saguaro=worker),
+                self.assert_refused("needs saguaro False", *self.serve(tp_size=rank, saguaro=worker),
                                     "--profile", f"muse{rank}", *self.speed())
 
     def test_saguaro_cannot_count_in_speed_session(self):
@@ -1192,7 +1223,14 @@ def read_sse_stream(raw_lines, **options):
         code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1", *speed)
         self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
         self.assertIn("base speed session", out)
-        self.assertIn("needs saguaro false", out)
+        self.assertIn("needs saguaro False", out)
+
+    def test_switch_live_server_must_report_the_attested_checkpoint(self):
+        self.change()
+        for scenario in ("no-checkpoint", "1017"):
+            with self.subTest(scenario=scenario):
+                self.assert_refused("needs weights_checkpoint", *self.serve(deep=True, scenario=scenario),
+                                    "--profile", "deep4-switch")
 
     def test_switch_speed_session_must_match_engram_and_checkpoint(self):
         self.change()
@@ -1205,7 +1243,20 @@ def read_sse_stream(raw_lines, **options):
                 path.write_text(json.dumps(data), encoding="utf-8")
                 code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-switch", *speed)
                 self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
-                self.assertIn(f"{key} {value!r} differs from live /health", out)
+                self.assertIn("differs from live /health" if key == "engram" else "needs weights_checkpoint", out)
+
+    def test_dspark_speed_requires_observed_speculation(self):
+        self.change()
+        for value in (None, "ds1214-tp4-switch-ar"):
+            with self.subTest(mode=value):
+                speed = self.speed(deep=True)
+                path = Path(speed[1])
+                data = json.loads(path.read_text(encoding="utf-8"))
+                data["sessions"][-1]["samples"][0]["decode_mode"] = value
+                path.write_text(json.dumps(data), encoding="utf-8")
+                code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-switch", *speed)
+                self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
+                self.assertIn("needs decode_mode", out)
 
     def test_switch_speed_session_context_must_match_live(self):
         self.change()
@@ -1321,7 +1372,7 @@ def read_sse_stream(raw_lines, **options):
         server = self.serve()
         self.assert_refused("--url needs --profile", *server)
         self.assert_refused("unknown --profile 'muse11'", *server, "--profile", "muse11")
-        self.assert_refused("tp_size 1", *server, "--profile", "muse2")
+        self.assert_refused("needs tp_size 2, but /health reports 1", *server, "--profile", "muse2")
         self.assert_refused("--max-drop-pct", *server, "--profile", "muse1", "--max-drop-pct", "nan")
 
     def test_dirty_tree(self):
@@ -1348,7 +1399,9 @@ def read_sse_stream(raw_lines, **options):
         proof = ".github/spark-proofs/drama3.md"
         self.assert_scope("drama3-only", [], proof)
         self.change("crates/h3/block.cu")
-        self.assert_scope("shared", BOTH)
+        result = self.scope()
+        self.assertEqual((result["required_profiles"], result["required_crate_proofs"]),
+                         ([], [".github/spark-proofs/h3.md", ".github/spark-proofs/drama3.md"]))
 
     def test_h3_only_and_markdown_with_unrelated_server_build_dep(self):
         self.change("crates/h3/build.rs")
@@ -1362,12 +1415,19 @@ def read_sse_stream(raw_lines, **options):
 
     def test_h3_mixed_changes_stay_shared(self):
         for path in ("crates/kernels/old.cu", "Cargo.lock", "Cargo.toml", "scripts/eval_broad.py",
-                     "crates/new_crate/src/lib.rs", "bench/results/v1.json", "bench/TESTING_PROTOCOL.md"):
+                     "crates/new_crate/src/lib.rs"):
             with self.subTest(path=path):
                 self.git("reset", "-q", "--hard", "main")
                 self.change("crates/h3/block.cu")
                 self.change(path)
                 self.assert_scope("shared", BOTH)
+
+    def test_harness_and_isolated_changes_require_both_proof_types(self):
+        self.change("crates/h3/block.cu")
+        self.change("bench/TESTING_PROTOCOL.md")
+        result = self.scope()
+        self.assertEqual((result["required_profiles"], result["required_crate_proofs"]),
+                         (["muse1"], [".github/spark-proofs/h3.md"]))
 
     def test_h3_rename_and_delete_use_both_sides_of_the_diff(self):
         self.git("mv", "crates/kernels/old.cu", "crates/h3/moved.cu")
@@ -1426,6 +1486,23 @@ def read_sse_stream(raw_lines, **options):
         self.assertEqual((code, receipt["required_models"]), (0, BOTH), out)
         self.assertIn("first installation: profile definitions from this change, to be confirmed by the reviewer", out)
 
+    def test_invalid_installed_policy_cannot_grant_relief(self):
+        path = "spark-tiers.toml"
+        policy = (self.repo / path).read_text(encoding="utf-8")
+        for invalid, expected in (
+            (policy.replace('= ["4"]', '= ["deep4-switch"]'), "invalid shared crate exception"),
+            (policy.replace('= ["4"]', '= []'), "invalid shared crate exception"),
+            (policy.replace('"crates/model/src/engram.rs"', '"crates/model/src/unknown.rs"'), "invalid tier path"),
+            (policy + "\n[unknown]\n", "unknown or missing key"),
+        ):
+            with self.subTest(expected=expected):
+                self.git("reset", "-q", "--hard", "main")
+                self.main_change(path, invalid)
+                self.git("merge", "-q", "--no-edit", "main")
+                self.change("crates/model/src/engram.rs")
+                self.assert_refused(f"require all models: {expected}")
+                self.main_change(path, policy)
+
     def test_existing_profile_name_cannot_change_topology(self):
         path = "spark-tiers.toml"
         policy = (self.repo / path).read_text(encoding="utf-8")
@@ -1438,26 +1515,33 @@ def read_sse_stream(raw_lines, **options):
         original = policy.split('[tiers."4"]\n', 1)[1].split('[tiers."8"]', 1)[0]
         replacement = ('status = "ready"\nmodel = "muse"\nsetup = "Muse alternative TP4"\n'
                        'crate = "crates/engine"\npackage = "fuego"\nprofile = "muse4-candidate"\n'
-                       'model_id = "muse-glimmer-1.5-30b-nvfp4"\ntopology_source = "fixed"\n')
+                       'health = { model = "muse-glimmer-1.5-30b-nvfp4", tp_size = 4, saguaro = false }\n'
+                       'decode_mode = "tp4-dflash2"\nunreported = ["topology"]\n')
         self.change(path, policy.replace(original, replacement + "\n"))
         scope = self.scope()
-        self.assertEqual(scope["required_profiles"], ["muse1", "deep4-switch", "muse4-candidate"])
-        code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-switch", *self.speed(deep=True))
+        self.assertEqual(scope["required_profiles"], ["muse1", "muse2", "deep4-switch", "muse4-candidate"])
+        code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-switch",
+                                           *self.speed(deep=True, same_binary=True))
         self.assertEqual((code, receipt["verified_profiles"]), (0, ["deep4-switch"]), out)
         self.assertIn("muse4-candidate", receipt["pending_maintainer_profiles"])
         self.assertEqual(receipt["profile_sources"]["deep4-switch"], "trusted base")
         self.assertEqual(receipt["profile_sources"]["muse4-candidate"], "defined by this change")
         code, out, receipt = self.run_gate(*self.serve(tp_size=4), "--profile", "muse4-candidate",
-                                           *self.speed(tp_size=4))
+                                           *self.speed(tp_size=4, same_binary=True))
         self.assertEqual((code, receipt["verified_profiles"]), (0, ["muse4-candidate"]), out)
         self.assertIn("deep4-switch", receipt["pending_maintainer_profiles"])
+        self.change("crates/kernels/new.cu")
+        code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-switch",
+                                           *self.speed(deep=True, same_binary=True))
+        self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
+        self.assertIn("both builds are the same binary", out)
 
     def test_reopening_tier_does_not_remove_base_profile(self):
         path = "spark-tiers.toml"
         policy = (self.repo / path).read_text(encoding="utf-8")
         original = policy.split('[tiers."4"]\n', 1)[1].split('[tiers."8"]', 1)[0]
         self.change(path, policy.replace(original, 'status = "open"\n\n'))
-        self.assertEqual(self.scope()["required_profiles"], ["muse1", "deep4-switch"])
+        self.assertEqual(self.scope()["required_profiles"], ["muse1", "muse2", "deep4-switch"])
         code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-switch", *self.speed(deep=True))
         self.assertEqual((code, receipt["verified_profiles"]), (0, ["deep4-switch"]), out)
 
@@ -1485,6 +1569,9 @@ def read_sse_stream(raw_lines, **options):
             ("crates/model/src/muse.rs", ["muse1", "muse2"]),
             ("crates/model/src/tp.rs", ["muse1", "muse2", "deep4-switch"]),
             ("crates/engine/src/saguaro.rs", ["muse1", "muse2"]),
+            ("crates/kernels/csrc/muse_v3_kv.cu", ["muse1", "muse2", "deep4-switch"]),
+            ("crates/kernels/csrc/muse_ops.cu", ["muse1", "muse2", "deep4-switch"]),
+            ("crates/kernels/src/lib.rs", ["muse1", "muse2", "deep4-switch"]),
             ("crates/rdma/src/lib.rs", ["muse1", "muse2", "deep4-switch"]),
             ("DESIGN.md", []),
             ("bench/test_engine_contract.py", ["muse1"]),
@@ -1540,7 +1627,8 @@ def read_sse_stream(raw_lines, **options):
                          [".github/spark-proofs/drama3.md", "crates/drama3/build.rs", "scripts/ci_gate.py"])
         self.assertEqual(result["not_checked"],
                          ["same pull request", "Spark receipt", "build inputs outside Git",
-                          "computed or indirect build-script inputs; review follows the actual build commands"])
+                          "The reviewer checks external sources reached by #[path], include!, include_bytes!,"
+                          " include_str!, or build scripts; the gate does not follow them."])
 
     def test_crate_proof_refuses_unchanged_crate_symlink(self):
         path = "crates/h3/alias.cu"
@@ -1810,27 +1898,6 @@ def read_sse_stream(raw_lines, **options):
         self.change("bench/TESTING_PROTOCOL.md")
         self.assert_scope("gate-scripts", ["muse"])
 
-    def test_external_include_is_a_committed_build_input(self):
-        self.main_change("crates/engine/src/main.rs", 'const DOC: &str = include_str!("../../../DESIGN.md");\n')
-        self.git("merge", "-q", "--no-edit", "main")
-        self.change("DESIGN.md", "# Embedded configuration changed\n")
-        self.assertIn("external crate input changed: DESIGN.md", self.scope()["reason"])
-        self.assert_scope("shared", BOTH)
-
-    def test_crate_proof_refuses_changed_embedded_document_after_main_sync(self):
-        self.write("crates/h3/src/lib.rs", 'const DOC: &str = include_str!("../../../DESIGN.md");\n')
-        proven = self.proven_h3()
-        self.main_change("DESIGN.md", "# Different embedded input\n")
-        self.git("merge", "-q", "--no-edit", "main")
-        self.carry(proven, valid=False, reason="proof input changed: DESIGN.md")
-
-    def test_external_build_input_cannot_hide_behind_documentation(self):
-        self.main_change("crates/engine/build.rs", 'fn main() { std::fs::read("../../DESIGN.md").unwrap(); }\n')
-        self.git("merge", "-q", "--no-edit", "main")
-        self.change("DESIGN.md", "# Build configuration changed\n")
-        self.assertIn("external crate input changed: DESIGN.md", self.scope()["reason"])
-        self.assert_scope("shared", BOTH)
-
     def test_crate_proof_counts_dependency_contract(self):
         self.write("crates/bundle/Cargo.toml", '[package]\nname = "fuego-bundle"\n')
         contract = "crates/bundle/README.md"
@@ -1873,84 +1940,17 @@ def read_sse_stream(raw_lines, **options):
                 proven = self.proven_h3(h3_dependencies=dependencies)
                 self.carry(proven, valid=False, reason="Cargo.toml")
 
-    def test_scope_keeps_unselected_feature_request_outside_shipped_binary(self):
-        root = (self.repo / "Cargo.toml").read_text(encoding="utf-8")
-        engine = (self.repo / "crates/engine/Cargo.toml").read_text(encoding="utf-8")
-        lock = '''version = 4
-[[package]]
-name = "fuego"
-version = "0.0.0"
-dependencies = ["kernels", "model", "rdma", "tokio"]
-[[package]]
-name = "kernels"
-version = "0.0.0"
-dependencies = ["cuda-build"]
-[[package]]
-name = "cuda-build"
-version = "0.0.0"
-[[package]]
-name = "model"
-version = "0.0.0"
-[[package]]
-name = "rdma"
-version = "0.0.0"
-[[package]]
-name = "tokio"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1111111111111111111111111111111111111111111111111111111111111111"
-'''
-        self.write("Cargo.lock", lock)
-        self.write("crates/engine/Cargo.toml", engine + 'tokio = "1"\n')
-        self.commit()
-        self.git("branch", "-f", "main", "HEAD")
-        self.write("Cargo.toml", root.replace('"crates/engine"', '"crates/extra", "crates/engine"'))
-        self.write("crates/extra/Cargo.toml", '[package]\nname = "extra"\nversion = "1.0.0"\n'
-                   '[dependencies]\ntokio = { version = "1", features = ["time"] }\n')
-        self.write("crates/extra/src/lib.rs", "")
-        self.write("Cargo.lock", lock + '[[package]]\nname = "extra"\nversion = "1.0.0"\n'
-                   'dependencies = ["tokio"]\n')
-        self.commit()
-        self.assert_scope("non-engine", [])
-        self.change("crates/engine/Cargo.toml", engine + 'tokio = { version = "1", features = ["time"] }\n')
-        self.assert_scope("shared", BOTH)
-
-    def test_scope_distinguishes_locked_versions_and_dependency_edges(self):
-        lock = '''version = 4
-[[package]]
-name = "fuego"
-version = "0.0.0"
-dependencies = ["kernels", "model", "rdma", "codec 1.0.0"]
-[[package]]
-name = "kernels"
-version = "0.0.0"
-dependencies = ["cuda-build"]
-[[package]]
-name = "cuda-build"
-version = "0.0.0"
-[[package]]
-name = "model"
-version = "0.0.0"
-[[package]]
-name = "rdma"
-version = "0.0.0"
-[[package]]
-name = "codec"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1111111111111111111111111111111111111111111111111111111111111111"
-[[package]]
-name = "codec"
-version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2222222222222222222222222222222222222222222222222222222222222222"
-'''
-        self.change("Cargo.lock", lock)
-        self.git("branch", "-f", "main", "HEAD")
-        self.change("Cargo.lock", lock.replace("2222222222222222", "3333333333333333"))
-        self.assert_scope("non-engine", [])
-        self.change("Cargo.lock", lock.replace('"codec 1.0.0"', '"codec 2.0.0"'))
-        self.assert_scope("shared", BOTH)
+    def test_root_manifests_and_new_workspace_members_require_all_profiles(self):
+        main = self.git("rev-parse", "main")
+        for path, text in (
+            ("Cargo.lock", "updated lock\n"),
+            ("Cargo.toml", (self.repo / "Cargo.toml").read_text(encoding="utf-8")
+             .replace('"crates/model"', '"crates/model", "crates/extra"')),
+        ):
+            with self.subTest(path=path):
+                self.git("reset", "-q", "--hard", main)
+                self.change(path, text)
+                self.assertEqual(self.scope()["required_profiles"], ["muse1", "muse2", "deep4-switch"])
 
     def test_tp1_receipt_leaves_tp2_pending_for_the_same_model(self):
         self.change("crates/model/src/tp.rs")
@@ -1968,9 +1968,9 @@ checksum = "2222222222222222222222222222222222222222222222222222222222222222"
             ("path outside workspace", "crates/engine/Cargo.toml", engine + 'other = { path = "../../../elsewhere" }\n',
              "dependency path"),
             ("patch table", "Cargo.toml", root + '\n[patch.crates-io]\ntokio = { path = "crates/model" }\n',
-             "patch"),
+             "Cargo.toml"),
             ("changed profile", "Cargo.toml", root + '\n[profile.release]\nlto = true\n',
-             "profile"),
+             "Cargo.toml"),
         )
         for case, path, text, reason in cases:
             with self.subTest(case=case):
