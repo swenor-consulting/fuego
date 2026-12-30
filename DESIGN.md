@@ -6,18 +6,20 @@ Fuego is an opinionated, Spark-native inference engine and reproducible benchmar
 
 ## 1. Philosophy (The Fuego Constitution)
 
-1. **Opinionated for DGX Sparks ("You can't tame the Fuego").** Pick a supported Spark count (1, 2, or 4) and model, and Fuego gives you the single best tested configuration and copy-paste command out of the box. Advanced knobs exist, but the default setup is the one we actually run.
+1. **Opinionated for DGX Sparks ("You can't tame the Fuego").** Pick a supported Spark count (1, 2, or 4), and Fuego gives you the [single best tested model and configuration](README.md#pick-your-sparks) and copy-paste command out of the box. Advanced knobs exist, but the default setup is the one we actually run.
 2. **Fastest real-world value, not chasing synthetic numbers.** We optimize for usable everyday quality and real problem-solving speed, not inflated short-prompt `tok/s` or artificial output caps. Defaults are usable out of the box (`max_tokens=4096`, clean channel isolation, HTTP 400 on context overflow, real `tool_calls` parsing, lossless sampling for a request that runs alone).
 3. **Open, checksummed proof for every score.** Every benchmark artifact in `bench/results/` is pinned by SHA-256 checksum, exact 40-character engine revision, model weights revision, and protocol manifest. Public scores on [enfuego.dev](https://enfuego.dev) are ingested directly from these verified artifacts.
 
 ## 2. Target Hardware & Topologies
 
-| Setup | Hardware | Topology | Primary Models |
-| --- | --- | --- | --- |
-| **1 Spark** | 1x DGX Spark (128 GB) | Local | Muse Glimmer 1.5 30B NVFP4 + DFlash2 |
-| **2 Sparks** | 2x DGX Spark (256 GB) | Dual-rail 200GbE ConnectX-7 RoCEv2 | Muse Glimmer 1.5 30B NVFP4 + DFlash2 |
-| **4 Sparks** | 4x DGX Spark (512 GB) | Switch 1-Hop Direct / Direct Ring RoCEv2 | DeepSeek-V4.1-Flash (FP8+MXFP4 + DSpark + Engram), Muse Glimmer 1.5 30B NVFP4 + DFlash2 |
-| **8 Sparks** | 8x DGX Spark (1 TB) | Switch fabric (in progress) | Not supported for serving |
+See the [README](README.md#pick-your-sparks) for the recommended setup at each Spark count. The table here describes hardware and serving support, not alternative recommendations.
+
+| Setup | Hardware | Topology |
+| --- | --- | --- |
+| **1 Spark** | 1x DGX Spark (128 GB) | Local |
+| **2 Sparks** | 2x DGX Spark (256 GB) | Dual-rail 200GbE ConnectX-7 RoCEv2 |
+| **4 Sparks** | 4x DGX Spark (512 GB) | Switch 1-Hop Direct; direct ring RoCEv2 also works, but has no published 1214 result |
+| **8 Sparks** | 8x DGX Spark (1 TB) | Switch fabric work planned; not supported for serving |
 
 These code paths are not part of any published setup:
 
@@ -62,11 +64,11 @@ These code paths are not part of any published setup:
 - **Quality Score (FIRE):** Accuracy across 240 stratified tasks (60 GPQA Diamond, 60 MMLU-Pro, 60 IFEval, 60 LiveCodeBench). The current `quality_v1_6_protocol*.json` manifests use `max_tokens=4096, temperature=0.0, top_p=1.0` for Thinking Off and `max_tokens=16384, temperature=1.0, top_p=0.95` with deterministic per-item seeds for Thinking On. Published results keep the manifest used to measure them.
 - **Solve Speed (headline):** `100 * 10 / (mean_solve_s + 10)`, where `mean_solve_s` is the mean wall-clock solve time in seconds across the 240 FIRE questions.
 - **Token Speed & Team Speed:** Measured separately at 1K, 8K, and 32K input sizes; see the [testing protocol](bench/TESTING_PROTOCOL.md) for the score definitions.
-- **Best Value (Fuego's Pick):** For every model (local and cloud), Fuego tests all supported thinking levels and picks the highest combined `0.5 * Quality + 0.5 * Speed` setting as its opinionated recommendation.
+- **Best Value (Fuego's Pick):** For every model (local and cloud), Fuego tests all supported thinking levels and picks the highest combined `0.5 * Quality + 0.5 * Speed` setting as its opinionated recommendation. This chooses a thinking level within a model, not the model for a Spark count.
 
 ## 5. Active Roadmap
 
-1. **Complete Solve Speed + Thinking sweeps** across DeepSeek 4-Spark (Off + On) and Muse 1/2/4-Spark (Off + Low/Medium/High) using the `quality_v1_6_protocol*.json` manifests.
+1. **Solve Speed + Thinking sweeps** use the `quality_v1_6_protocol*.json` manifests on the recommended setups in the [README](README.md#pick-your-sparks).
 2. **SparkModelBench Protocol 4 readiness** (`Enntity/sparkmodelbench`):
    - Batched context > 16K for Staggered C4 and expanded DeepSeek context (64K/128K) for 2-hop needles.
    - Streaming `tool_calls` on DeepSeek and multi-slot prefix cache for concurrent agent loops.
