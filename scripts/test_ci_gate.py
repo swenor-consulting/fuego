@@ -2089,7 +2089,7 @@ def read_sse_stream(raw_lines, **options):
         self.write("Cargo.toml", manifest.read_text(encoding="utf-8").replace(
             '"crates/engine",', '"crates/engine", "crates/bundle",'))
         path = "crates/engine/Cargo.toml"
-        self.write(path, (self.repo / path).read_text(encoding="utf-8") + 'bundle = { path = "../bundle" }\n')
+        self.write(path, (self.repo / path).read_text(encoding="utf-8") + 'fuego-bundle = { path = "../bundle" }\n')
         self.main_change("crates/bundle/Cargo.toml", '[package]\nname = "fuego-bundle"\n')
         self.git("merge", "-q", "--ff-only", "main")
         self.change("crates/bundle/README.md", "# Bundle\n")
