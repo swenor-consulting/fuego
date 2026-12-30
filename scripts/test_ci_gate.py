@@ -70,15 +70,21 @@ class TestTierDocs(unittest.TestCase):
     def test_model_exceptions_do_not_name_another_models_module(self):
         exceptions = tomllib.loads((ROOT / "spark-tiers.toml").read_text(
             encoding="utf-8"))["shared_crate_exceptions"]
-        # A guard for explicit module paths, not Rust name resolution: aliases,
-        # re-exports, grouped imports and indirect calls need source review.
+        # A guard for explicit and grouped paths, not Rust name resolution:
+        # aliases, re-exports and indirect calls still need source review.
         for path, tiers in exceptions.items():
             source = (ROOT / path).read_text(encoding="utf-8")
             for other, other_tiers in exceptions.items():
                 if set(tiers).isdisjoint(other_tiers):
                     with self.subTest(path=path, other=other):
-                        self.assertNotRegex(source, rf"\b{re.escape(Path(other).stem)}\s*::",
+                        stem = re.escape(Path(other).stem)
+                        self.assertNotRegex(source, rf"\b{stem}(?:\s*(?:::|[,}}])|\s+as\b)",
                                             f"{path} depends on excepted module {other}")
+
+    def test_document_exemptions_have_no_tracked_code_reader(self):
+        for path in sorted(ci_gate.DOCUMENTATION):
+            with self.subTest(path=path):
+                self.assertEqual(ci_gate.documentation_readers(path), [])
 
 
 class TestVerdict(unittest.TestCase):
@@ -127,10 +133,12 @@ class TestVerdict(unittest.TestCase):
 
 class TestProfile(unittest.TestCase):
     def test_profile_must_match_server(self):
-        profiles = ci_gate.load_profiles()
+        policy = tomllib.loads((ROOT / "spark-tiers.toml").read_text(encoding="utf-8"))
+        speed = json.loads((ROOT / "bench/results/v1.json").read_text(encoding="utf-8"))["speed"]
+        profiles = ci_gate.registry_profiles(policy, ci_gate.active_profiles(ci_gate.tier_policy(policy)[0]), speed)
         settings = {"max_model_len": 36864, "default_reasoning_effort": "none",
                     "supported_reasoning_efforts": ["none"]}
-        muse = {**settings, "model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 1}
+        muse = {**settings, "model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 1, "saguaro": False}
         deep = {**settings, "model": "deepseek-v4.1-flash", "tp_size": 4, "topology": "switch"}
         self.assertIn("not applicable", ci_gate.check_server("muse1", profiles, muse))
         self.assertIn("not reported", ci_gate.check_server("muse2", profiles, {**muse, "tp_size": 2}))
@@ -163,7 +171,7 @@ def sessions(commits=None, slow=1.0, order=spark_speed.ORDER):
             "build": build, "commit": commits["base" if build == "warmup" else build],
             "started": 1000.0 + 100 * i, "machine": "m", "server_pid": 100 + i,
             "binary_sha256": "base" if build == "warmup" else build,
-            "model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 1, "topology": None,
+            "model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 1, "topology": None, "saguaro": False,
             "max_model_len": 36864, "default_reasoning_effort": "medium",
             "supported_reasoning_efforts": ["none", "low", "medium", "high", "xhigh"], "samples": samples,
         })
@@ -630,7 +638,7 @@ class FakeServer(BaseHTTPRequestHandler):
         model = self.server.model
         deep = model == self.deep_model
         if self.path == "/health":
-            health = {"model": model, "tp_size": 4 if deep else 1, "max_model_len": 36864,
+            health = {"model": model, "tp_size": self.server.tp_size, "max_model_len": 36864,
                       "default_reasoning_effort": "none" if deep else "medium",
                       "supported_reasoning_efforts": ["none", "enabled"] if deep else
                       ["none", "low", "medium", "high", "xhigh"]}
@@ -639,8 +647,11 @@ class FakeServer(BaseHTTPRequestHandler):
                     health["attention"] = {"index_topk": 512, "compress_ratios": [0, 1, 2], "sliding_window": 128}
                 if self.server.topology is not None:
                     health["topology"] = self.server.topology
+                health.update(engram=True, weights_checkpoint="fixture-1214")
             if not deep:
                 health.update(prefill_chunk_tokens=1024, draft_history_tokens=2048)
+                if self.server.saguaro is not None:
+                    health["saguaro"] = self.server.saguaro
             self.reply(health)
         else:
             self.reply({"data": [{"id": model}]})
@@ -658,7 +669,8 @@ class FakeServer(BaseHTTPRequestHandler):
         ct = body["max_tokens"]
         prompt = body["messages"][0]["content"]
         pt = len(prompt.split()) + 8
-        setup, draft = ("ds1214-tp4-switch", "dspark") if model == self.deep_model else ("tp1", "dflash2")
+        setup, draft = (("ds1214-tp4-switch", "dspark") if model == self.deep_model
+                        else (f"tp{self.server.tp_size}", "dflash2"))
         forced = body["ignore_eos"]
         quality = not forced and ct == 256
         quality_index = n - (1 if scenario == "quality-only" else 27)
@@ -868,7 +880,8 @@ def read_sse_stream(raw_lines, **options):
             result["interval"] = tuple(map(float, interval.split(",")))
     return result
 ''')
-        self.write("DESIGN.md", "# Design\n")
+        self.design_doc = next(path for path in ci_gate.DOCUMENTATION if Path(path).stem == "DESIGN")
+        self.write(self.design_doc, "# Design\n")
         self.write("bench/results/validate.py", "")
         for test in ("bench/results/test_validate.py", "scripts/test_ci_gate.py"):
             self.write(test, "import unittest\nclass T(unittest.TestCase):\n    def test(self): pass\n")
@@ -915,11 +928,13 @@ def read_sse_stream(raw_lines, **options):
         self.write(name, text)
         self.commit()
 
-    def serve(self, *, scenario="equal", deep=False, topology="switch"):
+    def serve(self, *, scenario="equal", deep=False, topology="switch", tp_size=None, saguaro=False):
         server = ThreadingHTTPServer(("127.0.0.1", 0), FakeServer)
         server.model = FakeServer.deep_model if deep else FakeServer.model
         server.scenario = scenario
         server.topology = topology
+        server.tp_size = (4 if deep else 1) if tp_size is None else tp_size
+        server.saguaro = saguaro
         server.arrival_lock = threading.Lock()
         server.arrivals = 0
         server.waves = [threading.Barrier(n) for n in (2, 2, 4)]
@@ -928,17 +943,22 @@ def read_sse_stream(raw_lines, **options):
         self.addCleanup(server.shutdown)
         return ["--url", f"http://127.0.0.1:{server.server_port}"]
 
-    def speed(self, slow=1.0, *, deep=False, topology="switch", **commits):
+    def speed(self, slow=1.0, *, deep=False, topology="switch", tp_size=1, **commits):
         """Arguments with a measurement of main against HEAD."""
         built = {"base": self.git("rev-parse", "main"), "head": self.git("rev-parse", "HEAD"), **commits}
         path = self.tmp / "speed.json"
         data = sessions(built, slow)
         if deep:
             for session in data:
-                session.update(model=FakeServer.deep_model, tp_size=4, topology=topology,
+                session.pop("saguaro")
+                session.update(model=FakeServer.deep_model, tp_size=4, topology=topology, engram=True,
+                               weights_checkpoint="fixture-1214",
                                default_reasoning_effort="none", supported_reasoning_efforts=["none", "enabled"])
                 if topology is None:
                     del session["topology"]
+        else:
+            for session in data:
+                session["tp_size"] = tp_size
         path.write_text(json.dumps({"sessions": data}), encoding="utf-8")
         return ["--speed-file", str(path)]
 
@@ -1152,6 +1172,39 @@ def read_sse_stream(raw_lines, **options):
                 self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
                 self.assertIn("needs topology 'switch'", out)
 
+    def test_saguaro_cannot_count_as_plain_muse(self):
+        self.change()
+        for rank, worker in ((1, True), (2, True), (1, None)):
+            with self.subTest(rank=rank, saguaro=worker):
+                self.receipt.unlink(missing_ok=True)
+                self.assert_refused("needs saguaro false", *self.serve(tp_size=rank, saguaro=worker),
+                                    "--profile", f"muse{rank}", *self.speed())
+
+    def test_saguaro_cannot_count_in_speed_session(self):
+        self.change()
+        speed = self.speed()
+        path = Path(speed[1])
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["sessions"][-1]["saguaro"] = True
+        path.write_text(json.dumps(data), encoding="utf-8")
+        code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1", *speed)
+        self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
+        self.assertIn("base speed session", out)
+        self.assertIn("needs saguaro false", out)
+
+    def test_switch_speed_session_must_match_engram_and_checkpoint(self):
+        self.change()
+        for key, value in (("engram", False), ("weights_checkpoint", "fixture-1017"), ("weights_checkpoint", None)):
+            with self.subTest(key=key, value=value):
+                speed = self.speed(deep=True)
+                path = Path(speed[1])
+                data = json.loads(path.read_text(encoding="utf-8"))
+                data["sessions"][-1][key] = value
+                path.write_text(json.dumps(data), encoding="utf-8")
+                code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-switch", *speed)
+                self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
+                self.assertIn(f"{key} {value!r} differs from live /health", out)
+
     def test_switch_speed_session_context_must_match_live(self):
         self.change()
         speed = self.speed(deep=True)
@@ -1289,7 +1342,7 @@ def read_sse_stream(raw_lines, **options):
 
     def test_drama3_only_and_markdown(self):
         self.change("crates/drama3/src/engine.rs")
-        self.change("docs/speech.md")
+        self.change(next(path for path in ci_gate.DOCUMENTATION if Path(path).parent == Path("docs")))
         proof = ".github/spark-proofs/drama3.md"
         self.assert_scope("drama3-only", [], proof)
         self.change("crates/h3/block.cu")
@@ -1299,7 +1352,7 @@ def read_sse_stream(raw_lines, **options):
         self.change("crates/h3/build.rs")
         proof = ".github/spark-proofs/h3.md"
         self.assert_scope("h3-only", [], proof)
-        self.change("docs/film.md")
+        self.change(self.design_doc)
         trusted = self.tmp / "base_gate.py"
         trusted.write_text(self.git("show", "main:scripts/ci_gate.py") + "\n", encoding="utf-8")
         self.assert_scope("h3-only", [], proof, gate=trusted)
@@ -1307,7 +1360,7 @@ def read_sse_stream(raw_lines, **options):
 
     def test_h3_mixed_changes_stay_shared(self):
         for path in ("crates/kernels/old.cu", "Cargo.lock", "Cargo.toml", "scripts/eval_broad.py",
-                     "crates/new_crate/src/lib.rs", "bench/results/v1.json"):
+                     "crates/new_crate/src/lib.rs", "bench/results/v1.json", "bench/TESTING_PROTOCOL.md"):
             with self.subTest(path=path):
                 self.git("reset", "-q", "--hard", "main")
                 self.change("crates/h3/block.cu")
@@ -1360,11 +1413,64 @@ def read_sse_stream(raw_lines, **options):
         self.assert_scope("shared", BOTH)
 
     def test_scope_gate_installation_cannot_reduce_old_base_requirements(self):
-        self.git("rm", "spark-tiers.toml")
+        policy = (ROOT / "spark-tiers.toml").read_text(encoding="utf-8")
+        self.git("checkout", "--orphan", "pre-install")
+        (self.repo / "spark-tiers.toml").unlink()
+        self.commit()
+        self.change("spark-tiers.toml", policy)
+        result = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed(base=self.git("rev-parse", "HEAD^")),
+                               base="HEAD^")
+        code, out, receipt = result
+        self.assertEqual((code, receipt["required_models"]), (0, BOTH), out)
+        self.assertIn("first installation: profile definitions from this change, to be confirmed by the reviewer", out)
+
+    def test_existing_profile_name_cannot_change_topology(self):
+        path = "spark-tiers.toml"
+        policy = (self.repo / path).read_text(encoding="utf-8")
+        self.change(path, policy.replace('topology = "switch"', 'topology = "ring"'))
+        self.assert_refused("profile 'deep4-switch' changed definition")
+
+    def test_new_tier_winner_does_not_replace_base_proof(self):
+        path = "spark-tiers.toml"
+        policy = (self.repo / path).read_text(encoding="utf-8")
+        original = policy.split('[tiers."4"]\n', 1)[1].split('[tiers."8"]', 1)[0]
+        replacement = ('status = "ready"\nmodel = "muse"\nsetup = "Muse alternative TP4"\n'
+                       'crate = "crates/engine"\npackage = "fuego"\nprofile = "muse4-candidate"\n'
+                       'model_id = "muse-glimmer-1.5-30b-nvfp4"\ntopology_source = "fixed"\n')
+        self.change(path, policy.replace(original, replacement + "\n"))
+        scope = self.scope()
+        self.assertEqual(scope["required_profiles"], ["muse1", "deep4-switch", "muse4-candidate"])
+        code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-switch", *self.speed(deep=True))
+        self.assertEqual((code, receipt["verified_profiles"]), (0, ["deep4-switch"]), out)
+        self.assertIn("muse4-candidate", receipt["pending_maintainer_profiles"])
+        self.assertEqual(receipt["profile_sources"]["deep4-switch"], "trusted base")
+        self.assertEqual(receipt["profile_sources"]["muse4-candidate"], "defined by this change")
+        code, out, receipt = self.run_gate(*self.serve(tp_size=4), "--profile", "muse4-candidate",
+                                           *self.speed(tp_size=4))
+        self.assertEqual((code, receipt["verified_profiles"]), (0, ["muse4-candidate"]), out)
+        self.assertIn("deep4-switch", receipt["pending_maintainer_profiles"])
+
+    def test_reopening_tier_does_not_remove_base_profile(self):
+        path = "spark-tiers.toml"
+        policy = (self.repo / path).read_text(encoding="utf-8")
+        original = policy.split('[tiers."4"]\n', 1)[1].split('[tiers."8"]', 1)[0]
+        self.change(path, policy.replace(original, 'status = "open"\n\n'))
+        self.assertEqual(self.scope()["required_profiles"], ["muse1", "deep4-switch"])
+        code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-switch", *self.speed(deep=True))
+        self.assertEqual((code, receipt["verified_profiles"]), (0, ["deep4-switch"]), out)
+
+    def test_damaged_base_is_not_a_first_installation(self):
+        path = "spark-tiers.toml"
+        correct = (self.repo / path).read_text(encoding="utf-8")
+        self.main_change(path, "this is not valid TOML\n")
+        self.git("merge", "-q", "--no-edit", "main")
+        self.change(path, correct)
+        self.assert_refused("cannot read the scope policy")
+        self.git("rm", path)
         self.commit()
         self.git("branch", "-f", "main", "HEAD")
-        self.change("spark-tiers.toml", (ROOT / "spark-tiers.toml").read_text(encoding="utf-8"))
-        self.assert_scope("shared", BOTH)
+        self.change(path, correct)
+        self.assert_refused("missing on the trusted base after installation")
 
     def test_scope_requires_two_sparks_only_for_configured_network_or_split(self):
         cases = (
@@ -1372,13 +1478,13 @@ def read_sse_stream(raw_lines, **options):
             ("crates/model/src/deepseek_v41.rs", ["muse1", "deep4-switch"]),
             ("crates/engine/src/server.rs", ["muse1", "muse2", "deep4-switch"]),
             ("crates/engine/src/main.rs", ["muse1", "muse2", "deep4-switch"]),
-            ("crates/engine/src/cli.rs", ["muse1", "deep4-switch"]),
+            ("crates/engine/src/cli.rs", ["muse1", "muse2", "deep4-switch"]),
             ("crates/engine/src/cli/tests.rs", ["muse1", "deep4-switch"]),
             ("crates/model/src/muse.rs", ["muse1", "muse2"]),
             ("crates/model/src/tp.rs", ["muse1", "muse2", "deep4-switch"]),
             ("crates/engine/src/saguaro.rs", ["muse1", "muse2"]),
             ("crates/rdma/src/lib.rs", ["muse1", "muse2", "deep4-switch"]),
-            ("README.md", []),
+            (self.design_doc, []),
             ("bench/test_engine_contract.py", ["muse1"]),
         )
         for path, profiles in cases:
@@ -1679,13 +1785,20 @@ def read_sse_stream(raw_lines, **options):
         self.carry(proven, valid=False, reason="crates/h3 entry changed in spark-tiers.toml")
 
     def test_docs_only_change_does_not_require_sparks(self):
-        for path in (".github/review-policy.md", "DESIGN.md", "CONTRIBUTING.md", "bench/notes.md"):
+        for path in (self.design_doc, *sorted(p for p in ci_gate.DOCUMENTATION if p.startswith("bench/"))):
             self.change(path, "# Editorial revision\n")
             result = self.scope()
             self.assertEqual((result["scope"], result["required_profiles"], result["required_crate_proofs"]),
                              ("non-engine", [], []), result)
         self.change("crates/h3/block.cu")
         self.assert_scope("h3-only", [], ".github/spark-proofs/h3.md")
+
+    def test_new_reader_removes_documentation_exemption(self):
+        self.change("crates/h3/block.cu")
+        self.change(self.design_doc)
+        self.assert_scope("h3-only", [], ".github/spark-proofs/h3.md")
+        self.change(".github/workflows/doc.yml", f"run: cat {self.design_doc}\n")
+        self.assert_scope("shared", BOTH)
 
     def test_crate_proof_counts_dependency_contract(self):
         self.write("crates/bundle/Cargo.toml", '[package]\nname = "fuego-bundle"\n')

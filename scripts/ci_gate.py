@@ -15,6 +15,23 @@ V1_PATH = Path(__file__).resolve().parents[1] / "bench/results/v1.json"
 DEFAULT_MAX_DROP_PCT = 2.0
 
 TIERS = "spark-tiers.toml"
+RESULTS = "bench/results/v1.json"
+FIRST_INSTALL = "first installation: profile definitions from this change, to be confirmed by the reviewer"
+DOCUMENTATION = frozenset({
+    ".omp/skills/fleet/references/builder-threads.md",
+    ".omp/skills/fleet/references/macos-onboarding.md",
+    ".omp/skills/fleet/references/main-inbox.md",
+    ".omp/skills/fleet/references/onboarding.md",
+    ".omp/skills/fleet/references/orca-restart.md",
+    ".omp/skills/fleet/references/pr-create-recovery.md",
+    ".omp/skills/fleet/references/quota-and-park.md",
+    ".omp/skills/fleet/references/retirement-and-recovery.md",
+    ".omp/skills/fleet/templates/new-project/docs/decision-rights.md",
+    "bench/results/SCHEMA.md",
+    "bench/results/runs/deep4-switch/ERRATUM.md",
+    "DESIGN.md",
+    "docs/decision-rights.md",
+})
 GATE_FILES = {
     "scripts/ci_spark.sh",
     "scripts/ci_gate.py",
@@ -67,21 +84,25 @@ def tier_policy(policy):
              if policy["tiers"][key]["status"] != "open"}
     for key, tier in tiers.items():
         if tier["status"] != "ready" or not all(isinstance(tier[field], str) and tier[field]
-                                                for field in ("model", "crate", "package", "profile", "setup")):
+                                                for field in ("model", "crate", "package", "profile", "setup", "model_id")):
             raise ValueError(f"invalid Spark tier {key}")
+        if (int(key) < 1 or tier.get("topology_source") not in (None, "fixed")
+                or (int(key) > 1 and tier.get("topology_source") != "fixed"
+                    and not (isinstance(tier.get("topology"), str) and tier["topology"]))):
+            raise ValueError(f"invalid run settings for Spark tier {key}")
     if not tiers or len({tier["profile"] for tier in tiers.values()}) != len(tiers):
         raise ValueError("the Spark tier policy needs distinct active profiles")
     return tiers, policy["shared_crate_exceptions"], policy["crate_proofs"]
 
 
-def git(*args, input=None):
+def git(*args, input=None, allow_no_match=False):
     r = subprocess.run(
         ["git", "--no-replace-objects", "--literal-pathspecs", *args],
         # Older Git may still attempt a lazy fetch; deny every transport there too.
         env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
         input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
-    if r.returncode != 0:
+    if r.returncode != 0 and not (allow_no_match and r.returncode == 1):
         raise GateError(f"git {' '.join(args)}: {os.fsdecode(r.stderr).strip()}")
     return os.fsdecode(r.stdout)
 
@@ -216,8 +237,14 @@ def local_crates(head, crate, *, check_targets=False, manifests=None, verify_nam
     return seen
 
 
-def is_documentation(path):
-    return path.endswith(".md") and not path.startswith(("crates/", ".github/spark-proofs/"))
+def documentation_readers(path, *, commit=None):
+    # This includes tests, scripts, workflows and build inputs, without relying
+    # on language extensions. Ignore prose and the declaration in this gate.
+    tree = (commit,) if commit else ()
+    refs = git("grep", "-l", "-z", "-I", "-F", "-e", PurePosixPath(path).name, *tree, "--",
+               allow_no_match=True).split("\0")
+    paths = (ref.removeprefix(commit + ":") if commit else ref for ref in refs if ref)
+    return [p for p in paths if p != SCOPE_GATE and not p.endswith(".md")]
 
 
 def changed_paths(base, head):
@@ -375,6 +402,8 @@ def compare_inputs(base, head, files, policy, proof_hits):
         raise ValueError("selected workspace membership changed")
     # Count registered crate changes, but retain the existing both-model fallback
     # when more than one proof or mixed isolated/non-isolated work is required.
+    docs = set(files) & DOCUMENTATION
+    docs = {path for path in docs if not any(documentation_readers(path, commit=commit) for commit in commits)}
     isolated = None
     if proof_hits:
         if len(proof_hits) != 1:
@@ -382,7 +411,7 @@ def compare_inputs(base, head, files, policy, proof_hits):
         name, entry = next(iter(proof_hits.items()))
         crate = entry["crate"]
         if (any(under(path, crate) for path in local) or not all(
-                under(path, crate) or path in BUILD_FILES or is_documentation(path) for path in files)):
+                under(path, crate) or path in BUILD_FILES or path in docs for path in files)):
             raise ValueError(f"mixed changes or selected dependency for {crate}")
         committed_manifest(head, crate)
         isolated = (name, entry["proof"])
@@ -407,8 +436,8 @@ def compare_inputs(base, head, files, policy, proof_hits):
             owners.intersection_update(exceptions.get(path, owners))
             affected.update(owners)
             reasons.append(path)
-        elif not (path in BUILD_FILES or is_documentation(path) or path == ".gitignore"
-                  or path.startswith(("bench/", ".omp/", ".github/workflows/"))
+        elif not (path in BUILD_FILES or path in docs or path == ".gitignore"
+                  or (not path.endswith(".md") and path.startswith(("bench/", ".omp/", ".github/workflows/")))
                   or path == "scripts/eval_broad.py" or any(under(path, folder) for folder in known_members)
                   or (isolated and under(path, proof_hits[isolated[0]]["crate"]))):
             raise ValueError(f"unclassified path: {path}")
@@ -452,6 +481,60 @@ def classify_commits(base, head, files, policy):
     return result
 
 
+def profile_definition(key, tier):
+    return {**{field: tier[field] for field in ("model", "crate", "package", "setup", "model_id")},
+            "sparks": int(key), "topology": tier.get("topology"), "topology_source": tier.get("topology_source")}
+
+
+def active_profiles(tiers):
+    return {tier["profile"]: profile_definition(key, tier) for key, tier in tiers.items()}
+
+
+def registry_profiles(policy, active, speed):
+    models = {rule["model"]: rule["model_id"] for rule in active.values()}
+    auxiliary = policy.get("auxiliary_profiles", {})
+    profiles = {}
+    for name, result in speed.items():
+        family = {"deep": "deepseek"}.get(result["model"], result["model"])
+        if family in models and (result.get("decode") or {}).get("code_python"):
+            opt = auxiliary.get(name, {})
+            profiles[name] = {
+                "model": family, "model_id": models[family], "sparks": result["sparks"],
+                "topology": result.get("topology"), "topology_source": opt.get("topology_source"),
+            }
+    return profiles | active
+
+
+def attach_profiles(decision, policy, tiers, speed, proposed, first_install):
+    active = active_profiles(tiers)
+    baseline = registry_profiles(policy, active, speed)
+    definitions = dict(baseline)
+    sources = {}
+    required = decision["required_profiles"]
+    if first_install:
+        families = {{"deep": "deepseek"}.get(r["model"], r["model"]) for r in speed.values()
+                    if (r.get("decode") or {}).get("code_python")}
+        if not families or not families <= set(decision["required_models"]):
+            raise ValueError("first installation must retain every legacy text model")
+        sources.update(dict.fromkeys(definitions, FIRST_INSTALL))
+    elif proposed is not None:
+        for name, rule in proposed.items():
+            existing = baseline.get(name)
+            if existing is not None and any(rule[key] != value for key, value in existing.items()):
+                raise ValueError(f"profile {name!r} changed definition; choose a new profile name")
+            if name not in active:
+                definitions[name] = rule
+                sources[name] = "defined by this change"
+        # A replaced or newly open slot must still prove its old setup, even
+        # when the old tier normally only runs on a network or split change.
+        required.extend(name for name in active if name not in proposed and name not in required)
+        required.extend(name for name in proposed if name not in active)
+    decision["required_models"] = list(dict.fromkeys(definitions[name]["model"] for name in required))
+    decision["profile_models"].update({name: definitions[name]["model"] for name in required})
+    decision["profile_definitions"] = definitions
+    decision["profile_sources"] = {name: sources.get(name, "trusted base") for name in definitions}
+
+
 def diff_scope(base, *, head=None):
     try:
         base_commit = git("rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").strip()
@@ -463,16 +546,24 @@ def diff_scope(base, *, head=None):
     if not files:
         raise GateError(f"no committed changes between {base!r} and HEAD; pass --base <ref> to name what this run must prove")
     try:
-        installed = bool(git("ls-tree", "--full-tree", base_commit, "--", TIERS))
-        # While first installing this rule the old trusted gate is authoritative.
-        # The new receipt can describe the new tiers but may never grant relief.
-        policy = tier_policy(tomllib.loads(committed_file(base_commit if installed else head, TIERS)))
-        if not installed or merge_base != base_commit or (
+        first_install = not git("ls-tree", "--full-tree", base_commit, "--", TIERS)
+        if first_install and (git("rev-parse", "--is-shallow-repository").strip() != "false"
+                              or git("rev-list", "-1", "--full-history", base_commit, "--", TIERS)):
+            raise ValueError(f"{TIERS} missing on the trusted base after installation, or its history is incomplete")
+        raw_policy = tomllib.loads(committed_file(head if first_install else base_commit, TIERS))
+        policy = tier_policy(raw_policy)
+        speed = json.loads(committed_file(base_commit, RESULTS))["speed"]
+        if first_install or merge_base != base_commit or (
                 committed_file(base_commit, SCOPE_GATE) != Path(__file__).read_text(encoding="utf-8")):
-            decision = scope_result(policy[0], files, policy[0], reason="trusted current base policy unavailable")
+            decision = scope_result(policy[0], files, policy[0],
+                                    reason=FIRST_INSTALL if first_install else "trusted current base policy unavailable")
             decision["required_crate_proofs"] = [entry["proof"] for entry in changed_proofs(policy[2], files).values()]
         else:
             decision = classify_commits(base_commit, head, files, policy)
+        proposed = None
+        if not first_install and TIERS in files:
+            proposed = active_profiles(tier_policy(tomllib.loads(committed_file(head, TIERS)))[0])
+        attach_profiles(decision, raw_policy, policy[0], speed, proposed, first_install)
     except SCOPE_ERRORS as e:
         raise GateError(f"cannot read the scope policy; require all models: {e}") from None
     return {**decision, "base": base, "base_commit": base_commit, "merge_base": merge_base}
@@ -582,24 +673,6 @@ def model_family(model_id):
     return next((fam for fam in ("deepseek", "muse") if fam in model_id.lower()), "")
 
 
-def load_profiles():
-    speed = json.loads(V1_PATH.read_text(encoding="utf-8"))["speed"]
-    policy = tomllib.loads((V1_PATH.parents[2] / TIERS).read_text(encoding="utf-8"))
-    tiers, _, _ = tier_policy(policy)
-    auxiliary = policy.get("auxiliary_profiles", {})
-    active = {tier["profile"]: {"sparks": int(key), **tier} for key, tier in tiers.items()}
-    models = {tier["model"]: tier["model_id"] for tier in tiers.values()}
-    profiles = {}
-    for name, result in speed.items():
-        family = {"deep": "deepseek"}.get(result["model"], result["model"])
-        if family in models and (result.get("decode") or {}).get("code_python"):
-            profiles[name] = {
-                "model_id": models[family], "sparks": result["sparks"],
-                "topology": result.get("topology"), **auxiliary.get(name, {}),
-            }
-    return profiles | active
-
-
 def check_profile(profile, profiles):
     if profile and profile not in profiles:
         raise GateError(f"unknown --profile {profile!r}; choose one of: {', '.join(sorted(profiles))}")
@@ -607,10 +680,12 @@ def check_profile(profile, profiles):
 
 SERVER_FIELDS = ("model", "tp_size", "topology", "max_model_len",
                  "default_reasoning_effort", "supported_reasoning_efforts")
+OPTIONAL_SERVER_FIELDS = ("saguaro", "engram", "weights_checkpoint")
 
 
 def server_observation(health):
-    return {key: health.get(key) for key in SERVER_FIELDS}
+    return {**{key: health.get(key) for key in SERVER_FIELDS},
+            **{key: health[key] for key in OPTIONAL_SERVER_FIELDS if key in health}}
 
 
 def check_server(profile, profiles, health, *, source="/health"):
@@ -624,6 +699,10 @@ def check_server(profile, profiles, health, *, source="/health"):
             f"--profile {profile} needs {model} with tp_size {sparks}, "
             f"but {source} reports model {health.get('model')!r} with tp_size {health.get('tp_size')!r}"
         )
+    # The Muse protocol always advertises its optional extra worker. The
+    # DeepSeek protocol has no Saguaro path and omits the field.
+    if (model_family(model) == "muse" or "saguaro" in health) and health.get("saguaro") is not False:
+        raise GateError(f"--profile {profile} needs saguaro false, but {source} reports {health.get('saguaro')!r}")
     expected, seen = rule.get("topology"), health.get("topology")
     if sparks == 1:
         topology = "not applicable (one Spark)"
@@ -660,11 +739,11 @@ def get_json(url, path):
         raise GateError(f"cannot read {url}{path}: {type(e).__name__}") from None
 
 
-def preflight(url, profile, skip_regression, max_drop_pct, server_out):
+def preflight(scope, url, profile, skip_regression, max_drop_pct, server_out):
     """Return the served model id and write the observed profile inputs."""
     if not (math.isfinite(max_drop_pct) and max_drop_pct >= 0):
         raise GateError("--max-drop-pct must be a finite number >= 0")
-    profiles = load_profiles()
+    profiles = scope["profile_definitions"]
     check_profile(profile, profiles)
     served = {}
     model = ""
@@ -725,8 +804,12 @@ def report(a):
     scope = json.loads(a.scope)
     gates = read_gates(a.gates)
     server = json.loads(Path(a.server_file).read_text(encoding="utf-8"))
-    v = verdict(scope["required_profiles"], gates, a.profile if a.model else "", a.dirty,
-                primary=scope["primary_profile"])
+    profile = a.profile if a.model else ""
+    if profile:
+        if a.model != server.get("model"):
+            raise GateError("the receipt model differs from live /health")
+        check_server(profile, scope["profile_definitions"], server)
+    v = verdict(scope["required_profiles"], gates, profile, a.dirty, primary=scope["primary_profile"])
 
     def models(profiles):
         return list(dict.fromkeys(scope["profile_models"][profile] for profile in profiles))
@@ -757,6 +840,8 @@ def report(a):
         "model": a.model or None,
         "profile": a.profile or None,
         "server_profile": server or None,
+        "profile_definitions": {name: scope["profile_definitions"][name] for name in scope["required_profiles"]},
+        "profile_sources": {name: scope["profile_sources"][name] for name in scope["required_profiles"]},
         "registry_and_validator": show("registry"),
         "cargo_test": show("cargo"),
         "engine_contract_suite": show("contract"),
@@ -791,6 +876,8 @@ def report(a):
     print(f"- Live Contract Suite (`bench/test_engine_contract.py`): `{show('contract')}` (model: `{a.model or 'n/a'}`)")
     if server.get("topology_check"):
         print(f"- Server topology: {server['topology_check']}")
+    if profile:
+        print(f"- Profile definition: {scope['profile_sources'][profile]}")
     print(f"- Exact AR Parity: `{show('parity')}`")
     print(f"- Decode Speed Check: `{show('speed')}`" + (f" (non-default `--max-drop-pct {a.max_drop_pct:g}`)" if custom_drop else ""))
     print(f"- SparkModelBench Protocol 4: `{show('sparkmodelbench')}`")
@@ -845,7 +932,7 @@ def main():
             print(json.dumps(result))
             return 0 if result["status"] == "VALID" else 1
         elif a.cmd == "preflight":
-            print(preflight(a.url, a.profile, a.skip_regression, a.max_drop_pct, a.server_out))
+            print(preflight(json.loads(a.scope), a.url, a.profile, a.skip_regression, a.max_drop_pct, a.server_out))
         else:
             return report(a)
     except GateError as e:

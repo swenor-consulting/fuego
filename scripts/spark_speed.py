@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "bench"), str(ROOT / "scripts")]
 from ci_gate import (DEFAULT_MAX_DROP_PCT, GateError, check_generation, check_reply, check_server,  # noqa: E402
-                     git, load_profiles, model_family, server_observation)
+                     git, model_family, OPTIONAL_SERVER_FIELDS, server_observation)
 from ds1214_head_to_head import WORKLOADS, sse_chat  # noqa: E402
 from sse_reader import detect_model_info, http_open, loads_strict_json, read_sse_stream, strict_json_error_kind  # noqa: E402
 
@@ -468,15 +468,15 @@ def main():
                 if not a.server_file:
                     raise GateError("gate speed comparison needs --server-file with the live profile")
                 live = loads_strict_json(Path(a.server_file).read_text(encoding="utf-8"))
-                profiles = load_profiles()
+                profiles = scope["profile_definitions"]
                 for s in sessions:
                     source = f"{s['build']} speed session"
                     check_server(a.profile, profiles, s, source=source)
                     if "topology" not in s:
                         raise GateError(f"{source} did not record topology; make a new speed receipt")
-                    for key in ("max_model_len", "default_reasoning_effort", "supported_reasoning_efforts"):
-                        if s[key] != live[key]:
-                            raise GateError(f"{source} {key} {s[key]!r} differs from live /health {live[key]!r}")
+                    for key in ("max_model_len", "default_reasoning_effort", "supported_reasoning_efforts", *OPTIONAL_SERVER_FIELDS):
+                        if (key in s) != (key in live) or type(s.get(key)) is not type(live.get(key)) or s.get(key) != live.get(key):
+                            raise GateError(f"{source} {key} {s.get(key)!r} differs from live /health {live.get(key)!r}")
             expected = {"base": scope["merge_base"], "head": a.commit}
             status, detail = compare(sessions, a.max_drop_pct, expected, scope["scope"] in ("gate-scripts", "non-engine"))
             print("speed", status, detail, sep="\t")

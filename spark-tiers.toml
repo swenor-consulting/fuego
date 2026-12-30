@@ -30,6 +30,8 @@ requires_on = [
     # Rank control stays in the launcher until slice 7; serving also sends rank commands.
     "crates/engine/src/main.rs",
     "crates/engine/src/server.rs",
+    # The launcher obtains the rail device and address defaults here until slice 7.
+    "crates/engine/src/cli.rs",
 ]
 
 [tiers."4"]
