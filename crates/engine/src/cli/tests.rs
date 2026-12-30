@@ -469,6 +469,7 @@ fn default_bind_and_exposure_depend_on_the_listener_address() {
         ),
         ("0.0.0.0:8080", all, Some(warning)),
         ("[::]:8080", all, Some(warning)),
+        ("[::ffff:0.0.0.0]:8080", all, Some(warning)),
         ("10.254.253.252:8080", one, Some(warning)),
         ("[fd00::254]:8080", one, Some(warning)),
         ("[::ffff:10.254.253.252]:8080", one, Some(warning)),
@@ -480,6 +481,138 @@ fn default_bind_and_exposure_depend_on_the_listener_address() {
         }
     }
     assert!(failures.is_empty(), "unexpected startup log: {failures:?}");
+}
+
+#[tokio::test]
+async fn http_preflight_accepts_ipv4_spellings_that_can_bind() {
+    // Port zero exercises the same address resolution without reserving a fixed port.
+    for host in ["127.0.0.01", "127.1", "127.0.1", "2130706433"] {
+        let address = format!("{host}:0");
+        let listener = tokio::net::TcpListener::bind(address.as_str()).await.unwrap();
+        assert_eq!(listener.local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+
+        let address = format!("{host}:8080");
+        for mode in ["serve", "serve-ds1214"] {
+            starts(&[mode, "--http-bind", &address], |cfg| {
+                assert_eq!(cfg.http_bind, Some(address.as_str()));
+            });
+        }
+    }
+}
+
+#[test]
+fn http_preflight_refuses_invalid_numeric_ipv4_and_keeps_hostnames() {
+    for mode in ["serve", "serve-ds1214"] {
+        for invalid in [
+            "127.16777216:8080",
+            "127.0.0.08:8080",
+            "127.0.0.09:8080",
+            "256.0.0.1:8080",
+            "127.0.0.1.:8080",
+            "127..1:8080",
+            "127.0.0.0.1:8080",
+            "4294967296:8080",
+        ] {
+            let err = rejected_with(
+                &[mode, "--http-bind", invalid],
+                |_| None,
+                "invalid value for \"--http-bind\": expected an IP address or hostname with a numeric port",
+            );
+            assert!(!err.contains(invalid));
+        }
+        let hostname = "example.invalid.:8080";
+        starts(&[mode, "--http-bind", hostname], |cfg| {
+            assert_eq!(cfg.http_bind, Some(hostname));
+        });
+    }
+}
+
+#[test]
+fn bench1_rejects_prompts_larger_than_its_draft_scratch_before_start() {
+    let fits = "1,".repeat(1023) + "1";
+    starts(&["bench1", "--prompt", &fits], |cfg| {
+        assert_eq!(cfg.prompt.len(), 1024);
+    });
+    for len in [1025, 4097] {
+        let oversized = "1,".repeat(len - 1) + "1";
+        for args in [
+            &["bench1", "--prompt", oversized.as_str(), "--tokens", "1"][..],
+            &["bench1", oversized.as_str(), "--tokens", "1"],
+        ] {
+            let err = rejected_with(args, |_| None, "\"--prompt\": exceeds 1024 token limit");
+            assert!(!err.contains(&oversized));
+        }
+    }
+}
+
+#[test]
+fn bench1_generation_reserves_space_for_a_full_verification_block() {
+    let prompt = "1,".repeat(1023) + "1";
+    starts(&["bench1", "--prompt", &prompt, "--tokens", "3058"], |cfg| {
+        assert_eq!(cfg.n_gen, 3058);
+    });
+    for tokens in ["3059", &usize::MAX.to_string()] {
+        rejected_with(
+            &["bench1", "--prompt", &prompt, "--tokens", tokens],
+            |_| None,
+            "\"--prompt\" and \"--tokens\" exceed the 4096-position context",
+        );
+    }
+}
+
+#[test]
+fn muse_start_requires_space_for_the_startup_graph() {
+    rejected_with(
+        &["serve", "--tp", "2", "--max-seq", "1"],
+        |_| None,
+        "\"--max-seq\": startup requires at least 17 tokens",
+    );
+    for args in [
+        &["serve", "--tp", "2"][..],
+        &["serve"],
+        &["serve", "--tp", "3"],
+        &["serve", "--tp", "4"],
+        &["tp2", "--rank", "1"],
+        &["tp3", "--rank", "2"],
+        &["tp4", "--rank", "3"],
+    ] {
+        let mut args = args.to_vec();
+        args.extend(["--max-seq", "16"]);
+        rejected_with(
+            &args,
+            |_| None,
+            "\"--max-seq\": startup requires at least 17 tokens",
+        );
+        *args.last_mut().unwrap() = "17";
+        starts(&args, |cfg| assert_eq!(cfg.max_seq, 17));
+    }
+
+    // DeepSeek has no Muse startup graph or fixed parity prompt.
+    for mode in ["ds1214-tp4", "serve-ds1214"] {
+        starts(&[mode, "--max-seq", "1"], |cfg| assert_eq!(cfg.max_seq, 1));
+    }
+}
+
+#[test]
+fn ranked_muse_help_describes_the_coordinator_and_each_transport() {
+    for (mode, transport) in [
+        ("tp2", "RDMA: rank 0 listens at --addr/--port; rank 1 connects."),
+        ("tp3", "RDMA: rank 0 is the hub; FUEGO_HUB_IP1 and FUEGO_HUB_IP2 select its link addresses."),
+        ("tp4", "RDMA: switch full mesh; FUEGO_TP4_IPS supplies the rank IP list."),
+    ] {
+        let (status, out, err) = invoke(&[mode, "--help"], |_| None, no_start);
+        assert_eq!(status, 0, "{err}");
+        for expected in [
+            "Positional TOKEN_IDS and the prompt and generation options require --rank 0.",
+            "--prompt TOKEN_IDS  Comma-separated token IDs (rank 0 only)",
+            "--tokens, --n-gen N  Positive generation token count (rank 0 only)",
+            "--draft-dir PATH  Draft model directory (used by rank 0; overrides FUEGO_DRAFT_DIR)",
+            "--max-seq N  Maximum sequence length (at least 17 for startup)",
+            transport,
+        ] {
+            assert!(out.contains(expected), "{mode} help missing {expected:?}");
+        }
+    }
 }
 
 #[test]

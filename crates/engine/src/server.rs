@@ -3407,7 +3407,9 @@ pub fn run_http_server(
             .route("/tokenize", post(handle_tokenize))
             .with_state(state);
 
-        let listener = tokio::net::TcpListener::bind(http_bind).await.expect("bind HTTP");
+        let listener = tokio::net::TcpListener::bind(http_bind)
+            .await
+            .expect("--http-bind: could not bind HTTP listener");
         let (endpoint, warning) =
             crate::cli::http_listener_start(listener.local_addr().expect("HTTP listener address"));
         println!(

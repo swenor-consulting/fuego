@@ -257,9 +257,15 @@ pub fn send_batch_ctrl(
     send_ctrl_target(target, &c);
 }
 
+const BENCH1_MAX_SEQ: usize = 4096;
+const BENCH1_MAX_PROMPT: usize = 1024;
+const BENCH1_TREE_TOKENS: usize = 16;
+
 fn run_bench1(model_dir: &str, draft_dir: &str, prompt: &[u32], n_gen: usize) {
-    let mut target = MuseGlimmerRunner::load(model_dir, 4096, 1024).expect("load target");
-    let mut drafter = DFlash2Runner::load(draft_dir, 4096, 1024).expect("load dflash2");
+    let mut target =
+        MuseGlimmerRunner::load(model_dir, BENCH1_MAX_SEQ, BENCH1_MAX_PROMPT).expect("load target");
+    let mut drafter =
+        DFlash2Runner::load(draft_dir, BENCH1_MAX_SEQ, BENCH1_MAX_PROMPT).expect("load dflash2");
     target.capture_t1_graph();
     target.capture_t16_block_graph();
     target.capture_t16_tree_graph();
@@ -367,8 +373,8 @@ fn run_bench1(model_dir: &str, draft_dir: &str, prompt: &[u32], n_gen: usize) {
     let t_tree = Instant::now();
     while tree_tokens.len() < n_gen {
         let (blk, _unary, ids) = drafter.draft_block_from_target(&target, cur_tok, kv_len, false);
-        let mut tokens = Vec::with_capacity(16);
-        let mut parents: Vec<Option<usize>> = Vec::with_capacity(16);
+        let mut tokens = Vec::with_capacity(BENCH1_TREE_TOKENS);
+        let mut parents: Vec<Option<usize>> = Vec::with_capacity(BENCH1_TREE_TOKENS);
         tokens.push(blk[0]);
         parents.push(None);
         for d in 1..=11 {
@@ -383,7 +389,7 @@ fn run_bench1(model_dir: &str, draft_dir: &str, prompt: &[u32], n_gen: usize) {
         let (res, path) = target.verify_tree_univer(&tree, kv_len as i32, 0.6, &mut rng_u01);
         let n_commit = path.len();
         let contig_len = path.iter().enumerate().take_while(|&(i, &n)| i == n).count().max(1);
-        drafter.ingest_context(target.d_dflash_feats.ptr, 16, contig_len, kv_len, target.stream);
+        drafter.ingest_context(target.d_dflash_feats.ptr, BENCH1_TREE_TOKENS, contig_len, kv_len, target.stream);
 
         for &tok in &res.accepted_tokens {
             if tree_tokens.len() < n_gen {
@@ -1323,7 +1329,7 @@ fn run_serve(
 
     let saguaro = if let Some((s_ip, s_port, s_d0, s_g0, s_d1, s_g1)) = saguaro_cfg {
         let sag = SaguaroClient::connect_server(s_ip, s_port, s_d0, s_g0, Some((s_d1, s_g1)))
-            .expect("Saguaro connect failed");
+            .expect("--saguaro-addr: Saguaro connect failed");
         println!("[serve] Connected to Dual-Drafter Saguaro worker on port {s_port} (address not logged)");
         Some(sag)
     } else {
