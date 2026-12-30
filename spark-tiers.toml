@@ -19,11 +19,9 @@ profile = "muse2"
 requires_on = [
     "crates/rdma/",
     "crates/model/src/tp.rs",
+    # Muse's split lives in this file until slice 5 separates the model.
     "crates/model/src/muse.rs",
     "crates/engine/src/saguaro.rs",
-    "crates/engine/src/main.rs",
-    "crates/engine/src/cli.rs",
-    "crates/engine/src/cli/",
 ]
 
 [tiers."4"]

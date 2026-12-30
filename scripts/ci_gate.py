@@ -272,7 +272,7 @@ def workspace_inputs(base_root, head_root):
         members.append(set(paths))
         remaining.append({**root, "workspace": {k: v for k, v in workspace.items() if k != "members"}})
     for key in sorted(remaining[0].keys() | remaining[1].keys()):
-        if remaining[0].get(key) != remaining[1].get(key):
+        if json.dumps(remaining[0].get(key), sort_keys=True) != json.dumps(remaining[1].get(key), sort_keys=True):
             raise ValueError(f"root Cargo.toml {key} settings changed")
     return members
 
