@@ -127,9 +127,11 @@ impl RdmaPeer {
             )
         };
         if raw.is_null() {
+            let side = if is_server { "server" } else { "client" };
+            let rails = if dev1.is_some() { 2 } else { 1 };
+            let gid1 = dev1.map_or(0, |(_, gid)| gid);
             return Err(format!(
-                "RDMA peer connect failed (server={}, ip={}:{}, dev0={})",
-                is_server, addr_ip, port, dev0
+                "RDMA peer connect failed ({side}, port={port}, rails={rails}, gid0={gid0}, gid1={gid1}; address and device names not shown)"
             ));
         }
         Ok(Self {
@@ -1043,6 +1045,60 @@ impl RdmaGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failing_connect_reports_transport_context_without_the_address() {
+        let address = "10.254.253.252";
+        let dev0 = "192.0.2.10";
+        let dev1 = "192.0.2.11";
+        let result = RdmaPeer::connect(false, address, 1, dev0, 3, Some((dev1, 4)), 64);
+        let Err(error) = result else {
+            panic!("connect succeeded with a nonexistent RDMA device");
+        };
+        for private_value in [address, dev0, dev1] {
+            assert!(!error.contains(private_value), "{error}");
+        }
+        for detail in [
+            "client",
+            "port=1",
+            "rails=2",
+            "gid0=3",
+            "gid1=4",
+            "address and device names not shown",
+        ] {
+            assert!(error.contains(detail), "{error}: missing {detail}");
+        }
+    }
+
+    #[test]
+    fn child_connect_does_not_log_private_device_names() {
+        if std::env::var_os("FUEGO_RDMA_CHILD").is_some() {
+            let _ = RdmaPeer::connect(
+                false,
+                "10.254.253.252",
+                1,
+                "192.0.2.10",
+                3,
+                Some(("192.0.2.11", 4)),
+                64,
+            );
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::child_connect_does_not_log_private_device_names",
+                "--nocapture",
+            ])
+            .env("FUEGO_RDMA_CHILD", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        for private_value in ["192.0.2.10", "192.0.2.11"] {
+            assert!(!stderr.contains(private_value), "{stderr}");
+        }
+    }
 
     #[test]
     fn test_adaptive_collective_selection() {
