@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{BufReader, Read, Write},
+    num::NonZeroUsize,
     ops::Range,
     os::unix::fs::OpenOptionsExt,
     path::Path,
@@ -45,8 +46,8 @@ fn dump(case_path: &str, sha: &str, out: &str, rank_pack: &[String]) -> Result<(
         _ => return Err("supply rank, pack, pack SHA-256 and manifest together".into()),
     };
     let case = BlockCaseMetadata::open(Path::new(case_path), sha).and_then(|case| {
-        if case.rows % world != 0 {
-            return Err(format!("capture row count must be divisible by {world}"));
+        if case.rows % WORLD != 0 {
+            return Err(format!("capture row count must be divisible by {WORLD}"));
         }
         Ok(case)
     });
@@ -72,24 +73,25 @@ fn dump(case_path: &str, sha: &str, out: &str, rank_pack: &[String]) -> Result<(
             check_block_pack(case, "check-ring")
         }
     }).and_then(|(case, pack)| prepare_dump(case, pack, &rows));
-    let failed_peer = if world == WORLD {
-        // Do not enter the hidden collective if a peer failed to bind its pack, read
-        // its captures or initialize its device buffers. Preserve our own local error.
-        let ready = exchange(&mut ring, &[u8::from(prepared.is_ok())]);
-        ready.iter().position(|status| *status != [1])
-    } else {
-        None
-    };
-    let (mut engine, ctx, case_pack_sha) = prepared?;
-    if let Some(peer) = failed_peer {
-        return Err(format!("rank {peer}: could not prepare check-ring dump"));
-    }
+    let (mut engine, ctx, case_pack_sha) = agreed(prepared, "prepare check-ring dump", |status| {
+        if world == WORLD { failed_rank(exchange(&mut ring, &status)) } else { None }
+    })?;
     engine.ring = ring;
     let layer = engine.weights.layers[0];
-    engine.run_layer(layer, &ctx)?;
-    let mut bytes = vec![0; local * ROW_BYTES];
-    engine.ws.hidden_a.download(&mut bytes)?;
-    finite(&bytes).map_err(|e| format!("rank {rank}: {e}"))?;
+    let peer_rows = NonZeroUsize::new(ctx.total_rows / WORLD).expect("validated four-rank row count");
+    let invalid_route = engine.run_ring_comparison_layer(layer, &ctx, peer_rows)?;
+    let local_output = if invalid_route {
+        Err(format!("rank {rank}: nonfinite router scores in check-ring dump"))
+    } else {
+        let mut bytes = vec![0; local * ROW_BYTES];
+        engine.ws.hidden_a.download(&mut bytes)
+            .and_then(|()| finite(&bytes).map_err(|e| e.to_string()))
+            .map(|()| bytes)
+            .map_err(|e| format!("rank {rank}: {e}"))
+    };
+    let bytes = agreed(local_output, "complete check-ring dump", |status| {
+        if world == WORLD { failed_rank(exchange(&mut engine.ring, &status)) } else { None }
+    })?;
     let header = header(rank, &identity);
     let prefix = if world == WORLD { &header[..] } else { &[] };
     write_output(out, |file| file.write_all(prefix).and_then(|_| file.write_all(&bytes)))?;
@@ -101,6 +103,23 @@ fn dump(case_path: &str, sha: &str, out: &str, rank_pack: &[String]) -> Result<(
     println!("case_sha256={sha} layer={layer_idx} rank={rank}/{world} rows={local} pack_sha256={pack_sha} sha256={}",
         std::str::from_utf8(&digest).expect("hex is ASCII"));
     Ok(())
+}
+
+// Even a failed rank reports to peers before returning. Successful ranks
+// cannot start the next phase or write a shard after a refused vote.
+fn agreed<T>(
+    local: Result<T, String>, action: &str, vote: impl FnOnce([u8; 1]) -> Option<usize>,
+) -> Result<T, String> {
+    let peer = vote([u8::from(local.is_ok())]);
+    let value = local?;
+    if let Some(rank) = peer {
+        return Err(format!("rank {rank}: could not {action}"));
+    }
+    Ok(value)
+}
+
+fn failed_rank(status: [[u8; 1]; WORLD]) -> Option<usize> {
+    status.iter().position(|&word| word != [1])
 }
 
 fn case_identity(rows: usize, sha: &str) -> CaseIdentity {
@@ -261,6 +280,30 @@ mod tests {
         }
         ranks[2] = INVALID_CASE;
         assert_eq!(agree_case(&ranks).unwrap_err(), "rank 2: invalid check-ring case");
+    }
+
+    #[test]
+    fn numerical_failure_refuses_every_ranks_output_before_writing() {
+        for failed in 0..WORLD {
+            let mut statuses = [[1]; WORLD];
+            statuses[failed] = [0];
+            for rank in 0..WORLD {
+                let output = if rank == failed { Err("nonfinite BF16 output".into()) } else { Ok(rank) };
+                let result = agreed(output, "complete check-ring dump", |status| {
+                    let mut ranks = statuses;
+                    ranks[rank] = status;
+                    failed_rank(ranks)
+                });
+                let expected = if rank == failed {
+                    "nonfinite BF16 output".into()
+                } else {
+                    format!("rank {failed}: could not complete check-ring dump")
+                };
+                assert_eq!(result, Err(expected));
+            }
+        }
+        let accepted = agreed(Ok(3), "complete check-ring dump", |status| failed_rank([status; WORLD]));
+        assert_eq!(accepted, Ok(3));
     }
 
     #[test]

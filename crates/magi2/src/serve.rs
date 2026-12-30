@@ -227,7 +227,7 @@ fn read_client_job(
     let audio_end = req.video_rows + req.audio_rows;
     if input.modality[..req.video_rows].iter().any(|&m| m != MOD_VIDEO)
         || input.modality[req.video_rows..audio_end].iter().any(|&m| m != MOD_AUDIO)
-        || input.modality[req.valid..].iter().any(|&m| m != MOD_TEXT)
+        || input.modality[audio_end..].iter().any(|&m| m != MOD_TEXT)
         || input.text.len() / TEXT_IN_CH != req.text_rows
     {
         return Err("modality does not match the request's video, audio, text or padding counts".into());
@@ -864,6 +864,39 @@ mod tests {
             assert_eq!(row[..48], [0.0; 48]);
             assert_eq!(row[48..], [1.0; 48]);
         }
+    }
+
+    #[test]
+    fn invalid_modality_layout_is_rejected_before_next_job_is_admitted() {
+        let latents = [0.0; 4 * LATENT_CH];
+        let text = [0.0; 2 * TEXT_IN_CH];
+        let mut coords = [0.0; 4 * COORD_CH];
+        for row in coords.chunks_exact_mut(COORD_CH).take(3) {
+            row[4..].fill(1.0);
+        }
+        let admit = |modality: [u8; 4], text_rows: usize| {
+            let req = SampleRequest { text_rows, ..sample_request() };
+            let mut frames = Vec::new();
+            write_msg(&mut frames, &serde_json::to_vec(&req).unwrap()).unwrap();
+            for tensor in [&latents[..], &text[..text_rows * TEXT_IN_CH], &coords[..]] {
+                write_msg(&mut frames, f32_to_bytes(tensor)).unwrap();
+            }
+            write_msg(&mut frames, &modality).unwrap();
+            read_client_job(&mut frames.as_slice(), 4, 4, AttentionTier::Exact)
+        };
+
+        // Match the declared text count and frame length to the tags so only the layout is invalid.
+        for modality in [
+            [MOD_VIDEO, MOD_AUDIO, MOD_VIDEO, MOD_TEXT],
+            [MOD_VIDEO, MOD_AUDIO, MOD_AUDIO, MOD_TEXT],
+            [MOD_VIDEO, MOD_AUDIO, MOD_TEXT, MOD_VIDEO],
+        ] {
+            assert_eq!(
+                admit(modality, 1).err().expect("invalid modality layout admitted"),
+                "modality does not match the request's video, audio, text or padding counts",
+            );
+        }
+        assert!(admit([MOD_VIDEO, MOD_AUDIO, MOD_TEXT, MOD_TEXT], 2).is_ok());
     }
 
     #[test]

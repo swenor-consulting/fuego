@@ -1,7 +1,7 @@
-//! Zero-Copy UMA GPU-Direct Bidirectional Dual-Rail 200 GbE RoCEv2 Ring All-to-All for 4-Ring Sparks!
+//! Bidirectional dual-rail RoCEv2 ring all-to-all for four Sparks.
 //!
 //! Registering `RdmaPeer`'s `tx_base`/`rx_base` via `spark_cuda_host_register` lets GB10's GPU
-//! copy straight into/out of RDMA buffers at 273 GB/s UMA speed with ZERO CPU staging copies!
+//! copy directly into and out of RDMA buffers without CPU staging.
 
 use crate::cuda_ffi::{cudaDeviceSynchronize, cudaMemcpy, cudaMemcpyAsync, CUDA_MEMCPY_D2D};
 use fuego_kernels::spark_cuda_host_register;
@@ -136,7 +136,7 @@ impl RingAllToAll {
             let half = len / 2;
             let rest = len - half;
 
-            // Async GPU DMA into UMA-registered RDMA TX slots (273 GB/s, batched into ONE sync!)
+            // Batch async GPU copies into UMA-registered RDMA TX slots before synchronizing.
             unsafe {
                 assert_eq!(cudaMemcpyAsync(cw.tx_slot(0, len), src_ptr(cw_r, off), len, CUDA_MEMCPY_D2D, ptr::null_mut()), 0);
                 assert_eq!(cudaMemcpyAsync(ccw.tx_slot(0, len), src_ptr(ccw_r, off), len, CUDA_MEMCPY_D2D, ptr::null_mut()), 0);

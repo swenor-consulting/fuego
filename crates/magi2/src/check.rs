@@ -846,7 +846,7 @@ impl BlockCase {
                     "first_over_limit_vs_fp32={} | {mode}",
                     verdicts.first_over_limit_vs_fp32.map_or("none", Tap::name)
                 )?;
-                writeln!(out, "{FP32_LIMIT_POLICY}")?;
+                writeln!(out, "{FP32_LIMIT_POLICY} | {mode}")?;
             }
             Ok(())
         };

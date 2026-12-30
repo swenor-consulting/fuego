@@ -127,7 +127,7 @@ pub enum AttentionTier {
     Snap1,
     /// Historical BF16 SDPA, mHC projection and grouped projections (for diagnostics).
     Snap1Block,
-    /// 233.6-TFLOPS Blackwell FP8 E4M3 full bidirectional attention with Smooth-K + exact learned sinks.
+    /// Blackwell FP8 E4M3 full bidirectional attention with Smooth-K and learned sinks.
     ExactFp8,
     /// Opt-in 64x64 block-sparse Sol-Attn with coarse mean summary for omitted blocks.
     SolSparse { alpha: u32 }, // alpha stored as fixed-point milli-units (e.g., 1000 = 1.0)

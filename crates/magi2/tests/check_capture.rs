@@ -6,7 +6,10 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use fuego_magi2::check::{BlockCase, Tap, open_verified};
+use fuego_magi2::{
+    check::{BlockCase, Tap, open_verified},
+    config::AttentionTier,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -403,7 +406,8 @@ fn independent_limits_report_both_first_failures_and_either_can_fail() {
             case.observe(tap, &value).unwrap();
         }
         let mut text = Vec::new();
-        let verdicts = case.report(&mut text, "synthetic").unwrap();
+        let mode = AttentionTier::SolSparse { alpha: 1000 }.label();
+        let verdicts = case.report(&mut text, mode).unwrap();
         assert_eq!(verdicts.first_over_limit, fail_a.then_some(Tap::MhcAttnPost));
         assert_eq!(verdicts.first_over_limit_vs_fp32, fail_fp32.then_some(Tap::SdpaOut));
         let (_, receipt) = json_report(&case, &fixture);
@@ -414,6 +418,9 @@ fn independent_limits_report_both_first_failures_and_either_can_fail() {
         assert_eq!(json_tap(&receipt, Tap::SdpaOut)["verdict"], "pass");
         let text = String::from_utf8(text).unwrap();
         assert!(text.contains(if fail_fp32 { "first_over_limit_vs_fp32=tap.attn.sdpa_out" } else { "first_over_limit_vs_fp32=none" }));
+        let policy = "Rule 2 was fixed after seeing the development values, before input 3 was available.";
+        assert_eq!(text.lines().last(), Some(format!("{policy} | {mode}").as_str()));
+        assert_eq!(receipt["fp32_limit_policy"], policy);
         assert!(receipt.get("status").is_none()); // Keep the sealed dual-rule receipt schema.
         let (exit, message) = match (fail_a, fail_fp32) {
             (false, false) => (0, None),

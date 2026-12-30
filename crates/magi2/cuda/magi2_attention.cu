@@ -5,18 +5,17 @@
 namespace magi2 {
 
 // ---------------------------------------------------------------------------
-// High-Occupancy Blackwell SM121a Double-Buffered cp.async FlashAttention
-// (GQA 8:1, D=128) + EXACT Learned Sink!
+// Blackwell SM121a FlashAttention with double-buffered cp.async
+// (GQA 8:1, D=128) and learned sinks.
 //   - BM=64 queries x BN=64 keys, 4 warps (128 threads/block)
 //   - XOR-swizzled FA_STRIDE=128: sQ (16KB) + sK (16KB) + sV (16KB) = 48 KB -> 2 CTAs/SM!
 //   - ZERO shared-memory bank conflicts for cp.async, ldmatrix.x4, and ldmatrix.x4.trans!
-//   - 100% overlapped cp.async.cg.shared.global:
-//       * V[j] prefetches into sV during Q @ K[j]^T + online softmax
-//       * K[j+1] prefetches into sK during P @ V[j]
-//       * Only 2 __syncthreads() per KV tile (down from 4)!
-//   - 8-head GQA L2 grouping: grid(per_kv, q_tiles, H_kv) keeps all 8 Q heads
-//     sharing the same KV head in L2 cache together!
-//   - Single-cycle hardware exp2f(x * LOG2E) online softmax + exact sink init:
+//   - cp.async.cg.shared.global prefetches:
+//       * V[j] into sV during Q @ K[j]^T + online softmax
+//       * K[j+1] into sK during P @ V[j]
+//       * Two __syncthreads() per KV tile
+//   - grid(per_kv, q_tiles, H_kv) groups the 8 Q heads sharing each KV head.
+//   - exp2f(x * LOG2E) online softmax and sink initialization:
 //       m_init = sinks[h_q] * LOG2E, l_init = 1.0f, O_init = 0.0f
 // ---------------------------------------------------------------------------
 static constexpr int FA_BM = 64;
@@ -709,7 +708,7 @@ __global__ void __launch_bounds__(128, 2) flash_attn_sol_sparse_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// 2.00x Blackwell SM121a FP8 E4M3 Exact FlashAttention (233.6 TFLOPS, FP32 Accum!)
+// Blackwell SM121a FP8 E4M3 FlashAttention with FP32 accumulators.
 //   - Q quantized per-64-row tile in-CTA (zero extra buffer/kernel!)
 //   - K quantized per-64-row block -> K_fp8 [n_blocks, H_kv, 64, 128] + k_scale[b, h_kv]
 //   - V quantized per-channel (h_kv, d) & pre-transposed/permuted -> V_fp8 [n_blocks, H_kv, 128, 64]

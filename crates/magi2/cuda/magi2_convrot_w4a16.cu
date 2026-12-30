@@ -4,7 +4,7 @@
 namespace magi2 {
 
 // ---------------------------------------------------------------------------
-// 1. Fast 2D vectorized ConvRot-W4A4 unpack to BF16 (ZERO 64-bit div/mod!)
+// 1. 2D vectorized ConvRot-W4A4 unpack to BF16 without 64-bit division or modulo.
 //    Q: [N, K/2] int8, Scales: [N] float32 -> Out: [N, K] bf16
 //    Grid: ((K_half/16 + 255)/256, N), Block: 256 -> each thread reads 16B INT4 -> writes 64B BF16!
 // ---------------------------------------------------------------------------
@@ -433,8 +433,8 @@ __global__ void __launch_bounds__(256) moe_grouped_w4a16_kernel(
 // 3b. FUSED Persistent Grouped MoE: W_gate + W_up + SwiGLU7 + ConvRot-256!
 //     Computes ONE 256-col ConvRot group of hidden output [64, 256] directly in
 //     registers + shared memory:
-//       - Eliminates the ENTIRE 3.52 GB `pair_sorted` global write + read!
-//       - Loads X_sorted ONCE for both W_gate and W_up (2x higher AI on X)!
+//       - Does not materialize the 3.52 GB `pair_sorted` buffer.
+//       - Reuses the same X_sorted load for both W_gate and W_up.
 //       - Evaluates exact SwiGLU7 in FP32, rounds to BF16, runs exact Radix-4
 //         ConvRot-256 in shared memory, and writes h_rot_sorted [total_routed, D]!
 //     Each MoeTileDesc has `n_base` in {0, 256, 512, ..., D-256} (D = 2048 -> 8 tiles/m-block).
@@ -534,7 +534,7 @@ __global__ void __launch_bounds__(256) moe_grouped_gate_up_swiglu_rot_w4a16_kern
             asm volatile("cp.async.wait_group 1;\n" ::);
             __syncthreads();
 
-            // 3. Compute Gate MMA (100% overlapped with W_up[st] async load!)
+            // 3. Compute Gate MMA while W_up[st] loads asynchronously.
             uint32_t a_frag[4][2][4];
             #pragma unroll
             for (int ks = 0; ks < 4; ++ks) {
@@ -587,7 +587,7 @@ __global__ void __launch_bounds__(256) moe_grouped_gate_up_swiglu_rot_w4a16_kern
             }
             __syncthreads();
 
-            // 5. Compute Up MMA reusing a_frag ALREADY IN REGISTERS (ZERO smem A reads, 100% overlapped with next stage!)
+            // 5. Compute Up MMA reusing a_frag in registers.
             #pragma unroll
             for (int ks = 0; ks < 4; ++ks) {
                 int kk_b = ks * 8;
@@ -757,11 +757,8 @@ __global__ void moe_weighted_reduce_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// 5. 2.00x Blackwell SM121a W4A8 MoE Pipeline (INT8 x INT4 -> S32 @ 234 TOPS!)
-//    - ConvRot-256 activations are Gaussian with zero outliers -> per-row/group INT8
-//      has 16x higher precision than MAGI-2's native W4A4 (~0.03% extra L2 delta)
-//      while cutting moe_x_sorted & moe_h_sorted DRAM traffic in HALF (7.04 -> 3.52 GB)
-//      and doubling Tensor Core throughput (116.7 -> 234.0 TOPS)!
+// 5. Blackwell SM121a W4A8 MoE (INT8 x INT4 -> S32).
+//    - Quantizes ConvRot-256 activations to INT8 per row and group.
 // ---------------------------------------------------------------------------
 static constexpr int W4_SA_I8_STRIDE = W4_BK + 16; // 80 int8 = 80 bytes (16B aligned)
 
@@ -771,8 +768,8 @@ __device__ __forceinline__ int8_t quant_f32_to_s8(float v, float inv_sc) {
     return static_cast<int8_t>(q);
 }
 
-// Fused 1-pass ConvRot-256 + Transpose [S, lH, 512] -> [lH, S, 512] + per-row INT8 quantization!
-// Eliminates 3 separate passes and 880 MB of DRAM traffic per MoE layer (ZERO smem, ZERO barriers)!
+// Fused 1-pass ConvRot-256 + Transpose [S, lH, 512] -> [lH, S, 512] + per-row INT8 quantization.
+// Uses no shared memory or barriers.
 __global__ void convrot512_transpose_quant_i8_kernel(
     const bf16* __restrict__ src,   // [S, lH, 512]
     int8_t* __restrict__ dst_i8,    // [lH, S, 512]
@@ -935,7 +932,7 @@ __device__ __forceinline__ void load_unpack_w_tile_to_sb_i8(
     *reinterpret_cast<uint4*>(dst + 16) = *reinterpret_cast<const uint4*>(out1);
 }
 
-// Fused W_gate + W_up (W4A8 INT8xINT4->S32 @ 234 TOPS) + SwiGLU7 + Warp ConvRot-256 -> per-256-group INT8!
+// Fused W_gate + W_up (W4A8 INT8xINT4->S32) + SwiGLU7 + warp ConvRot-256 -> per-256-group INT8.
 // Unpacks W_gate and W_up ONCE into bank-conflict-free sB_i8 (ldmatrix.x4, ZERO ALU in inner MMA loop!)
 // Shared memory: 16.4 KB (sH0) + 30.7 KB (sA[2] + sB_i8[2]) = 47.1 KB -> 2 CTAs/SM on SM121a!
 __global__ void __launch_bounds__(256, 2) moe_grouped_gate_up_swiglu_rot_w4a8_kernel(
@@ -1172,7 +1169,7 @@ __global__ void __launch_bounds__(256, 2) moe_grouped_gate_up_swiglu_rot_w4a8_ke
     }
 }
 
-// Persistent Grouped MoE W_down (W4A8 INT8xINT4->S32 @ 234 TOPS, per-256-group scales!)
+// Persistent grouped MoE W_down (W4A8 INT8xINT4->S32, per-256-group scales).
 // Uses overlapped double-buffered cp.async on BOTH sA and sB (22.5 KB smem -> 2 CTAs/SM!)
 __global__ void __launch_bounds__(256, 2) moe_grouped_down_w4a8_kernel(
     const int8_t* __restrict__ H_sorted_i8,  // [total_routed, K=2048]

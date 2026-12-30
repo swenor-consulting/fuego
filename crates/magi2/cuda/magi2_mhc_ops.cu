@@ -188,10 +188,10 @@ __global__ void rmsnorm_wide_to_f32_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// 2b. Ultra-Fast Fused mHC Wide RMSNorm + FP32 Linear(24576 -> 24) in 1 Pass!
-//     Eliminates the 400 MB FP32 slab write/read + cuBLAS SGEMM overhead!
-//     Processes BM=8 rows per 256-thread CTA (8 warps, each warp owns 3 of 24 outputs),
-//     reading `s` ONCE via uint4 (273 GB/s) and keeping `proj` (2.35 MB) hot in L2 cache!
+// 2b. Fused mHC Wide RMSNorm + FP32 Linear(24576 -> 24) in one pass.
+//     Does not materialize the 400 MB FP32 intermediate.
+//     Processes BM=8 rows per 256-thread CTA (8 warps, each warp owns 3 of 24 outputs).
+//     Reads `s` once via uint4; `proj` is 2.35 MB.
 //     Exact FP32 arithmetic: h[r, o] = dot(s[r], W[o]) / rms(s[r])!
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(256) mhc_pre_proj_fused_kernel(
@@ -683,7 +683,7 @@ __global__ void moe_router_top8_kernel(
         return;
     }
 
-    // Iterative top-8 selection using 1 warp (fast & exact tie-breaking by lowest index!)
+    // Iterative top-8 selection using one warp, breaking ties by lowest index.
     if (e < 32) {
         int top_idx[8];
         float top_sc[8];

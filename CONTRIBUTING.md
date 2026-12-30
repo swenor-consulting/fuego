@@ -150,7 +150,12 @@ captures or weights.
 For a ring change, also compare four ranks with one for each captured block
 (L00 and L02). Pack with the same model checksum list for both world sizes.
 Run the following separately for each case; the checker always uses exact
-attention and experts:
+attention and experts. In the solo dump, grouped W4 projections and the FP32
+attention gate use the same contiguous row pieces as the four ranks,
+intersected with each operation's modality groups. This matches kernel
+selection and GEMM row counts for these operations. Solo still uses its own
+weight/head plan and no RDMA; remaining differences can include sharded
+kernel shapes as well as the exchange.
 
 ```sh
 fuego-magi2 check-ring dump "$CASE" "$CASE_SHA" solo.bf16
@@ -163,10 +168,12 @@ fuego-magi2 check-ring gather "$CASE_SHA" ring.bf16 rank0.dump "$SHA0" rank1.dum
 `PACK_SHA` is the independently pinned SHA-256 of that rank's pack. Both
 `.bf16` files are raw little-endian BF16 of shape `[case rows, 24576]` in the
 original capture order. The case row count must be divisible by four; the
-comparison does not pad either run. Keep all dumps private. Compare
-the two files with relative and maximum limits fixed before the run and
-include the result with the block receipts. Creating a dump does not establish
-parity, and approximate modes do not substitute for either proof.
+comparison does not pad either run. Keep all dumps private. Run both the solo
+and ring dumps twice per case, check each path's repeatability, and compare
+solo against the gathered ring output with relative and maximum limits fixed
+before the run. Report if the reference computation changed after a result,
+even if the limits did not. Creating a dump does not establish parity, and
+approximate modes do not substitute for either proof.
 
 ## Repo Rules & Standards
 

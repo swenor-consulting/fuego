@@ -12,7 +12,7 @@ use crate::{
     routing::expert_order,
     weights::{LayerMlpWeights, LayerWeights, MhcWeights, ResidentWeights, W4Tensor},
 };
-use std::{collections::BTreeMap, ffi::c_void, fmt::Write as _, ptr, time::Instant};
+use std::{collections::BTreeMap, ffi::c_void, fmt::Write as _, num::NonZeroUsize, ops::Range, ptr, time::Instant};
 
 #[derive(Debug, PartialEq, Eq)]
 enum ProjectionKernel {
@@ -27,6 +27,41 @@ struct ProjectionDispatch {
     historical: bool,
     packed_scratch: usize,
     output_scratch: usize,
+}
+
+/// Intersect a projection's row interval with consecutive virtual-rank spans.
+/// Without virtual ranks, dispatch the original interval as one piece.
+fn projection_pieces(mut rows: Range<usize>, peer_rows: Option<NonZeroUsize>) -> impl Iterator<Item = Range<usize>> {
+    std::iter::from_fn(move || {
+        if rows.is_empty() {
+            return None;
+        }
+        let start = rows.start;
+        if let Some(span) = peer_rows {
+            let span = span.get();
+            rows.start += (span - start % span).min(rows.len());
+        } else {
+            rows.start = rows.end;
+        }
+        Some(start..rows.start)
+    })
+}
+
+fn grouped_projection_pieces(
+    mut sizes: [usize; NUM_MODALITY],
+    num_mod: usize,
+    peer_rows: Option<NonZeroUsize>,
+) -> impl Iterator<Item = (usize, Range<usize>)> {
+    if num_mod == 1 {
+        sizes[0] = sizes.iter().sum();
+    }
+    sizes.into_iter().take(num_mod).enumerate()
+        .scan(0, |row, (m, count)| {
+            let start = *row;
+            *row += count;
+            Some((m, start..*row))
+        })
+        .flat_map(move |(m, rows)| projection_pieces(rows, peer_rows).map(move |piece| (m, piece)))
 }
 
 impl ProjectionDispatch {
@@ -320,6 +355,8 @@ pub struct Magi2Engine {
     pub ws: EngineWorkspace,
     pub ring: RingAllToAll,
     pub attn_tier: AttentionTier,
+    // Only the solo check-ring comparison borrows a virtual rank's row shape.
+    projection_peer_rows: Option<NonZeroUsize>,
 }
 
 impl Magi2Engine {
@@ -340,6 +377,7 @@ impl Magi2Engine {
             ws,
             ring,
             attn_tier,
+            projection_peer_rows: None,
         })
     }
 
@@ -364,10 +402,7 @@ impl Magi2Engine {
         self.projection_dispatch().report(&self.weights.layers, sizes)
     }
 
-    /// Execute one ConvRot-W4A4 GroupedLinear:
-    ///   - Under `Exact` / `Snap1`: fast unpack -> cuBLAS BF16 (~101 TFLOPS, 0.00% quant delta)
-    ///   - Under `ExactFp8` / `SolSparse`: 208.2-TFLOPS Blackwell cuBLASLt FP8 E4M3 (2.06x faster!)
-    ///   - Tiny audio/text modality slices (<=512 rows): direct fused W4A16 (zero weight unpack!)
+    /// Execute a grouped projection, selecting fused W4A16, FP8, or unpacked BF16 per slice.
     fn run_w4_grouped(
         &self,
         x_rot: *const c_void,
@@ -461,26 +496,18 @@ impl Magi2Engine {
             )
         };
 
-        if num_mod == 1 {
-            let total_r = sizes[0] + sizes[1] + sizes[2];
-            return run_slice(x_rot, w.weight, w.scale, y, total_r);
-        }
-
-        let mut row_off = 0usize;
-        for m in 0..num_mod {
-            let r_cnt = sizes[m];
-            if r_cnt > 0 {
-                let w_off_bytes = m * out_per_mod * (k / 2);
-                let s_off = m * out_per_mod;
-                run_slice(
-                    unsafe { (x_rot as *const u8).add(row_off * k * 2).cast() },
-                    unsafe { (w.weight as *const u8).add(w_off_bytes).cast() },
-                    unsafe { w.scale.add(s_off) },
-                    unsafe { (y as *mut u8).add(row_off * out_per_mod * 2).cast() },
-                    r_cnt,
-                )?;
-            }
-            row_off += r_cnt;
+        // Rank boundaries are in sequence order. check-ring requires the
+        // capture to be modality-sorted, so that is also the solo buffer order.
+        for (m, piece) in grouped_projection_pieces(sizes, num_mod, self.projection_peer_rows) {
+            let w_off_bytes = m * out_per_mod * (k / 2);
+            let s_off = m * out_per_mod;
+            run_slice(
+                unsafe { (x_rot as *const u8).add(piece.start * k * 2).cast() },
+                unsafe { (w.weight as *const u8).add(w_off_bytes).cast() },
+                unsafe { w.scale.add(s_off) },
+                unsafe { (y as *mut u8).add(piece.start * out_per_mod * 2).cast() },
+                piece.len(),
+            )?;
         }
         Ok(())
     }
@@ -660,6 +687,20 @@ impl Magi2Engine {
         self.run_layer_impl(layer, ctx, None, None, None)
     }
 
+    /// Compare with the four-rank row partition without changing the engine's
+    /// weight/head plan or replacing the single-rank exchange.
+    pub fn run_ring_comparison_layer(
+        &mut self, layer: LayerWeights, ctx: &SeqContext, peer_rows: NonZeroUsize,
+    ) -> Result<bool, String> {
+        self.projection_peer_rows = (self.weights.plan.world_size == 1).then_some(peer_rows);
+        let mut invalid_route = false;
+        let result = self.run_layer_impl(layer, ctx, None, None, Some(&mut invalid_route));
+        self.projection_peer_rows = None;
+        result?;
+        check(unsafe { cudaDeviceSynchronize() }, "sync ring comparison layer")?;
+        Ok(invalid_route)
+    }
+
     /// Observe tensors in-place before workspace reuse. The callback must consume
     /// them during the call, using the active shape rather than allocation capacity.
     pub fn run_layer_with_taps(
@@ -741,46 +782,22 @@ impl Magi2Engine {
             },
             "x_norm bf16->f32",
         )?;
-        // linear_g per modality
-        if num_mod == 1 {
+        for (m, piece) in grouped_projection_pieces(ctx.sizes, num_mod, self.projection_peer_rows) {
             check(
                 unsafe {
                     magi2_f32_gemm_nt(
-                        self.ws.x_norm_f32.ptr.cast(),
-                        layer.attn.linear_g,
-                        self.ws.g_mod_f32.ptr.cast(),
-                        lr as i32,
+                        (self.ws.x_norm_f32.ptr as *const f32).add(piece.start * HIDDEN_SIZE),
+                        layer.attn.linear_g.add(m * NUM_HEADS_Q * HIDDEN_SIZE),
+                        (self.ws.g_mod_f32.ptr as *mut f32).add(piece.start * NUM_HEADS_Q),
+                        piece.len() as i32,
                         NUM_HEADS_Q as i32,
                         HIDDEN_SIZE as i32,
                         0.0,
                         ptr::null_mut(),
                     )
                 },
-                "attn linear_g",
+                if num_mod == 1 { "attn linear_g" } else { "attn linear_g mod" },
             )?;
-        } else {
-            let mut roff = 0usize;
-            for m in 0..3 {
-                let cnt = ctx.sizes[m];
-                if cnt > 0 {
-                    check(
-                        unsafe {
-                            magi2_f32_gemm_nt(
-                                (self.ws.x_norm_f32.ptr as *const f32).add(roff * HIDDEN_SIZE),
-                                layer.attn.linear_g.add(m * NUM_HEADS_Q * HIDDEN_SIZE),
-                                (self.ws.g_mod_f32.ptr as *mut f32).add(roff * NUM_HEADS_Q),
-                                cnt as i32,
-                                NUM_HEADS_Q as i32,
-                                HIDDEN_SIZE as i32,
-                                0.0,
-                                ptr::null_mut(),
-                            )
-                        },
-                        "attn linear_g mod",
-                    )?;
-                }
-                roff += cnt;
-            }
         }
         check(
             unsafe {
@@ -1526,5 +1543,37 @@ impl Magi2Engine {
         }
         check(unsafe { cudaDeviceSynchronize() }, "sync all layers")?;
         Ok(invalid_route)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solo_projections_match_rank_slices_at_the_dispatch_boundary() {
+        let span = NonZeroUsize::new(512);
+        let exact = ProjectionDispatch {
+            fp8: false,
+            historical: false,
+            packed_scratch: 0,
+            output_scratch: 0,
+        };
+        let sizes = [1801, 142, 105];
+        let groups = |sizes, num_mod, span| grouped_projection_pieces(sizes, num_mod, span).collect::<Vec<_>>();
+        assert_eq!(groups(sizes, 1, None), [(0, 0..2048)]);
+        assert_eq!(groups(sizes, 3, None), [(0, 0..1801), (1, 1801..1943), (2, 1943..2048)]);
+        assert_eq!(exact.kernel(1801, 6144, 6144), ProjectionKernel::UnpackedBf16);
+        let shared = groups(sizes, 1, span);
+        let modal = groups(sizes, 3, span);
+        assert_eq!(shared, [(0, 0..512), (0, 512..1024), (0, 1024..1536), (0, 1536..2048)]);
+        assert_eq!(modal, [
+            (0, 0..512), (0, 512..1024), (0, 1024..1536), (0, 1536..1801),
+            (1, 1801..1943), (2, 1943..2048),
+        ]);
+        assert_eq!(groups([511, 0, 2], 3, span), [(0, 0..511), (2, 511..512), (2, 512..513)]);
+        for (_, rows) in shared.into_iter().chain(modal) {
+            assert_eq!(exact.kernel(rows.len(), 6144, 6144), ProjectionKernel::FusedW4A16);
+        }
     }
 }

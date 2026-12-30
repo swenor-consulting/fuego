@@ -72,7 +72,7 @@ __global__ void scale_rows_bf16_kernel(
 
 // ---------------------------------------------------------------------------
 // cuBLAS-Tiled Exact Online FlashAttention (GQA 8:1, D=128) + EXACT Sink!
-// Runs Q@K^T and P@V at ~95 TFLOPS native Blackwell cuBLAS Tensor Cores!
+// Uses cuBLAS Tensor Core GEMMs for Q@K^T and P@V.
 // Tile: QT=1024 queries x KT=2048 keys (score tile = 8 MB FP32 + 4 MB BF16)
 // ---------------------------------------------------------------------------
 static constexpr int CB_QT = 1024;
@@ -263,10 +263,10 @@ __global__ void write_time_features_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// 208.2-TFLOPS Blackwell cuBLASLt FP8 E4M3 Dense Linear Pipeline
+// Blackwell cuBLASLt FP8 E4M3 dense linear pipeline.
 //   - INT4 [-8..+7] -> FP8 E4M3 via exact 16-entry constant LUT (0.000% weight error!)
 //   - Per-row BF16 -> FP8 E4M3 quantization with M padded to multiple of 16
-//   - cuBLASLt CUDA_R_8F_E4M3 x CUDA_R_8F_E4M3 -> CUDA_R_16BF (208.2 TFLOPS!)
+//   - cuBLASLt CUDA_R_8F_E4M3 x CUDA_R_8F_E4M3 -> CUDA_R_16BF
 //   - Vectorized uint4 row*col dequant epilogue (in-place when accum==0!)
 // ---------------------------------------------------------------------------
 __constant__ uint8_t INT4_TO_E4M3_LUT[16] = {
@@ -440,7 +440,7 @@ static bool get_cached_fp8_algo(
 
 extern "C" {
 
-// Native Blackwell MXFP8 (200 TFLOPS!) GEMM for ConvRot-W4A4 weights:
+// Native Blackwell MXFP8 GEMM for ConvRot-W4A4 weights:
 //   1. Unpacks INT4 [-8..+7] -> exact FP8 E4M3 (ZERO weight error!)
 //   2. Calls Fuego's native cublasLt MXFP8 (VEC32_UE8M0) Tensor Core GEMM!
 //   3. Applies per-channel weight_scale[N] once in epilogue!
@@ -479,7 +479,7 @@ int magi2_w4_mxfp8_gemm(
 }
 
 // cuBLAS-Tiled Exact Attention (GQA 8:1, D=128) + EXACT Learned Sink!
-// Runs Q@K^T and P@V at ~95 TFLOPS Blackwell Tensor Cores!
+// Uses Tensor Core GEMMs for Q@K^T and P@V.
 // ws needs: (QT*128 + valid*128*2)*2 [Q/K/V contiguous] + QT*KT*4 [scores] + QT*KT*2 [probs] + QT*128*4 [O] + QT*8 [m,l]
 int magi2_cublas_attn_exact(
     const void* Q, const void* K, const void* V, const float* sinks_host, void* Out,

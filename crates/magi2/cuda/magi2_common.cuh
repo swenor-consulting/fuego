@@ -106,7 +106,7 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
     );
 }
 
-// 2.00x Blackwell SM121a INT8 Tensor Core MMA (234 TOPS vs 116.7 TFLOPS BF16!)
+// Blackwell SM121a INT8 Tensor Core MMA.
 __device__ __forceinline__ void mma_m16n8k32_s8(
     int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -135,7 +135,7 @@ __device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
     return *reinterpret_cast<const uint32_t*>(&v);
 }
 
-// Fast bit-exact INT4x2 -> BF16x2 conversion (ZERO I2F / CVT instructions!):
+// Bit-exact INT4x2 -> BF16x2 conversion without I2F or CVT instructions:
 // Signed nibbles in [-8..+7] -> XOR 0x88 -> unsigned u in [0..15] -> OR 0x43004300 (BF16 128+u)
 // -> add.rn.bf16x2 with -136.0 (0xC308C308) -> exact BF16x2 values in [-8.0..+7.0]!
 __device__ __forceinline__ uint32_t int4x2_to_bf16x2_raw(int8_t byte_val) {
@@ -193,7 +193,7 @@ __device__ __forceinline__ void convrot256_warp_8vals(float v[8]) {
 __device__ __forceinline__ float swiglu7_scalar(float gate, float lin) {
     float g = fminf(gate, 7.0f);
     float u = fminf(fmaxf(lin, -7.0f), 7.0f);
-    // -1.702 * log2(e) = -2.45546695959... -> single-cycle hardware EX2.APPROX!
+    // -1.702 * log2(e) = -2.45546695959... for EX2.APPROX.
     float sig = __fdividef(1.0f, 1.0f + exp2f(g * -2.45546696f));
     return g * sig * (u + 1.0f);
 }

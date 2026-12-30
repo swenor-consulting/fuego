@@ -73,7 +73,7 @@ __device__ __forceinline__ void fa_snap1_kv_tile(
         }
     }
 
-    // 3. Base-2 Online Softmax (single-cycle exp2f SFU!)
+    // 3. Base-2 online softmax using exp2f.
     float tile_max0 = -CUDART_INF_F;
     float tile_max1 = -CUDART_INF_F;
     #pragma unroll

@@ -4,6 +4,7 @@
 
 use fuego_magi2::{
     bf16_to_f32, convrot256_ref_f64,
+    config::AttentionTier,
     cuda_ffi::*,
     f32_to_bf16, mhc_sinkhorn20_ref_f64, w4_dot_ref,
 };
@@ -478,6 +479,9 @@ fn test_flash_attn_exact_and_sol() {
         let vm = DevBuf::alloc(n_blk * 2 * 128 * 4).unwrap();
         let kv_fp8 = DevBuf::alloc(2 * n_blk * 2 * 64 * 128).unwrap();
         let kv_stats = DevBuf::alloc((n_blk * 2 + 2 * 2 * 128) * 4).unwrap();
+        let alpha = 1000;
+        let sol = AttentionTier::SolSparse { alpha }.label();
+        let alpha = alpha as f32 / 1000.0;
         let ms_sol = time_gpu(2, 5, || {
             check(
                 unsafe {
@@ -485,7 +489,7 @@ fn test_flash_attn_exact_and_sol() {
                         bq.ptr, bk.ptr, bv.ptr, km.ptr.cast(), vm.ptr.cast(),
                         kv_fp8.ptr, kv_stats.ptr.cast(),
                         bs.ptr.cast(), bo.ptr,
-                        s_len as i32, s_len as i32, 16, 2, tail_blk as i32, 1.0, ptr::null_mut(),
+                        s_len as i32, s_len as i32, 16, 2, tail_blk as i32, alpha, ptr::null_mut(),
                     )
                 },
                 "fa sol bench",
@@ -494,7 +498,7 @@ fn test_flash_attn_exact_and_sol() {
         let speedup = ms_exact / ms_sol;
         let sol_secs = ms_sol * 0.04;
         assert!(speedup.is_finite() && sol_secs.is_finite(), "nonfinite Sol-Attn metric for {label}");
-        println!("  [BENCH] Sol-Attn (approximate; timed only, quality not checked; a=1.0) {label}: {ms_sol:.2} ms ({speedup:.2}x speedup -> {sol_secs:.2}s / 40 layers)");
+        println!("  [BENCH] {sol} (timed only; a={alpha:.1}) {label}: {ms_sol:.2} ms ({speedup:.2}x speedup -> {sol_secs:.2}s / 40 layers)");
     }
 }
 

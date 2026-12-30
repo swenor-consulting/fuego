@@ -76,8 +76,8 @@ struct MoeTileDesc {
 // 3b. FUSED Persistent Grouped MoE: W_gate + W_up + SwiGLU7 + ConvRot-256!
 //     Computes ONE 256-col ConvRot group of hidden output [64, 256] directly in
 //     registers + shared memory:
-//       - Eliminates the ENTIRE 3.52 GB `pair_sorted` global write + read!
-//       - Loads X_sorted ONCE for both W_gate and W_up (2x higher AI on X)!
+//       - Does not materialize the 3.52 GB `pair_sorted` buffer.
+//       - Reuses the same X_sorted load for both W_gate and W_up.
 //       - Evaluates exact SwiGLU7 in FP32, rounds to BF16, runs exact Radix-4
 //         ConvRot-256 in shared memory, and writes h_rot_sorted [total_routed, D]!
 //     Each MoeTileDesc has `n_base` in {0, 256, 512, ..., D-256} (D = 2048 -> 8 tiles/m-block).
