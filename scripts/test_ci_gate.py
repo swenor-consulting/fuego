@@ -1563,6 +1563,10 @@ def read_sse_stream(raw_lines, **options):
         self.git("branch", "-f", "main", swap)
         self.change("crates/model/src/muse.rs")
         self.assertEqual(self.scope()["required_profiles"], ["muse1", "muse2", "muse4-candidate"])
+        self.git("reset", "-q", "--hard", swap)
+        self.change(path, policy.replace(original, replacement.replace('model = "muse"', 'model = "other"')
+                                         .replace('profile = "muse4-candidate"', 'profile = "other4"') + "\n"))
+        self.assertEqual(self.scope()["required_profiles"], ["muse1", "muse2", "muse4-candidate", "other4"])
 
     def test_reopening_tier_does_not_remove_base_profile(self):
         path = "spark-tiers.toml"

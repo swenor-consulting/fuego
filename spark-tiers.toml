@@ -1,6 +1,6 @@
 # Scope follows committed Cargo path dependencies (including build, dev and target).
-# Model identities stay stable even when a model is not a tier winner.
-models = ["muse", "deepseek"]
+# Exception owners stay stable even when a model is not a tier winner.
+exception_models = ["muse", "deepseek"]
 
 [tiers."1"]
 status = "ready"

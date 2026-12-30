@@ -177,10 +177,10 @@ def strings(values):
 
 
 def tier_policy(policy, commits=()):
-    if policy.keys() != {"models", "tiers", "shared_crate_exceptions", "crate_proofs", "auxiliary_profiles"}:
+    if policy.keys() != {"exception_models", "tiers", "shared_crate_exceptions", "crate_proofs", "auxiliary_profiles"}:
         raise ValueError(f"unknown or missing key in {TIERS}")
-    if not strings(policy["models"]):
-        raise ValueError("invalid model names")
+    if not strings(policy["exception_models"]):
+        raise ValueError("invalid exception model names")
     tiers, profiles, paths = {}, set(), set()
     fields = {"status", "model", "setup", "crate", "package", "profile", "health", "decode_mode"}
     for key, tier in sorted(policy["tiers"].items(), key=lambda item: int(item[0])):
@@ -190,7 +190,6 @@ def tier_policy(policy, commits=()):
             continue
         if (tier.keys() - (fields | {"requires_on", "unreported"}) or not fields <= tier.keys()
                 or tier["status"] != "ready" or not strings([tier[k] for k in fields - {"health"}])
-                or tier["model"] not in policy["models"]
                 or tier["health"]["tp_size"] != int(key) or tier["profile"] in profiles
                 or not tier["crate"].startswith("crates/")):
             raise ValueError(f"invalid Spark tier {key}")
@@ -216,7 +215,7 @@ def tier_policy(policy, commits=()):
         if (len(parts) < 4 or parts[0] != "crates" or parts[2] != "src"
                 or not path.endswith(".rs") or parts[-1] == "build.rs"
                 or (commits and "/".join(parts[:2]) not in members)
-                or not strings(refs) or any(model not in policy["models"] for model in refs)):
+                or not strings(refs) or any(model not in policy["exception_models"] for model in refs)):
             raise ValueError(f"invalid shared crate exception: {path}")
         paths.add(path)
     for name, entry in proofs.items():
