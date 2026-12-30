@@ -6,7 +6,7 @@ use fuego_magi2::{
     engine::Magi2Engine,
     ring_a2a::RingAllToAll,
     stage::{
-        RoutedReport, RouterBlindShare, RouterReport, Routes, StageOutput, StageReference,
+        RoutedInputs, RoutedReport, RouterBlindShare, RouterReport, Routes, StageOutput, StageReference,
         check_original_router, check_router, routed_distance, router_blind_share, transpose_heads,
         validate_routes,
     },
@@ -53,20 +53,34 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     }
     let (case, pack) = bind_case(metadata, |case| check_block_pack(case, "check-stage"))?;
     let rows = case.rows;
-    let reference = StageReference::open(Path::new(ref_path), ref_digest, case_digest, rows)?;
-    let blind_share = router_blind_share(&reference.scores, &reference.radius)?;
     let split = case.read_a_tap(Tap::MlpSplit)?;
+    let raw_ids = case.read_a_tap(Tap::RouterIds)?;
+    let raw_weights = case.read_a_tap(Tap::RouterWeights)?;
+    let reference = StageReference::open(
+        Path::new(ref_path),
+        ref_digest,
+        case_digest,
+        rows,
+        RoutedInputs {
+            split: &split,
+            ids: &raw_ids,
+            weights: &raw_weights,
+        },
+    )?;
+    let blind_share = router_blind_share(&reference.scores, &reference.radius)?;
     if split
         .chunks_exact(2)
         .any(|x| !bf16_to_f32(u16::from_le_bytes(x.try_into().unwrap())).is_finite())
     {
         return Err("nonfinite A split".into());
     }
-    let a_ids = decode(&case.read_a_tap(Tap::RouterIds)?, i64::from_le_bytes)
+    let a_ids = decode(&raw_ids, i64::from_le_bytes)
         .into_iter()
         .map(|id| i32::try_from(id).map_err(|_| "A router ID out of range"))
         .collect::<Result<Vec<_>, _>>()?;
-    let a_weights = decode(&case.read_a_tap(Tap::RouterWeights)?, f32::from_le_bytes);
+    let a_weights = decode(&raw_weights, f32::from_le_bytes);
+    drop(raw_ids);
+    drop(raw_weights);
     let a_routed = bf16(&case.read_a_tap(Tap::RoutedOut)?);
     validate_routes(&a_ids, &a_weights)?;
     let ids = transpose_heads(&a_ids, rows, MOE_NUM_HEADS)
@@ -80,8 +94,8 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         ids: &a_ids,
         weights: &a_weights,
     };
-    let control = check_original_router(a(), &reference)?;
     let routed_control = routed_distance(&a_routed, &a_routed, &reference.routed, &a_ids)?;
+    let control = check_original_router(a(), &reference)?;
     if !control.passes() || !routed_control.passes() {
         return Err("unchanged original A did not pass stage qualification".into());
     }

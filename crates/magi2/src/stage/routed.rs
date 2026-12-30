@@ -2,7 +2,7 @@ use super::{Distance, relative};
 use crate::{
     check::accuracy::{
         COHORT_FACTOR, COHORT_MIN_ROWS, HEAD_MAX_FACTOR, NORM_FLOOR_FRACTION, REL_L2_FACTOR,
-        ROW_MAX_FACTOR, ROW_Q95_FACTOR,
+        ROW_MAX_FACTOR, ROW_Q95_FACTOR, qualify_routed_reference,
     },
     config::{MOE_EXPERTS_PER_HEAD, MOE_NUM_HEADS, MOE_SPLIT_DIM, MOE_TOP_K},
 };
@@ -226,6 +226,7 @@ pub fn routed_distance(
         }
     }
     let mut heads = Vec::with_capacity(a.len() / HEAD_WIDTH);
+    let mut maximum_a = 0.0f64;
     for start in (0..a.len()).step_by(HEAD_WIDTH) {
         let mut head = Sums::default();
         for i in start..start + HEAD_WIDTH {
@@ -236,6 +237,7 @@ pub fn routed_distance(
             let rv = f64::from(rv);
             let da = f64::from(av) - rv;
             let dc = f64::from(cv) - rv;
+            maximum_a = maximum_a.max(da.abs());
             head.a += da * da;
             head.candidate += dc * dc;
             head.norm += rv * rv;
@@ -250,12 +252,14 @@ pub fn routed_distance(
         row_sums.push(row);
         total.add(row);
     }
+    let error = total.error(0.0);
+    qualify_routed_reference("A", error.a, maximum_a)?;
     let mut scratch = Vec::with_capacity(heads.len());
     let rows = tail(&row_sums, ROW_MAX_FACTOR, &mut scratch);
     let row_heads = tail(&heads, HEAD_MAX_FACTOR, &mut scratch);
     let cohorts = summarize_cohorts(&heads, a_ids);
     Ok(RoutedReport {
-        rel_l2: total.error(0.0).limit(REL_L2_FACTOR),
+        rel_l2: error.limit(REL_L2_FACTOR),
         row_q95: rows.q95.limit(ROW_Q95_FACTOR),
         rows,
         row_heads,
@@ -267,6 +271,30 @@ pub fn routed_distance(
 mod tests {
     use super::*;
     use crate::{bf16_to_f32, f32_to_bf16};
+
+    #[test]
+    fn rejects_routed_reference_from_another_input() {
+        let n = 8 * MOE_SPLIT_DIM;
+        let a = vec![1.0; n];
+        let candidate = vec![1.0625; n];
+        let ids = (0..8)
+            .cycle()
+            .take(8 * MOE_NUM_HEADS * MOE_TOP_K)
+            .collect::<Vec<_>>();
+        let correct = vec![1.0; n];
+        assert!(!routed_distance(&a, &candidate, &correct, &ids).unwrap().passes());
+
+        let unrelated = vec![2.0; n];
+        let err = routed_distance(&a, &candidate, &unrelated, &ids).unwrap_err();
+        assert!(err.starts_with("reference not accepted:"), "{err}");
+
+        // One large error can fail the absolute guard even with small pooled error.
+        let mut sparse = vec![1024.0; n];
+        let exact = sparse.clone();
+        sparse[0] = 900.0;
+        let err = routed_distance(&exact, &exact, &sparse, &ids).unwrap_err();
+        assert!(err.starts_with("reference not accepted:"), "{err}");
+    }
 
     #[test]
     fn input_one_geometry_routes_sparse_faults_to_the_tail_and_scale_to_the_cohort() {

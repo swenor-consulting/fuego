@@ -8,7 +8,7 @@ use std::{
 
 use fuego_magi2::{
     check::{BlockCase, Tap, open_verified},
-    stage::StageReference,
+    stage::{RoutedInputs, StageReference},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -76,15 +76,42 @@ fn stage_reference_opens_pinned_tensors_from_a_relative_manifest() {
         fs::write(fixture.dir.join(&relative), &bytes).unwrap();
         manifest[field] = json!({"path": relative, "sha256": sha(&bytes)});
     }
-    let bytes = serde_json::to_vec(&manifest).unwrap();
     let path = fixture.dir.join("stage.json");
-    fs::write(&path, &bytes).unwrap();
-    let loaded = StageReference::open(&path, &sha(&bytes), &case_sha, 1).unwrap();
+    let open = |manifest: &Value, split: &[u8], ids: &[u8], weights: &[u8]| {
+        let bytes = serde_json::to_vec(manifest).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        StageReference::open(
+            &path,
+            &sha(&bytes),
+            &case_sha,
+            1,
+            RoutedInputs { split, ids, weights },
+        )
+    };
+    let err = open(&manifest, b"a", b"b", b"c").err().unwrap();
+    assert!(err.contains("missing field `fp32_routed_inputs`"), "{err}");
+    manifest["fp32_routed_inputs"] = json!({
+        "split": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+        "ids": "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d",
+        "weights": "2e7d2c03a9507ae265ecf5b5356885a53393a2029d241394997265a1a25aefc6"
+    });
+    let loaded = open(&manifest, b"a", b"b", b"c").unwrap();
     assert!(loaded.a_scores.iter().all(|&x| x == 0.125));
     assert!(loaded.scores.iter().all(|&x| x == 0.25));
     assert!(loaded.sigmoid.iter().all(|&x| x == 0.375));
     assert!(loaded.radius.iter().all(|&x| x == 0.5));
     assert_eq!(loaded.routed, vec![0.625; 8192]);
+    for (name, split, ids, weights) in [
+        ("split", b"e", b"b", b"c"),
+        ("ids", b"a", b"f", b"c"),
+        ("weights", b"a", b"b", b"g"),
+    ] {
+        let err = open(&manifest, split, ids, weights).err().unwrap();
+        assert_eq!(
+            err,
+            format!("reference not accepted: FP32 routed {name} SHA-256 differs from A capture")
+        );
+    }
 }
 
 struct Entry {
@@ -281,6 +308,48 @@ fn json_report(case: &BlockCase, fixture: &Fixture) -> (Option<Tap>, String) {
     let verdict = case.report_json(&mut out, "synthetic", &digest).unwrap();
     let first = verdict.first_accuracy_failure.or(verdict.first_guard_failure);
     (first, String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn rejects_block_reference_with_unrelated_routed_bytes() {
+    for (source, original) in [(2, "A"), (1, "MATH")] {
+        let mut fixture = Fixture::new(2, 128);
+        let mut capture = entries(2, source, 128);
+        let routed = capture
+            .iter_mut()
+            .find(|t| t.name == "tap.moe.routed_out")
+            .unwrap();
+        if source == 2 {
+            for x in routed.bytes.chunks_exact_mut(4) {
+                x.copy_from_slice(&2.0f32.to_le_bytes());
+            }
+        } else {
+            for x in routed.bytes.chunks_exact_mut(2) {
+                x.copy_from_slice(&0x4000u16.to_le_bytes());
+            }
+        }
+        fixture.reference(REFERENCES[source], capture);
+        let result = fixture.open().and_then(|mut case| {
+            for tap in visible(2) {
+                case.observe(tap, &candidate(tap, 0x4080))?;
+            }
+            case.report(Vec::new(), "synthetic")
+        });
+        let err = result.unwrap_err();
+        let prefix = format!("reference not accepted: tap.moe.routed_out {original} vs FP32");
+        assert!(err.starts_with(&prefix), "{err}");
+    }
+}
+
+#[test]
+fn rejects_block_capture_with_a_different_coordinate_input() {
+    let mut fixture = Fixture::new(2, 128);
+    let mut fp32 = entries(2, 2, 128);
+    let coords = fp32.iter_mut().find(|t| t.name == "input.coords").unwrap();
+    coords.bytes[..4].copy_from_slice(&1.0f32.to_le_bytes());
+    fixture.reference("fp32", fp32);
+    let err = fixture.open().unwrap().check_coords().unwrap_err();
+    assert!(err.contains("input.coords: input differs from BF16 A"), "{err}");
 }
 
 fn json_tap(report: &Value, tap: Tap) -> &Value {

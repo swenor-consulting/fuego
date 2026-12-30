@@ -672,6 +672,10 @@ impl BlockCase {
         Ok(bytes)
     }
 
+    pub fn check_coords(&self) -> Result<(), String> {
+        self.read_float_input("input.coords", Kind::F32).map(drop)
+    }
+
     pub fn read_a_tap(&self, tap: Tap) -> Result<Vec<u8>, String> {
         if !tap.applies(self.layer) {
             return Err(format!("{} is unavailable on layer {}", tap.name(), self.layer));
@@ -741,6 +745,14 @@ impl BlockCase {
                 self.observations[index]
                     .ok_or_else(|| format!("{}: missing observation", tap.name()))?
             };
+            if tap == Tap::RoutedOut {
+                for (original, distance) in [
+                    ("A", comparison.fp32),
+                    ("MATH", comparison.math_vs_fp32),
+                ] {
+                    accuracy::qualify_routed_reference(original, distance.relative, distance.maximum)?;
+                }
+            }
             let mut average = None;
             let mut guard_relative = None;
             let mut guard_maximum = None;

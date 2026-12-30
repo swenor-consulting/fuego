@@ -119,6 +119,7 @@ fn cmd_check_block(args: &[String]) -> Result<CheckStatus, String> {
     let mode = format!("attn={} experts={}", attn.label(), experts.label());
     let case = BlockCaseMetadata::open(Path::new(&args[0]), &args[1])?;
     let (mut case, pack) = bind_case(case, |case| check_block_pack(case, "check-block"))?;
+    case.check_coords()?;
     let rows = case.rows;
     let layer_idx = case.layer;
     let hidden = case.read_hidden()?;

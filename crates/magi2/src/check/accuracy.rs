@@ -43,6 +43,21 @@ pub(super) struct Guard {
     pub maximum: Option<f64>,
 }
 
+pub(crate) fn qualify_routed_reference(
+    original: &str,
+    relative: f64,
+    maximum: f64,
+) -> Result<(), String> {
+    let bound = guard(2, Tap::RoutedOut);
+    if relative > bound.relative.unwrap() || maximum > bound.maximum.unwrap() {
+        return Err(format!(
+            "reference not accepted: {} {original} vs FP32 outside original-only broad guard (rel_l2={relative}, max_abs={maximum})",
+            Tap::RoutedOut.name()
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn guard(layer: usize, tap: Tap) -> Guard {
     static GUARDS: OnceLock<[[Guard; TAP_COUNT]; 2]> = OnceLock::new();
     GUARDS.get_or_init(|| {

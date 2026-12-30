@@ -4,6 +4,7 @@ use crate::{
     config::{MOE_EXPERTS_PER_HEAD, MOE_NUM_HEADS, MOE_ROUTE_SCALE, MOE_SPLIT_DIM, MOE_TOP_K},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{io::Read, path::Path};
 
 pub enum StageOutput {
@@ -28,6 +29,22 @@ struct Manifest {
     fp64_sigmoid_f32: FileSpec,
     score_radius: FileSpec,
     fp32_routed: FileSpec,
+    fp32_routed_inputs: RoutedInputDigests,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoutedInputDigests {
+    split: String,
+    ids: String,
+    weights: String,
+}
+
+/// Exact, undecoded tensor payloads read from the pinned BF16 A capture.
+pub struct RoutedInputs<'a> {
+    pub split: &'a [u8],
+    pub ids: &'a [u8],
+    pub weights: &'a [u8],
 }
 
 pub struct StageReference {
@@ -63,14 +80,32 @@ fn read_f32(spec: FileSpec, directory: &Path, elems: usize) -> Result<Vec<f32>, 
 }
 
 impl StageReference {
-    pub fn open(path: &Path, digest: &str, case_digest: &str, rows: usize) -> Result<Self, String> {
+    pub fn open(
+        path: &Path,
+        digest: &str,
+        case_digest: &str,
+        rows: usize,
+        inputs: RoutedInputs<'_>,
+    ) -> Result<Self, String> {
         let file = open_verified(path, digest)?;
         if file.metadata().map_err(|e| e.to_string())?.len() > 65536 {
             return Err("oversized stage manifest".into());
         }
-        let spec: Manifest = serde_json::from_reader(file).map_err(|e| e.to_string())?;
+        let spec: Manifest = serde_json::from_reader(file)
+            .map_err(|e| format!("reference not accepted: parse stage manifest: {e}"))?;
         if !spec.case_sha256.eq_ignore_ascii_case(case_digest) {
             return Err("stage reference belongs to a different block case".into());
+        }
+        let expected = spec.fp32_routed_inputs;
+        for (name, bytes, digest) in [
+            ("split", inputs.split, expected.split),
+            ("ids", inputs.ids, expected.ids),
+            ("weights", inputs.weights, expected.weights),
+        ] {
+            let actual = fuego_bundle::digest_hex(Sha256::digest(bytes).as_ref());
+            if !actual.eq_ignore_ascii_case(digest.as_bytes()) {
+                return Err(format!("reference not accepted: FP32 routed {name} SHA-256 differs from A capture"));
+            }
         }
         let directory = path
             .parent()
