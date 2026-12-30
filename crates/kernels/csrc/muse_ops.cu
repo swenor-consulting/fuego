@@ -460,11 +460,6 @@ int spark_cuda_memcpy_d2d(void* dst, const void* src, size_t bytes) { return (in
 int spark_cuda_memset(void* dst, int val, size_t bytes) { return (int)cudaMemset(dst, val, bytes); }
 int spark_cuda_sync(void) { return (int)cudaDeviceSynchronize(); }
 int spark_cuda_stream_create(void** stream) { return (int)cudaStreamCreate(reinterpret_cast<cudaStream_t*>(stream)); }
-int spark_cuda_stream_create_high_priority(void** stream) {
-    int lo = 0, hi = 0;
-    cudaDeviceGetStreamPriorityRange(&lo, &hi);
-    return (int)cudaStreamCreateWithPriority(reinterpret_cast<cudaStream_t*>(stream), cudaStreamNonBlocking, hi);
-}
 int spark_cuda_stream_sync(void* stream) { return (int)cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream)); }
 int spark_cuda_event_create(void** ev) {
     return (int)cudaEventCreateWithFlags(reinterpret_cast<cudaEvent_t*>(ev), cudaEventDisableTiming);

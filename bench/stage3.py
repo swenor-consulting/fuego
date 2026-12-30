@@ -10,6 +10,7 @@ from time import monotonic, sleep
 from sse_reader import loads_strict_json, sse_chat
 
 SPEED_PROTOCOL_VERSION = 2
+MIN_VISIBLE_ANSWER_TOKENS = 80
 WORKLOAD_SEEDS = dict(zip(("code_python", "code_rust", "chat_tech", "json_struct", "agentic_edit"), range(101, 106)))
 PREFILL_SEEDS = {512: 201, 1024: 202, 2048: 203, 4096: 204}
 PREFIX_SEEDS = {"turn1": 301, "turn2": 302}
@@ -194,7 +195,13 @@ def is_cut(finish_reason: str, generated_tokens: int, budget: int) -> bool:
     return finish_reason == "length" or generated_tokens == budget
 
 
-def sampled_chat(url, model, messages, max_tokens, *, extra, decoding, seed, clock, **kwargs):
+def is_short_answer(trial: dict) -> bool:
+    """Classify a sampled 256-token workload or context trial, not a diagnostic probe."""
+    return not trial["cut"] and trial["finish_reason"] == "stop" and trial["completion_tokens"] < MIN_VISIBLE_ANSWER_TOKENS
+
+
+def sampled_chat(url, model, messages, max_tokens, *, extra, decoding, seed, clock,
+                 allow_short_answer=False, **kwargs):
     budget = max_tokens + extra["max_reasoning_tokens"]
     start = utc_ms()
     try:
@@ -209,7 +216,7 @@ def sampled_chat(url, model, messages, max_tokens, *, extra, decoding, seed, clo
     result["generated_tokens"] = result["timings"]["completion_tokens"]
     result["cut"] = is_cut(result["finish_reason"], result["generated_tokens"], budget)
     if not result["cut"]:
-        minimum = 80 if max_tokens == 256 else 1
+        minimum = 0 if allow_short_answer else MIN_VISIBLE_ANSWER_TOKENS if max_tokens == 256 else 1
         if not minimum <= result["completion_tokens"] <= 16384:
             raise RuntimeError(f"Stage 3 trial seed={seed}: natural stop requires {minimum}..16384 visible tokens")
     return result
@@ -220,9 +227,10 @@ def metric(value, format_spec: str) -> str:
 
 
 def summarize_arm(trials: list[dict]) -> dict:
-    """Rank cuts last without inventing a numeric value for them."""
-    complete = [trial for trial in trials if not trial["cut"]]
-    result = {"cut_count": len(trials) - len(complete)}
+    """Rank cuts and short answers last without using their partial timings."""
+    cut_count = sum(trial["cut"] for trial in trials)
+    complete = [trial for trial in trials if not trial["cut"] and not is_short_answer(trial)]
+    result = {"cut_count": cut_count, "short_answer_count": len(trials) - cut_count - len(complete)}
     for key, values, reverse in (
         ("effective_tps", [1000 * t["completion_tokens"] / t["total_ms"] for t in complete], True),
         ("ttft_ms", [t["ttft_ms"] for t in complete], False),
