@@ -86,7 +86,7 @@ session_evidence() {
   local log=$1 path i=0 files='{}'
   shift
   local sources=()
-  for path in "$dir/diff.patch" "$dir/target-policy.md" "$@"; do
+  for path in "$dir/diff.patch" "$@"; do
     # jq would silently replace invalid UTF-8 bytes before comparing them.
     iconv -f UTF-8 -t UTF-8 "$path" >/dev/null 2>&1 ||
       refuse "could not compare shown lines of $path: file is not readable UTF-8."
@@ -175,8 +175,9 @@ session_evidence() {
     | del(.last, .pending, .lines)' "$log"
 }
 
-[[ $# == 1 && -d $1 ]] || refuse 'usage: bash check-review.sh DIR (from the intended repository).'
+[[ $# == 4 && -d $1 ]] || refuse 'usage: bash check-review.sh DIR PR_NUMBER OWNER/REPO TARGET_BRANCH'
 dir=$(cd -- "$1" && pwd -P)
+arg_number=$2 arg_repo=$3 arg_branch=$4
 input=$dir/review-input.json
 [[ -f $input ]] || refuse 'review-input.json is missing.'
 
@@ -191,7 +192,7 @@ if jq -e 'type == "object" and (has("sha256") | not)' "$input" >/dev/null; then
     evidence=$(session_evidence "${logs[0]}") && jq -e '.sessions == 1 and .models > 0 and .efforts > 0
       and (.wrong_model or .wrong_effort or .other_tool | not) and (.missing | all(. == null)) and .verdict != null' \
       <<< "$evidence" >/dev/null; then
-    legacy+="; session shows Sol medium, complete patch/policy reads and $(jq -r .verdict <<< "$evidence"), not verified for publication"
+    legacy+="; session shows Sol medium, complete patch reads and $(jq -r .verdict <<< "$evidence"), not verified for publication"
   fi
   refuse "$legacy; rerun the pinned runner."
 fi
@@ -208,17 +209,29 @@ fields=$(jq -er '
   | select(.[3] | test("^[0-9a-f]{40}$")) | select(.[4] | test("^[0-9a-f]{40}$")) | @tsv' "$input") ||
   refuse 'review-input.json does not identify one pinned PR, target and head.'
 IFS=$'\t' read -r repo number branch target head <<< "$fields"
-
-# Bootstrap trust without sourcing a script selected by the packet. Only use
-# the recorded commit after independently matching it to the live target.
+[[ $arg_number =~ ^[1-9][0-9]*$ ]] || refuse 'PR number must be a positive integer.'
+[[ $arg_repo =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] ||
+  refuse 'repository must be OWNER/REPO.'
 ck_git() { command git --no-replace-objects "$@"; }
-ck_git check-ref-format "refs/heads/$branch" || refuse 'invalid target branch.'
-origin=$(cat "$dir/origin-url") || refuse 'verified origin URL is missing.'
-slug=${origin%.git}
-[[ $slug =~ ^(https://github\.com/|git@github\.com:|ssh://git@(github\.com|ssh\.github\.com:443)/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$ ]] &&
-  jq -en --arg origin "${BASH_REMATCH[3]}" --arg repo "$repo" \
-    '($origin | ascii_downcase) == ($repo | ascii_downcase)' >/dev/null || refuse 'saved origin URL is not the recorded GitHub.com repository.'
+ck_git check-ref-format "refs/heads/$arg_branch" || refuse 'invalid target branch.'
+[[ $repo == "$arg_repo" ]] ||
+  jq -e --arg packet "$repo" --arg argument "$arg_repo" \
+    '($packet | ascii_downcase) == ($argument | ascii_downcase)' "$input" >/dev/null ||
+  refuse 'review packet repository differs from the arguments.'
+[[ $number == "$arg_number" ]] || refuse 'review packet PR number differs from the arguments.'
+[[ $branch == "$arg_branch" ]] || refuse 'review packet target branch differs from the arguments.'
+repo=$arg_repo number=$arg_number branch=$arg_branch
 
+packet_origin=$(cat "$dir/origin-url") || refuse 'verified origin URL is missing.'
+slug=${packet_origin%.git}
+[[ $slug =~ ^(https://github\.com/|git@github\.com:|ssh://git@(github\.com|ssh\.github\.com:443)/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$ ]] &&
+  jq -en --arg origin_repo "${BASH_REMATCH[3]}" --arg repo "$repo" \
+    '($origin_repo | ascii_downcase) == ($repo | ascii_downcase)' >/dev/null ||
+  refuse 'saved origin URL does not match the Main-supplied repository.'
+origin=$packet_origin
+
+# Never run code selected by the packet. Use only the live target commit of
+# the repository and branch named by Main, after matching the packet to it.
 check_target() {
   local resolved live
   resolved=$(ck_git ls-remote --get-url "$origin") && [[ $resolved == "$origin" ]] ||
@@ -238,7 +251,10 @@ source "$scratch/run-review.sh"
 live_head=$(review_pr)
 [[ $live_head == "$head" ]] || refuse 'live PR head changed.'
 packet_prefix="fleet-review-${repo//\//+}-pr$number-$head."
-[[ ${dir##*/} == "$packet_prefix"* ]] || refuse 'review directory does not match the recorded repository, PR and head.'
+packet_name=${dir##*/}
+jq -en --arg name "$packet_name" --arg prefix "$packet_prefix" \
+  '($name | ascii_downcase) | startswith($prefix | ascii_downcase)' >/dev/null ||
+  refuse 'review directory does not match the recorded repository, PR and head.'
 
 for file in run-review.sh prompt.txt context.txt diff.patch target-policy.md review.yml; do
   [[ -f $dir/$file ]] || refuse "$file is missing."

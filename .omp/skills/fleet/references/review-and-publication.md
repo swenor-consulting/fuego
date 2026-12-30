@@ -54,26 +54,32 @@ file refuses review. The old `REVIEW_POLICY_PATHS` variable no longer counts.
 
 Main saves `check-review.sh` via `pinned_review_tool check-review.sh` and runs it
 on the same review host, from the repository with both recorded Git commits
-available. If the head is missing locally, fetch the PR from the verified
-GitHub.com repository before checking.
+available. Use the runner's printed `REVIEW_DIR`, the PR number Main was asked
+to check, and the repository and target branch from Main's own project config
+and policy, not from the packet. If the head is missing locally, fetch the PR
+from the verified GitHub.com repository before checking.
 
 ```bash
-bash "$review_tools/check-review.sh" "$REVIEW_DIR"
+bash "$review_tools/check-review.sh" "$REVIEW_DIR" "$PR_NUMBER" "$REVIEW_REPO" "$REVIEW_TARGET_BRANCH"
 ```
 
 Require exit zero, an eligible verdict, and matching PR, target, head and
 session. The checker verifies the pinned packet, exact prompt, Sol medium
-without fallback, reviewer exit, complete patch, policy and listed skill reads,
-at least one pinned head file read or grep match, and live target/head.
+without fallback, reviewer exit, embedded policy, complete patch and listed skill
+reads, at least one pinned head file read or grep match, and live target/head.
 Read mode is not a criterion: each numbered line must match both the file and
 the text delivered to the reviewer. Use `:raw` to avoid shortening long lines;
-the checker names unproved ranges. It requires both listed `code-review` and
-listed `intended-vs-implemented` in every review: a contract can live in source
-code alone. Unlisted skills fall back to the bundled policy.
+the checker names unproved ranges. Read every listed `code-review` and
+`intended-vs-implemented` SKILL.md in full, even for source-only changes:
+a contract can live in source code alone. Open the listed code-review references
+needed by the selected review dimensions; the checker does not verify reference
+reads. Unlisted skills fall back to the bundled policy.
 
 The last stdout line is the verified verdict. Exit 0 verifies a genuine verdict,
-not its eligibility. The current policy permits `PASS`, not `BASELINE-ONLY`;
-the latter can come only from a review pinned to an older policy that allows it.
+not its eligibility. The shared policy does not permit `BASELINE-ONLY` by itself;
+the pinned project's policy decides whether it is eligible (My Palate and the bot
+repository permit it under their conditions). The checker verifies that the
+verdict is genuine, not that it is eligible.
 Exit 3 means a genuine `WITHHOLD` that blocks publication.
 Exit 1 is refusal with no verdict line. Hand-run reviews and old receipts
 do not qualify after adoption; inspect for diagnosis and rerun to qualify.
