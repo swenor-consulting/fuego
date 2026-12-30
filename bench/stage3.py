@@ -199,35 +199,43 @@ def cold_cache_counts(is_muse: bool) -> tuple[int, ...]:
     return (0, MUSE_COLD_CACHED_TOKENS) if is_muse else (0,)
 
 
-def valid_cache_salt_check(prompt_tokens: int, first: int, same_salt: int, different_salt: int) -> bool:
+_CACHE_SALT_CHECK_LOCATIONS = ("Kitchen shelves", "Pantry cabinets", "Storeroom racks")
+CACHE_SALT_CHECK_ROUNDS = len(_CACHE_SALT_CHECK_LOCATIONS)
+
+
+def valid_cache_salt_round(prompt_tokens: int, first: int, same_salt: int, different_salt: int) -> bool:
     return first == different_salt == 0 and MUSE_COLD_CACHED_TOKENS < same_salt < prompt_tokens
 
 
-def check_cache_salt(url, model, *, api_key=None) -> tuple[str, dict[str, int]]:
+def check_cache_salt(url, model, *, api_key=None) -> tuple[str, dict[str, list[dict[str, int]]]]:
     """Check salt isolation on an exclusive server; return a fresh namespace and public counts."""
     exclusive = "Keep the server exclusive: no other clients from this check to the end of the run."
     namespace = uuid4().hex
-    messages = [{"role": "user", "content": (
-        "Keep this inventory in order: copper kettles, linen towels, glass jars, maple trays.\n" * 24
-        + "Name one item from the inventory."
-    )}]
-    counts = {}
-    for label, key in (("first", "a"), ("same_salt", "a"), ("different_salt", "b")):
-        try:
-            result = sse_chat(url, model, messages, 4, extra={
-                "reasoning_effort": "none", "ignore_eos": True, "cache_salt": f"{namespace}:check:{key}",
-            }, api_key=api_key, timeout=5, allow_empty_completion=True)
-        except (RuntimeError, OSError) as exc:
-            raise RuntimeError(f"Stage 3 cache_salt preflight could not complete: {exc}. {exclusive}") from exc
-        counts[label] = result["timings"]["cached_prefix_tokens"]
-        if label == "same_salt":
-            counts["prompt_tokens"] = result["prompt_tokens"]
-    receipt = (f"first={counts['first']}, same-salt={counts['same_salt']}, "
-               f"different-salt={counts['different_salt']} cached tokens (prompt_tokens={counts['prompt_tokens']})")
-    if not valid_cache_salt_check(**counts):
-        raise RuntimeError(f"Stage 3 cache_salt preflight failed: expected a real same-salt hit and cold first and different-salt requests; {receipt}. {exclusive}")
+    inventory = ("Keep this inventory in order: copper kettles, linen towels, glass jars, maple trays.\n" * 24
+                 + "Name one item from the inventory.")
+    rounds = []
+    summaries = []
+    for n, location in enumerate(_CACHE_SALT_CHECK_LOCATIONS, 1):
+        messages = [{"role": "user", "content": f"{location} hold this inventory.\n{inventory}"}]
+        counts = {}
+        for label, key in (("first", "a"), ("same_salt", "a"), ("different_salt", "b")):
+            try:
+                result = sse_chat(url, model, messages, 4, extra={
+                    "reasoning_effort": "none", "ignore_eos": True, "cache_salt": f"{namespace}:check:{n}:{key}",
+                }, api_key=api_key, timeout=5, allow_empty_completion=True)
+            except (RuntimeError, OSError) as exc:
+                raise RuntimeError(f"Stage 3 cache_salt preflight could not complete: {exc}. {exclusive}") from exc
+            counts[label] = result["timings"]["cached_prefix_tokens"]
+            if label == "same_salt":
+                counts["prompt_tokens"] = result["prompt_tokens"]
+        rounds.append(counts)
+        summaries.append(f"round={n}: first={counts['first']}, same-salt={counts['same_salt']}, "
+                         f"different-salt={counts['different_salt']} (prompt_tokens={counts['prompt_tokens']})")
+    receipt = "; ".join(summaries)
+    if not all(valid_cache_salt_round(**counts) for counts in rounds):
+        raise RuntimeError(f"Stage 3 cache_salt preflight failed: expected a real same-salt hit and cold first and different-salt requests in every round; {receipt}. {exclusive}")
     print(f"[stage3 cache_salt] {receipt}. {exclusive}", flush=True)
-    return namespace, counts
+    return namespace, {"rounds": rounds}
 
 
 def is_cut(finish_reason: str, generated_tokens: int, budget: int) -> bool:

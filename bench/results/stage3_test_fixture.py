@@ -16,7 +16,8 @@ def add_sampled_evidence(speed):
 
     for root in (speed, speed["context_sweep"]):
         root.update(speed_protocol_version=3, decoding={"temperature": 1.0, "top_p": 0.95},
-                    cache_salt_check={"prompt_tokens": 256, "first": 0, "same_salt": 120, "different_salt": 0},
+                    cache_salt_check={"rounds": [{"prompt_tokens": 256, "first": 0, "same_salt": 120,
+                                                  "different_salt": 0} for _ in range(3)]},
                     avoid="59:52-02:00", longest_unit_s=60, held_seconds=0.0)
     for i, key in enumerate(("code_python", "code_rust", "chat_tech", "json_struct", "agentic_edit"), 101):
         row = speed["workloads"][key]

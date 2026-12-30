@@ -1472,7 +1472,13 @@ def _mut_sampled_missing_context_receipt(f: FixtureEnv):
 
 
 def _mut_sampled_full_cache_receipt(f: FixtureEnv):
-    f.speed_med_art["cache_salt_check"]["same_salt"] = 256
+    f.speed_med_art["cache_salt_check"]["rounds"][2]["same_salt"] = 256
+    f.sync_all()
+
+
+def _mut_sampled_extra_cache_round(f: FixtureEnv):
+    rounds = f.speed_med_art["cache_salt_check"]["rounds"]
+    rounds.append(copy.deepcopy(rounds[0]))
     f.sync_all()
 
 
@@ -2756,7 +2762,8 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
             ("v3 refuses a warm workload", _mut_sampled_warm_workload, r"workloads\.code_rust: cold timings.cached_prefix_tokens"),
             ("v3 refuses a warm first turn", _mut_sampled_warm_turn1, r"prefix_cache: cold turn1_cached_tokens"),
             ("v3 requires the context preflight receipt", _mut_sampled_missing_context_receipt, r"context_sweep\.cache_salt_check: require"),
-            ("v3 requires the same-salt hit below the prompt length", _mut_sampled_full_cache_receipt, r"speed\.cache_salt_check: require"),
+            ("v3 requires the same-salt hit below the prompt length in every round", _mut_sampled_full_cache_receipt, r"speed\.cache_salt_check: round 3 requires"),
+            ("v3 requires exactly three preflight rounds", _mut_sampled_extra_cache_round, r"speed\.cache_salt_check: require exactly 3 rounds"),
             ("v3 refuses a warm concurrency slot", _mut_sampled_warm_concurrency, r"concurrency\.4\.trials\[2\]: cold cached_prefix_tokens"),
             ("wrong temperature", _mut_sampled_wrong_temperature, r"decoding must match the pinned quality manifest"),
             ("wrong context top_p", _mut_sampled_wrong_top_p, r"context_sweep: decoding must match the pinned quality manifest"),

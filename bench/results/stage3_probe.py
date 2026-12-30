@@ -40,6 +40,8 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
     overrun_seed = None
     cache_behavior = "honor"
     previous_probe = None
+    eviction_after = None
+    probes_seen = 0
     avoid = "30:00-30:10"
     hour = 3_600_000
 
@@ -71,7 +73,7 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
                                               "supported_reasoning_efforts": ["none", effort]}]}).encode())
 
         def do_POST(self):
-            nonlocal wall, previous_probe
+            nonlocal wall, previous_probe, probes_seen
             assert self.path == "/v1/chat/completions"
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(body)
@@ -102,6 +104,9 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
                     cached = pt if cache_behavior == "full_hit" else 120
                 # A foreign request evicts the salt-ignoring server's snapshot after the A hit.
                 previous_probe = None if cache_behavior == "interrupted" and cached else key
+                probes_seen += 1
+                if eviction_after == probes_seen:
+                    previous_probe = None
             elif cache_behavior == "interrupted" and seed in (101, 1001):
                 cached = 70
             elif use_wait and seed in (102, 202, 301, 1002, 14000):
@@ -192,16 +197,25 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
                 unmeasured = [row for row in rows if "seed" not in row]
                 probes = [row for row in unmeasured if row.get("ignore_eos")]
                 maintenance = [row for row in unmeasured if not row.get("ignore_eos")]
-                test.assertEqual(len(probes), 6)
+                test.assertEqual(len(probes), 18)
                 test.assertEqual(len(maintenance), 14)  # Two warmups, three calibrations, nine resets.
                 test.assertTrue(all("cache_salt" in row for row in maintenance), "unsalted maintenance")
                 extra_salts = {row["cache_salt"] for row in maintenance}
                 test.assertEqual(len(extra_salts), len(maintenance))
                 maintenance_salts.append(extra_salts)
                 probe_salts = [row["cache_salt"] for row in probes]
-                for a, again, b in (probe_salts[:3], probe_salts[3:]):
-                    test.assertEqual(a, again)
-                    test.assertNotEqual(a, b)
+                test.assertEqual(len(set(probe_salts)), 12)
+                for start in range(0, len(probes), 9):
+                    trial_prompts = set()
+                    for i in range(start, start + 9, 3):
+                        a, again, b = probe_salts[i:i + 3]
+                        test.assertEqual(a, again)
+                        test.assertNotEqual(a, b)
+                        prompt, repeat, other = (row["messages"][0]["content"] for row in probes[i:i + 3])
+                        test.assertEqual(prompt, repeat)
+                        test.assertEqual(prompt, other)
+                        trial_prompts.add(prompt)
+                    test.assertEqual(len(trial_prompts), 3)
                 salts = {row["cache_salt"] for row in by_seed.values()}
                 test.assertTrue(salts.isdisjoint(probe_salts))
                 test.assertTrue(extra_salts.isdisjoint(salts.union(probe_salts)))
@@ -242,6 +256,22 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
                     test.assertFalse(out.exists())
                     test.assertFalse(any("seed" in row for row in requests[at:]))
                     del requests[at:]
+            cache_behavior = "ignore"
+            for position in range(10):
+                for main, args in ((head.main, head_args), (context.main, context_args)):
+                    with test.subTest(case="one foreign eviction", after=position, runner=main.__module__):
+                        eviction_after, probes_seen, previous_probe = position, 0, None
+                        at = len(requests)
+                        out = tmp / f"one-eviction-{main.__module__}.json"
+                        try:
+                            with test.assertRaisesRegex(RuntimeError, r"cache_salt preflight failed"):
+                                invoke(main, args, out)
+                            test.assertFalse(out.exists())
+                            test.assertFalse(any("seed" in row for row in requests[at:]))
+                        finally:
+                            del requests[at:]
+                            out.unlink(missing_ok=True)
+            eviction_after = None
             cache_behavior = "interrupted"
             for main, args, seed in ((head.main, head_args, 101), (context.main, context_args, 1001)):
                 with test.subTest(case="false-positive preflight", seed=seed):
@@ -326,7 +356,7 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
     test.assertNotIn('"cache_salt":', combined)
     for artifact in (speed, speed["context_sweep"]):
         test.assertEqual(artifact["cache_salt_check"],
-                         {"prompt_tokens": 256, "first": 0, "same_salt": 120, "different_salt": 0})
+                         {"rounds": [{"prompt_tokens": 256, "first": 0, "same_salt": 120, "different_salt": 0}] * 3})
     test.assertEqual(speed["concurrency"]["4"]["trials"][0]["cached_prefix_tokens"], 68 if use_wait else 0)
     h2h.write_text(combined)
     test.assertEqual(speed["short_answer_count"], 1)

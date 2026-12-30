@@ -16,9 +16,9 @@ _BENCH_DIR = str(ROOT / "bench")
 if _BENCH_DIR not in sys.path:
     sys.path.insert(0, _BENCH_DIR)
 from sse_reader import loads_strict_json, mode_setup, timings_mode_family  # noqa: E402
-from stage3 import (CONTEXT_SIZES, PREFILL_SEEDS, PREFIX_SEEDS, SPEED_PROTOCOL_VERSION,
+from stage3 import (CACHE_SALT_CHECK_ROUNDS, CONTEXT_SIZES, PREFILL_SEEDS, PREFIX_SEEDS, SPEED_PROTOCOL_VERSION,
                     WORKLOAD_SEEDS, StageClock, cold_cache_counts, concurrency_seed, context_seed,
-                    decoding_from_manifest, is_cut, is_short_answer, valid_cache_salt_check)  # noqa: E402
+                    decoding_from_manifest, is_cut, is_short_answer, valid_cache_salt_round)  # noqa: E402
 
 
 def load_strict_json_file(path: Path, ctx: str):
@@ -402,7 +402,8 @@ SAMPLED_METADATA_SCHEMA = {
 }
 ARTIFACT_SCHEMAS.update({
     "stage3_decoding": {"temperature": "number", "top_p": "number"},
-    "stage3_cache_salt_check": {"prompt_tokens": "int", "first": "int", "same_salt": "int", "different_salt": "int"},
+    "stage3_cache_salt_check": {"rounds": ("list_of", "stage3_cache_salt_round")},
+    "stage3_cache_salt_round": {"prompt_tokens": "int", "first": "int", "same_salt": "int", "different_salt": "int"},
     "sampled_workload": {**ARTIFACT_SCHEMAS["workload"], **SAMPLED_TRIAL_SCHEMA},
     "sampled_prefill": {**ARTIFACT_SCHEMAS["prefill"], **SAMPLED_TRIAL_SCHEMA},
     "sampled_prefix_cache": {
@@ -972,8 +973,11 @@ def check_sampled_speed_schema(speed, effort, ctx, *, verified_sha=None):
         req_int(obj["speed_protocol_version"], f"{loc}.speed_protocol_version", eq=version)
         if version == SPEED_PROTOCOL_VERSION:
             receipt = obj.get("cache_salt_check")
-            req(receipt is not None and valid_cache_salt_check(**receipt),
-                f"{loc}.cache_salt_check: require first and different_salt to be 0 and 68 < same_salt < prompt_tokens")
+            req(receipt is not None and len(receipt["rounds"]) == CACHE_SALT_CHECK_ROUNDS,
+                f"{loc}.cache_salt_check: require exactly {CACHE_SALT_CHECK_ROUNDS} rounds")
+            for n, counts in enumerate(receipt["rounds"], 1):
+                req(valid_cache_salt_round(**counts),
+                    f"{loc}.cache_salt_check: round {n} requires first and different_salt to be 0 and 68 < same_salt < prompt_tokens")
         else:
             req("cache_salt_check" not in obj, f"{loc}.cache_salt_check: not allowed in version 2")
         req(obj["decoding"] == expected, f"{loc}: decoding must match the pinned quality manifest for {effort}")
