@@ -12,7 +12,7 @@ import urllib.request
 
 from sse_reader import detect_model_info, mode_setup, sse_chat as _sse_chat
 from stage3 import (CONTEXT_SIZES, SAMPLED_TRIAL_FIELDS, TRIAL_FIELDS, add_clock_args,
-                    check_reasoning_budget, clock_from_args, context_seed, metric, run_stage,
+                    check_reasoning_budget, clock_from_args, context_seed, is_short_answer, metric, run_stage,
                     sampled_chat, sampled_metadata, summarize_arm)
 
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
@@ -63,7 +63,7 @@ def sse_chat(
                         allow_empty_completion=allow_empty_completion)
     else:
         rec = sampled_chat(url, model, messages, max_tokens, extra=extra, decoding=decoding,
-                           seed=seed, clock=clock, timeout=600)
+                           seed=seed, clock=clock, timeout=600, allow_short_answer=True)
     timings = rec["timings"]
     return {
         "prompt_tokens": rec["prompt_tokens"],
@@ -95,7 +95,7 @@ def print_trial(setup, size, kind, repeat, row):
         f"[{setup} ctx={size} {kind} r{repeat}] ptok={row['prompt_tokens']} cached={row['cached_prefix_tokens']} "
         f"ctok={row['completion_tokens']} rtok={row['reasoning_tokens']} TTFT={metric(row['ttft_ms'], '.1f')}ms "
         f"decode={metric(row['decode_tps'], '.2f')} tok/s total={row['total_ms']:.1f}ms"
-        + (" | CUT" if row.get("cut") else ""),
+        + (" | CUT" if row.get("cut") else " | SHORT ANSWER" if "cut" in row and is_short_answer(row) else ""),
         flush=True,
     )
 
@@ -190,6 +190,7 @@ def run(args, clock, sweep, sizes):
     sweep.update(sampling)
     observed_setups = set()
     first_mode = None
+    short_answer_count = 0
 
     for sz in sizes:
         fresh_trials = []
@@ -223,7 +224,7 @@ def run(args, clock, sweep, sizes):
             fresh_trials.append(rec)
             print_trial(args.setup, sz, "fresh", rep, rec)
 
-            # The paired turn uses the actual visible text, even when the first turn was cut.
+            # Use only the actual visible text, including from short, cut or empty replies.
             fpid = f"ctx{sz}_followup_r{rep}"
             fres = trial(
                 [
@@ -254,8 +255,12 @@ def run(args, clock, sweep, sizes):
                 stats = summarize_arm(trials)
                 rate = stats["effective_tps"]
                 headline = f"{rate:.2f} tok/s" if rate is not None else "not measurable"
-                print(f"[{args.setup} ctx={sz} {kind}] median effective rate: {headline} ({stats['cut_count']}/3 cut)", flush=True)
+                short_answer_count += stats["short_answer_count"]
+                print(f"[{args.setup} ctx={sz} {kind}] median effective rate: {headline} "
+                      f"({stats['cut_count']}/3 cut, {stats['short_answer_count']}/3 short answers)", flush=True)
 
+    if short_answer_count:
+        sweep["short_answer_count"] = short_answer_count
     if first_mode is not None:
         sweep["mode"] = first_mode
 
