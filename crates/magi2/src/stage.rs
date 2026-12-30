@@ -9,6 +9,7 @@ use std::{io::Read, path::Path};
 pub enum StageOutput {
     Block(Tap),
     Sigmoid,
+    RouterBias,
 }
 
 mod routed;
@@ -275,6 +276,7 @@ pub struct Routes<'a> {
 
 #[derive(Debug, Serialize)]
 pub struct RouterReport {
+    pub score_consistency_faults: usize,
     pub scores: StageDistance,
     pub a_weight_max_abs: f64,
     pub candidate_weight_max_abs: f64,
@@ -290,7 +292,8 @@ pub struct RouterReport {
 
 impl RouterReport {
     pub fn passes(&self) -> bool {
-        self.outside_score_bounds == 0
+        self.score_consistency_faults == 0
+            && self.outside_score_bounds == 0
             && self.invalid_groups == 0
             && self.weight_faults == 0
             && self.outside_sigmoid_bounds == 0
@@ -306,6 +309,21 @@ fn selected_scores_valid(ids: &[i32], scores: &[f32]) -> bool {
         .iter()
         .enumerate()
         .all(|(id, &score)| score <= cutoff || ids.contains(&(id as i32)))
+}
+
+fn ordered_top_k_matches(ids: &[i32], scores: &[f32]) -> bool {
+    let mut ranked: [i32; MOE_EXPERTS_PER_HEAD] = std::array::from_fn(|i| i as i32);
+    let order = |&a: &i32, &b: &i32| {
+        // Scores have already been checked finite. Numeric comparison
+        // treats +0 and -0 as tied, as the CUDA comparisons do.
+        scores[b as usize]
+            .partial_cmp(&scores[a as usize])
+            .unwrap()
+            .then_with(|| a.cmp(&b))
+    };
+    let (top, _, _) = ranked.select_nth_unstable_by(MOE_TOP_K, order);
+    top.sort_unstable_by(order);
+    top == ids
 }
 
 fn score_in_bounds(got: f32, exact: f32, radius: f32) -> bool {
@@ -332,8 +350,9 @@ fn swaps(old: &[i32], new: &[i32], scores: &[f32], radius: &[f32]) -> Option<usi
 }
 
 const NORMALIZER_FLOOR: f64 = 1e-12f32 as f64;
-// 16 FP32 unit roundoffs cover the eight-term positive sum, one division
-// and one multiplication, including a different summation order.
+// MAGI-2 uses NVCC's default precise division. Seven effective positive-sum
+// additions, a division and a multiplication fit within 16 FP32 unit
+// roundoffs, including a different summation order.
 const WEIGHT_REL_SLACK: f64 = 8.0 * f32::EPSILON as f64;
 
 fn weight_intervals(ids: &[i32], sigmoid: &[f32], radii: &[f32]) -> [(f64, f64, f64); MOE_TOP_K] {
@@ -374,19 +393,25 @@ pub fn check_router(
     a: Routes<'_>,
     candidate: Routes<'_>,
     candidate_sigmoid: &[f32],
+    router_bias: &[f32],
     reference: &StageReference,
 ) -> Result<RouterReport, String> {
-    check_router_impl(&a, &candidate, Some(candidate_sigmoid), reference)
+    check_router_impl(
+        &a,
+        &candidate,
+        Some((candidate_sigmoid, router_bias)),
+        reference,
+    )
 }
 
 fn check_router_impl(
     a: &Routes<'_>,
     candidate: &Routes<'_>,
-    candidate_sigmoid: Option<&[f32]>,
+    native_inputs: Option<(&[f32], &[f32])>,
     reference: &StageReference,
 ) -> Result<RouterReport, String> {
     validate_routes(a.ids, a.weights)?;
-    if candidate_sigmoid.is_some() {
+    if native_inputs.is_some() {
         validate_routes(candidate.ids, candidate.weights)?;
     }
     let e = MOE_EXPERTS_PER_HEAD;
@@ -403,7 +428,9 @@ fn check_router_impl(
         ]
         .iter()
         .any(|b| b.len() != expected)
-        || candidate_sigmoid.is_some_and(|sigmoid| sigmoid.len() != expected)
+        || native_inputs.is_some_and(|(sigmoid, bias)| {
+            sigmoid.len() != expected || bias.len() != MOE_NUM_HEADS * e
+        })
         || reference.sigmoid.iter().any(|v| !(0.0..=1.0).contains(v))
     {
         return Err("router stage shapes or probabilities invalid".into());
@@ -416,6 +443,7 @@ fn check_router_impl(
         |i, _| effective_radius(reference.radius[i]),
     )?;
     let mut out = RouterReport {
+        score_consistency_faults: 0,
         scores,
         a_weight_max_abs: 0.0,
         candidate_weight_max_abs: 0.0,
@@ -435,7 +463,10 @@ fn check_router_impl(
         let native = &candidate.scores[bounds.clone()];
         let r = &reference.scores[bounds.clone()];
         let radius = &reference.radius[bounds.clone()];
-        let native_sigmoid = candidate_sigmoid.map(|sigmoid| &sigmoid[bounds.clone()]);
+        let native_inputs = native_inputs.map(|(sigmoid, bias)| {
+            let head = group % MOE_NUM_HEADS;
+            (&sigmoid[bounds.clone()], &bias[head * e..(head + 1) * e])
+        });
         let sigmoid = &reference.sigmoid[bounds];
         if !selected_scores_valid(a_ids, original)
             || !(0..e).all(|i| score_in_bounds(original[i], r[i], radius[i]))
@@ -448,23 +479,31 @@ fn check_router_impl(
             .filter(|&i| !score_in_bounds(native[i], r[i], radius[i]))
             .count();
         out.outside_score_bounds += outside;
-        if let Some(native_sigmoid) = native_sigmoid {
+        let selection_valid = if let Some((native_sigmoid, bias)) = native_inputs {
             out.outside_sigmoid_bounds += (0..e)
                 .filter(|&i| {
                     !(0.0..=1.0).contains(&native_sigmoid[i])
                         || !score_in_bounds(native_sigmoid[i], sigmoid[i], radius[i])
                 })
                 .count();
-        }
+            // The CUDA build preserves subnormals, and sc + bias has no
+            // multiply to contract. Check the same single FP32 addition.
+            let faults = (0..e)
+                .filter(|&i| native[i] != native_sigmoid[i] + bias[i])
+                .count();
+            out.score_consistency_faults += faults;
+            faults == 0 && ordered_top_k_matches(ids, native)
+        } else {
+            // The original may emit a different order within its top-8 set.
+            true
+        };
         match swaps(a_ids, ids, r, radius) {
-            Some(n) if outside == 0 && selected_scores_valid(ids, native) => {
-                out.harmless_swaps += n
-            }
+            Some(n) if outside == 0 && selection_valid => out.harmless_swaps += n,
             _ => out.invalid_groups += 1,
         }
         let old_intervals = weight_intervals(a_ids, sigmoid, radius);
         let intervals = weight_intervals(ids, sigmoid, radius);
-        let native_normalizer = native_sigmoid.and_then(|sigmoid| {
+        let native_normalizer = native_inputs.and_then(|(sigmoid, _)| {
             let sum = ids.iter().try_fold(0.0, |sum, &id| {
                 let p = f64::from(sigmoid[id as usize]);
                 (0.0..=1.0).contains(&p).then_some(sum + p)
@@ -506,6 +545,21 @@ fn check_router_impl(
 mod tests {
     use super::*;
 
+    fn check_router(
+        a: Routes<'_>,
+        candidate: Routes<'_>,
+        sigmoid: &[f32],
+        reference: &StageReference,
+    ) -> Result<RouterReport, String> {
+        super::check_router(
+            a,
+            candidate,
+            sigmoid,
+            &[0.0; MOE_NUM_HEADS * MOE_EXPERTS_PER_HEAD],
+            reference,
+        )
+    }
+
     fn fixture() -> (StageReference, Vec<i32>, Vec<f32>) {
         let mut scores = vec![0.01; MOE_NUM_HEADS * MOE_EXPERTS_PER_HEAD];
         for group in scores.chunks_exact_mut(MOE_EXPERTS_PER_HEAD) {
@@ -544,7 +598,7 @@ mod tests {
         let (mut reference, ids, weights) = fixture();
         reference.a_scores[0] += 0.000001;
         let a = || routes(&reference.a_scores, &ids, &weights);
-        let report = check_router(a(), a(), &reference.sigmoid, &reference).unwrap();
+        let report = check_original_router(a(), &reference).unwrap();
         assert!(report.passes(), "{report:?}");
         assert!(report.scores.rel_l2.a > 0.0);
         assert_eq!(report.scores.rel_l2.a, report.scores.rel_l2.candidate);
@@ -552,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn wrong_expert_at_clear_margin_fails_but_cutoff_tie_is_counted() {
+    fn native_router_chain_rejects_an_unsupported_cutoff_swap() {
         let (reference, ids, weights) = fixture();
         let a = || routes(&reference.a_scores, &ids, &weights);
         let mut native_ids = ids.clone();
@@ -580,8 +634,128 @@ mod tests {
             &reference,
         )
         .unwrap();
-        assert!(near.passes(), "{near:?}");
-        assert_eq!((near.invalid_groups, near.harmless_swaps), (0, 1));
+        assert_eq!(near.score_consistency_faults, 2, "{near:?}");
+        assert!(!near.passes());
+    }
+
+    #[test]
+    fn native_router_chain_accepts_a_consistent_cutoff_swap() {
+        let (reference, ids, weights) = fixture();
+        let mut sigmoid = reference.sigmoid.clone();
+        sigmoid.swap(7, 8);
+        let mut native_ids = ids.clone();
+        native_ids[7] = 8;
+        let report = check_router(
+            routes(&reference.a_scores, &ids, &weights),
+            routes(&sigmoid, &native_ids, &weights),
+            &sigmoid,
+            &reference,
+        )
+        .unwrap();
+        assert!(report.passes(), "{report:?}");
+        assert_eq!((report.invalid_groups, report.harmless_swaps), (0, 1));
+    }
+
+    #[test]
+    fn native_router_chain_rejects_a_score_one_ulp_off() {
+        let (reference, ids, weights) = fixture();
+        let mut scores = reference.scores.clone();
+        scores[0] = scores[0].next_up();
+        let report = check_router(
+            routes(&reference.a_scores, &ids, &weights),
+            routes(&scores, &ids, &weights),
+            &reference.sigmoid,
+            &reference,
+        )
+        .unwrap();
+        assert_eq!(report.score_consistency_faults, 1, "{report:?}");
+        assert_eq!(report.outside_score_bounds, 0);
+        assert!(!report.passes());
+    }
+
+    #[test]
+    fn native_router_chain_rejects_two_ids_in_the_wrong_order() {
+        let (reference, ids, weights) = fixture();
+        let mut native_ids = ids.clone();
+        let mut native_weights = weights.clone();
+        native_ids.swap(0, 1);
+        native_weights.swap(0, 1);
+        let report = check_router(
+            routes(&reference.a_scores, &ids, &weights),
+            routes(&reference.scores, &native_ids, &native_weights),
+            &reference.sigmoid,
+            &reference,
+        )
+        .unwrap();
+        assert_eq!(report.invalid_groups, 1, "{report:?}");
+        assert_eq!(report.score_consistency_faults, 0);
+        assert!(!report.passes());
+    }
+
+    #[test]
+    fn native_router_chain_rejects_the_higher_id_at_an_exact_tie() {
+        let (reference, ids, weights) = fixture();
+        let mut sigmoid = reference.sigmoid.clone();
+        sigmoid[8] = sigmoid[7];
+        let mut native_ids = ids.clone();
+        native_ids[7] = 8;
+        let report = check_router(
+            routes(&reference.a_scores, &ids, &weights),
+            routes(&sigmoid, &native_ids, &weights),
+            &sigmoid,
+            &reference,
+        )
+        .unwrap();
+        assert_eq!(report.invalid_groups, 1, "{report:?}");
+        assert_eq!(report.score_consistency_faults, 0);
+        assert!(!report.passes());
+    }
+
+    #[test]
+    fn native_router_chain_uses_each_heads_bias_on_every_row_and_preserves_subnormals() {
+        let (mut reference, mut ids, mut weights) = fixture();
+        let e = MOE_EXPERTS_PER_HEAD;
+        let width = MOE_NUM_HEADS * e;
+        let mut bias = vec![0.0; width];
+        for (h, group) in bias.chunks_exact_mut(e).enumerate() {
+            group[e - 2] = 0.015625 * (h + 1) as f32;
+            group[e - 1] = f32::from_bits(1);
+            reference.sigmoid[h * e + e - 1] = 0.0;
+        }
+        reference.sigmoid.extend_from_within(..);
+        reference.radius.extend_from_within(..);
+        ids.extend_from_within(..);
+        weights.extend_from_within(..);
+        reference.scores = reference
+            .sigmoid
+            .iter()
+            .zip(bias.iter().cycle())
+            .map(|(&s, &b)| s + b)
+            .collect();
+        reference.a_scores.clone_from(&reference.scores);
+        let a = || routes(&reference.a_scores, &ids, &weights);
+        let report = super::check_router(
+            a(),
+            routes(&reference.scores, &ids, &weights),
+            &reference.sigmoid,
+            &bias,
+            &reference,
+        )
+        .unwrap();
+        assert!(report.passes(), "{report:?}");
+
+        let mut flushed = reference.scores.clone();
+        flushed[width + e - 1] = 0.0;
+        let report = super::check_router(
+            a(),
+            routes(&flushed, &ids, &weights),
+            &reference.sigmoid,
+            &bias,
+            &reference,
+        )
+        .unwrap();
+        assert_eq!(report.score_consistency_faults, 1, "{report:?}");
+        assert!(!report.passes());
     }
 
     #[test]
@@ -649,8 +823,11 @@ mod tests {
     #[test]
     fn native_fp32_normalization_accepts_both_orders_and_the_floor() {
         let (mut reference, ids, mut weights) = fixture();
+        reference.sigmoid[..MOE_EXPERTS_PER_HEAD].fill(0.0);
         reference.sigmoid[..8]
             .copy_from_slice(&[0.75, 4e-8, 4e-8, 4e-8, 4e-8, 4e-8, 4e-8, 4e-8]);
+        reference.scores.clone_from(&reference.sigmoid);
+        reference.a_scores.clone_from(&reference.sigmoid);
         let sum: f32 = reference.sigmoid[..8].iter().sum();
         for (w, &p) in weights.iter_mut().zip(&reference.sigmoid[..8]) {
             *w = p * (MOE_ROUTE_SCALE / sum);
@@ -674,7 +851,9 @@ mod tests {
         }
 
         reference.sigmoid[..8]
-            .copy_from_slice(&[0.0, 1e-14, 2e-14, 3e-14, 4e-14, 5e-14, 6e-14, 7e-14]);
+            .copy_from_slice(&[7e-14, 6e-14, 5e-14, 4e-14, 3e-14, 2e-14, 1e-14, 0.0]);
+        reference.scores.clone_from(&reference.sigmoid);
+        reference.a_scores.clone_from(&reference.sigmoid);
         let mut floored = weights;
         for (w, &p) in floored.iter_mut().zip(&reference.sigmoid[..8]) {
             *w = p * (MOE_ROUTE_SCALE / 1e-12f32);
@@ -683,7 +862,7 @@ mod tests {
         let report = check_router(native(), native(), &reference.sigmoid, &reference).unwrap();
         assert!(report.passes(), "{report:?}");
         let mut corrupted = floored.clone();
-        corrupted[0] = 0.00001;
+        corrupted[7] = 0.00001;
         let report = check_router(
             native(),
             routes(&reference.scores, &ids, &corrupted),

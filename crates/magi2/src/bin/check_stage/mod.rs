@@ -30,13 +30,13 @@ fn bf16(bytes: &[u8]) -> Vec<f32> {
 
 #[derive(Serialize)]
 struct Receipt<'a> {
+    router: RouterReport,
     case_sha256: &'a str,
     stage_reference_sha256: &'a str,
     rows: usize,
     router_blind_share: RouterBlindShare,
     unchanged_a_router: RouterReport,
     unchanged_a_routed: RoutedReport,
-    router: RouterReport,
     routed: RoutedReport,
     passed: bool,
 }
@@ -87,7 +87,6 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     }
 
     let weights_pack = pack.load(Some(case.layer))?;
-    let layer = *weights_pack.layers.first().ok_or("pack lacks L02")?;
     let mut engine = Magi2Engine::new(
         weights_pack,
         rows,
@@ -97,34 +96,28 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     )?;
     let (mut scores, mut sigmoid, mut native_ids, mut native_weights, mut routed) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut bytes = Vec::new();
-    engine.check_l02_stages(layer, rows, &split, &ids, &weights, &mut |output, dev| {
-        let storage = match output {
-            StageOutput::Block(tap) => tap,
-            StageOutput::Sigmoid => Tap::RouterScores,
-        };
-        bytes.resize(storage.candidate_bytes(rows), 0);
-        dev.download(&mut bytes)?;
+    let mut bias = Vec::new();
+    engine.check_l02_stages(rows, &split, &ids, &weights, &mut |output, bytes| {
         match output {
+            StageOutput::RouterBias => bias = decode(bytes, f32::from_le_bytes),
             StageOutput::Sigmoid => {
-                sigmoid = transpose_heads(&decode(&bytes, f32::from_le_bytes), MOE_NUM_HEADS, rows)
+                sigmoid = transpose_heads(&decode(bytes, f32::from_le_bytes), MOE_NUM_HEADS, rows)
                     .collect()
             }
             StageOutput::Block(Tap::RouterScores) => {
-                scores = transpose_heads(&decode(&bytes, f32::from_le_bytes), MOE_NUM_HEADS, rows)
+                scores = transpose_heads(&decode(bytes, f32::from_le_bytes), MOE_NUM_HEADS, rows)
                     .collect()
             }
             StageOutput::Block(Tap::RouterIds) => {
-                native_ids =
-                    transpose_heads(&decode(&bytes, i32::from_le_bytes), MOE_NUM_HEADS, rows)
-                        .collect()
+                native_ids = transpose_heads(&decode(bytes, i32::from_le_bytes), MOE_NUM_HEADS, rows)
+                    .collect()
             }
             StageOutput::Block(Tap::RouterWeights) => {
                 native_weights =
-                    transpose_heads(&decode(&bytes, f32::from_le_bytes), MOE_NUM_HEADS, rows)
+                    transpose_heads(&decode(bytes, f32::from_le_bytes), MOE_NUM_HEADS, rows)
                         .collect()
             }
-            StageOutput::Block(Tap::RoutedOut) => routed = bf16(&bytes),
+            StageOutput::Block(Tap::RoutedOut) => routed = bf16(bytes),
             _ => return Err("unexpected L02 stage output".into()),
         }
         Ok(())
@@ -140,18 +133,19 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
             weights: &native_weights,
         },
         &sigmoid,
+        &bias,
         &reference,
     )?;
     let routed = routed_distance(&a_routed, &routed, &reference.routed, &a_ids)?;
     let passed = router.passes() && routed.passes();
     let receipt = Receipt {
+        router,
         case_sha256: case_digest,
         stage_reference_sha256: ref_digest,
         rows,
         router_blind_share: blind_share,
         unchanged_a_router: control,
         unchanged_a_routed: routed_control,
-        router,
         routed,
         passed,
     };

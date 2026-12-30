@@ -1546,32 +1546,57 @@ impl Magi2Engine {
 
     /// Offline, one-rank replay with fixed reference routes in native head-major layout.
     pub fn check_l02_stages(
-        &mut self, layer: LayerWeights, rows: usize, split: &[u8], ids: &[u8], weights: &[u8],
-        observe: &mut impl FnMut(StageOutput, &DevBuf) -> Result<(), String>,
+        &mut self, rows: usize, split: &[u8], ids: &[u8], weights: &[u8],
+        observe: &mut impl FnMut(StageOutput, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
-        if self.weights.plan.world_size != 1 || layer.layer_idx != 2 || rows == 0
+        if self.weights.plan.world_size != 1 || rows == 0
             || rows > self.ws.max_local_rows || split.len() != Tap::MlpSplit.candidate_bytes(rows)
             || ids.len() != Tap::RouterIds.candidate_bytes(rows)
             || weights.len() != Tap::RouterWeights.candidate_bytes(rows)
         {
             return Err("invalid offline L02 stage inputs".into());
         }
+        let layer = self.weights.layers.iter()
+            .find(|layer| layer.layer_idx == 2)
+            .ok_or("pack lacks L02")?;
         let LayerMlpWeights::Moe(moe) = layer.mlp else {
             return Err("offline L02 stages require MoE weights".into());
         };
+        let bias_bytes = MOE_NUM_HEADS * MOE_EXPERTS_PER_HEAD * size_of::<f32>();
+        let score_bytes = Tap::RouterScores.candidate_bytes(rows);
+        let mut bytes = vec![0; bias_bytes];
+        // Read the immutable allocation passed to the native router, in [head, expert] order.
+        check(
+            unsafe {
+                cudaMemcpy(
+                    bytes.as_mut_ptr().cast(), moe.router_bias.cast(), bias_bytes, CUDA_MEMCPY_D2H,
+                )
+            },
+            "capture L02 router bias",
+        )?;
+        observe(StageOutput::RouterBias, &bytes)?;
+        let mut capture = |output, dev: &DevBuf, len| {
+            bytes.resize(len, 0);
+            dev.download(&mut bytes)?;
+            observe(output, &bytes)
+        };
         self.ws.dense_pair.upload(split)?;
-        let scores = DevBuf::alloc(Tap::RouterScores.candidate_bytes(rows))?;
-        let sigmoid = DevBuf::alloc(Tap::RouterScores.candidate_bytes(rows))?;
+        let scores = DevBuf::alloc(score_bytes)?;
+        let sigmoid = DevBuf::alloc(score_bytes)?;
         self.run_moe_router(moe, rows, rows, &mut None, Some((&scores, &sigmoid)))?;
-        observe(StageOutput::Block(Tap::RouterScores), &scores)?;
-        observe(StageOutput::Sigmoid, &sigmoid)?;
+        capture(StageOutput::Block(Tap::RouterScores), &scores, score_bytes)?;
+        capture(StageOutput::Sigmoid, &sigmoid, score_bytes)?;
         drop((scores, sigmoid));
-        observe(StageOutput::Block(Tap::RouterIds), &self.ws.moe_ids)?;
-        observe(StageOutput::Block(Tap::RouterWeights), &self.ws.moe_probs)?;
+        capture(StageOutput::Block(Tap::RouterIds), &self.ws.moe_ids, ids.len())?;
+        capture(StageOutput::Block(Tap::RouterWeights), &self.ws.moe_probs, weights.len())?;
         self.ws.moe_ids.upload(ids)?;
         self.ws.moe_probs.upload(weights)?;
-        self.run_moe_routed(layer.layer_idx, moe, rows, rows, &mut None, None)?;
-        observe(StageOutput::Block(Tap::RoutedOut), &self.ws.dense_pair)
+        self.run_moe_routed(2, moe, rows, rows, &mut None, None)?;
+        capture(
+            StageOutput::Block(Tap::RoutedOut),
+            &self.ws.dense_pair,
+            Tap::RoutedOut.candidate_bytes(rows),
+        )
     }
 
     /// Profile the actual layer path with synchronized wall times per phase.
