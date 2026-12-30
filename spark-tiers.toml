@@ -22,6 +22,9 @@ requires_on = [
     # Muse's split lives in this file until slice 5 separates the model.
     "crates/model/src/muse.rs",
     "crates/engine/src/saguaro.rs",
+    # Rank control stays in the launcher until slice 7; serving also sends rank commands.
+    "crates/engine/src/main.rs",
+    "crates/engine/src/server.rs",
 ]
 
 [tiers."4"]
@@ -41,7 +44,6 @@ status = "open"
 "crates/model/src/muse.rs" = ["1", "2"]
 "crates/model/src/dflash2.rs" = ["1", "2"]
 "crates/engine/src/saguaro.rs" = ["1", "2"]
-"crates/model/src/deepseek_v41.rs" = ["4"]
 "crates/model/src/engram.rs" = ["4"]
 "crates/engine/src/ds_server.rs" = ["4"]
 

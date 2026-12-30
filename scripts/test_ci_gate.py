@@ -6,6 +6,7 @@ import io
 import itertools
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -65,6 +66,19 @@ class TestTierDocs(unittest.TestCase):
                     cells = line.strip("|").split("|")
                     rows.append(tuple(cell.strip().strip("`") for cell in cells[:5]))
                 self.assertCountEqual(rows, expected)
+
+    def test_model_exceptions_do_not_name_another_models_module(self):
+        exceptions = tomllib.loads((ROOT / "spark-tiers.toml").read_text(
+            encoding="utf-8"))["shared_crate_exceptions"]
+        # A guard for explicit module paths, not Rust name resolution: aliases,
+        # re-exports, grouped imports and indirect calls need source review.
+        for path, tiers in exceptions.items():
+            source = (ROOT / path).read_text(encoding="utf-8")
+            for other, other_tiers in exceptions.items():
+                if set(tiers).isdisjoint(other_tiers):
+                    with self.subTest(path=path, other=other):
+                        self.assertNotRegex(source, rf"\b{re.escape(Path(other).stem)}\s*::",
+                                            f"{path} depends on excepted module {other}")
 
 
 class TestVerdict(unittest.TestCase):
@@ -1262,9 +1276,9 @@ class TestScript(unittest.TestCase):
     def test_scope_requires_two_sparks_only_for_configured_network_or_split(self):
         cases = (
             ("crates/model/src/dflash2.rs", ["muse1"]),
-            ("crates/model/src/deepseek_v41.rs", ["deep4-switch"]),
-            ("crates/engine/src/server.rs", ["muse1", "deep4-switch"]),
-            ("crates/engine/src/main.rs", ["muse1", "deep4-switch"]),
+            ("crates/model/src/deepseek_v41.rs", ["muse1", "deep4-switch"]),
+            ("crates/engine/src/server.rs", ["muse1", "muse2", "deep4-switch"]),
+            ("crates/engine/src/main.rs", ["muse1", "muse2", "deep4-switch"]),
             ("crates/engine/src/cli.rs", ["muse1", "deep4-switch"]),
             ("crates/engine/src/cli/tests.rs", ["muse1", "deep4-switch"]),
             ("crates/model/src/muse.rs", ["muse1", "muse2"]),
