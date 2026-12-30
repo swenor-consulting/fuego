@@ -8,6 +8,7 @@ setup = "Muse Glimmer 1.5 30B NVFP4 + DFlash-2"
 crate = "crates/engine"
 package = "fuego"
 profile = "muse1"
+model_id = "muse-glimmer-1.5-30b-nvfp4"
 
 [tiers."2"]
 status = "ready"
@@ -16,6 +17,10 @@ setup = "Muse Glimmer 1.5 30B NVFP4 + DFlash-2"
 crate = "crates/engine"
 package = "fuego"
 profile = "muse2"
+model_id = "muse-glimmer-1.5-30b-nvfp4"
+# One dual-rail path. If a second path is added, /health must report topology
+# and this rule must require the observed value before giving profile credit.
+topology_source = "fixed"
 requires_on = [
     "crates/rdma/",
     "crates/model/src/tp.rs",
@@ -34,6 +39,8 @@ setup = "DeepSeek V4.1 Flash 1214 + DSpark (switch)"
 crate = "crates/engine"
 package = "fuego"
 profile = "deep4-switch"
+model_id = "deepseek-v4.1-flash"
+topology = "switch"
 
 [tiers."8"]
 status = "open"

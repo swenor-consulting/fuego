@@ -585,11 +585,15 @@ def model_family(model_id):
 
 def load_profiles():
     speed = json.loads(V1_PATH.read_text(encoding="utf-8"))["speed"]
-    return {
-        name: ({"deep": "deepseek"}.get(p["model"], p["model"]), p["sparks"])
-        for name, p in speed.items()
-        if (p.get("decode") or {}).get("code_python")
-    }
+    tiers, _, _ = tier_policy((V1_PATH.parents[2] / TIERS).read_text(encoding="utf-8"))
+    active = {tier["profile"]: {"sparks": int(key), **tier} for key, tier in tiers.items()}
+    models = {tier["model"]: tier["model_id"] for tier in tiers.values()}
+    profiles = {}
+    for name, result in speed.items():
+        family = {"deep": "deepseek"}.get(result["model"], result["model"])
+        if family in models and (result.get("decode") or {}).get("code_python"):
+            profiles[name] = {**result, "model_id": models[family]}
+    return profiles | active
 
 
 def check_profile(profile, profiles):
@@ -597,15 +601,41 @@ def check_profile(profile, profiles):
         raise GateError(f"unknown --profile {profile!r}; choose one of: {', '.join(sorted(profiles))}")
 
 
-def check_server(profile, profiles, health):
+SERVER_FIELDS = ("model", "tp_size", "topology", "max_model_len",
+                 "default_reasoning_effort", "supported_reasoning_efforts")
+
+
+def server_observation(health):
+    return {key: health.get(key) for key in SERVER_FIELDS}
+
+
+def check_server(profile, profiles, health, *, source="/health"):
     if not profile:
-        return
-    model, sparks = profiles[profile]
-    if (model_family(str(health.get("model") or "")), health.get("tp_size")) != (model, sparks):
+        return None
+    check_profile(profile, profiles)
+    rule = profiles[profile]
+    model, sparks = rule["model_id"], rule["sparks"]
+    if health.get("model") != model or type(health.get("tp_size")) is not int or health["tp_size"] != sparks:
         raise GateError(
             f"--profile {profile} needs {model} with tp_size {sparks}, "
-            f"but /health reports model {health.get('model')!r} with tp_size {health.get('tp_size')!r}"
+            f"but {source} reports model {health.get('model')!r} with tp_size {health.get('tp_size')!r}"
         )
+    expected, seen = rule.get("topology"), health.get("topology")
+    if sparks == 1:
+        topology = "not applicable (one Spark)"
+    elif rule.get("topology_source") == "fixed":
+        topology = f"topology not reported by the server; this engine has one path for {sparks} Sparks"
+    else:
+        if not expected or seen != expected:
+            raise GateError(f"--profile {profile} needs topology {expected!r}, but {source} reports {seen!r}")
+        topology = f"{seen} (observed)"
+    context = health.get("max_model_len")
+    if type(context) is not int or context <= 0:
+        raise GateError(f"{source} must report a positive max_model_len, got {context!r}")
+    efforts = health.get("supported_reasoning_efforts")
+    if not isinstance(efforts, list) or "none" not in efforts or health.get("default_reasoning_effort") not in efforts:
+        raise GateError(f"{source} must report supported Thinking Off and a valid default reasoning effort")
+    return topology
 
 
 def get_json(url, path):
@@ -624,21 +654,27 @@ def get_json(url, path):
         raise GateError(f"cannot read {url}{path}: {type(e).__name__}") from None
 
 
-def preflight(url, profile, skip_regression, max_drop_pct):
-    """Return the served model id, or '' without a server."""
+def preflight(url, profile, skip_regression, max_drop_pct, server_out):
+    """Return the served model id and write the observed profile inputs."""
     if not (math.isfinite(max_drop_pct) and max_drop_pct >= 0):
         raise GateError("--max-drop-pct must be a finite number >= 0")
     profiles = load_profiles()
     check_profile(profile, profiles)
-    if not url:
-        return ""
-    if not profile and not skip_regression:
-        raise GateError(f"--url needs --profile <{'|'.join(sorted(profiles))}> (or --skip-regression)")
-    check_server(profile, profiles, get_json(url, "/health"))
-    try:
-        return get_json(url, "/v1/models")["data"][0]["id"]
-    except (KeyError, IndexError, TypeError):
-        raise GateError(f"{url}/v1/models lists no model") from None
+    served = {}
+    model = ""
+    if url:
+        if not profile and not skip_regression:
+            raise GateError(f"--url needs --profile <{'|'.join(sorted(profiles))}> (or --skip-regression)")
+        served = server_observation(get_json(url, "/health"))
+        served["topology_check"] = check_server(profile, profiles, served)
+        try:
+            model = get_json(url, "/v1/models")["data"][0]["id"]
+        except (KeyError, IndexError, TypeError):
+            raise GateError(f"{url}/v1/models lists no model") from None
+        if profile and model != served["model"]:
+            raise GateError(f"/v1/models reports {model!r}, but /health reports {served['model']!r}")
+    Path(server_out).write_text(json.dumps(served), encoding="utf-8")
+    return model
 
 
 def verdict(required, gates, served, dirty, *, primary):
@@ -682,6 +718,7 @@ def read_gates(path):
 def report(a):
     scope = json.loads(a.scope)
     gates = read_gates(a.gates)
+    server = json.loads(Path(a.server_file).read_text(encoding="utf-8"))
     v = verdict(scope["required_profiles"], gates, a.profile if a.model else "", a.dirty,
                 primary=scope["primary_profile"])
 
@@ -713,6 +750,7 @@ def report(a):
         "cuda": a.cuda,
         "model": a.model or None,
         "profile": a.profile or None,
+        "server_profile": server or None,
         "registry_and_validator": show("registry"),
         "cargo_test": show("cargo"),
         "engine_contract_suite": show("contract"),
@@ -745,6 +783,8 @@ def report(a):
     print(f"- Registry & Validator: `{show('registry')}`")
     print(f"- Rust Workspace Tests (`cargo test --workspace`): `{show('cargo')}`")
     print(f"- Live Contract Suite (`bench/test_engine_contract.py`): `{show('contract')}` (model: `{a.model or 'n/a'}`)")
+    if server.get("topology_check"):
+        print(f"- Server topology: {server['topology_check']}")
     print(f"- Exact AR Parity: `{show('parity')}`")
     print(f"- Decode Speed Check: `{show('speed')}`" + (f" (non-default `--max-drop-pct {a.max_drop_pct:g}`)" if custom_drop else ""))
     print(f"- SparkModelBench Protocol 4: `{show('sparkmodelbench')}`")
@@ -775,11 +815,13 @@ def main():
     p.add_argument("--proven", required=True)
     p = sub.add_parser("preflight")
     p.add_argument("--scope", required=True)
+    p.add_argument("--server-out", required=True)
     p.add_argument("--url", default="")
     p.add_argument("--profile", default="")
     p.add_argument("--skip-regression", action="store_true")
     p.add_argument("--max-drop-pct", type=float, required=True)
     p = sub.add_parser("report")
+    p.add_argument("--server-file", required=True)
     for name in ("out", "gates", "scope", "commit", "arch", "gpu", "cuda", "timestamp", "model", "profile"):
         p.add_argument(f"--{name}", required=True)
     p.add_argument("--dirty", type=int, required=True)
@@ -797,7 +839,7 @@ def main():
             print(json.dumps(result))
             return 0 if result["status"] == "VALID" else 1
         elif a.cmd == "preflight":
-            print(preflight(a.url, a.profile, a.skip_regression, a.max_drop_pct))
+            print(preflight(a.url, a.profile, a.skip_regression, a.max_drop_pct, a.server_out))
         else:
             return report(a)
     except GateError as e:

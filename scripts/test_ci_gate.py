@@ -128,11 +128,16 @@ class TestVerdict(unittest.TestCase):
 class TestProfile(unittest.TestCase):
     def test_profile_must_match_server(self):
         profiles = ci_gate.load_profiles()
-        muse = {"model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 1}
-        deep = {"model": "deepseek-v4.1-flash", "tp_size": 4}
-        ci_gate.check_server("muse1", profiles, muse)
-        ci_gate.check_server("deep4-switch", profiles, deep)
-        for profile, health in (("muse2", muse), ("muse4", deep), ("deep4-ring", muse), ("muse1", {})):
+        settings = {"max_model_len": 36864, "default_reasoning_effort": "none",
+                    "supported_reasoning_efforts": ["none"]}
+        muse = {**settings, "model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 1}
+        deep = {**settings, "model": "deepseek-v4.1-flash", "tp_size": 4, "topology": "switch"}
+        self.assertIn("not applicable", ci_gate.check_server("muse1", profiles, muse))
+        self.assertIn("not reported", ci_gate.check_server("muse2", profiles, {**muse, "tp_size": 2}))
+        self.assertEqual(ci_gate.check_server("deep4-switch", profiles, deep), "switch (observed)")
+        for profile, health in (("muse2", muse), ("muse4", deep), ("deep4-ring", deep), ("muse1", {}),
+                                ("deep4-switch", {**deep, "model": "other-deepseek-v4.1"}),
+                                ("deep4-switch", {**deep, "tp_size": 4.0})):
             with self.assertRaises(ci_gate.GateError):
                 ci_gate.check_server(profile, profiles, health)
 
@@ -155,7 +160,9 @@ def sessions(commits=None, slow=1.0, order=spark_speed.ORDER):
             "build": build, "commit": commits["base" if build == "warmup" else build],
             "started": 1000.0 + 100 * i, "machine": "m", "server_pid": 100 + i,
             "binary_sha256": "base" if build == "warmup" else build,
-            "model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 1, "samples": samples,
+            "model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 1, "topology": None,
+            "max_model_len": 36864, "default_reasoning_effort": "medium",
+            "supported_reasoning_efforts": ["none", "low", "medium", "high", "xhigh"], "samples": samples,
         })
         if build == "warmup":
             out[-1]["warmup_workloads"] = [name for name, _, _ in spark_speed.WORKLOADS] * spark_speed.WARMUP_ROUNDS
@@ -603,9 +610,15 @@ class FakeServer(BaseHTTPRequestHandler):
         model = self.server.model
         deep = model == self.deep_model
         if self.path == "/health":
-            health = {"model": model, "tp_size": 4 if deep else 1}
-            if deep and self.server.scenario != "no-attention":
-                health["attention"] = {"index_topk": 512, "compress_ratios": [0, 1, 2], "sliding_window": 128}
+            health = {"model": model, "tp_size": 4 if deep else 1, "max_model_len": 36864,
+                      "default_reasoning_effort": "none" if deep else "medium",
+                      "supported_reasoning_efforts": ["none", "enabled"] if deep else
+                      ["none", "low", "medium", "high", "xhigh"]}
+            if deep:
+                if self.server.scenario != "no-attention":
+                    health["attention"] = {"index_topk": 512, "compress_ratios": [0, 1, 2], "sliding_window": 128}
+                if self.server.topology is not None:
+                    health["topology"] = self.server.topology
             if not deep:
                 health.update(prefill_chunk_tokens=1024, draft_history_tokens=2048)
             self.reply(health)
@@ -863,10 +876,11 @@ class TestScript(unittest.TestCase):
         self.write(name, text)
         self.commit()
 
-    def serve(self, *, scenario="equal", deep=False):
+    def serve(self, *, scenario="equal", deep=False, topology="switch"):
         server = ThreadingHTTPServer(("127.0.0.1", 0), FakeServer)
         server.model = FakeServer.deep_model if deep else FakeServer.model
         server.scenario = scenario
+        server.topology = topology
         server.arrival_lock = threading.Lock()
         server.arrivals = 0
         server.waves = [threading.Barrier(n) for n in (2, 2, 4)]
@@ -875,14 +889,17 @@ class TestScript(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return ["--url", f"http://127.0.0.1:{server.server_port}"]
 
-    def speed(self, slow=1.0, *, deep=False, **commits):
+    def speed(self, slow=1.0, *, deep=False, topology="switch", **commits):
         """Arguments with a measurement of main against HEAD."""
         built = {"base": self.git("rev-parse", "main"), "head": self.git("rev-parse", "HEAD"), **commits}
         path = self.tmp / "speed.json"
         data = sessions(built, slow)
         if deep:
             for session in data:
-                session.update(model=FakeServer.deep_model, tp_size=4)
+                session.update(model=FakeServer.deep_model, tp_size=4, topology=topology,
+                               default_reasoning_effort="none", supported_reasoning_efforts=["none", "enabled"])
+                if topology is None:
+                    del session["topology"]
         path.write_text(json.dumps({"sessions": data}), encoding="utf-8")
         return ["--speed-file", str(path)]
 
@@ -1074,6 +1091,33 @@ class TestScript(unittest.TestCase):
                 self.assertEqual(code, 1, out)
                 self.assertIn(f"draft acceptance at speculative batch width {width}: {mode}", receipt["exact_ar_parity"])
 
+    def test_switch_profile_refuses_wrong_or_missing_live_topology(self):
+        self.change()
+        for topology in ("ring", "unknown", None):
+            with self.subTest(topology=topology):
+                self.assert_refused(f"needs topology 'switch'", *self.serve(deep=True, topology=topology),
+                                    "--profile", "deep4-switch", *self.speed(deep=True))
+
+    def test_switch_profile_requires_switch_speed_sessions(self):
+        self.change()
+        for topology in ("ring", None):
+            with self.subTest(topology=topology):
+                code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-switch",
+                                                   *self.speed(deep=True, topology=topology))
+                self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
+                self.assertIn("needs topology 'switch'", out)
+
+    def test_switch_speed_session_context_must_match_live(self):
+        self.change()
+        speed = self.speed(deep=True)
+        path = Path(speed[1])
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["sessions"][-1]["max_model_len"] = 40960
+        path.write_text(json.dumps(data), encoding="utf-8")
+        code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-switch", *speed)
+        self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
+        self.assertIn("max_model_len 40960 differs from live /health 36864", out)
+
     def test_deepseek_uses_accepted_width_even_if_the_batch_has_shrunk(self):
         self.change()
         for scenario, expected, detail in (
@@ -1085,6 +1129,10 @@ class TestScript(unittest.TestCase):
                                                    "--profile", "deep4-switch", *self.speed(deep=True))
                 self.assertEqual(code, expected, out)
                 self.assertIn(detail, receipt["exact_ar_parity"])
+                if expected == 0:
+                    self.assertEqual(receipt["verified_profiles"], ["deep4-switch"])
+                    self.assertEqual(receipt["server_profile"]["topology"], "switch")
+                    self.assertEqual(receipt["server_profile"]["topology_check"], "switch (observed)")
 
     def test_deepseek_prefill_token_is_not_an_accepted_batch_draft(self):
         self.change()

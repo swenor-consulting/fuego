@@ -90,7 +90,7 @@ record() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$GATES"; }
 echo "=== [CI Gate 0: Diff Scope & Required Cross-Model Proofs] ==="
 SCOPE_JSON="$(python3 scripts/ci_gate.py scope --base "$BASE_REF")"
 echo "Scope: $SCOPE_JSON"
-PREFLIGHT=(--scope "$SCOPE_JSON" --url "$URL" --profile "$PROFILE" --max-drop-pct "$MAX_DROP_PCT")
+PREFLIGHT=(--scope "$SCOPE_JSON" --url "$URL" --profile "$PROFILE" --max-drop-pct "$MAX_DROP_PCT" --server-out "$WORK/server.json")
 if [[ "$RUN_REGRESSION" -eq 0 ]]; then PREFLIGHT+=(--skip-regression); fi
 MODEL_ID="$(python3 scripts/ci_gate.py preflight "${PREFLIGHT[@]}")"
 rm -f "$PROOF_OUT"
@@ -136,7 +136,7 @@ if [[ -n "$URL" ]]; then
         if [[ -z "$SPEED_FILE" ]]; then
             echo "WARN: no --speed-file; the speed of this build is not proven." >&2
         elif ! python3 scripts/spark_speed.py compare --file "$SPEED_FILE" --max-drop-pct "$MAX_DROP_PCT" \
-            --scope "$SCOPE_JSON" --commit "$GIT_SHA" --profile "$PROFILE" >> "$WORK/regression.tsv"; then
+            --scope "$SCOPE_JSON" --commit "$GIT_SHA" --profile "$PROFILE" --server-file "$WORK/server.json" >> "$WORK/regression.tsv"; then
             record speed failed "check stopped with an error, see log"
         fi
         tee -a "$GATES" < "$WORK/regression.tsv"
@@ -180,6 +180,6 @@ META
     fi
 fi
 
-python3 scripts/ci_gate.py report --out "$PROOF_OUT" --gates "$GATES" --scope "$SCOPE_JSON" \
+python3 scripts/ci_gate.py report --out "$PROOF_OUT" --gates "$GATES" --scope "$SCOPE_JSON" --server-file "$WORK/server.json" \
     --commit "$GIT_SHA" --dirty "$GIT_DIRTY" --arch "$ARCH" --gpu "$GPU_INFO" --cuda "$NVCC_VER" \
     --timestamp "$TIMESTAMP_UTC" --model "$MODEL_ID" --profile "$PROFILE" --max-drop-pct "$MAX_DROP_PCT"

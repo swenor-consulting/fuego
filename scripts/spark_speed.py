@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "bench"), str(ROOT / "scripts")]
 from ci_gate import (DEFAULT_MAX_DROP_PCT, GateError, check_generation, check_reply, check_server,  # noqa: E402
-                     git, load_profiles, model_family)
+                     git, load_profiles, model_family, server_observation)
 from ds1214_head_to_head import WORKLOADS, sse_chat  # noqa: E402
 from sse_reader import detect_model_info, http_open, loads_strict_json, read_sse_stream, strict_json_error_kind  # noqa: E402
 
@@ -192,8 +192,7 @@ def measure(url, build, commit):
         "machine": hashlib.sha256(Path("/etc/machine-id").read_bytes()).hexdigest()[:12],
         "server_pid": pid,
         "binary_sha256": hashlib.sha256(Path(f"/proc/{pid}/exe").read_bytes()).hexdigest(),
-        "model": health.get("model"),
-        "tp_size": health.get("tp_size"),
+        **server_observation(health),
         "samples": [],
     }
     thermal = build == "warmup"
@@ -442,6 +441,7 @@ def main():
     p.add_argument("--scope", help="gate mode: the JSON of 'ci_gate.py scope'; prints one line for the gate list")
     p.add_argument("--commit", help="gate mode: the PR head")
     p.add_argument("--profile", help="gate mode: the profile of the running server")
+    p.add_argument("--server-file", help="gate mode: observed live server identity from preflight")
     p = sub.add_parser("muse-parity", help="compare old chat and raw speed requests on the same Muse base build")
     p.add_argument("--url", required=True)
     a = ap.parse_args()
@@ -462,8 +462,19 @@ def main():
         if a.cmd == "compare" and a.scope:
             scope = loads_strict_json(a.scope)
             sessions = load(a.file)
-            for s in sessions:
-                check_server(a.profile, load_profiles(), s)
+            if a.profile:
+                if not a.server_file:
+                    raise GateError("gate speed comparison needs --server-file with the live profile")
+                live = loads_strict_json(Path(a.server_file).read_text(encoding="utf-8"))
+                profiles = load_profiles()
+                for s in sessions:
+                    source = f"{s['build']} speed session"
+                    check_server(a.profile, profiles, s, source=source)
+                    if "topology" not in s:
+                        raise GateError(f"{source} did not record topology; make a new speed receipt")
+                    for key in ("max_model_len", "default_reasoning_effort", "supported_reasoning_efforts"):
+                        if s[key] != live[key]:
+                            raise GateError(f"{source} {key} {s[key]!r} differs from live /health {live[key]!r}")
             expected = {"base": scope["merge_base"], "head": a.commit}
             status, detail = compare(sessions, a.max_drop_pct, expected, scope["scope"] in ("gate-scripts", "non-engine"))
             print("speed", status, detail, sep="\t")
