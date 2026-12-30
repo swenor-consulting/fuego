@@ -166,7 +166,6 @@ extern "C" {
     pub fn spark_cuda_memset(dst: *mut c_void, val: i32, bytes: usize) -> i32;
     pub fn spark_cuda_sync() -> i32;
     pub fn spark_cuda_stream_create(stream: *mut CudaStream) -> i32;
-    pub fn spark_cuda_stream_create_high_priority(stream: *mut CudaStream) -> i32;
     pub fn spark_cuda_stream_sync(stream: CudaStream) -> i32;
     pub fn spark_cuda_event_create(ev: *mut *mut c_void) -> i32;
     pub fn spark_cuda_event_destroy(ev: *mut c_void) -> i32;
@@ -816,6 +815,9 @@ impl FitqCode {
     }
 }
 
+/// Clearing with `alloc_zeroed` and small uploads with `copy_from_slice` can
+/// return before the device finishes the work. CUDA implicitly orders this work
+/// only with streams that wait for the default stream.
 pub struct DeviceBuf {
     pub ptr: *mut c_void,
     pub bytes: usize,
@@ -1473,7 +1475,7 @@ mod tests {
         let f32_to_bf16 = |x: f32| -> u16 { (x.to_bits().wrapping_add(0x7FFF + ((x.to_bits() >> 16) & 1)) >> 16) as u16 };
         let bf16_to_f32 = |h: u16| -> f32 { f32::from_bits((h as u32) << 16) };
         let mut stream: CudaStream = std::ptr::null_mut();
-        assert_eq!(unsafe { spark_cuda_stream_create_high_priority(&mut stream) }, 0);
+        assert_eq!(unsafe { spark_cuda_stream_create(&mut stream) }, 0);
         unsafe { fuego_init_sparse_mla_16h_scratch(); }
 
         // 1. Verify 16h Split-K MLA parity vs scalar AND 0-byte bit-exactness T=1 vs T=8!
