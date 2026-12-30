@@ -147,6 +147,11 @@ def local_dependency(parent, path):
     return PurePosixPath(*parts).as_posix()
 
 
+def check_workspace_manifest(folder, manifest):
+    if "workspace" in manifest or "workspace" in manifest.get("package", {}):
+        raise ValueError(f"nested Cargo workspace, proof cannot carry: {folder}/Cargo.toml")
+
+
 def local_crates(head, crate):
     """Walk committed path dependencies regardless of features, target or dependency kind."""
     root = committed_manifest(head, ".")
@@ -155,15 +160,23 @@ def local_crates(head, crate):
     inherited = root["workspace"].get("dependencies", {})
     todo = [crate]
     seen = set()
+    checked_workspaces = {PurePosixPath(".")}
     while todo:
         folder = todo.pop()
         if folder in seen:
             continue
         seen.add(folder)
         manifest = committed_manifest(head, folder)
+        check_workspace_manifest(folder, manifest)
+        directory = PurePosixPath(folder)
+        for parent in directory.parents:
+            if parent in checked_workspaces:
+                break
+            if git("ls-tree", "--full-tree", head, "--", (parent / "Cargo.toml").as_posix()):
+                check_workspace_manifest(parent, committed_manifest(head, parent))
+            checked_workspaces.add(parent)
+        checked_workspaces.add(directory)
         package = manifest["package"]
-        if "workspace" in package or "workspace" in manifest:
-            raise ValueError(f"workspace override in {folder}/Cargo.toml")
         name = package["name"]
         if not isinstance(name, str) or (folder == SERVER_CRATE and name != "fuego"):
             raise ValueError(f"unexpected package name in {folder}/Cargo.toml")

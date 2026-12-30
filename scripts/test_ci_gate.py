@@ -1404,12 +1404,13 @@ class TestScript(unittest.TestCase):
     def test_crate_proof_checks_ancestor_inputs(self):
         root = (self.repo / "Cargo.toml").read_text(encoding="utf-8")
         self.write("Cargo.toml", root + 'exclude = ["crates/support/helper"]\n')
-        workspace = '[workspace]\nmembers = ["helper"]\n[workspace.package]\nedition = "{}"\n'
-        self.write("crates/support/Cargo.toml", workspace.format("2021"))
-        self.write("crates/support/helper/Cargo.toml",
-                   '[package]\nname = "helper"\nversion = "0.1.0"\nedition.workspace = true\n')
+        parent = '[package]\nname = "support"\nversion = "{}"\nedition = "2021"\n'
+        self.write("crates/support/Cargo.toml", parent.format("0.1.0"))
+        self.write("crates/support/helper/Cargo.toml", '[package]\nname = "helper"\n')
         self.write("crates/support/helper/src/lib.rs", "pub fn helper() {}\n")
-        proven = self.proven_h3(h3_dependencies='[dependencies]\nhelper = { path = "../support/helper" }\n')
+        self.write("crates/h3/build-commit/Cargo.toml", '[package]\nname = "build-commit"\n')
+        proven = self.proven_h3(h3_dependencies='[dependencies]\nhelper = { path = "../support/helper" }\n'
+                               '[build-dependencies]\nbuild-commit = { path = "build-commit" }\n')
         old_main = self.git("rev-parse", "main")
         attrs = "* text eol=crlf\n"
         for path, content, valid in (
@@ -1417,7 +1418,7 @@ class TestScript(unittest.TestCase):
             ("crates/.gitattributes", attrs, False),
             ("crates/support/.gitattributes", attrs, False),
             ("crates/supp/.gitattributes", attrs, True),
-            ("crates/support/Cargo.toml", workspace.format("2024"), False),
+            ("crates/support/Cargo.toml", parent.format("0.2.0"), False),
         ):
             with self.subTest(path=path):
                 self.git("reset", "-q", "--hard", proven)
@@ -1426,6 +1427,37 @@ class TestScript(unittest.TestCase):
                 self.git("merge", "-q", "--no-edit", "main")
                 reason = "inputs unchanged" if valid else f"proof input changed: {path}"
                 self.carry(proven, valid=valid, reason=reason)
+
+    def test_crate_proof_refuses_nested_workspaces(self):
+        start = self.git("rev-parse", "HEAD")
+        for workspace_at in ("crates/support/Cargo.toml", "ancestor pointer", "crate pointer"):
+            with self.subTest(workspace_at=workspace_at):
+                self.git("reset", "-q", "--hard", start)
+                root = (self.repo / "Cargo.toml").read_text(encoding="utf-8")
+                self.write("Cargo.toml", root + 'exclude = ["crates/support/helper", "crates/support/actual"]\n'
+                           '[workspace.dependencies]\nleaf = { package = "stub", path = "crates/stub" }\n')
+                self.write("crates/stub/Cargo.toml", '[package]\nname = "stub"\n')
+                self.write("crates/support/actual/Cargo.toml", '[package]\nname = "actual"\n')
+                helper = '[package]\nname = "helper"\n'
+                if workspace_at == "crates/support/Cargo.toml":
+                    self.write(workspace_at, '[workspace]\nmembers = ["helper", "actual"]\n'
+                               '[workspace.dependencies]\nleaf = { package = "actual", path = "actual" }\n')
+                    offending = workspace_at
+                else:
+                    self.write("crates/settings/Cargo.toml",
+                               '[workspace]\nmembers = ["../support/helper", "../support/actual"]\n'
+                               '[workspace.dependencies]\nleaf = { package = "actual", path = "../support/actual" }\n')
+                    if workspace_at == "ancestor pointer":
+                        offending = "crates/support/Cargo.toml"
+                        self.write(offending, '[package]\nname = "support"\nworkspace = "../settings"\n')
+                    else:
+                        offending = "crates/support/helper/Cargo.toml"
+                        helper += 'workspace = "../../settings"\n'
+                self.write("crates/support/helper/Cargo.toml", helper + '[dependencies]\nleaf.workspace = true\n')
+                proven = self.proven_h3(h3_dependencies='[dependencies]\nhelper = { path = "../support/helper" }\n')
+                self.main_change("crates/support/actual/src/lib.rs", "pub fn changed() {}\n")
+                self.git("merge", "-q", "--no-edit", "main")
+                self.carry(proven, valid=False, reason=f"nested Cargo workspace, proof cannot carry: {offending}")
 
     def test_crate_proof_refuses_changed_candidate_inputs(self):
         proven = self.proven_h3(h3_dependencies='[dependencies]\nkernels = { path = "../kernels", optional = true }\n')
