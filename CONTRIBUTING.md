@@ -83,6 +83,8 @@ The trusted base defines its existing profiles. To change a tier winner, replace
 
 Prose and review tooling do not require a Spark run. Harness, benchmark and registry changes require the primary profile. Mixed changes require the union of their proofs. CI checks the list of literal `../` references under `crates/`; review new entries as possible build inputs outside a crate, and check computed and off-tree paths. Identical executables are permitted when only the tier policy, proof tooling or documentation changed. A crate source change or any other known or unknown build input still requires different executable digests.
 
+A change to the weight packer (`scripts/shard_ds1214_tp4.py` or `scripts/export_engram_token_map.py`) cannot be proven with an old pack; the maintainer requests a DeepSeek gate run on a newly made pack.
+
 Live and speed runs must match the profile's required `/health` values, including model, rank count and, where reported, topology. The DeepSeek 1214 profile requires the attested checkpoint. Every speed sample records the server's actual decode mode and must match the profile; AR does not prove DSpark. The receipt distinguishes unreported topology from observed topology. Speed sessions must also match live context, thinking settings and any reported Engram state. Regression requests select Thinking Off. These checks do not attest the draft artifact's identity.
 
 First compare the decode speed of your commit with its merge base. Nothing else may use the GPU, so stop your own server. On 1 Spark this command builds both commits under `target/`, starts their servers in turn and measures them:
@@ -130,7 +132,7 @@ A Spark proof from an earlier head of this same PR can carry only if the command
 
 `VALID` alone does not authorize carry. Before approval to merge, the reviewer and maintainer must verify that the proven commit was a published head of this PR and that the Spark receipt recorded on this PR names that commit, the required commands, and the Rust and CUDA versions. They must also verify that other inputs have not changed in ways that affect the proof: Git metadata, packages pinned in `Cargo.lock`, installed Rust, C/C++ and CUDA toolchains, system libraries, and any extra files read by build scripts, such as generated headers. Review and required CI still run on the exact final head. The reviewer also reads the changes between the proven and final heads. Text-model proofs cannot carry over under this rule.
 
-The gate compares the entire committed proof file and files in each counted crate, including its contract documentation. A proof from a commit without those inputs cannot carry.
+The gate compares the entire committed proof file and files in each counted crate, including its contract documentation. A proof from a commit without those inputs cannot carry. A crate proof made before the tier file was installed cannot carry across installation; rerun it after syncing.
 
 ### H3 isolated-crate proof
 

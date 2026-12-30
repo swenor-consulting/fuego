@@ -163,10 +163,11 @@ def local_crates(head, crate, *, package_name=None):
     return set(seen)
 
 
-def is_documentation(path):
-    return path.startswith((".omp/", "docs/", ".github/workflows/")) or (
-        path.endswith(".md") and (PurePosixPath(path).parent.as_posix() in (".", ".github")
-                                 or PurePosixPath("/" + path).match("/crates/*/README.md")))
+def non_build(path):
+    return PurePosixPath(path).name != ".gitattributes" and (
+        path == TIERS or path.startswith(("scripts/", "bench/", ".omp/", "docs/", ".github/workflows/", ".github/spark-proofs/"))
+        or (path.endswith(".md") and (PurePosixPath(path).parent.as_posix() in (".", ".github")
+                                     or PurePosixPath("/" + path).match("/crates/*/README.md"))))
 
 
 def under(path, folder):
@@ -294,14 +295,11 @@ def classify_commits(base, head, files, policy, *, fallback=None):
         for path in files:
             if path in SHARED_FILES or path.startswith(SHARED_PREFIXES) or PurePosixPath(path).name == ".gitattributes":
                 shared = shared or f"shared build input: {path}"
-            elif not (path in GATE_FILES or path == TIERS or is_documentation(path)
-                      or path.startswith(HARNESS_PREFIXES) or any(under(path, crate) for crate in known)):
+            elif not (non_build(path) or any(under(path, crate) for crate in known)):
                 raise ValueError(f"unknown input: {path}")
             if path.endswith("/Cargo.toml") and (folder := path.removesuffix("/Cargo.toml")) in members[1]:
                 committed_manifest(head, folder)
-        same_binary = all(PurePosixPath(path).name != ".gitattributes" and (
-            path in GATE_FILES or path in (SCOPE_GATE, "scripts/ci_spark.sh", TIERS) or is_documentation(path)
-            or path.startswith((*HARNESS_PREFIXES, ".github/spark-proofs/"))) for path in files)
+        same_binary = all(map(non_build, files))
         if fallback:
             raise ValueError(fallback)
         reach = {(crate, name): local_crates(base, crate, package_name=name) | local_crates(head, crate, package_name=name)
@@ -341,20 +339,23 @@ def classify_commits(base, head, files, policy, *, fallback=None):
 SCOPE_ERRORS = (GateError, ValueError, TypeError, KeyError, AttributeError, OSError)
 
 
-def active_profiles(tiers):
+def profile_definitions(policy, tiers, speed):
     keys = ("model", "crate", "package", "setup", "health", "decode_mode")
-    return {tier["profile"]: dict(((k, tier[k]) for k in keys), sparks=int(key), unreported=tier.get("unreported", []),
-                                  requires_on=sorted(tier.get("requires_on", [])))
-            for key, tier in tiers.items()}
-
-
-def attach_profiles(decision, policy, tiers, speed, proposed, first_install):
-    active = active_profiles(tiers)
-    baseline = dict(active)
+    profiles = {t["profile"]: dict(((k, t[k]) for k in keys), sparks=int(key), unreported=t.get("unreported", []),
+                                   requires_on=sorted(t.get("requires_on", []))) for key, t in tiers.items()}
     for name, rule in policy["auxiliary_profiles"].items():
         result = speed[name]
-        family = {"deep": "deepseek"}.get(result["model"], result["model"])
-        baseline[name] = {**rule, "model": family, "sparks": result["sparks"]}
+        profiles[name] = {**rule, "model": {"deep": "deepseek"}.get(result["model"], result["model"]), "sparks": result["sparks"]}
+    with_checkpoint, without = set(), set()
+    for rule in profiles.values():
+        (with_checkpoint if "weights_checkpoint" in rule["health"] else without).add(rule["model"])
+    if with_checkpoint & without:
+        raise ValueError(f"inconsistent weights_checkpoint for {', '.join(sorted(with_checkpoint & without))}")
+    return profiles, with_checkpoint, without
+
+
+def attach_profiles(decision, baseline, speed, proposed, first_install):
+    active = {name for name, rule in baseline.items() if "requires_on" in rule}
     definitions, sources = baseline.copy(), dict.fromkeys(baseline, FIRST_INSTALL if first_install else "trusted base")
     required = decision["required_profiles"]
     if first_install:
@@ -372,7 +373,6 @@ def attach_profiles(decision, policy, tiers, speed, proposed, first_install):
             if name not in active:
                 definitions[name] = rule
                 sources[name] = "defined by this change"
-        # Scope has already retained all installed profiles on a tier policy change.
         required.extend(name for name in proposed if name not in active)
     models = {name: definitions[name]["model"] for name in required}
     decision.update(required_models=list(dict.fromkeys(models.values())), profile_models=models,
@@ -401,15 +401,19 @@ def diff_scope(base, *, head=None):
         raw_policy = tomllib.loads(committed_file(head if first_install else base_commit, TIERS))
         policy = tier_policy(raw_policy, (base_commit, head))
         speed = json.loads(committed_file(base_commit, RESULTS))["speed"]
-        fallback = None
-        if first_install or merge_base != base_commit or (
-                committed_file(base_commit, SCOPE_GATE) != Path(__file__).read_text(encoding="utf-8")):
-            fallback = FIRST_INSTALL if first_install else "trusted current base policy unavailable"
+        baseline, checkpointed, _ = profile_definitions(raw_policy, policy[0], speed)
+        fallback = FIRST_INSTALL if first_install else None
+        if not first_install and (merge_base != base_commit or committed_file(base_commit, SCOPE_GATE) != Path(__file__).read_text(encoding="utf-8")):
+            fallback = "trusted current base policy unavailable"
         decision = classify_commits(merge_base, head, files, policy, fallback=fallback)
         proposed = None
         if not first_install and TIERS in files:
-            proposed = active_profiles(tier_policy(tomllib.loads(committed_file(head, TIERS)), (base_commit, head))[0])
-        attach_profiles(decision, raw_policy, policy[0], speed, proposed, first_install)
+            raw = tomllib.loads(committed_file(head, TIERS))
+            candidate, _, unattested = profile_definitions(raw, tier_policy(raw, (base_commit, head))[0], speed)
+            if checkpointed & unattested:
+                raise ValueError(f"cannot drop weights_checkpoint for {', '.join(sorted(checkpointed & unattested))}")
+            proposed = {name: rule for name, rule in candidate.items() if "requires_on" in rule}
+        attach_profiles(decision, baseline, speed, proposed, first_install)
     except SCOPE_ERRORS as e:
         raise GateError(f"cannot read the scope policy; require all models: {e}") from None
     return {**decision, "base": base, "base_commit": base_commit, "merge_base": merge_base}

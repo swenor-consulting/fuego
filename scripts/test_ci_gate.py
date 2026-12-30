@@ -1609,6 +1609,32 @@ def read_sse_stream(raw_lines, **options):
                 self.change("crates/model/src/muse.rs")
                 self.assert_refused(f"invalid shared crate exception: {target}")
 
+    def test_weight_tools_do_not_require_a_new_engine_binary(self):
+        for path in ("scripts/shard_ds1214_tp4.py", "scripts/export_engram_token_map.py"):
+            with self.subTest(path=path):
+                self.git("reset", "-q", "--hard", "main")
+                self.change(path, "# weight pack fixture\n")
+                code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed(same_binary=True))
+                scope = json.loads(next(line.removeprefix("Scope: ") for line in out.splitlines()
+                                        if line.startswith("Scope: ")))
+                self.assertEqual((code, receipt["required_profiles"], receipt["verified_profiles"], scope["same_binary_ok"]),
+                                 (0, [], [], True), out)
+                self.assertTrue(receipt["decode_speed_check"].startswith("passed"), out)
+
+    def test_new_profile_cannot_drop_checkpoint_attestation(self):
+        path = "spark-tiers.toml"
+        policy = (self.repo / path).read_text(encoding="utf-8").replace('profile = "deep4-switch"', 'profile = "deep4-candidate"')
+        for count, error in ((1, "inconsistent weights_checkpoint for deepseek"), (0, "cannot drop weights_checkpoint for deepseek")):
+            with self.subTest(error=error):
+                self.git("reset", "-q", "--hard", "main")
+                self.change(path, re.sub(r", weights_checkpoint = \{[^}]+\}", "", policy, count=count))
+                self.assert_refused(error, "--profile", "deep4-candidate")
+        self.git("reset", "-q", "--hard", "main")
+        self.change(path, policy)
+        code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-candidate",
+                                           *self.speed(deep=True, same_binary=True))
+        self.assertEqual((code, receipt["verified_profiles"]), (0, ["deep4-candidate"]), out)
+
     def test_existing_profile_name_cannot_change_topology(self):
         path = "spark-tiers.toml"
         policy = (self.repo / path).read_text(encoding="utf-8")
