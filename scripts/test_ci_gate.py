@@ -1401,6 +1401,17 @@ class TestScript(unittest.TestCase):
                 self.git("merge", "-q", "--no-edit", "main")
                 self.carry(proven, valid=False, reason=f"proof input changed: {path}")
 
+    def test_crate_proof_refuses_changed_checkout_attributes(self):
+        proven = self.proven_h3()
+        old_main = self.git("rev-parse", "main")
+        for path in (".gitattributes", "crates/.gitattributes"):
+            with self.subTest(path=path):
+                self.git("reset", "-q", "--hard", proven)
+                self.git("branch", "-f", "main", old_main)
+                self.main_change(path, "*.cu text eol=crlf\n")
+                self.git("merge", "-q", "--no-edit", "main")
+                self.carry(proven, valid=False, reason=f"proof input changed: {path}")
+
     def test_crate_proof_refuses_changed_candidate_inputs(self):
         proven = self.proven_h3(h3_dependencies='[dependencies]\nkernels = { path = "../kernels", optional = true }\n')
         self.change("crates/h3/input.cu", "changed candidate input\n")

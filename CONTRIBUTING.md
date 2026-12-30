@@ -71,7 +71,7 @@ The text-model commands below do not apply when the [base gate classifies the PR
 git fetch https://github.com/swenor-consulting/fuego.git main &&
 base=$(git rev-parse FETCH_HEAD) &&
 trusted=$(mktemp -d) &&
-git --no-replace-objects show "$base:scripts/ci_gate.py" > "$trusted/ci_gate.py" &&
+git --no-replace-objects show "${base}:scripts/ci_gate.py" > "$trusted/ci_gate.py" &&
 python3 -I "$trusted/ci_gate.py" scope --base "$base"
 ```
 
@@ -112,7 +112,7 @@ It exits 0 only when every gate your diff needs ran and passed. Otherwise it pri
 
 ### Reusing an isolated-crate proof after updating a PR
 
-Before updating the branch, post the clean proven head's SHA and Spark receipt on the PR. After bringing the branch up to date with `main`, fetch and extract the current gate again as shown above. From the final head, set `proven` to the recorded SHA and run:
+Before updating the branch, post the clean proven head's SHA and Spark receipt on the PR. Merge `main` into the PR branch rather than rebasing: if the proven commit is no longer in the branch history, its proof cannot carry. Fetch and extract the current gate again as shown above. From the final head, set `proven` to the recorded SHA and run:
 
 ```bash
 python3 -I "$trusted/ci_gate.py" crate-proof --proven "$proven" --base "$base"
@@ -120,7 +120,7 @@ python3 -I "$trusted/ci_gate.py" crate-proof --proven "$proven" --base "$base"
 
 A Spark proof from an earlier head of this same PR can carry only if the command returns `VALID`: the final head must still be isolated, contain the proven commit, and match its crate, local dependencies, build inputs and proof requirements. The input files compared by the gate must be regular committed files at both heads; it refuses symlinks, submodules, and missing objects without fetching. Include the two head SHAs and the command's full output in the PR with the original Spark proof.
 
-`VALID` alone does not authorize carry. Before approval to merge, the reviewer and maintainer must verify that the proven commit was a published head of this PR and that the Spark receipt recorded on this PR names that commit and the required commands. They must also check that the crate build reads only committed files, including where nothing changed: the gate cannot see inputs such as generated headers or files read by build scripts. Review and required CI still run on the exact final head. The reviewer also reads the changes between the proven and final heads. Text-model proofs cannot carry over under this rule.
+`VALID` alone does not authorize carry. Before approval to merge, the reviewer and maintainer must verify that the proven commit was a published head of this PR and that the Spark receipt recorded on this PR names that commit, the required commands, and the Rust and CUDA versions. They must also verify that other inputs have not changed in ways that affect the proof: Git metadata, packages pinned in `Cargo.lock`, installed Rust, C/C++ and CUDA toolchains, system libraries, and any extra files read by build scripts, such as generated headers. Review and required CI still run on the exact final head. The reviewer also reads the changes between the proven and final heads. Text-model proofs cannot carry over under this rule.
 
 ### H3 isolated-crate proof
 

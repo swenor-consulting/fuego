@@ -292,7 +292,8 @@ def proof_section(head, proof):
 
 
 def proof_input(path, crates):
-    return (path in BUILD_FILES or path == ".cargo" or path.startswith((".cargo/", "rust-toolchain"))
+    return (path in BUILD_FILES or path in (".cargo", ".gitattributes", "crates/.gitattributes")
+            or path.startswith((".cargo/", "rust-toolchain"))
             or any(path == crate or path.startswith(crate + "/") for crate in crates))
 
 
