@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 
 #[cfg(test)]
@@ -332,34 +332,50 @@ fn check_ipv4(text: &str) -> Result<(), &'static str> {
         .map_err(|_| "expected an IPv4 address")
 }
 
+fn valid_numeric_ipv4(host: &str) -> bool {
+    fn number(label: &str) -> Option<u32> {
+        let radix = if label.starts_with('0') { 8 } else { 10 };
+        u32::from_str_radix(label, radix).ok()
+    }
+
+    // The system IPv4 parser accepts one to four components; all but the
+    // last consume one byte each. The last fills the remaining bytes.
+    let mut labels = host.rsplit('.');
+    let Some(last) = labels.next().and_then(number) else {
+        return false;
+    };
+    let mut prefix_bits = 0;
+    for label in labels {
+        prefix_bits += 8;
+        if prefix_bits == u32::BITS || !number(label).is_some_and(|part| part <= 255) {
+            return false;
+        }
+    }
+    last.leading_zeros() >= prefix_bits
+}
+
 fn check_http_addr(text: &str) -> Result<(), &'static str> {
     if text.parse::<SocketAddr>().is_ok() {
         return Ok(());
     }
     if let Some((host, port)) = text.rsplit_once(':') {
-        let labels = host.strip_suffix('.').unwrap_or(host);
-        let ipv4_like = labels.bytes().filter(|&b| b == b'.').count() == 3
-            && labels.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-        if ipv4_like {
-            // Tokio's string bind falls back to the system resolver, which
-            // also accepts IPv4 spellings Rust's SocketAddr parser rejects.
-            return if text
-                .to_socket_addrs()
-                .is_ok_and(|mut addrs| addrs.next().is_some())
-            {
+        let numeric_port = port.parse::<u16>().is_ok();
+        if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return if numeric_port && valid_numeric_ipv4(host) {
                 Ok(())
             } else {
-                Err("expected an IP address or hostname with a numeric port; dotted IPv4 address or port is invalid")
+                Err("expected an IP address or hostname with a numeric port; numeric IPv4 address or port is invalid")
             };
         }
         // Defer hostname lookups to the listener.
+        let labels = host.strip_suffix('.').unwrap_or(host);
         if labels.split('.').all(|label| {
             !label.is_empty()
                 && label
                     .chars()
                     .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
         })
-            && port.parse::<u16>().is_ok()
+            && numeric_port
         {
             return Ok(());
         }
@@ -522,11 +538,26 @@ fn parse<'a>(
             return Err(format!("{arg} requires --rank 0"));
         }
     }
-    if mode == Bench1 && cfg.prompt.len() > crate::BENCH1_MAX_SEQ {
-        return Err(format!(
-            "invalid value for \"--prompt\": exceeds {} token limit",
-            crate::BENCH1_MAX_SEQ
-        ));
+    if mode == Bench1 {
+        let prompt_len = cfg.prompt.len();
+        if prompt_len > crate::BENCH1_MAX_PROMPT {
+            return Err(format!(
+                "invalid value for \"--prompt\": exceeds {} token limit",
+                crate::BENCH1_MAX_PROMPT
+            ));
+        }
+        let block = fuego_model::DFlash2Config::muse_1_5_assistant()
+            .block_size
+            .max(crate::BENCH1_TREE_TOKENS);
+        // Prefill predicts the first token. The last possible verification
+        // starts with n_gen - 1 tokens emitted, only n_gen - 2 of them in KV.
+        let max_generated = crate::BENCH1_MAX_SEQ - prompt_len - (block - 2);
+        if cfg.n_gen > max_generated {
+            return Err(format!(
+                "\"--prompt\" and \"--tokens\" exceed the {}-position context with a {block}-token verification block",
+                crate::BENCH1_MAX_SEQ
+            ));
+        }
     }
     if mode.has_muse_startup_graph() && cfg.max_seq < MUSE_STARTUP_MIN_SEQ {
         return Err(format!(

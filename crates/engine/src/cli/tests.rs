@@ -486,41 +486,77 @@ fn default_bind_and_exposure_depend_on_the_listener_address() {
 #[tokio::test]
 async fn http_preflight_accepts_ipv4_spellings_that_can_bind() {
     // Port zero exercises the same address resolution without reserving a fixed port.
-    let address = "127.0.0.01:0";
-    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
-    assert_eq!(listener.local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+    for host in ["127.0.0.01", "127.1", "127.0.1", "2130706433"] {
+        let address = format!("{host}:0");
+        let listener = tokio::net::TcpListener::bind(address.as_str()).await.unwrap();
+        assert_eq!(listener.local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
 
-    for mode in ["serve", "serve-ds1214"] {
-        starts(&[mode, "--http-bind", address], |cfg| {
-            assert_eq!(cfg.http_bind, Some(address));
-        });
-        starts(&[mode, "--http-bind", "127.0.0.01:8080"], |cfg| {
-            assert_eq!(cfg.http_bind, Some("127.0.0.01:8080"));
-        });
-        let invalid = "127.0.0.08:8080";
-        assert!(tokio::net::TcpListener::bind(invalid).await.is_err());
-        let err = rejected_with(
-            &[mode, "--http-bind", invalid],
-            |_| None,
-            "invalid value for \"--http-bind\": expected an IP address or hostname with a numeric port",
-        );
-        assert!(!err.contains(invalid));
+        let address = format!("{host}:8080");
+        for mode in ["serve", "serve-ds1214"] {
+            starts(&[mode, "--http-bind", &address], |cfg| {
+                assert_eq!(cfg.http_bind, Some(address.as_str()));
+            });
+        }
     }
 }
 
 #[test]
-fn bench1_rejects_prompts_larger_than_its_context_before_start() {
-    let fits = "1,".repeat(4095) + "1";
-    let oversized = fits.clone() + ",1";
+fn http_preflight_refuses_invalid_numeric_ipv4_and_keeps_hostnames() {
+    for mode in ["serve", "serve-ds1214"] {
+        for invalid in [
+            "127.16777216:8080",
+            "127.0.0.08:8080",
+            "127.0.0.09:8080",
+            "256.0.0.1:8080",
+            "127.0.0.1.:8080",
+            "127..1:8080",
+            "127.0.0.0.1:8080",
+            "4294967296:8080",
+        ] {
+            let err = rejected_with(
+                &[mode, "--http-bind", invalid],
+                |_| None,
+                "invalid value for \"--http-bind\": expected an IP address or hostname with a numeric port",
+            );
+            assert!(!err.contains(invalid));
+        }
+        let hostname = "example.invalid.:8080";
+        starts(&[mode, "--http-bind", hostname], |cfg| {
+            assert_eq!(cfg.http_bind, Some(hostname));
+        });
+    }
+}
+
+#[test]
+fn bench1_rejects_prompts_larger_than_its_draft_scratch_before_start() {
+    let fits = "1,".repeat(1023) + "1";
     starts(&["bench1", "--prompt", &fits], |cfg| {
-        assert_eq!(cfg.prompt.len(), 4096);
+        assert_eq!(cfg.prompt.len(), 1024);
     });
-    for args in [
-        &["bench1", "--prompt", oversized.as_str()][..],
-        &["bench1", oversized.as_str()],
-    ] {
-        let err = rejected_with(args, |_| None, "\"--prompt\": exceeds 4096 token limit");
-        assert!(!err.contains(&oversized));
+    for len in [1025, 4097] {
+        let oversized = "1,".repeat(len - 1) + "1";
+        for args in [
+            &["bench1", "--prompt", oversized.as_str(), "--tokens", "1"][..],
+            &["bench1", oversized.as_str(), "--tokens", "1"],
+        ] {
+            let err = rejected_with(args, |_| None, "\"--prompt\": exceeds 1024 token limit");
+            assert!(!err.contains(&oversized));
+        }
+    }
+}
+
+#[test]
+fn bench1_generation_reserves_space_for_a_full_verification_block() {
+    let prompt = "1,".repeat(1023) + "1";
+    starts(&["bench1", "--prompt", &prompt, "--tokens", "3058"], |cfg| {
+        assert_eq!(cfg.n_gen, 3058);
+    });
+    for tokens in ["3059", &usize::MAX.to_string()] {
+        rejected_with(
+            &["bench1", "--prompt", &prompt, "--tokens", tokens],
+            |_| None,
+            "\"--prompt\" and \"--tokens\" exceed the 4096-position context",
+        );
     }
 }
 
