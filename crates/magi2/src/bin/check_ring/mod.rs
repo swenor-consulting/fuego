@@ -1,7 +1,7 @@
 use super::{bind_case, check_block_pack, connect_ring4, identity_device_context, read_case_pack_manifest};
 use fuego_magi2::{
     check::{open_verified, BlockCase, BlockCaseMetadata},
-    config::{AttentionTier, ExpertTier, MAX_SINGLE_RANK_ROWS, MOD_VIDEO, NUM_MODALITY, WIDE_HIDDEN},
+    config::{AttentionTier, ExpertTier, MOD_VIDEO, NUM_MODALITY, WIDE_HIDDEN},
     cuda_ffi::DevBuf,
     engine::{Magi2Engine, SeqContext},
     pack::RankPackManifest,
@@ -28,10 +28,10 @@ const INVALID_CASE: CaseIdentity = [0; 4 + 64];
 pub(super) fn run(args: &[String]) -> Result<(), String> {
     match args {
         [cmd, case, sha, out, rank_pack @ ..] if cmd == "dump" => dump(case, sha, out, rank_pack),
-        [cmd, sha, out, shards @ ..] if cmd == "gather" && shards.len() == 2 * WORLD => {
-            gather(sha, out, shards)
+        [cmd, case, sha, out, shards @ ..] if cmd == "gather" && shards.len() == 2 * WORLD => {
+            gather(Path::new(case), sha, out, shards)
         }
-        _ => Err("Usage: fuego-magi2 check-ring dump <case.json> <case_sha256> <out> [<rank> <pack> <pack_sha256> <manifest>]\n       fuego-magi2 check-ring gather <case_sha256> <out> <rank0> <sha0> <rank1> <sha1> <rank2> <sha2> <rank3> <sha3>".into()),
+        _ => Err("Usage: fuego-magi2 check-ring dump <case.json> <case_sha256> <out> [<rank> <pack> <pack_sha256> <manifest>]\n       fuego-magi2 check-ring gather <case.json> <case_sha256> <out> <rank0> <sha0> <rank1> <sha1> <rank2> <sha2> <rank3> <sha3>".into()),
     }
 }
 
@@ -190,25 +190,19 @@ fn header(rank: usize, identity: &CaseIdentity) -> [u8; HEADER_BYTES] {
     bytes
 }
 
-fn gather(sha: &str, out: &str, paths: &[String]) -> Result<(), String> {
-    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("expected a 64-digit case SHA-256 digest".into());
+fn gather(case: &Path, sha: &str, out: &str, paths: &[String]) -> Result<(), String> {
+    let rows = BlockCaseMetadata::open(case, sha)?.rows;
+    if rows % WORLD != 0 {
+        return Err(format!("capture row count must be divisible by {WORLD}"));
     }
-    let sha = sha.to_ascii_lowercase();
+    let identity = case_identity(rows, sha);
+    let bytes = rows / WORLD * ROW_BYTES;
     let mut files = Vec::with_capacity(WORLD);
-    let mut rows = 0;
-    let mut identity = INVALID_CASE;
     for (rank, pair) in paths.chunks_exact(2).enumerate() {
         let mut file = open_verified(Path::new(&pair[0]), &pair[1])?;
         let mut found = [0; HEADER_BYTES];
         file.read_exact(&mut found).map_err(|e| format!("rank {rank}: {e}"))?;
-        if rank == 0 {
-            rows = u32::from_le_bytes(found[9..13].try_into().unwrap()) as usize;
-            identity = case_identity(rows, &sha);
-        }
-        let bytes = rows / WORLD * ROW_BYTES;
-        // Shards come from a case that also supports the single-rank dump.
-        if !(1..=MAX_SINGLE_RANK_ROWS).contains(&rows) || rows % WORLD != 0 || found != header(rank, &identity)
+        if found != header(rank, &identity)
             || file.metadata().map_err(|e| e.to_string())?.len() != (HEADER_BYTES + bytes) as u64
         {
             return Err(format!("rank {rank}: wrong case, rank or shard geometry"));
@@ -311,22 +305,35 @@ mod tests {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("fuego-check-ring-{}-{stamp}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        let sha = "1".repeat(64);
-        let mut paths = Vec::new();
-        for rank in 0..4 {
-            let path = dir.join(format!("rank{rank}"));
-            let mut shard = header(rank, &case_identity(8, &sha)).to_vec();
-            for row in 0..2 {
-                let bits = 0x3f80u16 + (rank * 2 + row) as u16;
-                shard.extend(bits.to_le_bytes().repeat(WIDE_HIDDEN));
+        let case = dir.join("case.json");
+        let pin = serde_json::json!({"path": "placeholder", "sha256": "1".repeat(64)});
+        let metadata = serde_json::json!({
+            "layer": 2, "rows": 8, "pack": pin, "pack_manifest": pin,
+            "bf16_a": pin, "bf16_b_math": pin, "fp32": pin,
+        }).to_string();
+        fs::write(dir.join("placeholder"), []).unwrap();
+        fs::write(&case, &metadata).unwrap();
+        let digest = fuego_bundle::digest_hex(Sha256::digest(metadata.as_bytes()).as_ref());
+        let sha = std::str::from_utf8(&digest).unwrap();
+        let shards = |rows| {
+            let mut paths = Vec::new();
+            for rank in 0..WORLD {
+                let path = dir.join(format!("rank{rank}"));
+                let mut shard = header(rank, &case_identity(rows, sha)).to_vec();
+                for row in 0..rows / WORLD {
+                    let bits = 0x3f80u16 + (rank * rows / WORLD + row) as u16;
+                    shard.extend(bits.to_le_bytes().repeat(WIDE_HIDDEN));
+                }
+                fs::write(&path, &shard).unwrap();
+                let digest = fuego_bundle::digest_hex(Sha256::digest(shard).as_ref());
+                paths.push(path.to_str().unwrap().to_owned());
+                paths.push(std::str::from_utf8(&digest).unwrap().to_owned());
             }
-            fs::write(&path, &shard).unwrap();
-            let digest = fuego_bundle::digest_hex(Sha256::digest(shard).as_ref());
-            paths.push(path.to_str().unwrap().to_owned());
-            paths.push(std::str::from_utf8(&digest).unwrap().to_owned());
-        }
+            paths
+        };
+        let mut paths = shards(8);
         let out = dir.join("ordered");
-        gather(&sha, out.to_str().unwrap(), &paths).unwrap();
+        gather(&case, sha, out.to_str().unwrap(), &paths).unwrap();
         let result = fs::read(out).unwrap();
         assert_eq!(result.len(), 8 * ROW_BYTES);
         for (row, bytes) in result.chunks_exact(ROW_BYTES).enumerate() {
@@ -334,7 +341,15 @@ mod tests {
         }
         paths.rotate_left(2);
         let out = dir.join("misordered");
-        assert_eq!(gather(&sha, out.to_str().unwrap(), &paths).unwrap_err(), "rank 0: wrong case, rank or shard geometry");
+        assert_eq!(gather(&case, sha, out.to_str().unwrap(), &paths).unwrap_err(), "rank 0: wrong case, rank or shard geometry");
+        assert!(!out.exists());
+
+        // All four shards agree with one another and name the right case hash, but not its rows.
+        let out = dir.join("wrong-rows");
+        assert_eq!(
+            gather(&case, sha, out.to_str().unwrap(), &shards(4)).unwrap_err(),
+            "rank 0: wrong case, rank or shard geometry"
+        );
         assert!(!out.exists());
         fs::remove_dir_all(dir).unwrap();
     }

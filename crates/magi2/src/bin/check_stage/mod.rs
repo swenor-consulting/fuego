@@ -81,6 +81,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     let a_weights = decode(&raw_weights, f32::from_le_bytes);
     drop(raw_ids);
     drop(raw_weights);
+    let a_scores = decode(&case.read_a_tap(Tap::RouterScores)?, f32::from_le_bytes);
     let a_routed = bf16(&case.read_a_tap(Tap::RoutedOut)?);
     validate_routes(&a_ids, &a_weights)?;
     let ids = transpose_heads(&a_ids, rows, MOE_NUM_HEADS)
@@ -90,7 +91,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         .flat_map(f32::to_le_bytes)
         .collect::<Vec<_>>();
     let a = || Routes {
-        scores: &reference.a_scores,
+        scores: &a_scores,
         ids: &a_ids,
         weights: &a_weights,
     };
@@ -151,7 +152,8 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         &reference,
     )?;
     let routed = routed_distance(&a_routed, &routed, &reference.routed, &a_ids)?;
-    let passed = router.passes() && routed.passes();
+    let eligible_cohort = routed.cohorts.eligible_groups != 0;
+    let passed = router.passes() && routed.passes() && eligible_cohort;
     let receipt = Receipt {
         router,
         case_sha256: case_digest,
@@ -166,6 +168,9 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     let mut out = io::stdout().lock();
     serde_json::to_writer(&mut out, &receipt).map_err(|e| e.to_string())?;
     writeln!(out).map_err(|e| e.to_string())?;
+    if !eligible_cohort {
+        return Err("L02 stage failed: no eligible routed expert cohort".into());
+    }
     if !passed {
         return Err("L02 stage failed".into());
     }

@@ -50,7 +50,7 @@ Known limits: ring waits and worker control traffic have no job deadline; a hung
 ## Check a captured block
 
 ```sh
-fuego-magi2 check-block "$CASE_JSON" "$CASE_SHA256" --attn exact --experts exact
+fuego-magi2 check-block "$CASE_JSON" "$CASE_SHA256" --attn exact --experts exact --proof
 fuego-magi2 check-block "$CASE_JSON" "$CASE_SHA256" --attn snap1 --experts exact
 fuego-magi2 check-block "$CASE_JSON" "$CASE_SHA256" --attn snap1-block --experts exact
 ```
@@ -67,9 +67,9 @@ For L02, require the block check **and** the fixed-input stage check on the same
 fuego-magi2 check-stage "$CASE_JSON" "$CASE_SHA256" "$STAGE_JSON" "$STAGE_SHA256"
 ```
 
-The stage manifest binds the case SHA-256, A’s FP32 router scores, FP64 biased scores and unbiased sigmoids rounded once to F32, the score radii, and the original FP32 routed output. It requires `fp32_routed_inputs: {"split":"…","ids":"…","weights":"…"}`: the generator’s SHA-256 digests of the exact little-endian tensor payloads read from A before any conversion or transposition. A missing or mismatched binding refuses the reference. The router checks every score and sigmoid against the empirical interval (radius ÷ 25), checks cutoff changes against overlapping intervals, and checks weights by expert ID. The receipt reports the reference cutoff overlap share.
+The stage reads A’s biased router scores from the pinned capture. The stage manifest binds the case SHA-256, FP64 biased scores and unbiased sigmoids rounded once to F32, the score radii, and the original FP32 routed output. It requires `fp32_routed_inputs: {"split":"…","ids":"…","weights":"…"}`: the generator’s SHA-256 digests of the exact little-endian tensor payloads read from A before any conversion or transposition. Missing or mismatched bindings and obsolete extra fields refuse the reference. The router checks every score and sigmoid against the empirical interval (radius ÷ 25), checks cutoff changes against overlapping intervals, and checks weights by expert ID. The receipt reports the reference cutoff overlap share.
 
-The existing original-only L02 routed bounds qualify A against the stage FP32 reference and both A and MATH against the block FP32 capture. A reference outside those bounds produces `reference not accepted`, not a candidate verdict.
+The existing original-only L02 routed bounds qualify A against the stage FP32 reference and both A and MATH against the block FP32 capture. A reference outside those bounds produces `reference not accepted`, not a candidate verdict. A stage receipt reports A’s maximum absolute routed deviation and the number of eligible expert cohorts; zero eligible cohorts cannot pass.
 
 With A’s split, IDs and weights fixed, whole relative L2 and the row 95th percentile must be at most 110% of the original’s own error against FP32 on that input. The largest row and row/head errors must each be at most 150% of the respective A maximum. Their denominators are floored at 1% of the respective median reference norm. A cohort of at least eight rows using a given expert in a given head must stay within 125% of its A error. This measures the combined head output, not the isolated expert. Smaller cohorts and the 99.9th percentiles are diagnostic. The checks do not establish rounding-step parity, sensitivity to a 1% error in a rarely used expert, or merge accuracy in isolation.
 

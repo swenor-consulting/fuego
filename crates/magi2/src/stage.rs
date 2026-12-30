@@ -24,7 +24,6 @@ fn effective_radius(radius: f32) -> f64 {
 #[serde(deny_unknown_fields)]
 struct Manifest {
     case_sha256: String,
-    a_scores: FileSpec,
     fp64_scores_f32: FileSpec,
     fp64_sigmoid_f32: FileSpec,
     score_radius: FileSpec,
@@ -48,7 +47,6 @@ pub struct RoutedInputs<'a> {
 }
 
 pub struct StageReference {
-    pub a_scores: Vec<f32>,
     pub scores: Vec<f32>,
     pub sigmoid: Vec<f32>,
     pub radius: Vec<f32>,
@@ -117,7 +115,6 @@ impl StageReference {
             .checked_mul(MOE_NUM_HEADS * MOE_EXPERTS_PER_HEAD)
             .ok_or("stage size overflow")?;
         Ok(Self {
-            a_scores: read_f32(spec.a_scores, &directory, n)?,
             scores: read_f32(spec.fp64_scores_f32, &directory, n)?,
             sigmoid: read_f32(spec.fp64_sigmoid_f32, &directory, n)?,
             radius: read_f32(spec.score_radius, &directory, n)?,
@@ -611,7 +608,6 @@ mod tests {
             weights.extend(group[..8].iter().map(|p| p * (MOE_ROUTE_SCALE / sum)));
         }
         let reference = StageReference {
-            a_scores: scores.clone(),
             scores: scores.clone(),
             sigmoid: scores,
             radius: vec![0.000125; MOE_NUM_HEADS * MOE_EXPERTS_PER_HEAD],
@@ -630,9 +626,10 @@ mod tests {
 
     #[test]
     fn unchanged_a_passes_at_exactly_a_distance() {
-        let (mut reference, ids, weights) = fixture();
-        reference.a_scores[0] += 0.000001;
-        let a = || routes(&reference.a_scores, &ids, &weights);
+        let (reference, ids, weights) = fixture();
+        let mut captured = reference.scores.clone();
+        captured[0] += 0.000001;
+        let a = || routes(&captured, &ids, &weights);
         let report = check_original_router(a(), &reference).unwrap();
         assert!(report.passes(), "{report:?}");
         assert!(report.scores.rel_l2.a > 0.0);
@@ -641,9 +638,18 @@ mod tests {
     }
 
     #[test]
+    fn original_router_rejects_an_unselected_captured_score_outside_the_interval() {
+        let (reference, ids, weights) = fixture();
+        let mut captured = reference.scores.clone();
+        captured[119] = 0.02; // Not selected; the original IDs and weights are still correct.
+        let error = check_original_router(routes(&captured, &ids, &weights), &reference).unwrap_err();
+        assert_eq!(error, "A score intervals or top-8 invalid at group 0");
+    }
+
+    #[test]
     fn native_router_chain_rejects_an_unsupported_cutoff_swap() {
         let (reference, ids, weights) = fixture();
-        let a = || routes(&reference.a_scores, &ids, &weights);
+        let a = || routes(&reference.scores, &ids, &weights);
         let mut native_ids = ids.clone();
         native_ids[7] = 119;
         let bad = check_router(
@@ -681,7 +687,7 @@ mod tests {
         let mut native_ids = ids.clone();
         native_ids[7] = 8;
         let report = check_router(
-            routes(&reference.a_scores, &ids, &weights),
+            routes(&reference.scores, &ids, &weights),
             routes(&sigmoid, &native_ids, &weights),
             &sigmoid,
             &reference,
@@ -697,7 +703,7 @@ mod tests {
         let mut scores = reference.scores.clone();
         scores[0] = scores[0].next_up();
         let report = check_router(
-            routes(&reference.a_scores, &ids, &weights),
+            routes(&reference.scores, &ids, &weights),
             routes(&scores, &ids, &weights),
             &reference.sigmoid,
             &reference,
@@ -716,7 +722,7 @@ mod tests {
         native_ids.swap(0, 1);
         native_weights.swap(0, 1);
         let report = check_router(
-            routes(&reference.a_scores, &ids, &weights),
+            routes(&reference.scores, &ids, &weights),
             routes(&reference.scores, &native_ids, &native_weights),
             &reference.sigmoid,
             &reference,
@@ -735,7 +741,7 @@ mod tests {
         let mut native_ids = ids.clone();
         native_ids[7] = 8;
         let report = check_router(
-            routes(&reference.a_scores, &ids, &weights),
+            routes(&reference.scores, &ids, &weights),
             routes(&sigmoid, &native_ids, &weights),
             &sigmoid,
             &reference,
@@ -767,8 +773,7 @@ mod tests {
             .zip(bias.iter().cycle())
             .map(|(&s, &b)| s + b)
             .collect();
-        reference.a_scores.clone_from(&reference.scores);
-        let a = || routes(&reference.a_scores, &ids, &weights);
+        let a = || routes(&reference.scores, &ids, &weights);
         let report = super::check_router(
             a(),
             routes(&reference.scores, &ids, &weights),
@@ -796,7 +801,7 @@ mod tests {
     #[test]
     fn empirical_router_radius_applies_to_scores_and_cutoff() {
         let (reference, ids, weights) = fixture();
-        let a = || routes(&reference.a_scores, &ids, &weights);
+        let a = || routes(&reference.scores, &ids, &weights);
         let mut scores = reference.scores.clone();
         scores[MOE_EXPERTS_PER_HEAD - 1] += 0.00001;
         let outside = check_router(
@@ -820,14 +825,13 @@ mod tests {
         let (mut reference, ids, mut weights) = fixture();
         reference.sigmoid[..8].fill(0.5);
         reference.scores[..8].fill(0.5);
-        reference.a_scores[..8].fill(0.5);
         weights[..8].fill(0.645);
         let mut inflated = weights.clone();
         for w in &mut inflated[..count] {
             *w *= 1.00001;
         }
         let report = check_router(
-            routes(&reference.a_scores, &ids, &weights),
+            routes(&reference.scores, &ids, &weights),
             routes(&reference.scores, &ids, &inflated),
             &reference.sigmoid,
             &reference,
@@ -837,7 +841,7 @@ mod tests {
         assert!(!report.passes());
         assert!((9.9e-6..1.02e-5).contains(&report.candidate_weight_max_relative_deviation.unwrap()));
         let original = check_original_router(
-            routes(&reference.a_scores, &ids, &inflated),
+            routes(&reference.scores, &ids, &inflated),
             &reference,
         )
         .unwrap();
@@ -862,12 +866,11 @@ mod tests {
         reference.sigmoid[..8]
             .copy_from_slice(&[0.75, 4e-8, 4e-8, 4e-8, 4e-8, 4e-8, 4e-8, 4e-8]);
         reference.scores.clone_from(&reference.sigmoid);
-        reference.a_scores.clone_from(&reference.sigmoid);
         let sum: f32 = reference.sigmoid[..8].iter().sum();
         for (w, &p) in weights.iter_mut().zip(&reference.sigmoid[..8]) {
             *w = p * (MOE_ROUTE_SCALE / sum);
         }
-        let a = || routes(&reference.a_scores, &ids, &weights);
+        let a = || routes(&reference.scores, &ids, &weights);
         let mut reversed = weights.clone();
         let sum: f32 = reference.sigmoid[..8].iter().rev().sum();
         for (w, &p) in reversed.iter_mut().zip(&reference.sigmoid[..8]) {
@@ -888,7 +891,6 @@ mod tests {
         reference.sigmoid[..8]
             .copy_from_slice(&[7e-14, 6e-14, 5e-14, 4e-14, 3e-14, 2e-14, 1e-14, 0.0]);
         reference.scores.clone_from(&reference.sigmoid);
-        reference.a_scores.clone_from(&reference.sigmoid);
         let mut floored = weights;
         for (w, &p) in floored.iter_mut().zip(&reference.sigmoid[..8]) {
             *w = p * (MOE_ROUTE_SCALE / 1e-12f32);

@@ -1,5 +1,4 @@
-//! Exact MAGI-2 PreAdapter, PostAdapter, 4-axis FourierRope (dim=96), and Sinusoidal Time Embedding.
-//! Matches `magi2.py` and `data_proxy.py` bit-for-bit in FP32.
+//! MAGI-2 PreAdapter, PostAdapter, four-axis FourierRoPE and sinusoidal time embedding.
 
 use crate::{
     config::*,

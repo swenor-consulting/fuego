@@ -65,8 +65,7 @@ fn stage_reference_opens_pinned_tensors_from_a_relative_manifest() {
     let case_sha = "ab".repeat(32);
     let mut manifest = json!({"case_sha256": case_sha});
     for (field, value, count) in [
-        ("a_scores", 0.125f32, 4096),
-        ("fp64_scores_f32", 0.25, 4096),
+        ("fp64_scores_f32", 0.25f32, 4096),
         ("fp64_sigmoid_f32", 0.375, 4096),
         ("score_radius", 0.5, 4096),
         ("fp32_routed", 0.625, 8192),
@@ -96,11 +95,16 @@ fn stage_reference_opens_pinned_tensors_from_a_relative_manifest() {
         "weights": "2e7d2c03a9507ae265ecf5b5356885a53393a2029d241394997265a1a25aefc6"
     });
     let loaded = open(&manifest, b"a", b"b", b"c").unwrap();
-    assert!(loaded.a_scores.iter().all(|&x| x == 0.125));
     assert!(loaded.scores.iter().all(|&x| x == 0.25));
     assert!(loaded.sigmoid.iter().all(|&x| x == 0.375));
     assert!(loaded.radius.iter().all(|&x| x == 0.5));
     assert_eq!(loaded.routed, vec![0.625; 8192]);
+
+    let mut legacy_manifest = manifest.clone();
+    legacy_manifest["a_scores"] = manifest["fp64_scores_f32"].clone();
+    let err = open(&legacy_manifest, b"a", b"b", b"c").err().unwrap();
+    assert!(err.contains("unknown field `a_scores`"), "{err}");
+
     for (name, split, ids, weights) in [
         ("split", b"e", b"b", b"c"),
         ("ids", b"a", b"f", b"c"),

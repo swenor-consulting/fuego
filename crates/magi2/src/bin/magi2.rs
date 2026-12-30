@@ -1,7 +1,7 @@
 //! `fuego-magi2`: Native 4-Ring-Spark Blackwell SM121a MAGI-2 Transformer Runtime.
 //!
 //! Subcommands:
-//!   1. `check-block <case.json> <sha256> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8] [--json]`
+//!   1. `check-block <case.json> <sha256> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8] [--proof] [--json]`
 //!      Compares single-layer taps to digest-verified original block captures.
 //!   2. `time-block <case.json> <sha256> <total_rows> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8]`
 //!      Times the L02 block on synthetic repeats of captured rows.
@@ -109,13 +109,20 @@ fn bind_case(
 
 fn cmd_check_block(args: &[String]) -> Result<CheckStatus, String> {
     if args.len() < 2 {
-        return Err("Usage: fuego-magi2 check-block <case.json> <sha256> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8] [--json]".into());
+        return Err("Usage: fuego-magi2 check-block <case.json> <sha256> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8] [--proof] [--json]".into());
     }
     let (flags, json) = match &args[2..] {
         [flags @ .., last] if last == "--json" => (flags, true),
         flags => (flags, false),
     };
+    let (flags, proof) = match flags {
+        [flags @ .., last] if last == "--proof" => (flags, true),
+        _ => (flags, false),
+    };
     let (attn, experts) = parse_modes(flags)?;
+    if proof && !matches!((attn, experts), (AttentionTier::Exact, ExpertTier::Exact)) {
+        return Err("check-block --proof requires exact attention and experts".into());
+    }
     let mode = format!("attn={} experts={}", attn.label(), experts.label());
     let case = BlockCaseMetadata::open(Path::new(&args[0]), &args[1])?;
     let (mut case, pack) = bind_case(case, |case| check_block_pack(case, "check-block"))?;
@@ -619,6 +626,24 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
 
         assert_eq!(result.err().unwrap(), "pack size mismatch for manifest rank 0/1: expected 41 bytes, got 40");
+    }
+
+    #[test]
+    fn block_proof_refuses_approximate_modes_before_reading_the_case() {
+        for (flag, value) in [
+            ("--attn", "snap1"),
+            ("--attn", "snap1-block"),
+            ("--attn", "fp8"),
+            ("--attn", "sol"),
+            ("--experts", "int8"),
+        ] {
+            let args = ["nonexistent", &"ab".repeat(32), flag, value, "--proof", "--json"]
+                .map(str::to_owned);
+            assert_eq!(
+                cmd_check_block(&args).err().unwrap(),
+                "check-block --proof requires exact attention and experts"
+            );
+        }
     }
 
     #[test]

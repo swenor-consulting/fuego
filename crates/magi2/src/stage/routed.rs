@@ -52,6 +52,7 @@ pub struct Cohorts {
 
 #[derive(Debug, Serialize)]
 pub struct RoutedReport {
+    pub a_max_abs: f64,
     pub rel_l2: Distance,
     pub row_q95: Distance,
     pub rows: ErrorTail,
@@ -259,6 +260,7 @@ pub fn routed_distance(
     let row_heads = tail(&heads, HEAD_MAX_FACTOR, &mut scratch);
     let cohorts = summarize_cohorts(&heads, a_ids);
     Ok(RoutedReport {
+        a_max_abs: maximum_a,
         rel_l2: error.limit(REL_L2_FACTOR),
         row_q95: rows.q95.limit(ROW_Q95_FACTOR),
         rows,
@@ -316,6 +318,7 @@ mod tests {
         let clean = routed_distance(&a, &a, &reference, &ids).unwrap();
         assert!(clean.passes());
         assert_eq!(clean.rel_l2.a, 0.00390625);
+        assert_eq!(clean.a_max_abs, 0.00390625);
         assert_eq!(clean.cohorts.eligible_groups, 129);
         assert_eq!(clean.cohorts.small_groups, 1);
 
@@ -423,6 +426,7 @@ mod tests {
             .take(4 * MOE_NUM_HEADS * MOE_TOP_K)
             .collect::<Vec<_>>();
         let result = routed_distance(&reference, &c, &reference, &ids).unwrap();
+        assert_eq!(result.cohorts.eligible_groups, 0);
         assert_eq!(result.rows.floored_groups, 1);
         assert_eq!(result.row_heads.floored_groups, 17);
         assert!((result.rows.norm_floor - 0.8907263859635234).abs() < 1e-14);
