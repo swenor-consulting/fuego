@@ -1196,7 +1196,7 @@ def read_sse_stream(raw_lines, **options):
         marker = self.tmp / "build-completed"
         self.tool("cargo", f': > "{marker}"')
         for change, expected in (("ring", "needs topology 'switch'"),
-                                 ("pid", "live /health changed during the gate: pid"),
+                                 ("limit", "live /health changed during the gate: prefill_chunk_tokens"),
                                  ("unreachable", "HTTP 503")):
             with self.subTest(change=change):
                 marker.unlink(missing_ok=True)
@@ -1205,8 +1205,8 @@ def read_sse_stream(raw_lines, **options):
                     built = marker.is_file()
                     if change == "ring" and built:
                         server.topology = health["topology"] = "ring"
-                    if change == "pid":
-                        health["pid"] = 1002 if built else 1001
+                    if change == "limit":
+                        health["prefill_chunk_tokens"] = 4096 if built else 5632
                     return change != "unreachable" or server.arrivals < 27
 
                 url = self.serve(deep=True, health_override=after_build)
@@ -2083,6 +2083,17 @@ def read_sse_stream(raw_lines, **options):
         self.assert_scope("non-engine", [])
         self.change("crates/h3/block.cu")
         self.assert_scope("h3-only", [], ".github/spark-proofs/h3.md")
+
+    def test_bundle_readme_does_not_require_a_text_model_profile(self):
+        manifest = self.repo / "Cargo.toml"
+        self.write("Cargo.toml", manifest.read_text(encoding="utf-8").replace(
+            '"crates/engine",', '"crates/engine", "crates/bundle",'))
+        path = "crates/engine/Cargo.toml"
+        self.write(path, (self.repo / path).read_text(encoding="utf-8") + 'bundle = { path = "../bundle" }\n')
+        self.main_change("crates/bundle/Cargo.toml", '[package]\nname = "fuego-bundle"\n')
+        self.git("merge", "-q", "--ff-only", "main")
+        self.change("crates/bundle/README.md", "# Bundle\n")
+        self.assertEqual(self.scope()["required_profiles"], [])
 
     def test_protocol_alone_requires_primary_profile(self):
         self.change("bench/TESTING_PROTOCOL.md")

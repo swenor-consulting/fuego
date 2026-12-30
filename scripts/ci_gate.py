@@ -309,7 +309,7 @@ def classify_commits(base, head, files, policy, *, fallback=None):
                    for glob in tier.get("requires_on", ()) for path in files):
                 required.add(tier["profile"])
             if "requires_on" not in tier and (shared or any(
-                    (path not in exceptions or tier["model"] in exceptions[path])
+                    not non_build(path) and (path not in exceptions or tier["model"] in exceptions[path])
                     and any(under(path, crate) for crate in reach[tier["crate"], tier["package"]])
                     for path in files)):
                 required.add(tier["profile"])
@@ -526,8 +526,7 @@ def check_profile(profile, profiles):
 SERVER_FIELDS = ("model", "tp_size", "topology", "max_model_len",
                  "default_reasoning_effort", "supported_reasoning_efforts")
 OPTIONAL_SERVER_FIELDS = ("saguaro", "engram", "weights_checkpoint")
-LIVE_IDENTITY_FIELDS = ("prefill_chunk_tokens", "draft_history_tokens", "pid", "server_pid", "process_id",
-                        "process_start", "process_start_time", "process_started_at")
+LIVE_IDENTITY_FIELDS = ("prefill_chunk_tokens", "draft_history_tokens")
 
 
 def server_observation(health):
