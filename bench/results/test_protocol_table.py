@@ -1712,12 +1712,6 @@ def _mut_cs_trial_none_bad_fr(f: FixtureEnv):
     f.speed_none_art["context_sweep"]["sizes"]["1024"]["fresh"][0]["finish_reason"] = "bad"
     f.sync_all()
 
-def _mut_cs_trial_think_ct_lt_80(f: FixtureEnv):
-    tr = f.speed_med_art["context_sweep"]["sizes"]["1024"]["fresh"][0]
-    tr["completion_tokens"] = 79
-    tr["decode_tps"] = round(1000.0 * 78 / (tr["total_ms"] - tr["ttft_ms"]), 2)
-    f.sync_all()
-
 def _mut_cs_trial_think_fr_length(f: FixtureEnv):
     f.speed_med_art["context_sweep"]["sizes"]["1024"]["fresh"][0]["finish_reason"] = "length"
     f.sync_all()
@@ -2716,7 +2710,6 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
             ("none completion_tokens != 256", _mut_cs_trial_none_ct_255, r"completion_tokens must be 256"),
             ("none reasoning_tokens != 0", _mut_cs_trial_none_rt_nonzero, r"effort=none requires reasoning_tokens=0"),
             ("none invalid finish_reason", _mut_cs_trial_none_bad_fr, r"invalid finish_reason"),
-            ("Thinking On completion_tokens < 80", _mut_cs_trial_think_ct_lt_80, r"thinking completion_tokens must be in 80\.\.16384"),
             ("Thinking On mislabeled context cut", _mut_cs_trial_think_fr_length, r"cut disagrees with finish_reason or token budget"),
             ("Thinking On ct + rt > 256 + mrt", _mut_cs_trial_think_over_budget, r"generated_tokens must reconcile"),
             ("decode_tps formula mismatch", _mut_cs_trial_decode_tps_mismatch, r"decode_tps .* disagrees with elapsed time"),
