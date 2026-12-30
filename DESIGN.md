@@ -6,8 +6,8 @@ Fuego is an opinionated, Spark-native inference engine and reproducible benchmar
 
 ## 1. Philosophy (The Fuego Constitution)
 
-1. **Opinionated for DGX Sparks ("You can't tame the Fuego").** Pick a Spark count with a [measured recommendation](README.md#pick-your-sparks), and Fuego gives you one tested model and a copy-paste command. Advanced knobs exist, but the default setup is the one we actually run.
-2. **Real-world value, not synthetic numbers.** We measure useful answers, solve time for one user, and throughput for many requests at once. Defaults are usable out of the box (`max_tokens=4096`, clean channel isolation, HTTP 400 on context overflow, real `tool_calls` parsing, lossless sampling for a request that runs alone).
+1. **Opinionated for DGX Sparks ("You can't tame the Fuego").** Pick a supported Spark count (1, 2, or 4), and Fuego gives you the [single best tested model and configuration](README.md#pick-your-sparks) and copy-paste command out of the box. Advanced knobs exist, but the default setup is the one we actually run.
+2. **Fastest real-world value, not chasing synthetic numbers.** We optimize for usable everyday quality and real problem-solving speed, not inflated short-prompt `tok/s` or artificial output caps. Defaults are usable out of the box (`max_tokens=4096`, clean channel isolation, HTTP 400 on context overflow, real `tool_calls` parsing, lossless sampling for a request that runs alone).
 3. **Open, checksummed proof for every score.** Every benchmark artifact in `bench/results/` is pinned by SHA-256 checksum, exact 40-character engine revision, model weights revision, and protocol manifest. Public scores on [enfuego.dev](https://enfuego.dev) are ingested directly from these verified artifacts.
 
 ## 2. Target Hardware & Topologies
@@ -64,7 +64,7 @@ These code paths are not part of any published setup:
 - **Quality Score (FIRE):** Accuracy across 240 stratified tasks (60 GPQA Diamond, 60 MMLU-Pro, 60 IFEval, 60 LiveCodeBench). The current `quality_v1_6_protocol*.json` manifests use `max_tokens=4096, temperature=0.0, top_p=1.0` for Thinking Off and `max_tokens=16384, temperature=1.0, top_p=0.95` with deterministic per-item seeds for Thinking On. Published results keep the manifest used to measure them.
 - **Solve Speed (headline):** `100 * 10 / (mean_solve_s + 10)`, where `mean_solve_s` is the mean wall-clock solve time in seconds across the 240 FIRE questions.
 - **Token Speed & Team Speed:** Measured separately at 1K, 8K, and 32K input sizes; see the [testing protocol](bench/TESTING_PROTOCOL.md) for the score definitions.
-- **Thinking levels:** Thinking is a per-request setting. A score for a thinking level describes a measured trade-off within a model; it does not select a different model for that Spark count.
+- **Best Value (Fuego's Pick):** For every model (local and cloud), Fuego tests all supported thinking levels and picks the highest combined `0.5 * Quality + 0.5 * Speed` setting as its opinionated recommendation. This chooses a thinking level within a model, not the model for a Spark count.
 
 ## 5. Active Roadmap
 

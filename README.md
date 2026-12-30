@@ -6,11 +6,18 @@ Fuego is an opinionated, Blackwell-native (`sm_121a`) LLM inference engine writt
 
 Most inference stacks hand you fifty knobs and leave you to guess which model, quantization, drafter, and transport actually work well together. Fuego takes the opposite stance: we benchmark the hardware, pick the best stack for your Spark count, and tell you what to run, with full proof published live at [enfuego.dev](https://enfuego.dev).
 
-Our rule is simple: **useful answers and measured speed, not synthetic numbers.** We tune defaults so models stay coherent, avoid repetition loops, and handle real work reliably out of the box.
+Our rule is simple: **fastest real value from the models, not chasing synthetic numbers.** We tune defaults so models feel fast, stay coherent, avoid repetition loops, and handle real work reliably out of the box.
+
+- **You have 1 Spark:** run this.
+- **You have 2 Sparks:** run this.
+- **You have 4 Sparks:** run this.
+- **You have 8 Sparks:** open until we have measured it.
 
 Power users can still override flags, swap thinking levels, or dig into raw latency traces. Everyone else gets our best tested setup on the first command.
 
 ## Pick Your Sparks
+
+Live Quality Score (FIRE) and Speed Score comparisons against frontier cloud models are published at [enfuego.dev](https://enfuego.dev).
 
 Fuego recommends one model per measured Spark count. Thinking is a per-request choice within that model, not a separate recommendation.
 
@@ -20,6 +27,8 @@ Fuego recommends one model per measured Spark count. Thinking is a per-request c
 | **2 Sparks** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP2, dual-rail 200GbE RoCEv2) | 157/240 off | 61.52 |
 | **4 Sparks** | `DeepSeek-V4.1-Flash-1214` + DSpark (TP4, on a switch) | 185/240 off; 198/240 on | 89.99 |
 | **8 Sparks** | Open until measured | — | — |
+
+With Thinking On, DeepSeek answers more questions correctly, but for one user the first visible text arrives later (2.79 s on vs. 0.11 s off), and mean FIRE solve time rises from 6.71 s off to 44.38 s on.
 
 One-user speed is the mean across the five decode workloads in the [results registry](bench/results/v1.json). To replace a recommendation, measure the candidate's quality and speed on that Spark count using the [published protocols](bench/TESTING_PROTOCOL.md), publish its own proof, and change only that tier's entry.
 
