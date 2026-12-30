@@ -469,6 +469,7 @@ fn default_bind_and_exposure_depend_on_the_listener_address() {
         ),
         ("0.0.0.0:8080", all, Some(warning)),
         ("[::]:8080", all, Some(warning)),
+        ("[::ffff:0.0.0.0]:8080", all, Some(warning)),
         ("10.254.253.252:8080", one, Some(warning)),
         ("[fd00::254]:8080", one, Some(warning)),
         ("[::ffff:10.254.253.252]:8080", one, Some(warning)),
@@ -480,6 +481,102 @@ fn default_bind_and_exposure_depend_on_the_listener_address() {
         }
     }
     assert!(failures.is_empty(), "unexpected startup log: {failures:?}");
+}
+
+#[tokio::test]
+async fn http_preflight_accepts_ipv4_spellings_that_can_bind() {
+    // Port zero exercises the same address resolution without reserving a fixed port.
+    let address = "127.0.0.01:0";
+    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    assert_eq!(listener.local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+
+    for mode in ["serve", "serve-ds1214"] {
+        starts(&[mode, "--http-bind", address], |cfg| {
+            assert_eq!(cfg.http_bind, Some(address));
+        });
+        starts(&[mode, "--http-bind", "127.0.0.01:8080"], |cfg| {
+            assert_eq!(cfg.http_bind, Some("127.0.0.01:8080"));
+        });
+        let invalid = "127.0.0.08:8080";
+        assert!(tokio::net::TcpListener::bind(invalid).await.is_err());
+        let err = rejected_with(
+            &[mode, "--http-bind", invalid],
+            |_| None,
+            "invalid value for \"--http-bind\": expected an IP address or hostname with a numeric port",
+        );
+        assert!(!err.contains(invalid));
+    }
+}
+
+#[test]
+fn bench1_rejects_prompts_larger_than_its_context_before_start() {
+    let fits = "1,".repeat(4095) + "1";
+    let oversized = fits.clone() + ",1";
+    starts(&["bench1", "--prompt", &fits], |cfg| {
+        assert_eq!(cfg.prompt.len(), 4096);
+    });
+    for args in [
+        &["bench1", "--prompt", oversized.as_str()][..],
+        &["bench1", oversized.as_str()],
+    ] {
+        let err = rejected_with(args, |_| None, "\"--prompt\": exceeds 4096 token limit");
+        assert!(!err.contains(&oversized));
+    }
+}
+
+#[test]
+fn muse_start_requires_space_for_the_startup_graph() {
+    rejected_with(
+        &["serve", "--tp", "2", "--max-seq", "1"],
+        |_| None,
+        "\"--max-seq\": startup requires at least 17 tokens",
+    );
+    for args in [
+        &["serve", "--tp", "2"][..],
+        &["serve"],
+        &["serve", "--tp", "3"],
+        &["serve", "--tp", "4"],
+        &["tp2", "--rank", "1"],
+        &["tp3", "--rank", "2"],
+        &["tp4", "--rank", "3"],
+    ] {
+        let mut args = args.to_vec();
+        args.extend(["--max-seq", "16"]);
+        rejected_with(
+            &args,
+            |_| None,
+            "\"--max-seq\": startup requires at least 17 tokens",
+        );
+        *args.last_mut().unwrap() = "17";
+        starts(&args, |cfg| assert_eq!(cfg.max_seq, 17));
+    }
+
+    // DeepSeek has no Muse startup graph or fixed parity prompt.
+    for mode in ["ds1214-tp4", "serve-ds1214"] {
+        starts(&[mode, "--max-seq", "1"], |cfg| assert_eq!(cfg.max_seq, 1));
+    }
+}
+
+#[test]
+fn ranked_muse_help_describes_the_coordinator_and_each_transport() {
+    for (mode, transport) in [
+        ("tp2", "RDMA: rank 0 listens at --addr/--port; rank 1 connects."),
+        ("tp3", "RDMA: rank 0 is the hub; FUEGO_HUB_IP1 and FUEGO_HUB_IP2 select its link addresses."),
+        ("tp4", "RDMA: switch full mesh; FUEGO_TP4_IPS supplies the rank IP list."),
+    ] {
+        let (status, out, err) = invoke(&[mode, "--help"], |_| None, no_start);
+        assert_eq!(status, 0, "{err}");
+        for expected in [
+            "Positional TOKEN_IDS and the prompt and generation options require --rank 0.",
+            "--prompt TOKEN_IDS  Comma-separated token IDs (rank 0 only)",
+            "--tokens, --n-gen N  Positive generation token count (rank 0 only)",
+            "--draft-dir PATH  Draft model directory (used by rank 0; overrides FUEGO_DRAFT_DIR)",
+            "--max-seq N  Maximum sequence length (at least 17 for startup)",
+            transport,
+        ] {
+            assert!(out.contains(expected), "{mode} help missing {expected:?}");
+        }
+    }
 }
 
 #[test]

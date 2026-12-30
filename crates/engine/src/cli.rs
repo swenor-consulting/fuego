@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io::Write;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::str::FromStr;
 
 #[cfg(test)]
@@ -81,6 +81,14 @@ impl Mode {
     fn uses(self, modes: u16) -> bool {
         self.bit() & modes != 0
     }
+
+    fn is_muse_tp_benchmark(self) -> bool {
+        matches!(self, Tp2 | Tp3 | Tp4)
+    }
+
+    fn has_muse_startup_graph(self) -> bool {
+        self == Serve || self.is_muse_tp_benchmark()
+    }
 }
 
 const MUSE: u16 = Bench1.bit()
@@ -102,6 +110,9 @@ const HTTP_DEFAULT: &str = "127.0.0.1:8080";
 const MODEL_DEFAULT: &str = "./models/muse-glimmer-1.5-nvfp4";
 const DRAFT_DEFAULT: &str = "./models/muse-glimmer-1.5-dflash2";
 const ADDR_DEFAULT: &str = "127.0.0.1";
+// Muse captures a 16-token block into KV positions 1 through 16 before
+// serving requests or running parity checks, including on worker ranks.
+const MUSE_STARTUP_MIN_SEQ: usize = 17;
 
 #[derive(Debug)]
 pub(crate) struct Config<'a> {
@@ -174,7 +185,7 @@ impl Config<'_> {
     }
 
     fn uses_draft_env(&self) -> bool {
-        self.mode.uses(MUSE) && (!matches!(self.mode, Tp2 | Tp3 | Tp4) || self.rank == 0)
+        self.mode.uses(MUSE) && (!self.mode.is_muse_tp_benchmark() || self.rank == 0)
     }
 
     fn serves_http(&self) -> bool {
@@ -326,17 +337,28 @@ fn check_http_addr(text: &str) -> Result<(), &'static str> {
         return Ok(());
     }
     if let Some((host, port)) = text.rsplit_once(':') {
-        // Hostnames are resolved by the listener, not while parsing options.
-        let host = host.strip_suffix('.').unwrap_or(host);
-        let ipv4_like = host.bytes().filter(|&b| b == b'.').count() == 3
-            && host.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-        if !ipv4_like
-            && host.split('.').all(|label| {
-                !label.is_empty()
-                    && label
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
-            })
+        let labels = host.strip_suffix('.').unwrap_or(host);
+        let ipv4_like = labels.bytes().filter(|&b| b == b'.').count() == 3
+            && labels.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        if ipv4_like {
+            // Tokio's string bind falls back to the system resolver, which
+            // also accepts IPv4 spellings Rust's SocketAddr parser rejects.
+            return if text
+                .to_socket_addrs()
+                .is_ok_and(|mut addrs| addrs.next().is_some())
+            {
+                Ok(())
+            } else {
+                Err("expected an IP address or hostname with a numeric port; dotted IPv4 address or port is invalid")
+            };
+        }
+        // Defer hostname lookups to the listener.
+        if labels.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        })
             && port.parse::<u16>().is_ok()
         {
             return Ok(());
@@ -465,8 +487,7 @@ fn parse<'a>(
             } else {
                 ""
             };
-            if matches!(mode, Tp2 | Tp3 | Tp4) && matches!(arg, "--prompt" | "--tokens" | "--n-gen")
-            {
+            if mode.is_muse_tp_benchmark() && matches!(arg, "--prompt" | "--tokens" | "--n-gen") {
                 ignored_worker_arg = Some(arg);
             }
             let set = if spec.value.is_some() && value.is_empty() {
@@ -479,7 +500,7 @@ fn parse<'a>(
         } else if arg.starts_with('-') {
             return Err(unknown_argument("option", arg, position));
         } else if mode.uses(PROMPT) && arg.contains(',') {
-            if matches!(mode, Tp2 | Tp3 | Tp4) {
+            if mode.is_muse_tp_benchmark() {
                 ignored_worker_arg = Some("token list");
             }
             cfg.prompt = csv(arg)
@@ -496,12 +517,23 @@ fn parse<'a>(
                 .map_err(|error| format!("option {arg:?} {error}"))?;
         }
     }
-    if matches!(mode, Tp2 | Tp3 | Tp4) && cfg.rank > 0 {
+    if mode.is_muse_tp_benchmark() && cfg.rank > 0 {
         if let Some(arg) = ignored_worker_arg {
             return Err(format!("{arg} requires --rank 0"));
         }
     }
-    if matches!(mode, Tp2 | Tp3 | Tp4)
+    if mode == Bench1 && cfg.prompt.len() > crate::BENCH1_MAX_SEQ {
+        return Err(format!(
+            "invalid value for \"--prompt\": exceeds {} token limit",
+            crate::BENCH1_MAX_SEQ
+        ));
+    }
+    if mode.has_muse_startup_graph() && cfg.max_seq < MUSE_STARTUP_MIN_SEQ {
+        return Err(format!(
+            "invalid value for \"--max-seq\": startup requires at least {MUSE_STARTUP_MIN_SEQ} tokens"
+        ));
+    }
+    if mode.is_muse_tp_benchmark()
         && cfg.rank == 0
         && cfg.prompt.len() > crate::TpCtrl::MAX_PROMPT_TOKENS
     {
@@ -564,17 +596,41 @@ fn print_help(out: &mut impl Write, mode: Option<Mode>) -> std::io::Result<()> {
                 ""
             }
         )?;
+        if mode.is_muse_tp_benchmark() {
+            writeln!(
+                out,
+                "Positional TOKEN_IDS and the prompt and generation options require --rank 0."
+            )?;
+            let transport = match mode {
+                Tp2 => "RDMA: rank 0 listens at --addr/--port; rank 1 connects.",
+                Tp3 => "RDMA: rank 0 is the hub; FUEGO_HUB_IP1 and FUEGO_HUB_IP2 select its link addresses.",
+                Tp4 => "RDMA: switch full mesh; FUEGO_TP4_IPS supplies the rank IP list.",
+                _ => unreachable!(),
+            };
+            writeln!(out, "{transport}")?;
+        }
         let defaults = Config::new(mode);
         writeln!(out, "Options:")?;
         for spec in OPTIONS.iter().filter(|spec| mode.uses(spec.modes)) {
+            let help = match (mode.is_muse_tp_benchmark(), spec.names[0]) {
+                (true, "--prompt") => "Comma-separated token IDs (rank 0 only)",
+                (true, "--tokens") => "Positive generation token count (rank 0 only)",
+                (true, "--draft-dir") => {
+                    "Draft model directory (used by rank 0; overrides FUEGO_DRAFT_DIR)"
+                }
+                _ => spec.help,
+            };
             write!(
                 out,
                 "  {}{}{}  {}",
                 spec.names.join(", "),
                 if spec.value.is_some() { " " } else { "" },
                 spec.value.unwrap_or(""),
-                spec.help
+                help
             )?;
+            if mode.has_muse_startup_graph() && spec.names[0] == "--max-seq" {
+                write!(out, " (at least {MUSE_STARTUP_MIN_SEQ} for startup)")?;
+            }
             (spec.write_default)(&defaults, out)?;
         }
     } else {
@@ -636,17 +692,12 @@ pub(crate) fn run(
 }
 
 pub(crate) fn http_listener_start(addr: SocketAddr) -> (String, Option<&'static str>) {
-    let is_loopback = match addr.ip() {
-        std::net::IpAddr::V4(ip) => ip.is_loopback(),
-        std::net::IpAddr::V6(ip) => ip
-            .to_ipv4_mapped()
-            .map_or_else(|| ip.is_loopback(), |ip| ip.is_loopback()),
-    };
-    if is_loopback {
+    let ip = addr.ip().to_canonical();
+    if ip.is_loopback() {
         return (format!("http://{addr}"), None);
     }
     let port = addr.port();
-    let endpoint = if addr.ip().is_unspecified() {
+    let endpoint = if ip.is_unspecified() {
         format!("port {port} on all network interfaces")
     } else {
         format!("port {port} on one network interface (address not logged)")

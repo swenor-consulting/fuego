@@ -257,9 +257,11 @@ pub fn send_batch_ctrl(
     send_ctrl_target(target, &c);
 }
 
+const BENCH1_MAX_SEQ: usize = 4096;
+
 fn run_bench1(model_dir: &str, draft_dir: &str, prompt: &[u32], n_gen: usize) {
-    let mut target = MuseGlimmerRunner::load(model_dir, 4096, 1024).expect("load target");
-    let mut drafter = DFlash2Runner::load(draft_dir, 4096, 1024).expect("load dflash2");
+    let mut target = MuseGlimmerRunner::load(model_dir, BENCH1_MAX_SEQ, 1024).expect("load target");
+    let mut drafter = DFlash2Runner::load(draft_dir, BENCH1_MAX_SEQ, 1024).expect("load dflash2");
     target.capture_t1_graph();
     target.capture_t16_block_graph();
     target.capture_t16_tree_graph();
@@ -1323,7 +1325,7 @@ fn run_serve(
 
     let saguaro = if let Some((s_ip, s_port, s_d0, s_g0, s_d1, s_g1)) = saguaro_cfg {
         let sag = SaguaroClient::connect_server(s_ip, s_port, s_d0, s_g0, Some((s_d1, s_g1)))
-            .expect("Saguaro connect failed");
+            .expect("--saguaro-addr: Saguaro connect failed");
         println!("[serve] Connected to Dual-Drafter Saguaro worker on port {s_port} (address not logged)");
         Some(sag)
     } else {

@@ -2838,7 +2838,7 @@ pub fn run_serve_ds1214(
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(http_bind.expect("rank zero serves HTTP"))
             .await
-            .expect("bind HTTP");
+            .expect("--http-bind: could not bind HTTP listener");
         let (endpoint, warning) =
             crate::cli::http_listener_start(listener.local_addr().expect("HTTP listener address"));
         println!(

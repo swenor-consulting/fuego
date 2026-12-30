@@ -22,6 +22,39 @@ use std::time::Instant;
 
 pub const SAGUARO_MAX_PAYLOAD: usize = 26 * 1024 * 1024;
 
+#[cfg(test)]
+mod tests {
+    use super::SaguaroClient;
+
+    #[test]
+    fn announces_saguaro_wait_before_connecting() {
+        const CHILD: &str = "FUEGO_TEST_SAGUARO_WAIT_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            // Embedded NUL stops the real connector before it can touch RDMA.
+            assert!(SaguaroClient::connect_server("192.0.2.18", 29601, "\0", 3, None).is_err());
+            return;
+        }
+
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "saguaro::tests::announces_saguaro_wait_before_connecting",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        let stdout = String::from_utf8(child.stdout).unwrap();
+        assert_eq!(
+            stdout.matches("waiting for the Saguaro worker on port 29601").count(),
+            1,
+            "{stdout}"
+        );
+        assert!(!stdout.contains("192.0.2.18"), "{stdout}");
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct SaguaroFeatHdr {
@@ -81,6 +114,7 @@ impl SaguaroClient {
         gid0: i32,
         dev1: Option<(&str, i32)>,
     ) -> Result<Self, String> {
+        println!("waiting for the Saguaro worker on port {port}");
         let peer = RdmaPeer::connect(true, bind_ip, port, dev0, gid0, dev1, SAGUARO_MAX_PAYLOAD)?;
         Ok(Self {
             peer,
