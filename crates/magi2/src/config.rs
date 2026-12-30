@@ -4,8 +4,12 @@ pub const NUM_LAYERS: usize = 40;
 pub const HIDDEN_SIZE: usize = 6144;
 pub const NUM_STREAMS: usize = 4;
 pub const WIDE_HIDDEN: usize = HIDDEN_SIZE * NUM_STREAMS; // 24576
-// The mHC mix/post kernels put the row count in CUDA grid Y.
-pub const MAX_KERNEL_ROWS: usize = 65_535;
+// mHC mix/post put the local row count in CUDA grid Y.
+pub const MAX_SINGLE_RANK_ROWS: usize = 65_535;
+// Sol's CUDA score array and mean buffers hold 2048 tiles of 64 valid rows.
+pub const SOL_MAX_BLOCKS: usize = 2048;
+// One tile below Sol's limit keeps 8 * MAX_RING_ROWS * 2048 below i32::MAX.
+pub const MAX_RING_ROWS: usize = (SOL_MAX_BLOCKS - 1) * 64;
 pub const HEAD_DIM: usize = 128;
 pub const NUM_HEADS_Q: usize = 64;
 pub const NUM_HEADS_KV: usize = 8;
@@ -44,6 +48,18 @@ pub const MHC_OUT_DIM: usize = 2 * NUM_STREAMS + NUM_STREAMS * NUM_STREAMS; // 2
 
 pub const EULER_VIDEO_SHIFT: f32 = 7.0;
 pub const EULER_AUDIO_SHIFT: f32 = 3.0;
+
+pub fn validate_row_count(rows: usize, world: usize, name: &str) -> Result<(), String> {
+    let (min, max, alignment) = match world {
+        1 => (1, MAX_SINGLE_RANK_ROWS, ""),
+        4 => (4, MAX_RING_ROWS, " and divisible by 4"),
+        _ => return Err(format!("unsupported row topology: {world} ranks")),
+    };
+    if !(min..=max).contains(&rows) || rows % world != 0 {
+        return Err(format!("{name} must be in {min}..={max}{alignment}"));
+    }
+    Ok(())
+}
 
 #[inline]
 pub const fn is_mm_layer(layer_idx: usize) -> bool {

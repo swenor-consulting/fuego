@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     bf16_to_f32,
     config::{
-        HEAD_DIM, HIDDEN_SIZE, MAX_KERNEL_ROWS, MOE_EXPERTS_PER_HEAD, MOE_NUM_HEADS, MOE_SPLIT_DIM, MOE_TOP_K,
-        NUM_MODALITY, NUM_STREAMS, Q_SIZE, WIDE_HIDDEN,
+        HEAD_DIM, HIDDEN_SIZE, MOE_EXPERTS_PER_HEAD, MOE_NUM_HEADS, MOE_SPLIT_DIM, MOE_TOP_K,
+        NUM_MODALITY, NUM_STREAMS, Q_SIZE, WIDE_HIDDEN, validate_row_count,
     },
 };
 
@@ -561,11 +561,9 @@ impl Case {
                 "unsupported capture layer {layer}; expected 0 or 2"
             ));
         }
+        validate_row_count(rows, 1, "capture rows")?;
         // The largest tensor is the wide FP32 hidden state. Bound every byte count on this host.
-        if rows == 0
-            || rows > MAX_KERNEL_ROWS
-            || rows.checked_mul(WIDE_HIDDEN * Kind::F32.bytes()).is_none()
-        {
+        if rows.checked_mul(WIDE_HIDDEN * Kind::F32.bytes()).is_none() {
             return Err(format!("invalid capture row count {rows}"));
         }
         let directory = path

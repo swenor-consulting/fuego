@@ -124,8 +124,8 @@ fn read_request(
     attn: AttentionTier,
 ) -> Result<SampleRequest, String> {
     let req: SampleRequest = serde_json::from_slice(bytes).map_err(|e| format!("request JSON: {e}"))?;
-    if req.total_rows == 0 || req.total_rows > max_rows || req.total_rows % world != 0 {
-        return Err(format!("total_rows {} must be in 1..={max_rows} and divisible by {world}", req.total_rows));
+    if req.total_rows < world || req.total_rows > max_rows || req.total_rows % world != 0 {
+        return Err(format!("total_rows {} must be in {world}..={max_rows} and divisible by {world}", req.total_rows));
     }
     if req.valid == 0 || req.valid > req.total_rows
         || req.video_rows.checked_add(req.audio_rows).is_none_or(|n| n > req.valid)
@@ -460,6 +460,7 @@ pub fn run_daemon(
             let text_local = &text_all[0..text_offsets[1] * TEXT_IN_CH];
             let mod_local = &mod_all[0..lr];
             let ctx = build_modality_ctx(mod_local, &rope_all[..lr * ROPE_CH], req.total_rows, req.valid, req.keep_tail_block)?;
+            println!("[rank 0 {mode}] rows(video,audio,text)={:?}; {}", ctx.sizes, engine.projection_report(ctx.sizes));
             drop(rope_all);
 
             let mut step_times = Vec::new();
@@ -551,6 +552,7 @@ pub fn run_daemon(
                 read_inputs(&mut ctrl, lr, req.text_rows.min(lr), ("RoPE", ROPE_CH))?;
             let row_start = rank * lr;
             let ctx = build_modality_ctx(&mod_local, &rope_local, req.total_rows, req.valid, req.keep_tail_block)?;
+            println!("[rank {rank} {mode}] rows(video,audio,text)={:?}; {}", ctx.sizes, engine.projection_report(ctx.sizes));
 
             let mut last_vel_local = Vec::new();
             for step in 0..req.steps {
@@ -724,6 +726,19 @@ mod tests {
             keep_tail_block: 0, steps: 1, single_step_only: false, has_first_frame: true,
             attn_mode: "exact".into(), sol_alpha: 1.0, vt: vec![1.0, 0.0], at: vec![1.0, 0.0],
         }
+    }
+
+    #[test]
+    fn padded_large_clip_uses_allocated_rows_for_admission() {
+        let request = SampleRequest {
+            total_rows: 123_864, valid: 123_861, video_rows: 123_360, audio_rows: 218,
+            text_rows: 286, frame0_rows: 3600, ..sample_request()
+        };
+        let request = serde_json::to_vec(&request).unwrap();
+        let admitted = read_request(&request, 4, 131_008, AttentionTier::Exact).unwrap();
+        assert_eq!((admitted.total_rows, admitted.valid), (123_864, 123_861));
+        assert_eq!(read_request(&request, 4, 123_860, AttentionTier::Exact).unwrap_err(),
+                   "total_rows 123864 must be in 4..=123860 and divisible by 4");
     }
 
     fn admission(req: &SampleRequest, x: &[f32], text: &[f32], coords: &[f32]) -> Result<SampleInput, String> {

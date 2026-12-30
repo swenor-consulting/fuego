@@ -12,9 +12,10 @@ fi
 source "$1"
 : "${MAGI2_BIN:?set MAGI2_BIN}" "${PACK_DIR:?set PACK_DIR}" "${LOG_DIR:?set LOG_DIR}"
 : "${RING_FILE:?set RING_FILE}" "${MAX_ROWS:?set MAX_ROWS}"
-# The daemon splits its workspace over four ranks. Attention handles partial blocks.
-if [[ ! $MAX_ROWS =~ ^[0-9]{1,5}$ ]] || (( 10#$MAX_ROWS < 4 || 10#$MAX_ROWS > 65535 || 10#$MAX_ROWS % 4 != 0 )); then
-  printf 'MAX_ROWS must be in 4..=65535 and divisible by 4.\n' >&2
+# Same all-mode cap as the daemon: one tile below Sol's limit keeps routed
+# hidden element counts below INT_MAX.
+if [[ ! $MAX_ROWS =~ ^[0-9]{1,6}$ ]] || (( 10#$MAX_ROWS < 4 || 10#$MAX_ROWS > 131008 || 10#$MAX_ROWS % 4 != 0 )); then
+  printf 'MAX_ROWS must be in 4..=131008 and divisible by 4.\n' >&2
   exit 2
 fi
 

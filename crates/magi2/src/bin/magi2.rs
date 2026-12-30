@@ -219,11 +219,9 @@ fn replay_inputs(
     Ok(())
 }
 
-fn checked_rows(value: &str, name: &str) -> Result<usize, String> {
+fn checked_rows(value: &str, world: usize, name: &str) -> Result<usize, String> {
     let rows = value.parse().map_err(|_| format!("bad {name}"))?;
-    if !(1..=MAX_KERNEL_ROWS).contains(&rows) {
-        return Err(format!("{name} must be in 1..={MAX_KERNEL_ROWS}"));
-    }
+    validate_row_count(rows, world, name)?;
     Ok(rows)
 }
 
@@ -231,7 +229,7 @@ fn cmd_time_block(args: &[String]) -> Result<(), String> {
     let [case_path, case_sha256, rows, flags @ ..] = args else {
         return Err("Usage: fuego-magi2 time-block <case.json> <sha256> <total_rows> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8]".into());
     };
-    let rows = checked_rows(rows, "total_rows")?;
+    let rows = checked_rows(rows, 1, "total_rows")?;
     let (attn, experts) = parse_modes(flags)?;
     let case = BlockCase::open(Path::new(case_path), case_sha256)?;
     if case.layer != 2 {
@@ -475,10 +473,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     if world != 4 || rank >= world {
         return Err("serve requires world size 4 and ranks 0 through 3".into());
     }
-    let max_rows = checked_rows(&args[4], "max_rows")?;
-    if max_rows % world != 0 {
-        return Err(format!("max_rows must be divisible by {world}"));
-    }
+    let max_rows = checked_rows(&args[4], world, "max_rows")?;
     let bind_addr: SocketAddr = args[5].parse().map_err(|_| "bind endpoint must be an IP address and port")?;
     let tail = &args[6..];
     let flag_start = tail.iter().position(|v| v.starts_with("--")).unwrap_or(tail.len());
@@ -526,7 +521,7 @@ fn cmd_profile_layer(args: &[String]) -> Result<(), String> {
     let pack = PathBuf::from(&args[0]);
     let manifest = PathBuf::from(&args[1]);
     let layer_idx: usize = args[2].parse().map_err(|_| "bad layer_idx")?;
-    let total_rows = checked_rows(&args[3], "total_rows")?;
+    let total_rows = checked_rows(&args[3], 1, "total_rows")?;
     let (attn, experts) = parse_modes(&args[4..])?;
     let weights = deployment_pack(&pack, &manifest, 0, 1)?.load(Some(layer_idx))?;
     let lr = total_rows;
@@ -561,9 +556,20 @@ mod tests {
 
     #[test]
     fn diagnostic_row_count_stops_at_kernel_grid_limit() {
-        assert_eq!(checked_rows("65535", "total_rows"), Ok(65_535));
-        for value in ["0", "65536"] {
-            assert_eq!(checked_rows(value, "total_rows").unwrap_err(), "total_rows must be in 1..=65535");
+        assert_eq!(checked_rows("65535", 1, "total_rows"), Ok(65_535));
+        for value in ["0", "65536", "87382"] {
+            assert_eq!(checked_rows(value, 1, "total_rows").unwrap_err(), "total_rows must be in 1..=65535");
+        }
+    }
+
+    #[test]
+    fn ring_row_limit_accepts_large_clips_and_rejects_bad_geometry() {
+        for rows in [4, 113_040, 115_968, 123_864, 131_008] {
+            assert_eq!(checked_rows(&rows.to_string(), 4, "max_rows"), Ok(rows));
+        }
+        for value in ["0", "123861", "131007", "131009", "131012", "131072"] {
+            assert_eq!(checked_rows(value, 4, "max_rows").unwrap_err(),
+                       "max_rows must be in 4..=131008 and divisible by 4");
         }
     }
 }

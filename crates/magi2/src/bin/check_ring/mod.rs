@@ -1,7 +1,7 @@
 use super::{connect_ring4, identity_device_context, load_checked_block};
 use fuego_magi2::{
     check::{open_verified, BlockCase},
-    config::{AttentionTier, ExpertTier, MAX_KERNEL_ROWS, MOD_VIDEO, NUM_MODALITY, WIDE_HIDDEN},
+    config::{AttentionTier, ExpertTier, MAX_SINGLE_RANK_ROWS, MOD_VIDEO, NUM_MODALITY, WIDE_HIDDEN},
     cuda_ffi::DevBuf,
     engine::Magi2Engine,
     pack::RankPackManifest,
@@ -125,7 +125,8 @@ fn gather(sha: &str, out: &str, paths: &[String]) -> Result<(), String> {
         file.read_exact(&mut found).map_err(|e| format!("rank {rank}: {e}"))?;
         if rank == 0 { rows = u32::from_le_bytes(found[9..13].try_into().unwrap()) as usize; }
         let bytes = rows / WORLD * ROW_BYTES;
-        if !(1..=MAX_KERNEL_ROWS).contains(&rows) || rows % WORLD != 0 || found != header(rows, rank, &sha)
+        // Shards come from a case that also supports the single-rank dump.
+        if !(1..=MAX_SINGLE_RANK_ROWS).contains(&rows) || rows % WORLD != 0 || found != header(rows, rank, &sha)
             || file.metadata().map_err(|e| e.to_string())?.len() != (HEADER_BYTES + bytes) as u64
         {
             return Err(format!("rank {rank}: wrong case, rank or shard geometry"));

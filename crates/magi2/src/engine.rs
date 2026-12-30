@@ -12,7 +12,114 @@ use crate::{
     routing::expert_order,
     weights::{LayerMlpWeights, LayerWeights, MhcWeights, ResidentWeights, W4Tensor},
 };
-use std::{ffi::c_void, ptr, time::Instant};
+use std::{collections::BTreeMap, ffi::c_void, fmt::Write as _, ptr, time::Instant};
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProjectionKernel {
+    FusedW4A16,
+    Fp8,
+    UnpackedBf16,
+}
+
+#[derive(Clone, Copy)]
+struct ProjectionDispatch {
+    fp8: bool,
+    historical: bool,
+    packed_scratch: usize,
+    output_scratch: usize,
+}
+
+impl ProjectionDispatch {
+    fn kernel(self, rows: usize, n: usize, k: usize) -> ProjectionKernel {
+        if !self.historical && rows <= 512 && k % 64 == 0 {
+            return ProjectionKernel::FusedW4A16;
+        }
+        let padded = rows.next_multiple_of(16);
+        // Temporary FP8 weights+activations share the unpack scratch. The
+        // padded BF16 result may need temporary output before rescaling.
+        if self.fp8 && k % 32 == 0 && n % 16 == 0
+            && (n * k).next_multiple_of(256) + padded * k <= self.packed_scratch
+            && padded * n * 2 <= self.output_scratch
+        {
+            ProjectionKernel::Fp8
+        } else {
+            ProjectionKernel::UnpackedBf16
+        }
+    }
+
+    fn report(self, layers: &[LayerWeights], sizes: [usize; NUM_MODALITY]) -> String {
+        if !self.fp8 {
+            return "grouped projections: FP8 disabled".into();
+        }
+        let mut counts = BTreeMap::<(&str, &str), (usize, usize)>::new();
+        let all = [("all", sizes.into_iter().sum())];
+        let by_mod = [("video", sizes[0]), ("audio", sizes[1]), ("text", sizes[2])];
+        let mut add = |name: &'static str, w: W4Tensor, num_mod| {
+            let slices = if num_mod == 1 { &all[..] } else { &by_mod[..] };
+            for &(modality, rows) in slices {
+                if rows == 0 {
+                    continue;
+                }
+                let (fp8, total) = counts.entry((name, modality)).or_default();
+                *fp8 += usize::from(self.kernel(rows, w.n / num_mod, w.k) == ProjectionKernel::Fp8);
+                *total += 1;
+            }
+        };
+        for layer in layers {
+            if layer.num_mod == 1 {
+                add("moe.attn.qkv", layer.attn.linear_qkv, 1);
+                add("moe.attn.out", layer.attn.linear_proj, 1);
+            } else {
+                add("dense.attn.qkv", layer.attn.linear_qkv, layer.num_mod);
+                add("dense.attn.out", layer.attn.linear_proj, layer.num_mod);
+            }
+            match layer.mlp {
+                LayerMlpWeights::Dense(dense) => {
+                    add("dense.gate_up", dense.gate_up, 3);
+                    add("dense.down", dense.down, 3);
+                }
+                LayerMlpWeights::Moe(moe) => {
+                    add("moe.split", moe.split_linear, 1);
+                    add("moe.merge", moe.merge_linear, 1);
+                    add("moe.shared.gate_up", moe.shared_gate_up, 1);
+                    add("moe.shared.down", moe.shared_down, 1);
+                    add("moe.modality.gate_up", moe.mod_gate_up, 3);
+                    add("moe.modality.down", moe.mod_down, 3);
+                }
+            }
+        }
+        let mut report = String::from("grouped projections selected FP8 (fp8/total layers by slice):");
+        for ((name, modality), (fp8, total)) in counts {
+            let _ = write!(report, " {name}[{modality}]={fp8}/{total}");
+        }
+        report
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    #[test]
+    fn fp8_mode_selects_grouped_kernels_by_local_slice_shape() {
+        use ProjectionKernel::*;
+        let dispatch = ProjectionDispatch {
+            fp8: true,
+            historical: false,
+            packed_scratch: 402_653_184,
+            output_scratch: 402_653_184,
+        };
+        // Full QKV has FP8 scratch for the film-size rank, but not the 720p rank.
+        assert_eq!(dispatch.kernel(13_470, 10_240, 6144), Fp8);
+        assert_eq!(dispatch.kernel(28_260, 10_240, 6144), UnpackedBf16);
+        assert_eq!(dispatch.kernel(19_648, 10_240, 6144), Fp8);
+        assert_eq!(dispatch.kernel(19_649, 10_240, 6144), UnpackedBf16);
+        assert_eq!(dispatch.kernel(13_470, 32_768, 6144), UnpackedBf16);
+        assert_eq!(dispatch.kernel(28_260, 6144, 8192), Fp8);
+        assert_eq!(dispatch.kernel(283, 10_240, 6144), FusedW4A16);
+        assert_eq!(ProjectionDispatch { fp8: false, ..dispatch }.kernel(13_470, 10_240, 6144), UnpackedBf16);
+    }
+}
 
 fn check(rc: i32, op: &str) -> Result<(), String> {
     if rc == 0 {
@@ -165,8 +272,8 @@ impl EngineWorkspace {
             v_full: DevBuf::alloc(max_total_rows * lkv * HEAD_DIM * 2)?,
             attn_full: DevBuf::alloc(max_total_rows * lq * HEAD_DIM * 2)?,
             a2a_pack: DevBuf::alloc(max_a2a_bytes)?,
-            k_mean_ws: DevBuf::alloc(2048 * lkv * HEAD_DIM * 4)?,
-            v_mean_ws: DevBuf::alloc(2048 * lkv * HEAD_DIM * 4)?,
+            k_mean_ws: DevBuf::alloc(SOL_MAX_BLOCKS * lkv * HEAD_DIM * 4)?,
+            v_mean_ws: DevBuf::alloc(SOL_MAX_BLOCKS * lkv * HEAD_DIM * 4)?,
             kv_fp8_ws: DevBuf::alloc(2 * ((max_total_rows + 63) / 64) * 64 * lkv * HEAD_DIM)?,
             moe_in: DevBuf::alloc(max_total_rows * lmh * MOE_HEAD_DIM * 2)?,
             moe_in_rot: DevBuf::alloc(max_total_rows * lmh * MOE_HEAD_DIM * 2)?,
@@ -223,6 +330,7 @@ impl Magi2Engine {
         attn_tier: AttentionTier,
         expert_tier: ExpertTier,
     ) -> Result<Self, String> {
+        validate_row_count(max_total_rows, weights.plan.world_size, "max_rows")?;
         if expert_tier == ExpertTier::Exact && weights.layers.iter().any(|l| is_moe_layer(l.layer_idx)) {
             check(unsafe { magi2_snap1_init_experts() }, "opt in to W4A16 shared memory")?;
         }
@@ -243,6 +351,19 @@ impl Magi2Engine {
         }
     }
 
+    fn projection_dispatch(&self) -> ProjectionDispatch {
+        ProjectionDispatch {
+            fp8: matches!(self.attn_tier, AttentionTier::ExactFp8 | AttentionTier::SolSparse { .. }),
+            historical: self.attn_tier == AttentionTier::Snap1Block,
+            packed_scratch: self.ws.w_unpack_bf16.bytes,
+            output_scratch: self.ws.x_wide_slab_f32.bytes,
+        }
+    }
+
+    pub(crate) fn projection_report(&self, sizes: [usize; NUM_MODALITY]) -> String {
+        self.projection_dispatch().report(&self.weights.layers, sizes)
+    }
+
     /// Execute one ConvRot-W4A4 GroupedLinear:
     ///   - Under `Exact` / `Snap1`: fast unpack -> cuBLAS BF16 (~101 TFLOPS, 0.00% quant delta)
     ///   - Under `ExactFp8` / `SolSparse`: 208.2-TFLOPS Blackwell cuBLASLt FP8 E4M3 (2.06x faster!)
@@ -259,8 +380,7 @@ impl Magi2Engine {
         let out_per_mod = w.n / num_mod;
         let k = w.k;
         let beta = if accum { 1.0f32 } else { 0.0f32 };
-        let use_fp8 = matches!(self.attn_tier, AttentionTier::ExactFp8 | AttentionTier::SolSparse { .. });
-        let historical = self.attn_tier == AttentionTier::Snap1Block;
+        let dispatch = self.projection_dispatch();
 
         let run_slice = |x_ptr: *const c_void,
                          w_ptr: *const c_void,
@@ -271,7 +391,8 @@ impl Magi2Engine {
             if r_cnt == 0 {
                 return Ok(());
             }
-            if !historical && r_cnt <= 512 && (k % 64 == 0) {
+            let kernel = dispatch.kernel(r_cnt, out_per_mod, k);
+            if kernel == ProjectionKernel::FusedW4A16 {
                 return check(
                     unsafe {
                         magi2_w4a16_gemm(
@@ -289,19 +410,7 @@ impl Magi2Engine {
                     "w4a16 small mod gemm",
                 );
             }
-            let r_pad = (r_cnt + 15) & !15;
-            let w_bytes = ((out_per_mod * k) + 255) & !255;
-            let x_bytes = r_pad * k;
-            // For accum==true or non-16-aligned r_cnt, we need a safe tmp_out_bf16 that does not alias x_rot or y!
-            // Note: dense_pair is unused when y==branch_out (linear_proj, merge, shared_down, mod_down, dense.down)
-            // and x_wide_slab_f32 (402 MB!) is ALWAYS unused during all transformer layers!
-            let tmp_out_bytes = r_pad * out_per_mod * 2;
-            if use_fp8
-                && (k % 32 == 0)
-                && (out_per_mod % 16 == 0)
-                && (w_bytes + x_bytes <= self.ws.w_unpack_bf16.bytes)
-                && (tmp_out_bytes <= self.ws.x_wide_slab_f32.bytes)
-            {
+            if kernel == ProjectionKernel::Fp8 {
                 return check(
                     unsafe {
                         magi2_fp8_w4_gemm_nt(
