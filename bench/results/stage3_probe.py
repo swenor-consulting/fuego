@@ -95,11 +95,16 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
             if len(body["messages"]) == 3:
                 pt += 140
             cached = 0
-            if seed is None and "cache_salt" in body:
+            if body.get("ignore_eos") and "cache_salt" in body:
                 pt = 256
                 key = (prompt, body["cache_salt"] if cache_behavior == "honor" else None)
                 cached = 120 if cache_behavior != "disabled" and previous_probe == key else 0
-                previous_probe = key
+                # A foreign request evicts the salt-ignoring server's snapshot after the A hit.
+                previous_probe = None if cache_behavior == "interrupted" and cached else key
+            elif cache_behavior == "interrupted" and seed in (101, 1001):
+                cached = 70
+            elif use_wait and seed in (102, 202, 301, 1002):
+                cached = 68  # Muse may report its built-in shared prefix on a cold request.
             budget = body["max_tokens"] + body.get("max_reasoning_tokens", 0)
             ct = body["max_tokens"] if seed is None else 100 + seed % 10
             rt = 0 if seed is None else 25
@@ -168,8 +173,9 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
             with patch.object(time, "time", lambda: wall / 1000):
                 invoke(head.main, head_args, tmp / "repeat-speed.json")
                 invoke(context.main, context_args, tmp / "repeat-context.json")
-            repeated = requests[at:]
-            first = {row["seed"]: row for row in requests[:at] if "seed" in row}
+            original, repeated = requests[:at], requests[at:]
+            del requests[at:]
+            first = {row["seed"]: row for row in original if "seed" in row}
             second = {row["seed"]: row for row in repeated if "seed" in row}
             test.assertEqual(first.keys(), second.keys())
             changed = sorted(seed for seed in first if first[seed]["messages"] != second[seed]["messages"])
@@ -180,26 +186,36 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
             )
             pairs = [(301, 302), *((seed, seed + 10) for seed in
                                    (1001, 1002, 1003, 1101, 1102, 1103, 1201, 1202, 1203))]
-            for rows, by_seed in ((requests[:at], first), (repeated, second)):
-                unmeasured = [row for row in rows if "seed" not in row and "cache_salt" in row]
-                test.assertEqual(len(unmeasured), 6)
-                probe_salts = [row["cache_salt"] for row in unmeasured]
+            maintenance_salts = []
+            for rows, by_seed in ((original, first), (repeated, second)):
+                unmeasured = [row for row in rows if "seed" not in row]
+                probes = [row for row in unmeasured if row.get("ignore_eos")]
+                maintenance = [row for row in unmeasured if not row.get("ignore_eos")]
+                test.assertEqual(len(probes), 6)
+                test.assertEqual(len(maintenance), 14)  # Two warmups, three calibrations, nine resets.
+                test.assertTrue(all("cache_salt" in row for row in maintenance), "unsalted maintenance")
+                extra_salts = {row["cache_salt"] for row in maintenance}
+                test.assertEqual(len(extra_salts), len(maintenance))
+                maintenance_salts.append(extra_salts)
+                probe_salts = [row["cache_salt"] for row in probes]
                 for a, again, b in (probe_salts[:3], probe_salts[3:]):
                     test.assertEqual(a, again)
                     test.assertNotEqual(a, b)
                 salts = {row["cache_salt"] for row in by_seed.values()}
                 test.assertTrue(salts.isdisjoint(probe_salts))
+                test.assertTrue(extra_salts.isdisjoint(salts.union(probe_salts)))
                 test.assertEqual(len(salts), len(by_seed) - len(pairs))
                 for fresh, follow in pairs:
                     test.assertEqual(by_seed[fresh]["cache_salt"], by_seed[follow]["cache_salt"])
             test.assertTrue({row["cache_salt"] for row in first.values()}.isdisjoint(
                 row["cache_salt"] for row in second.values()))
 
+            test.assertTrue(maintenance_salts[0].isdisjoint(maintenance_salts[1]))
+
             def calibration(rows):
                 return [r["messages"] for r in rows if r["messages"][0]["content"].startswith("[CAL_")]
 
-            test.assertEqual(calibration(requests[:at]), calibration(repeated))
-            del requests[at:]
+            test.assertEqual(calibration(original), calibration(repeated))
 
         with (redirect_stdout(log), patch.object(stage3, "sleep", advance_clock),
               patch.object(stage3, "monotonic", lambda: wait_ms / 1000),
@@ -211,7 +227,8 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
                 invoke(context.main, context_args, sweep)
             if use_wait:
                 test.assertEqual(holds_after, [None, 302, 1011])
-            assert_repeatable()
+            with test.subTest(case="salt isolation for unmeasured requests"):
+                assert_repeatable()
             for cache_behavior in ("ignore", "disabled"):
                 for main, args in ((head.main, head_args), (context.main, context_args)):
                     at = len(requests)
@@ -221,7 +238,28 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
                     test.assertFalse(out.exists())
                     test.assertFalse(any("seed" in row for row in requests[at:]))
                     del requests[at:]
+            cache_behavior = "interrupted"
+            for main, args, seed in ((head.main, head_args, 101), (context.main, context_args, 1001)):
+                with test.subTest(case="false-positive preflight", seed=seed):
+                    previous_probe = None
+                    at = len(requests)
+                    out = tmp / f"interrupted-{seed}.json"
+                    with test.assertRaisesRegex(RuntimeError, rf"cold trial seed={seed}: .*cached_prefix_tokens=70"):
+                        invoke(main, args, out)
+                    test.assertFalse(out.exists())
+                    test.assertEqual([body["seed"] for body in requests[at:] if "seed" in body], [seed])
+                    del requests[at:]
             cache_behavior = "honor"
+            with test.subTest(case="duplicate concurrency levels"):
+                at = len(requests)
+                out = tmp / "duplicate-concurrency.json"
+                try:
+                    with test.assertRaisesRegex(ValueError, "distinct --concurrency levels"):
+                        invoke(head.main, [*head_args, "--concurrency", "1,01,4"], out)
+                    test.assertEqual(len(requests), at)
+                    test.assertFalse(out.exists())
+                finally:
+                    del requests[at:]
             if use_wait:
                 for main, args, seed in ((head.main, head_args, 302), (context.main, context_args, 1011)):
                     at = len(requests)
@@ -287,6 +325,7 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
     test.assertIsNone(speed["avg_decode_tps"])
     test.assertIn("1/5 short answers", log.getvalue())
     test.assertIsNone(speed["prefix_cache"]["speedup_x"])
+    test.assertEqual(speed["prefix_cache"]["turn1_cached_tokens"], 68 if use_wait else 0)
     test.assertIsNone(speed["prefill"]["512"]["decode_tps"])
     test.assertGreater(speed["prefill"]["512"]["ttft_ms"], 0)
     test.assertEqual(speed["concurrency"]["4"]["agg_tps"], 0)

@@ -26,6 +26,7 @@ def add_sampled_evidence(speed):
         row.update(timings(row["completion_tokens"], row["ttft_ms"], row["ttft_ms"] + 80))
         row.update(recorded(row, i))
     pc = speed["prefix_cache"]
+    pc["turn1_cached_tokens"] = 0
     for i, turn in enumerate(("turn1", "turn2"), 301):
         fields = ("completion_tokens", "reasoning_tokens", "finish_reason", "ttft_ms")
         row = {key: pc[f"{turn}_{key}"] for key in fields}

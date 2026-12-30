@@ -9,6 +9,7 @@ import argparse
 import re
 import time
 import urllib.request
+from uuid import uuid4
 
 from sse_reader import detect_model_info, mode_setup, sse_chat as _sse_chat
 from stage3 import (CONTEXT_SIZES, SAMPLED_TRIAL_FIELDS, TRIAL_FIELDS, add_clock_args,
@@ -110,6 +111,7 @@ def build_prompt_for_target(
     tag: str,
     *,
     expected_setup: str | None = None,
+    cache_salt: str | None = None,
 ) -> str:
     # Fast 2-step calibration using max_tokens=1 and reasoning_effort="none" so actual prompt_tokens lands within +/-20 tokens of target!
     n_paras = max(1, (target_tokens - 110) // 62)
@@ -119,7 +121,7 @@ def build_prompt_for_target(
     txt = make_txt(n_paras)
     probe = sse_chat(
         url, model, [{"role": "user", "content": txt}],
-        max_tokens=1, reasoning_effort="none", allow_empty_completion=True,
+        max_tokens=1, reasoning_effort="none", allow_empty_completion=True, cache_salt=cache_salt,
     )
     if expected_setup is not None and mode_setup(probe.get("mode")) != expected_setup:
         raise RuntimeError("Calibration timings.mode setup mismatch")
@@ -178,6 +180,7 @@ def run(args, clock, sweep, sizes):
     _ = sse_chat(
         args.url, model, [{"role": "user", "content": "Say ready in one word."}],
         max_tokens=8, reasoning_effort="none", allow_empty_completion=True,
+        cache_salt=uuid4().hex if sampling else None,
     )
 
     namespace = check_cache_salt(args.url, model) if sampling else None
@@ -205,7 +208,8 @@ def run(args, clock, sweep, sizes):
         sweep["sizes"][str(sz)] = {"fresh": fresh_trials, "followup": followup_trials}
         # Calibrate paragraph count once per size
         cal_tag = f"CAL_{sz}" if sampling else f"CAL_{sz}_{int(time.time())}"
-        cal_txt = build_prompt_for_target(args.url, model, sz, cal_tag)
+        cal_txt = build_prompt_for_target(args.url, model, sz, cal_tag,
+                                          cache_salt=f"{namespace}:cal:{sz}" if sampling else None)
         # Strip the calibration tag line so each trial gets its own unique cold prefix
         cal_body = cal_txt.split("\n", 1)[1]
         for rep in range(1, args.reps + 1):
@@ -216,7 +220,9 @@ def run(args, clock, sweep, sizes):
                    f"FRESH_TRIAL_{args.setup}_{sz}_R{rep}_{int(time.time())}_{rep*137}")
             cold_prompt = f"[{tag}]\n{cal_body}"
             # Reset prefix cache with a tiny 6-tok request before each fresh trial
-            _ = sse_chat(args.url, model, [{"role": "user", "content": f"Reset {sz} {rep}."}], max_tokens=2, reasoning_effort="none", allow_empty_completion=True)
+            _ = sse_chat(args.url, model, [{"role": "user", "content": f"Reset {sz} {rep}."}],
+                         max_tokens=2, reasoning_effort="none", allow_empty_completion=True,
+                         cache_salt=f"{namespace}:reset:{sz}:{rep}" if sampling else None)
             res = trial([{"role": "user", "content": cold_prompt}], sz, False, rep)
             mode_val = res.get("mode") or ""
             if not mode_val:

@@ -1466,6 +1466,16 @@ def _mut_sampled_mixed_version(f: FixtureEnv):
     f.sync_all()
 
 
+def _mut_sampled_warm_workload(f: FixtureEnv):
+    f.speed_med_art["workloads"]["code_rust"]["timings"]["cached_prefix_tokens"] = 70
+    f.sync_all()
+
+
+def _mut_sampled_warm_turn1(f: FixtureEnv):
+    f.speed_med_art["prefix_cache"]["turn1_cached_tokens"] = 70
+    f.sync_all()
+
+
 def _mut_sampled_wrong_temperature(f: FixtureEnv):
     f.speed_med_art["decoding"]["temperature"] = 0.0
     f.sync_all()
@@ -2727,6 +2737,8 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
             ("old speed digest cannot substitute for sampled evidence", _mut_sampled_legacy_digest, r"missing required keys .*speed_protocol_version"),
             ("unpublished speed cannot use v2", _mut_sampled_wrong_version, r"speed_protocol_version: must be 3"),
             ("context version cannot differ from speed", _mut_sampled_mixed_version, r"context_sweep.speed_protocol_version: must be 3"),
+            ("v3 refuses a warm workload", _mut_sampled_warm_workload, r"workloads\.code_rust: cold timings.cached_prefix_tokens"),
+            ("v3 refuses a warm first turn", _mut_sampled_warm_turn1, r"prefix_cache: cold turn1_cached_tokens"),
             ("wrong temperature", _mut_sampled_wrong_temperature, r"decoding must match the pinned quality manifest"),
             ("wrong context top_p", _mut_sampled_wrong_top_p, r"context_sweep: decoding must match the pinned quality manifest"),
             ("wrong workload seed", _mut_sampled_wrong_seed, r"seed: must be 101"),

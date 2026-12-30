@@ -192,8 +192,16 @@ def sampled_metadata(effort: str) -> dict:
     return {"speed_protocol_version": SPEED_PROTOCOL_VERSION, "decoding": decoding_from_manifest(manifest)}
 
 
+MUSE_COLD_CACHED_TOKENS = 68
+
+
+def cold_cache_counts(is_muse: bool) -> tuple[int, ...]:
+    return (0, MUSE_COLD_CACHED_TOKENS) if is_muse else (0,)
+
+
 def check_cache_salt(url, model, *, api_key=None) -> str:
-    """Check cache isolation over the same chat path as scored trials; return a fresh namespace."""
+    """Check salt isolation on an exclusive server; return a fresh namespace."""
+    exclusive = "Keep the server exclusive: no other clients from this check to the end of the run."
     namespace = uuid4().hex
     messages = [{"role": "user", "content": (
         "Keep this inventory in order: copper kettles, linen towels, glass jars, maple trays.\n" * 24
@@ -206,13 +214,13 @@ def check_cache_salt(url, model, *, api_key=None) -> str:
                 "reasoning_effort": "none", "ignore_eos": True, "cache_salt": f"{namespace}:check:{key}",
             }, api_key=api_key, timeout=5, allow_empty_completion=True)
         except (RuntimeError, OSError) as exc:
-            raise RuntimeError(f"Stage 3 cache_salt preflight could not complete: {exc}") from exc
+            raise RuntimeError(f"Stage 3 cache_salt preflight could not complete: {exc}. {exclusive}") from exc
         counts.append(result["timings"]["cached_prefix_tokens"])
     first, same, different = counts
     receipt = f"first={first}, same-salt={same}, different-salt={different} cached tokens"
-    if first != 0 or same <= 68 or different != 0:
-        raise RuntimeError(f"Stage 3 cache_salt preflight failed: expected a real same-salt hit and a cold different-salt request; {receipt}")
-    print(f"[stage3 cache_salt] {receipt}", flush=True)
+    if first != 0 or same <= MUSE_COLD_CACHED_TOKENS or different != 0:
+        raise RuntimeError(f"Stage 3 cache_salt preflight failed: expected a real same-salt hit and a cold different-salt request; {receipt}. {exclusive}")
+    print(f"[stage3 cache_salt] {receipt}. {exclusive}", flush=True)
     return namespace
 
 
@@ -239,7 +247,7 @@ def sampled_chat(url, model, messages, max_tokens, *, extra, decoding, seed, clo
     print(f"[stage3 trial seed={seed}] start_utc_ms={start} end_utc_ms={end} mode={result['timings']['mode']}", flush=True)
     if len(messages) == 1:
         cached = result["timings"]["cached_prefix_tokens"]
-        if cached != 0 and not (model.startswith("muse") and cached == 68):
+        if cached not in cold_cache_counts(model.startswith("muse")):
             raise RuntimeError(f"Stage 3 cold trial seed={seed}: unexpected cached_prefix_tokens={cached}")
     result.update(seed=seed, start_utc_ms=start, end_utc_ms=end)
     result["generated_tokens"] = result["timings"]["completion_tokens"]

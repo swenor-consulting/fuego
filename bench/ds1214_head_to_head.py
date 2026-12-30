@@ -20,11 +20,12 @@ import re
 import sys
 import time
 import urllib.request
+from uuid import uuid4
 
 from sse_reader import detect_model_info, sse_chat
 from stage3 import (PREFILL_SEEDS, PREFIX_SEEDS, SAMPLED_TRIAL_FIELDS, TRIAL_FIELDS,
                     WORKLOAD_SEEDS, add_clock_args, check_cache_salt, check_reasoning_budget, clock_from_args,
-                    concurrency_seed, is_short_answer, metric, run_stage, sampled_chat, sampled_metadata)
+                    cold_cache_counts, concurrency_seed, is_short_answer, metric, run_stage, sampled_chat, sampled_metadata)
 
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
 ZERO_SHA = "0" * 40
@@ -98,6 +99,9 @@ def run(args, clock, results):
     if not HEX40.match(args.engine_revision) or args.engine_revision == ZERO_SHA:
         raise ValueError(f"--engine-revision must be a non-zero 40-char lowercase git SHA, got {args.engine_revision!r}")
     import os
+    levels = [int(level) for level in args.concurrency.split(",") if level.strip()]
+    if args.reasoning_effort != "none" and len(levels) != len(set(levels)):
+        raise ValueError("Thinking On requires distinct --concurrency levels")
     api_key = args.api_key or os.environ.get("OPENAI_API_KEY")
     base_extra = {"reasoning_effort": args.reasoning_effort} if args.reasoning_effort else None
     max_rsn = args.max_reasoning_tokens
@@ -124,9 +128,12 @@ def run(args, clock, results):
         return sse_chat(args.url, model, messages, budget, extra=workload_extra, api_key=api_key)
 
     # Warmup (short 16-tok request so CUDA graphs & caches are warm; unmeasured, may end without visible text)
+    warmup_extra = {"reasoning_effort": "none"}
+    if sampling:
+        warmup_extra["cache_salt"] = uuid4().hex
     _ = sse_chat(
         args.url, model, [{"role": "user", "content": "Say hello in five words."}], 16,
-        extra={"reasoning_effort": "none"}, api_key=api_key, allow_empty_completion=True,
+        extra=warmup_extra, api_key=api_key, allow_empty_completion=True,
     )
 
     namespace = check_cache_salt(args.url, model, api_key=api_key) if sampling else None
@@ -189,7 +196,7 @@ def run(args, clock, results):
         print(f"  >>> 5-Workload Mean Decode: {results['avg_decode_tps']:.2f} tok/s", flush=True)
 
     # 2. Cold Prefill (512, 1024, 2048, 4096 approx tokens, distinct leading digit per length!)
-    allowed_cold_cached = (0, 68) if model.startswith("muse") else (0,)
+    allowed_cold_cached = cold_cache_counts(model.startswith("muse"))
     for target_len in [512, 1024, 2048, 4096]:
         if clock is not None:
             clock.before(f"prefill-{target_len}")
@@ -201,7 +208,7 @@ def run(args, clock, results):
             raise RuntimeError(f"Prefill ~{target_len} missing measured prompt_tokens")
         pf_cached = res["timings"]["cached_prefix_tokens"]
         if pf_cached not in allowed_cold_cached:
-            allowed_desc = "0 or 68" if model.startswith("muse") else "0"
+            allowed_desc = " or ".join(map(str, allowed_cold_cached))
             raise RuntimeError(
                 f"Prefill ~{target_len} timings.cached_prefix_tokens must be {allowed_desc}"
             )
@@ -269,6 +276,7 @@ def run(args, clock, results):
         ),
     }
     if sampling:
+        pc_rec["turn1_cached_tokens"] = t1["timings"]["cached_prefix_tokens"]
         for turn, row in (("turn1", t1), ("turn2", t2)):
             pc_rec.update({f"{turn}_{k}": row[k] for k in (*TRIAL_FIELDS, *SAMPLED_TRIAL_FIELDS)})
     results["prefix_cache"] = pc_rec
@@ -290,8 +298,7 @@ def run(args, clock, results):
         "Compare RoCEv2 and InfiniBand flow control (PFC + ECN vs credit-based).",
         "Write a Go worker pool that processes jobs concurrently with context cancellation.",
     ]
-    for c_str in [s.strip() for s in args.concurrency.split(",") if s.strip()]:
-        c = int(c_str)
+    for c in levels:
         def run_one(i):
             tag = f"CONC_C{c}_U{i}"
             if not sampling:

@@ -17,7 +17,7 @@ if _BENCH_DIR not in sys.path:
     sys.path.insert(0, _BENCH_DIR)
 from sse_reader import loads_strict_json, mode_setup, timings_mode_family  # noqa: E402
 from stage3 import (CONTEXT_SIZES, PREFILL_SEEDS, PREFIX_SEEDS, SPEED_PROTOCOL_VERSION,
-                    WORKLOAD_SEEDS, StageClock, concurrency_seed, context_seed,
+                    WORKLOAD_SEEDS, StageClock, cold_cache_counts, concurrency_seed, context_seed,
                     decoding_from_manifest, is_cut, is_short_answer)  # noqa: E402
 
 
@@ -407,6 +407,7 @@ ARTIFACT_SCHEMAS.update({
         **ARTIFACT_SCHEMAS["prefix_cache"],
         **{f"{turn}_{key}": kind for turn in PREFIX_SEEDS for key, kind in SAMPLED_TRIAL_SCHEMA.items()},
         "speedup_x": "nullable_number",
+        "turn1_cached_tokens": "int",
     },
     "sampled_concurrency_trial": {"prompt_tokens": "int", **SAMPLED_TRIAL_SCHEMA},
     "sampled_concurrency": {
@@ -469,6 +470,9 @@ OPTIONAL_ARTIFACT_KEYS: dict[str, dict[str, str]] = {
     },
     "sampled_context_sweep": {
         "short_answer_count": "may be omitted only if no context trial ended short",
+    },
+    "sampled_prefix_cache": {
+        "turn1_cached_tokens": "required for version 3 by check_speed_run",
     },
     "stage4": {
         "stop_rule": "present only on useful_v1.1 sweeps",
@@ -1024,8 +1028,9 @@ def check_context_sweep_fresh_trials(trials, sz: int, ctx: str, is_ready: bool, 
             ct = tr.get("cached_prefix_tokens")
             req(type(ct) is int and 0 <= ct < pt, f"{tctx}: invalid cached_prefix_tokens {ct!r}")
             req(abs(pt - sz) <= 32, f"{tctx}: fresh prompt_tokens {pt} outside {sz}+/-32")
-            req(ct == 0 or (model_k != "deep" and ct == 68),
-                f"{tctx}: fresh cached_prefix_tokens must be {'0' if model_k == 'deep' else '0 or 68'}, got {ct!r}")
+            fresh_cache_counts = cold_cache_counts(model_k == "muse")
+            req(ct in fresh_cache_counts,
+                f"{tctx}: fresh cached_prefix_tokens must be {' or '.join(map(str, fresh_cache_counts))}, got {ct!r}")
             if not sampled:
                 req(tr.get("finish_reason") in {"length", "stop"}, f"{tctx}: invalid finish_reason {tr.get('finish_reason')!r}")
                 rt = tr.get("reasoning_tokens")
@@ -1328,6 +1333,9 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
 def check_speed_run(sp_entry, sp_art, profile_key, effort, rev, ctx, is_legacy_pair=False):
     model_k, _, topo_k = PROFILES[profile_key]
     sampled = effort != "none"
+    isolated = sampled and sp_art.get("speed_protocol_version") == SPEED_PROTOCOL_VERSION
+    allowed_cold_cached = cold_cache_counts(model_k == "muse")
+    cold_cache_description = " or ".join(map(str, allowed_cold_cached))
     expected_model = {"muse": "muse-glimmer-1.5-30b-nvfp4", "deep": "deepseek-v4.1-flash"}[model_k]
     sp_fields = set(sp_entry) - {"model", "sparks", "topology", "source"}
     req(sp_fields == {"decode", "prefill", "concurrency", "prefix_ms", "prefix_gain"},
@@ -1403,6 +1411,9 @@ def check_speed_run(sp_entry, sp_art, profile_key, effort, rev, ctx, is_legacy_p
             tm_cached = tm["cached_prefix_tokens"]
             req(type(tm_cached) is int and 0 <= tm_cached < sample["prompt_tokens"],
                 f"{ctx}.speed.workloads.{wk}: invalid timings.cached_prefix_tokens ({tm_cached!r})")
+            if isolated:
+                req(tm_cached in allowed_cold_cached,
+                    f"{ctx}.speed.workloads.{wk}: cold timings.cached_prefix_tokens must be {cold_cache_description}, got {tm_cached!r}")
         if not sampled:
             pos(sample.get("ttft_ms"), f"{ctx}.speed.workloads.{wk}.ttft_ms")
             pos(sample.get("total_ms"), f"{ctx}.speed.workloads.{wk}.total_ms")
@@ -1418,13 +1429,12 @@ def check_speed_run(sp_entry, sp_art, profile_key, effort, rev, ctx, is_legacy_p
         mean_dec = sum(w["decode_tps"] for w in sp_art["workloads"].values()) / len(sp_art["workloads"])
         req(abs(mean_dec - float(sp_art["avg_decode_tps"])) <= 0.02,
             f"{ctx}.speed: avg_decode_tps ({sp_art['avg_decode_tps']}) disagrees with workload mean ({mean_dec:.2f})")
-    allowed_pf_cached = (0, 68) if model_k == "muse" else (0,)
     for pl, pf in sp_art["prefill"].items():
         if not is_legacy_pair:
             pf_cached = pf.get("cached_prefix_tokens")
             req(
-                type(pf_cached) is int and pf_cached in allowed_pf_cached,
-                f"{ctx}.speed.prefill.{pl}: cached_prefix_tokens must be {'0 or 68' if model_k == 'muse' else '0'}, got {pf_cached!r}",
+                type(pf_cached) is int and pf_cached in allowed_cold_cached,
+                f"{ctx}.speed.prefill.{pl}: cached_prefix_tokens must be {cold_cache_description}, got {pf_cached!r}",
             )
             req(
                 pf_cached < pf["prompt_tokens"],
@@ -1470,6 +1480,10 @@ def check_speed_run(sp_entry, sp_art, profile_key, effort, rev, ctx, is_legacy_p
         pos(pc.get("turn1_ttft_ms"), f"{ctx}.speed.prefix_cache.turn1_ttft_ms")
         pos(pc.get("turn2_ttft_ms"), f"{ctx}.speed.prefix_cache.turn2_ttft_ms")
     pos_int(pc.get("turn1_prompt_tokens"), f"{ctx}.speed.prefix_cache.turn1_prompt_tokens")
+    if isolated:
+        t1c = pc.get("turn1_cached_tokens")
+        req(type(t1c) is int and t1c in allowed_cold_cached and t1c < pc["turn1_prompt_tokens"],
+            f"{ctx}.speed.prefix_cache: cold turn1_cached_tokens must be {cold_cache_description} and less than turn1_prompt_tokens, got {t1c!r}")
     pos_int(pc.get("turn2_prompt_tokens"), f"{ctx}.speed.prefix_cache.turn2_prompt_tokens")
     req(pc["turn2_prompt_tokens"] > pc["turn1_prompt_tokens"], f"{ctx}.speed.prefix_cache: turn2_prompt_tokens must exceed turn1")
     t2c = pc.get("turn2_cached_tokens")
