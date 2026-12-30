@@ -3028,7 +3028,7 @@ def _p_cs_timings_mode(tc: unittest.TestCase, tmp: Path):
     # Same mode_setup with different execution way (tp1-dflash2 then tp1-specsched) is accepted.
     ok_modes = iter(["tp1-dflash2", "tp1-specsched"])
     ok_n = [0]
-    def ok_sse(url, model, msgs, max_tokens=256, reasoning_effort="none", max_reasoning_tokens=None, allow_empty_completion=False):
+    def ok_sse(url, model, msgs, max_tokens=256, reasoning_effort="none", max_reasoning_tokens=None, allow_empty_completion=False, *, cache_salt=None):
         ok_n[0] += 1
         if ok_n[0] == 1 or allow_empty_completion:
             return {"prompt_tokens": 6, "cached_prefix_tokens": 0, "completion_tokens": 2, "reasoning_tokens": 0, "ttft_ms": 1.0, "decode_tps": 10.0, "total_ms": 2.0, "finish_reason": "stop", "mode": "tp1-specsched", "_text": "ok"}
@@ -3047,7 +3047,7 @@ def _p_cs_timings_mode(tc: unittest.TestCase, tmp: Path):
     ):
         call_n = [0]
         modes = iter(trial_modes)
-        def fake_sse(url, model, msgs, max_tokens=256, reasoning_effort="none", max_reasoning_tokens=None, allow_empty_completion=False, _m=modes, _n=call_n):
+        def fake_sse(url, model, msgs, max_tokens=256, reasoning_effort="none", max_reasoning_tokens=None, allow_empty_completion=False, *, cache_salt=None, _m=modes, _n=call_n):
             _n[0] += 1
             if _n[0] == 1 or allow_empty_completion:
                 return {"prompt_tokens": 6, "cached_prefix_tokens": 0, "completion_tokens": 2, "reasoning_tokens": 0, "ttft_ms": 1.0, "decode_tps": 10.0, "total_ms": 2.0, "finish_reason": "stop", "mode": "tp1-dflash2", "_text": "ok"}
