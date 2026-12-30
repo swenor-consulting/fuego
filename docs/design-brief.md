@@ -8,7 +8,18 @@ Fuego is an opinionated multi-model inference engine and benchmark suite in Rust
 
 Users are DGX Spark owners who want one tested command, power users who override flags, and operators who want to run their media models locally. Existing LLM commands and the OpenAI-compatible HTTP/SSE API stay. Fuego continues to recommend tested LLM setups by Spark count.
 
-Current LLM targets: Muse Glimmer 1.5 30B NVFP4 with DFlash-2, and DeepSeek-V4.1-Flash (FP8 and MXFP4) with DSpark on 4 Sparks. Correctness work comes first. Video is the first native media target; the first model family is a separately decided integration. See [the architecture](../DESIGN.md#multi-model-architecture) for the integration order and open gates.
+Correctness work comes first. Video is the first native media target; the first model family is a separately decided integration. See [the architecture](../DESIGN.md#multi-model-architecture) for the integration order and open gates.
+
+### Recommended LLM setups
+
+The [Spark tier file](../spark-tiers.toml) owns the recommendations and Spark gate profiles.
+
+| Sparks | Recommended setup | Crate | Profile | Status |
+| --- | --- | --- | --- | --- |
+| 1 | Muse Glimmer 1.5 30B NVFP4 + DFlash-2 | `crates/engine` | `muse1` | ready |
+| 2 | Muse Glimmer 1.5 30B NVFP4 + DFlash-2 | `crates/engine` | `muse2` | ready |
+| 4 | DeepSeek V4.1 Flash 1214 + DSpark (switch) | `crates/engine` | `deep4-switch` | ready |
+| 8 | — | — | — | open |
 
 ## Non-negotiables
 

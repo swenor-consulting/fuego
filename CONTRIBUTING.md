@@ -77,6 +77,8 @@ python3 -I "$trusted/ci_gate.py" scope --base "$base"
 
 Read the proof and any instructions it references from that same base. Run the checks on the exact candidate head, or reuse an earlier isolated-crate proof as described below.
 
+Scope lists the required profiles from [the Spark tier file](spark-tiers.toml). The gate compares committed inputs for the selected release packages (`cargo build --locked --release -p …`), not the feature union of a workspace test build. Two Sparks are required only for changes on the tier's network or split paths. A passing run verifies its exact profile, not other profiles using the same model; pending profiles and listed crate proofs need their own receipts.
+
 First compare the decode speed of your commit with its merge base. Nothing else may use the GPU, so stop your own server. On 1 Spark this command builds both commits under `target/`, starts their servers in turn and measures them:
 
 ```bash
@@ -122,7 +124,7 @@ A Spark proof from an earlier head of this same PR can carry only if the command
 
 `VALID` alone does not authorize carry. Before approval to merge, the reviewer and maintainer must verify that the proven commit was a published head of this PR and that the Spark receipt recorded on this PR names that commit, the required commands, and the Rust and CUDA versions. They must also verify that other inputs have not changed in ways that affect the proof: Git metadata, packages pinned in `Cargo.lock`, installed Rust, C/C++ and CUDA toolchains, system libraries, and any extra files read by build scripts, such as generated headers. Review and required CI still run on the exact final head. The reviewer also reads the changes between the proven and final heads. Text-model proofs cannot carry over under this rule.
 
-The gate compares the entire committed proof file. A proof from a commit without its proof file cannot carry.
+The gate compares the entire committed proof file and the contract documents listed for that crate in the Spark tier file. A proof from a commit without those inputs cannot carry.
 
 ### H3 isolated-crate proof
 

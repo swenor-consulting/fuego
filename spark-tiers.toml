@@ -1,0 +1,58 @@
+# Scope describes the shipped `cargo build --locked --release -p <package>`
+# on a DGX Spark. Workspace test builds do not define what gets shipped.
+
+[tiers."1"]
+status = "ready"
+model = "muse"
+setup = "Muse Glimmer 1.5 30B NVFP4 + DFlash-2"
+crate = "crates/engine"
+package = "fuego"
+profile = "muse1"
+
+[tiers."2"]
+status = "ready"
+model = "muse"
+setup = "Muse Glimmer 1.5 30B NVFP4 + DFlash-2"
+crate = "crates/engine"
+package = "fuego"
+profile = "muse2"
+requires_on = [
+    "crates/rdma/",
+    "crates/model/src/tp.rs",
+    "crates/model/src/muse.rs",
+    "crates/engine/src/saguaro.rs",
+    "crates/engine/src/main.rs",
+    "crates/engine/src/cli.rs",
+    "crates/engine/src/cli/",
+]
+
+[tiers."4"]
+status = "ready"
+model = "deepseek"
+setup = "DeepSeek V4.1 Flash 1214 + DSpark (switch)"
+crate = "crates/engine"
+package = "fuego"
+profile = "deep4-switch"
+
+[tiers."8"]
+status = "open"
+
+# Temporary until the model crates are split. Only these exact files can
+# narrow a shared crate change to the named tiers; manifests never can.
+[shared_crate_exceptions]
+"crates/model/src/muse.rs" = ["1", "2"]
+"crates/model/src/dflash2.rs" = ["1", "2"]
+"crates/engine/src/saguaro.rs" = ["1", "2"]
+"crates/model/src/deepseek_v41.rs" = ["4"]
+"crates/model/src/engram.rs" = ["4"]
+"crates/engine/src/ds_server.rs" = ["4"]
+
+[crate_proofs.h3]
+crate = "crates/h3"
+proof = ".github/spark-proofs/h3.md"
+documents = ["DESIGN.md"]
+
+[crate_proofs.drama3]
+crate = "crates/drama3"
+proof = ".github/spark-proofs/drama3.md"
+documents = []

@@ -19,12 +19,14 @@ Power users can still override flags, swap thinking levels, or dig into raw late
 
 Live Quality Score (FIRE) and Speed Score comparisons against frontier cloud models are published at [enfuego.dev](https://enfuego.dev).
 
-| Cluster | Recommended Setup | Notes |
-| --- | --- | --- |
-| **1 Spark** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP1) | Single-node desktop cluster, 36K verified context, exact greedy speculative decoding for a request running alone |
-| **2 Sparks** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP2, 200GbE RoCEv2) | Faster solo replies and higher shared throughput over dual-rail RDMA |
-| **4 Sparks** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP4, Switch 1-Hop) | Fastest overall Muse setup; `DeepSeek-V4.1-Flash` (FP8+MXFP4 + DSpark) also supported on 4 Sparks |
-| **8 Sparks** | Coming next | Single-switch `TP = 8` lane in development |
+| Sparks | Recommended setup | Crate | Profile | Status |
+| --- | --- | --- | --- | --- |
+| 1 | Muse Glimmer 1.5 30B NVFP4 + DFlash-2 | `crates/engine` | `muse1` | ready |
+| 2 | Muse Glimmer 1.5 30B NVFP4 + DFlash-2 | `crates/engine` | `muse2` | ready |
+| 4 | DeepSeek V4.1 Flash 1214 + DSpark (switch) | `crates/engine` | `deep4-switch` | ready |
+| 8 | — | — | — | open |
+
+The [Spark tier file](spark-tiers.toml) defines these recommendations. Muse on four Sparks remains supported; it is no longer routinely retested.
 
 Published DeepSeek speeds used an MXFP4 copy of the dense weights. The current engine keeps the checkpoint's FP8 attention and shared-expert projections and BF16 output head; routed experts remain MXFP4.
 

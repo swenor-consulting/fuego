@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Scope and verdict decisions for scripts/ci_spark.sh. Needs no GPU; tested by scripts/test_ci_gate.py."""
 import argparse
-import ast
 import hashlib
 import json
 import math
@@ -9,22 +8,13 @@ import os
 import subprocess
 import sys
 import tomllib
+from collections import defaultdict
 from pathlib import Path, PurePosixPath
 
 V1_PATH = Path(__file__).resolve().parents[1] / "bench/results/v1.json"
 DEFAULT_MAX_DROP_PCT = 2.0
 
-# server.rs is not Muse-only: ds_server.rs uses its request types, tool parser and overflow response.
-MUSE_ONLY = {
-    "crates/model/src/muse.rs",
-    "crates/model/src/dflash2.rs",
-    "crates/engine/src/saguaro.rs",
-}
-DEEPSEEK_ONLY = {
-    "crates/model/src/deepseek_v41.rs",
-    "crates/model/src/engram.rs",
-    "crates/engine/src/ds_server.rs",
-}
+TIERS = "spark-tiers.toml"
 GATE_FILES = {
     "scripts/ci_spark.sh",
     "scripts/ci_gate.py",
@@ -39,13 +29,9 @@ GATE_FILES = {
     "bench/results/test_validate.py",
 }
 BUILD_FILES = {"Cargo.toml", "Cargo.lock"}
-SHARED_PREFIXES = ("crates/", ".cargo/", "rust-toolchain", ".github/spark-proofs/")
 SCOPE_GATE = "scripts/ci_gate.py"
-ISOLATED_CRATES = {
-    "crates/h3": ("h3-only", ".github/spark-proofs/h3.md"),
-    "crates/drama3": ("drama3-only", ".github/spark-proofs/drama3.md"),
-}
-SERVER_CRATE = "crates/engine"
+SHARED_PREFIXES = (".cargo/", "rust-toolchain", ".github/spark-proofs/", "crates/cuda-build/")
+REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 DEPENDENCY_TABLES = (
     "dependencies", "build-dependencies", "dev-dependencies",
     "build_dependencies", "dev_dependencies",
@@ -76,25 +62,17 @@ def check_reply(reply, budget):
                      visible=reply["completion_tokens"], rounds=timings["rounds"], has_text=bool(reply["_text"]))
 
 
-def classify(files):
-    muse = any(f in MUSE_ONLY for f in files)
-    deepseek = any(f in DEEPSEEK_ONLY for f in files)
-    gate = any(f in GATE_FILES for f in files)
-    shared = any(
-        f in BUILD_FILES or (f.startswith(SHARED_PREFIXES) and f not in MUSE_ONLY | DEEPSEEK_ONLY)
-        for f in files
-    )
-    if shared or (deepseek and (muse or gate)):
-        scope, required = "shared", ["muse", "deepseek"]
-    elif deepseek:
-        scope, required = "deepseek-only", ["deepseek"]
-    elif muse:
-        scope, required = "muse-only", ["muse"]
-    elif gate:
-        scope, required = "gate-scripts", ["muse"]
-    else:
-        scope, required = "non-engine", []
-    return {"scope": scope, "required_models": required, "changed_files": len(files)}
+def tier_policy(text):
+    policy = tomllib.loads(text)
+    tiers = {key: policy["tiers"][key] for key in sorted(policy["tiers"], key=int)
+             if policy["tiers"][key]["status"] != "open"}
+    for key, tier in tiers.items():
+        if tier["status"] != "ready" or not all(isinstance(tier[field], str) and tier[field]
+                                                for field in ("model", "crate", "package", "profile", "setup")):
+            raise ValueError(f"invalid Spark tier {key}")
+    if not tiers or len({tier["profile"] for tier in tiers.values()}) != len(tiers):
+        raise ValueError("the Spark tier policy needs distinct active profiles")
+    return tiers, policy["shared_crate_exceptions"], policy["crate_proofs"]
 
 
 def git(*args, input=None):
@@ -132,13 +110,13 @@ def local_dependency(parent, path):
     parts = list(PurePosixPath(parent).parts)
     child = PurePosixPath(path)
     if not path or child.is_absolute() or "\\" in path:
-        raise ValueError("not a repository-relative Cargo dependency")
+        raise ValueError(f"not a repository-relative Cargo dependency path: {path!r}")
     # A parent traversal after descending can hide a symlink or missing directory.
     descending = False
     for part in child.parts:
         if part == "..":
             if descending or not parts:
-                raise ValueError("cannot resolve Cargo dependency path from Git")
+                raise ValueError(f"cannot resolve Cargo dependency path {path!r} from Git")
             parts.pop()
         else:
             descending = True
@@ -172,33 +150,42 @@ def check_source_paths(folder, manifest, package):
                 check_source_path(folder, target["path"])
 
 
-def local_crates(head, crate, *, check_targets=False):
+def local_crates(head, crate, *, check_targets=False, manifests=None, verify_names=False):
     """Walk committed path dependencies regardless of features, target or dependency kind."""
-    root = committed_manifest(head, ".")
+    if manifests is None:
+        manifests = {}
+
+    def read(folder):
+        if folder not in manifests:
+            manifests[folder] = committed_manifest(head, folder)
+        return manifests[folder]
+
+    root = read(".")
     if "patch" in root or "replace" in root or git("ls-tree", "--full-tree", head, "--", ".cargo"):
         raise ValueError("Cargo source/path overrides are not supported")
     inherited = root["workspace"].get("dependencies", {})
     todo = [crate]
     seen = set()
+    expected = []
     checked_workspaces = {PurePosixPath(".")}
     while todo:
         folder = todo.pop()
         if folder in seen:
             continue
         seen.add(folder)
-        manifest = committed_manifest(head, folder)
+        manifest = read(folder)
         check_workspace_manifest(folder, manifest)
         directory = PurePosixPath(folder)
         for parent in directory.parents:
             if parent in checked_workspaces:
                 break
             if git("ls-tree", "--full-tree", head, "--", (parent / "Cargo.toml").as_posix()):
-                check_workspace_manifest(parent, committed_manifest(head, parent))
+                check_workspace_manifest(parent, read(parent.as_posix()))
             checked_workspaces.add(parent)
         checked_workspaces.add(directory)
         package = manifest["package"]
         name = package["name"]
-        if not isinstance(name, str) or (folder == SERVER_CRATE and name != "fuego"):
+        if not isinstance(name, str):
             raise ValueError(f"unexpected package name in {folder}/Cargo.toml")
         if check_targets:
             check_source_paths(folder, manifest, package)
@@ -207,97 +194,289 @@ def local_crates(head, crate, *, check_targets=False):
                 for name, spec in table.get(key, {}).items():
                     parent = folder
                     if isinstance(spec, dict) and "workspace" in spec:
-                        if spec["workspace"] is not True:
+                        if spec["workspace"] is not True or (verify_names and spec.keys() - {
+                                "workspace", "features", "optional", "default-features", "default_features", "public"}):
                             raise ValueError(f"invalid workspace dependency {name} in {folder}/Cargo.toml")
                         spec, parent = inherited[name], "."
                     if isinstance(spec, str):
                         continue  # Registry version; not a local edge.
-                    if not isinstance(spec, dict) or "git" in spec or "workspace" in spec:
+                    if not isinstance(spec, dict) or spec.keys() & {"git", "workspace", "registry", "artifact", "base"}:
                         raise ValueError(f"unsupported dependency {name} in {folder}/Cargo.toml")
                     if "path" in spec:
                         if not isinstance(spec["path"], str):
-                            raise ValueError(f"invalid path of {name} in {folder}/Cargo.toml")
-                        todo.append(local_dependency(parent, spec["path"]))
+                            raise ValueError(f"invalid dependency path of {name} in {folder}/Cargo.toml")
+                        dependency = local_dependency(parent, spec["path"])
+                        todo.append(dependency)
+                        if verify_names:
+                            expected.append((dependency, spec.get("package", name)))
                     elif not isinstance(spec["version"], str):
                         raise ValueError(f"invalid version of {name} in {folder}/Cargo.toml")
+    for folder, name in expected:
+        if read(folder)["package"]["name"] != name:
+            raise ValueError(f"unexpected package name in {folder}/Cargo.toml: expected {name!r}")
     return seen
-
-
-def server_isolated(head, crate, *, explain_git_error=False):
-    """Prove non-reachability in the committed local graph, not in Cargo's active feature set."""
-    try:
-        if not isinstance(committed_manifest(head, crate)["package"]["name"], str):
-            return False
-        return not any(path == crate or path.startswith(crate + "/") for path in local_crates(head, SERVER_CRATE))
-    except (GateError, ValueError, TypeError, KeyError, AttributeError) as e:
-        if explain_git_error and isinstance(e, GateError):
-            raise
-        return False
 
 
 def is_documentation(path):
     return path != "CONTRIBUTING.md" and path.endswith(".md") and ("/" not in path or path.startswith("docs/"))
 
 
-def diff_scope(base, *, head=None, explain_git_error=False):
+def changed_paths(base, head):
+    return git("diff", "-z", "--no-renames", "--no-relative", "--no-ext-diff",
+               "--ignore-submodules=none", "--name-only", base, head).split("\0")[:-1]
+
+
+def under(path, folder):
+    return path == folder or path.startswith(folder + "/")
+
+
+def tier_trigger(tier, files):
+    return any(path == item or (item.endswith("/") and under(path, item[:-1]))
+               for item in tier.get("requires_on", ()) for path in files)
+
+
+def scope_result(tiers, files, affected, *, reason, gate_only=False, proof=None):
+    primary = next(iter(tiers.values()))["profile"]
+    selected = {t["profile"]: t["model"] for key, t in tiers.items()
+                if (key in affected and "requires_on" not in t) or tier_trigger(t, files)}
+    required = list(dict.fromkeys(selected.values()))
+    if proof:
+        name, path = proof
+        scope = f"{name}-only"
+    elif not required:
+        scope = "non-engine"
+    elif gate_only:
+        scope = "gate-scripts"
+    elif len(required) == 1:
+        scope = f"{required[0]}-only"
+    else:
+        scope = "shared"
+    return dict(scope=scope, required_models=required, required_profiles=list(selected),
+                profile_models=selected, primary_profile=primary, changed_files=len(files), reason=reason,
+                **({"required_crate_proof": path} if proof else {}))
+
+
+def workspace_inputs(base_root, head_root):
+    members = []
+    remaining = []
+    for root in (base_root, head_root):
+        if root.keys() & {"patch", "replace", "package", "cargo-features"}:
+            raise ValueError("unsupported root patch, replace, package or cargo-features table")
+        workspace = root["workspace"]
+        paths = workspace["members"]
+        if not isinstance(paths, list) or any(
+                not isinstance(p, str) or not p or ".." in PurePosixPath(p).parts
+                or p != PurePosixPath(p).as_posix() or p in {".", ".."} or any(c in p for c in "*?[]")
+                or local_dependency(".", p) != p for p in paths):
+            raise ValueError("workspace members must be literal repository paths")
+        members.append(set(paths))
+        remaining.append({**root, "workspace": {k: v for k, v in workspace.items() if k != "members"}})
+    for key in sorted(remaining[0].keys() | remaining[1].keys()):
+        if remaining[0].get(key) != remaining[1].get(key):
+            raise ValueError(f"root Cargo.toml {key} settings changed")
+    return members
+
+
+def lock_index(commit):
+    lock = tomllib.loads(committed_file(commit, "Cargo.lock"))
+    if set(lock) != {"version", "package"} or lock["version"] != 4:
+        raise ValueError("unsupported Cargo.lock format")
+    names = defaultdict(set)
+    rows = {}
+    for package in lock["package"]:
+        if package.keys() - {"name", "version", "source", "checksum", "dependencies"}:
+            raise ValueError("unsupported Cargo.lock package fields")
+        key = (package["name"], package["version"], package.get("source", ""))
+        checksum = package.get("checksum")
+        dependencies = package.get("dependencies", [])
+        if (not all(isinstance(part, str) for part in key) or key in rows
+                or key[2] not in ("", REGISTRY) or not isinstance(dependencies, list)
+                or (key[2] == REGISTRY and (not isinstance(checksum, str) or len(checksum) != 64
+                                           or any(c not in "0123456789abcdef" for c in checksum)))
+                or (not key[2] and checksum is not None)):
+            raise ValueError(f"unsupported or ambiguous Cargo.lock package {key!r}")
+        names[key[0]].add(key)
+        rows[key] = (checksum, dependencies)
+    return names, rows
+
+
+def locked_inputs(index, manifests, crates):
+    names, rows = index
+
+    def unique(name, version=None, source=None):
+        keys = [key for key in names.get(name, ()) if
+                (version is None or key[1] == version) and (source is None or key[2] == source)]
+        if len(keys) != 1:
+            raise ValueError(f"unresolved Cargo.lock package {name} (version={version!r}, source={source!r})")
+        return keys[0]
+
+    pending = []
+    for path in crates:
+        package = manifests[path]["package"]
+        version = package.get("version", "0.0.0")
+        if version == {"workspace": True}:
+            version = manifests["."]["workspace"]["package"]["version"]
+        if not isinstance(version, str):
+            raise ValueError(f"unresolved Cargo version for {path}")
+        pending.append(unique(package["name"], version, ""))
+    result = {}
+    while pending:
+        key = pending.pop()
+        if key in result:
+            continue
+        checksum, dependencies = rows[key]
+        edges = set()
+        for spelling in dependencies:
+            parts = spelling.split(" ")
+            if not 1 <= len(parts) <= 3 or (len(parts) == 3 and not
+                                            (parts[2].startswith("(") and parts[2].endswith(")"))):
+                raise ValueError(f"invalid Cargo.lock dependency {spelling!r}")
+            edges.add(unique(parts[0], parts[1] if len(parts) >= 2 else None,
+                             parts[2][1:-1] if len(parts) == 3 else None))
+        result[key] = (checksum, edges)
+        pending.extend(edges - result.keys())
+    return result
+
+
+def compare_inputs(base, head, files, policy, proof_hits):
+    """Compare committed inputs for the explicitly selected release packages, not workspace builds."""
+    tiers, exceptions, _ = policy
+    affected = set()
+    reasons = []
+    commits = (base, head)
+    roots = [committed_manifest(commit, ".") for commit in commits]
+    members = workspace_inputs(*roots)
+    manifests = [{".": root} for root in roots]
+    by_package = {}
+    # The lock does not store feature choices. Requests are in the local manifests;
+    # all normal, build, dev, optional and target-specific edges are included.
+    lock_changed = "Cargo.lock" in files
+    locks = [lock_index(commit) for commit in commits] if lock_changed else None
+    local = set()
+    reached = {}
+    for key, tier in tiers.items():
+        crate = tier["crate"]
+        if crate not in by_package:
+            by_package[crate] = [local_crates(commit, crate, check_targets=True, manifests=parsed, verify_names=True)
+                                 for commit, parsed in zip(commits, manifests, strict=True)]
+        before, after = by_package[crate]
+        for parsed in manifests:
+            if parsed[crate]["package"]["name"] != tier["package"]:
+                raise ValueError(f"unexpected selected package name in {crate}/Cargo.toml")
+        reached[key] = before | after
+        local |= reached[key]
+        if before != after:
+            affected.add(key)
+            reasons.append(f"{tier['profile']} local dependency closure changed")
+        if locks and locked_inputs(locks[0], manifests[0], before) != locked_inputs(locks[1], manifests[1], after):
+            affected.add(key)
+            reasons.append(f"{tier['profile']} locked dependency inputs changed")
+    changed_members = members[0] ^ members[1]
+    if any(under(crate, member) or under(member, crate) for crate in local for member in changed_members):
+        raise ValueError("selected workspace membership changed")
+    # Count registered contracts, but retain the existing both-model fallback
+    # when more than one proof or mixed isolated/non-isolated work is required.
+    isolated = None
+    if proof_hits:
+        if len(proof_hits) != 1:
+            raise ValueError("multiple isolated crate proofs changed")
+        name, entry = next(iter(proof_hits.items()))
+        crate = entry["crate"]
+        if (any(under(path, crate) for path in local) or not all(
+                under(path, crate) or path in BUILD_FILES or is_documentation(path) for path in files)):
+            raise ValueError(f"mixed changes or selected dependency for {crate}")
+        committed_manifest(head, crate)
+        isolated = (name, entry["proof"])
+
+    gate_only = False
+    known_members = members[0] | members[1]
+    # Check changed unselected member manifests as well: an unsupported build
+    # directive or unresolved path is not a basis for reducing Spark coverage.
+    for commit, declared, parsed in zip(commits, members, manifests, strict=True):
+        for folder in declared - local:
+            if folder in changed_members or any(under(path, folder) and path.endswith("/Cargo.toml") for path in files):
+                local_crates(commit, folder, check_targets=True, manifests=parsed, verify_names=True)
+    for path in files:
+        if path in GATE_FILES:
+            gate_only = True
+            continue
+        owners = {key for key, crates in reached.items()
+                  if any(under(path, crate) or (path.endswith("/Cargo.toml") and
+                                                under(crate, path.removesuffix("/Cargo.toml")))
+                         for crate in crates)}
+        if owners:
+            owners.intersection_update(exceptions.get(path, owners))
+            affected.update(owners)
+            reasons.append(path)
+        elif not (path in BUILD_FILES or is_documentation(path) or path in {".gitignore", "CONTRIBUTING.md"}
+                  or path.startswith(("bench/", ".omp/", ".github/workflows/"))
+                  or path == "scripts/eval_broad.py" or any(under(path, folder) for folder in known_members)
+                  or (isolated and under(path, proof_hits[isolated[0]]["crate"]))):
+            raise ValueError(f"unclassified path: {path}")
+    if gate_only:
+        if not affected:
+            reasons.append("gate harness changed")
+        affected.add(next(iter(tiers)))
+    if isolated and affected:
+        raise ValueError("isolated proof and selected build inputs both changed")
+    if affected != set(tiers):
+        for commit in reversed(commits):
+            committed_blob(commit, "Cargo.lock")
+            entries = git("ls-tree", "-r", "-z", "--full-tree", commit).split("\0")
+            check_proof_modes(commit, entries, local)
+            check_proof_blobs(commit, entries, local)
+    return scope_result(tiers, files, affected, reason="; ".join(dict.fromkeys(reasons)) or
+                        (f"{isolated[0]} proof inputs changed" if isolated else "selected build inputs unchanged"),
+                        gate_only=gate_only and len(affected) == 1, proof=isolated if not affected else None)
+
+
+SCOPE_ERRORS = (GateError, ValueError, TypeError, KeyError, AttributeError, OSError)
+
+
+def changed_proofs(proofs, files):
+    return {key: entry for key, entry in proofs.items()
+            if any(under(path, entry["crate"]) or path in entry["documents"] for path in files)}
+
+
+def classify_commits(base, head, files, policy):
+    tiers, _, proofs = policy
+    proof_hits = changed_proofs(proofs, files)
+    try:
+        for path in files:
+            if (path in {TIERS, SCOPE_GATE, ".cargo", ".gitattributes", "crates/cuda-build"}
+                    or path.startswith(SHARED_PREFIXES) or path.endswith("/.gitattributes")):
+                raise ValueError(f"shared build or policy input changed: {path}")
+        result = compare_inputs(base, head, files, policy, proof_hits)
+    except SCOPE_ERRORS as e:
+        result = scope_result(tiers, files, tiers, reason=str(e))
+    result["required_crate_proofs"] = [entry["proof"] for entry in proof_hits.values()]
+    return result
+
+
+def diff_scope(base, *, head=None):
     try:
         base_commit = git("rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").strip()
     except GateError as e:
         raise GateError(f"base ref {base!r} not found; fetch it or pass --base <ref> ({e})") from None
     head = head or git("rev-parse", "--verify", "HEAD").strip()
     merge_base = git("merge-base", base_commit, head).strip()
-    files = [
-        f for f in git("diff", "-z", "--no-renames", "--no-relative", "--name-only", merge_base, head).split("\0")
-        if f
-    ]
+    files = changed_paths(merge_base, head)
     if not files:
         raise GateError(f"no committed changes between {base!r} and HEAD; pass --base <ref> to name what this run must prove")
-    result = {**classify(files), "base": base, "base_commit": base_commit, "merge_base": merge_base}
-    if result["scope"] != "shared" and SCOPE_GATE not in files:
-        return result
-
-    # A different policy cannot grant its own relief. Maintainers run this scope
-    # command from a trusted copy of the base gate, not from the candidate's code.
     try:
-        base_source = git("show", f"{base_commit}:{SCOPE_GATE}")
-        if SCOPE_GATE in files:
-            # The pre-isolation base still requires its original Muse gate-script proof.
-            if any(isinstance(node, ast.Assign)
-                   and any(isinstance(t, ast.Name) and t.id == "ISOLATED_CRATES" for t in node.targets)
-                   for node in ast.parse(base_source).body):
-                result.update(scope="shared", required_models=["muse", "deepseek"])
-            return result
-        if merge_base != base_commit or base_source != Path(__file__).read_text(encoding="utf-8"):
-            return result
-    except (GateError, OSError, SyntaxError, UnicodeError) as e:
-        if explain_git_error and isinstance(e, GateError):
-            raise
-        return {**result, "scope": "shared", "required_models": ["muse", "deepseek"]}
-    for crate, (scope, proof) in ISOLATED_CRATES.items():
-        prefix = crate + "/"
-        if (any(f.startswith(prefix) for f in files)
-                and all(f.startswith(prefix) or is_documentation(f) for f in files)
-                and server_isolated(head, crate, explain_git_error=explain_git_error)):
-            result.update(scope=scope, required_models=[], required_crate_proof=proof)
-            break
-    return result
-
-
-def proof_entry(head, crate):
-    entries = [
-        node.value for node in ast.parse(committed_file(head, SCOPE_GATE)).body
-        if isinstance(node, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == "ISOLATED_CRATES" for t in node.targets)
-    ]
-    if len(entries) != 1 or not isinstance(entries[0], ast.Dict):
-        raise ValueError(f"cannot read the isolated-crate list in {SCOPE_GATE}")
-    values = [
-        ast.literal_eval(value) for key, value in zip(entries[0].keys, entries[0].values)
-        if isinstance(key, ast.Constant) and key.value == crate
-    ]
-    if len(values) != 1:
-        raise ValueError(f"cannot read the {crate} entry in {SCOPE_GATE}")
-    return values[0]
+        installed = bool(git("ls-tree", "--full-tree", base_commit, "--", TIERS))
+        # While first installing this rule the old trusted gate is authoritative.
+        # The new receipt can describe the new tiers but may never grant relief.
+        policy = tier_policy(committed_file(base_commit if installed else head, TIERS))
+        if not installed or merge_base != base_commit or (
+                committed_file(base_commit, SCOPE_GATE) != Path(__file__).read_text(encoding="utf-8")):
+            decision = scope_result(policy[0], files, policy[0], reason="trusted current base policy unavailable")
+            decision["required_crate_proofs"] = [entry["proof"] for entry in changed_proofs(policy[2], files).values()]
+        else:
+            decision = classify_commits(base_commit, head, files, policy)
+    except SCOPE_ERRORS as e:
+        raise GateError(f"cannot read the scope policy; require all models: {e}") from None
+    return {**decision, "base": base, "base_commit": base_commit, "merge_base": merge_base}
 
 
 def proof_file(head, path):
@@ -363,13 +542,15 @@ def crate_proof(proven, base):
         check_proof_modes(p, proven_tree, ())
         if p != h:
             check_proof_modes(h, head_tree, ())
-        scope = diff_scope(b, head=h, explain_git_error=True)
+        scope = diff_scope(b, head=h)
         if scope["merge_base"] != b:
             raise ValueError("head is not up to date with base")
-        crate = next((path for path, (name, _) in ISOLATED_CRATES.items() if name == scope["scope"]), None)
-        if not crate:
-            raise ValueError(f"head scope is {scope['scope']}, not an isolated crate")
-        result["crate"] = crate
+        if not scope.get("required_crate_proof"):
+            raise ValueError(f"head scope is {scope['scope']}, not an isolated crate: {scope['reason']}")
+        _, _, proofs = tier_policy(committed_file(b, TIERS))
+        name = scope["scope"].removesuffix("-only")
+        entry = proofs[name]
+        crate = result["crate"] = entry["crate"]
         try:
             git("merge-base", "--is-ancestor", p, h)
         except GateError as e:
@@ -386,17 +567,21 @@ def crate_proof(proven, base):
         # The lockfile must be present in the tree as well as readable without a fetch.
         committed_blob(h, "Cargo.lock")
         check_proof_blobs(h, head_tree, crates)
-        entry = ISOLATED_CRATES[crate]
-        proof = entry[1]
+        proof = entry["proof"]
         if proof_file(p, proof) != proof_file(h, proof):
             raise ValueError(f"proof file changed: {proof}")
-        if proof_entry(p, crate) != entry:
-            raise ValueError(f"{crate} entry changed in {SCOPE_GATE}")
-    except (GateError, ValueError, TypeError, KeyError, AttributeError, SyntaxError, OSError) as e:
+        _, _, proven_proofs = tier_policy(committed_file(p, TIERS))
+        if proven_proofs.get(name) != entry:
+            raise ValueError(f"{crate} entry changed in {TIERS}")
+        for path in entry["documents"]:
+            if committed_file(p, path) != committed_file(h, path):
+                raise ValueError(f"proof document changed: {path}")
+    except SCOPE_ERRORS as e:
         return {**result, "reason": str(e)}
     return {**result, "status": "VALID", "reason": "crate proof inputs unchanged"}
 
 
+# Benchmark protocol dispatch; this does not select required Spark tiers.
 def model_family(model_id):
     return next((fam for fam in ("deepseek", "muse") if fam in model_id.lower()), "")
 
@@ -418,10 +603,10 @@ def check_profile(profile, profiles):
 def check_server(profile, profiles, health):
     if not profile:
         return
-    served = (model_family(str(health.get("model") or "")), health.get("tp_size"))
-    if served != profiles[profile]:
+    model, sparks = profiles[profile]
+    if (model_family(str(health.get("model") or "")), health.get("tp_size")) != (model, sparks):
         raise GateError(
-            f"--profile {profile} needs {profiles[profile][0]} with tp_size {profiles[profile][1]}, "
+            f"--profile {profile} needs {model} with tp_size {sparks}, "
             f"but /health reports model {health.get('model')!r} with tp_size {health.get('tp_size')!r}"
         )
 
@@ -459,7 +644,7 @@ def preflight(url, profile, skip_regression, max_drop_pct):
         raise GateError(f"{url}/v1/models lists no model") from None
 
 
-def verdict(required, gates, served, dirty):
+def verdict(required, gates, served, dirty, *, primary):
     """Decide the run from {gate: (status, detail)}; status is 'passed', 'failed' or
     'inconclusive', absent means not run."""
 
@@ -467,8 +652,9 @@ def verdict(required, gates, served, dirty):
         status, detail = gates.get(gate, ("not run", ""))
         return None if status == "passed" else f"{gate}: {status}" + (f" ({detail})" if detail else "")
 
-    # One run proves one model. Every Spark can run Muse, so only DeepSeek may be left to the maintainer.
-    target = served if served in required else ("muse" if "muse" in required else None)
+    # A run verifies one exact profile. Additional profiles remain pending;
+    # every Spark can at least run the primary tier.
+    target = served if served in required else (primary if primary in required else None)
     needed = ["registry"] + (["cargo"] if required else [])
     missing = []
     if target and target != served:
@@ -481,13 +667,13 @@ def verdict(required, gates, served, dirty):
     if dirty:
         missing.append(f"clean commit: {dirty} uncommitted files")
 
-    proven = served and not dirty and not any(problem(g) for g in HOST_GATES + LIVE_GATES)
+    proven = served in required and not dirty and not any(problem(g) for g in HOST_GATES + LIVE_GATES)
     verified = [served] if proven else []
     return {
         "overall_status": "INCOMPLETE" if missing else "PASSED",
         "missing_gates": missing,
-        "verified_models": verified,
-        "pending_maintainer_models": [m for m in required if m != target],
+        "verified_profiles": verified,
+        "pending_maintainer_profiles": [profile for profile in required if profile != target],
     }
 
 
@@ -499,7 +685,11 @@ def read_gates(path):
 def report(a):
     scope = json.loads(a.scope)
     gates = read_gates(a.gates)
-    v = verdict(scope["required_models"], gates, model_family(a.model), a.dirty)
+    v = verdict(scope["required_profiles"], gates, a.profile if a.model else "", a.dirty,
+                primary=scope["primary_profile"])
+
+    def models(profiles):
+        return list(dict.fromkeys(scope["profile_models"][profile] for profile in profiles))
 
     def show(gate):
         status, detail = gates.get(gate, ("skipped", ""))
@@ -515,8 +705,12 @@ def report(a):
         "measured_at_utc": a.timestamp,
         "diff_scope": scope["scope"],
         "required_models": scope["required_models"],
-        "verified_models": v["verified_models"],
-        "pending_maintainer_models": v["pending_maintainer_models"],
+        "verified_models": models(v["verified_profiles"]),
+        "pending_maintainer_models": models(v["pending_maintainer_profiles"]),
+        "required_profiles": scope["required_profiles"],
+        "required_crate_proofs": scope.get("required_crate_proofs", []),
+        "verified_profiles": v["verified_profiles"],
+        "pending_maintainer_profiles": v["pending_maintainer_profiles"],
         "arch": a.arch,
         "gpu": a.gpu,
         "cuda": a.cuda,
@@ -537,16 +731,18 @@ def report(a):
     Path(a.out).write_text(raw, encoding="utf-8")
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
-    def names(models):
-        return ", ".join(models) or "none"
+    def names(profiles):
+        return ", ".join(profiles) or "none"
 
     print("\n=== COPY-PASTE SPARK CI PROOF FOR PR ===")
     print(f"- Overall: `{v['overall_status']}`")
     for m in v["missing_gates"]:
         print(f"  - Missing: `{m}`")
     print(f"- Commit: `{a.commit}` (dirty files: `{a.dirty}`)")
-    print(f"- Diff Scope: `{scope['scope']}` against `{scope['base']}` `{scope['base_commit'][:12]}` (required models: `{names(scope['required_models'])}`)")
-    print(f"- Verified Model(s): `{names(v['verified_models'])}` | Pending Maintainer Check: `{names(v['pending_maintainer_models'])}`")
+    print(f"- Diff Scope: `{scope['scope']}` against `{scope['base']}` `{scope['base_commit'][:12]}` (required profiles: `{names(scope['required_profiles'])}`)")
+    print(f"- Verified Profiles: `{names(v['verified_profiles'])}` | Pending Maintainer Check: `{names(v['pending_maintainer_profiles'])}`")
+    if receipt["required_crate_proofs"]:
+        print(f"- Separate Crate Proofs Required: `{names(receipt['required_crate_proofs'])}`")
     print(f"- Hardware: `{a.arch}` / `{a.gpu}` / CUDA `{a.cuda}`")
     print(f"- Timestamp (UTC): `{a.timestamp}`")
     print(f"- Registry & Validator: `{show('registry')}`")
@@ -564,8 +760,9 @@ def report(a):
         for m in v["missing_gates"]:
             print(f"  - {m}")
         return 1
-    if v["pending_maintainer_models"]:
-        print(f"=== [FUEGO CI GATES PASSED; still pending: {names(v['pending_maintainer_models'])}] ===")
+    pending = v["pending_maintainer_profiles"] + receipt["required_crate_proofs"]
+    if pending:
+        print(f"=== [FUEGO CI GATES PASSED; still pending: {names(pending)}] ===")
     else:
         print("=== [ALL FUEGO CI GATES PASSED] ===")
     return 0

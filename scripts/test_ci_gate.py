@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unittest
 import urllib.error
 import urllib.request
@@ -45,43 +46,30 @@ def sse_events(*events):
     return b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events) + b"data: [DONE]\n\n"
 
 
-class TestClassify(unittest.TestCase):
-    def check(self, scope, required, *files):
-        got = ci_gate.classify(files)
-        self.assertEqual((got["scope"], got["required_models"]), (scope, required), files)
-
-    def test_single_model_files(self):
-        self.check("muse-only", ["muse"], "crates/model/src/muse.rs", "README.md")
-        self.check("deepseek-only", ["deepseek"], "crates/engine/src/ds_server.rs")
-        self.check("shared", BOTH, "crates/model/src/muse.rs", "crates/model/src/engram.rs")
-
-    def test_shared_files(self):
-        for f in (
-            "crates/engine/src/server.rs",
-            "crates/kernels/csrc/muse_ops.cu",
-            "crates/new_crate/src/lib.rs",
-            "Cargo.toml",
-            "Cargo.lock",
-            ".cargo/config.toml",
-            "rust-toolchain",
-            "rust-toolchain.toml",
-        ):
-            self.check("shared", BOTH, f)
-
-    def test_gate_files_need_muse(self):
-        for f in ci_gate.GATE_FILES:
-            self.assertTrue((ROOT / f).is_file(), f)
-            self.check("gate-scripts", ["muse"], f)
-        self.check("shared", BOTH, "scripts/ci_spark.sh", "crates/model/src/engram.rs")
-
-    def test_other_files_need_nothing(self):
-        self.check("non-engine", [], "README.md", "scripts/eval_broad.py", "bench/results/v1.json")
+class TestTierDocs(unittest.TestCase):
+    def test_both_published_tier_tables_match_policy(self):
+        tiers = tomllib.loads((ROOT / "spark-tiers.toml").read_text(encoding="utf-8"))["tiers"]
+        expected = {
+            (key, entry.get("setup", "—"), entry.get("crate", "—"), entry.get("profile", "—"), entry["status"])
+            for key, entry in tiers.items()
+        }
+        heading = "| Sparks | Recommended setup | Crate | Profile | Status |"
+        for path in ("README.md", "docs/design-brief.md"):
+            with self.subTest(path=path):
+                lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
+                start = lines.index(heading) + 2
+                rows = []
+                for line in lines[start:]:
+                    if not line.startswith("|"):
+                        break
+                    rows.append(tuple(cell.strip().strip("`") for cell in line.strip("|").split("|")))
+                self.assertCountEqual(rows, expected)
 
 
 class TestVerdict(unittest.TestCase):
     def verdict(self, required=BOTH, gates=PASSED, served="muse", dirty=0):
-        v = ci_gate.verdict(required, gates, served, dirty)
-        return v["overall_status"], v["missing_gates"], v["verified_models"], v["pending_maintainer_models"]
+        v = ci_gate.verdict(required, gates, served, dirty, primary="muse")
+        return v["overall_status"], v["missing_gates"], v["verified_profiles"], v["pending_maintainer_profiles"]
 
     def test_muse_proof_leaves_deepseek_pending(self):
         self.assertEqual(self.verdict(), ("PASSED", [], ["muse"], ["deepseek"]))
@@ -810,17 +798,21 @@ class TestScript(unittest.TestCase):
         self.assertEqual(script.count(nvcc), 1)
         self.write("scripts/ci_spark.sh", script.replace(nvcc, str(self.bin / "nvcc")))
         for name in ("scripts/ci_gate.py", "scripts/spark_speed.py", "scripts/spark_parity.py",
-                     "bench/ds1214_head_to_head.py", "bench/sse_reader.py", "bench/stage3.py", "bench/results/v1.json"):
+                     "bench/ds1214_head_to_head.py", "bench/sse_reader.py", "bench/stage3.py", "bench/results/v1.json",
+                     "spark-tiers.toml"):
             self.write(name, (ROOT / name).read_text(encoding="utf-8"))
+        self.write("DESIGN.md", "# H3 bundle contract\n")
         self.write("bench/results/validate.py", "")
         for test in ("bench/results/test_validate.py", "scripts/test_ci_gate.py"):
             self.write(test, "import unittest\nclass T(unittest.TestCase):\n    def test(self): pass\n")
         self.write("bench/test_engine_contract.py", "print('CONTRACT CHECKS: 15/15 passed')\n")
         self.write("crates/kernels/old.cu", "one\ntwo\nthree\n")
+        self.write("Cargo.lock", "locked\n")
         self.write("Cargo.toml", '[workspace]\nmembers = ["crates/engine", "crates/model", "crates/h3",'
-                   ' "crates/drama3", "crates/kernels", "crates/cuda-build"]\n')
+                   ' "crates/drama3", "crates/kernels", "crates/cuda-build", "crates/rdma"]\n')
         self.write("crates/engine/Cargo.toml", '[package]\nname = "fuego"\n[dependencies]\n'
-                   'model = { path = "../model" }\nkernels = { path = "../kernels" }\n')
+                   'model = { path = "../model" }\nkernels = { path = "../kernels" }\nrdma = { path = "../rdma" }\n')
+        self.write("crates/rdma/Cargo.toml", '[package]\nname = "rdma"\n')
         self.write("crates/model/Cargo.toml", '[package]\nname = "model"\n')
         self.write("crates/kernels/Cargo.toml", '[package]\nname = "kernels"\n[build-dependencies]\n'
                    'cuda-build = { path = "../cuda-build" }\n')
@@ -1126,7 +1118,7 @@ class TestScript(unittest.TestCase):
     def test_no_cargo_no_server(self):
         self.change()
         (self.bin / "cargo").unlink()
-        self.assert_incomplete(["cargo: not run", "contract/parity/speed: not run against muse"])
+        self.assert_incomplete(["cargo: not run", "contract/parity/speed: not run against muse1"])
 
     def test_no_nvcc(self):
         self.change()
@@ -1152,7 +1144,7 @@ class TestScript(unittest.TestCase):
     def test_skip_flags(self):
         self.change()
         server = self.serve()
-        self.assert_incomplete(["parity: not run", "speed: not run"], *server, "--skip-regression")
+        self.assert_incomplete(["parity: not run", "speed: not run"], *server, "--profile", "muse1", "--skip-regression")
         self.assert_incomplete(["cargo: not run"], *server, "--profile", "muse1", "--skip-cargo", *self.speed())
 
     def test_max_drop_pct_is_recorded(self):
@@ -1251,26 +1243,39 @@ class TestScript(unittest.TestCase):
                 self.git("reset", "-q", "--hard", "main")
 
     def test_scope_gate_cannot_nominate_a_crate_in_its_own_pr(self):
-        gate = "scripts/ci_gate.py"
-        base_source = (self.repo / gate).read_text(encoding="utf-8")
         trusted = self.tmp / "base_gate.py"
-        trusted.write_text(base_source, encoding="utf-8")
-        self.change(gate, base_source.replace("crates/h3", "crates/new_crate"))
-        self.assert_scope("shared", BOTH, gate=trusted)
+        trusted.write_text(self.git("show", "main:scripts/ci_gate.py") + "\n", encoding="utf-8")
+        tier_file = self.repo / "spark-tiers.toml"
+        self.change("spark-tiers.toml", tier_file.read_text(encoding="utf-8").replace("crates/h3", "crates/new_crate"))
         self.change("crates/new_crate/src/lib.rs")
         self.assert_scope("shared", BOTH, gate=trusted)
         self.assert_scope("shared", BOTH)
 
-    def test_installing_scope_keeps_the_pre_isolation_bases_muse_proof(self):
-        gate = "scripts/ci_gate.py"
-        new_source = (self.repo / gate).read_text(encoding="utf-8")
-        self.change(gate, "def classify(files): pass\n")
+    def test_scope_gate_installation_cannot_reduce_old_base_requirements(self):
+        self.git("rm", "spark-tiers.toml")
+        self.commit()
         self.git("branch", "-f", "main", "HEAD")
-        self.change(gate, new_source)
-        self.assert_scope("gate-scripts", ["muse"])
+        self.change("spark-tiers.toml", (ROOT / "spark-tiers.toml").read_text(encoding="utf-8"))
+        self.assert_scope("shared", BOTH)
+
+    def test_scope_requires_two_sparks_only_for_configured_network_or_split(self):
+        cases = (
+            ("crates/model/src/dflash2.rs", ["muse1"]),
+            ("crates/model/src/deepseek_v41.rs", ["deep4-switch"]),
+            ("crates/engine/src/server.rs", ["muse1", "deep4-switch"]),
+            ("crates/model/src/tp.rs", ["muse1", "muse2", "deep4-switch"]),
+            ("crates/engine/src/saguaro.rs", ["muse1", "muse2"]),
+            ("crates/rdma/src/lib.rs", ["muse1", "muse2", "deep4-switch"]),
+            ("README.md", []),
+            ("bench/test_engine_contract.py", ["muse1"]),
+        )
+        for path, profiles in cases:
+            with self.subTest(path=path):
+                self.git("reset", "-q", "--hard", "main")
+                self.change(path)
+                self.assertEqual(self.scope()["required_profiles"], profiles)
 
     def proven_h3(self, *, h3_dependencies=""):
-        self.write("Cargo.lock", "locked\n")
         self.write("rust-toolchain.toml", '[toolchain]\nchannel = "stable"\n')
         self.write("crates/h3/input.cu", "proof input\n")
         self.write("crates/h3/Cargo.toml", '[package]\nname = "fuego-h3"\n' + h3_dependencies)
@@ -1369,9 +1374,7 @@ class TestScript(unittest.TestCase):
         bare = self.tmp / "origin.git"
         self.git("clone", "-q", "--bare", str(self.repo), str(bare))
         self.git("--git-dir", str(bare), "config", "uploadpack.allowFilter", "true")
-        files = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "scripts/ci_gate.py", "CONTRIBUTING.md",
-                 "crates/h3/Cargo.toml", "crates/h3/block.cu", "crates/h3/input.cu", "crates/engine/Cargo.toml",
-                 "crates/model/Cargo.toml", "crates/kernels/Cargo.toml", "crates/cuda-build/Cargo.toml"}
+        files = set(self.git("ls-tree", "-r", "--name-only", "HEAD").splitlines())
         for n, (path, reason) in enumerate((
                 ("crates/h3/input.cu", "cannot verify proof-input blobs"),
                 ("crates/engine/Cargo.toml", "cannot read committed blob"))):
@@ -1555,10 +1558,24 @@ class TestScript(unittest.TestCase):
 
     def test_crate_proof_refuses_changed_proof_entry(self):
         proven = self.proven_h3()
-        gate = (self.repo / "scripts/ci_gate.py").read_text(encoding="utf-8")
-        self.main_change("scripts/ci_gate.py", gate.replace('"h3-only"', '"film-only"'))
+        policy = (self.repo / "spark-tiers.toml").read_text(encoding="utf-8")
+        self.main_change("docs/h3.md", "# Proof inputs\n")
+        self.main_change("spark-tiers.toml", policy.replace('"DESIGN.md"', '"docs/h3.md"'))
         self.git("merge", "-q", "--no-edit", "main")
-        self.carry(proven, valid=False, reason="crates/h3 entry changed in scripts/ci_gate.py")
+        self.carry(proven, valid=False, reason="crates/h3 entry changed in spark-tiers.toml")
+
+    def test_crate_proof_counts_referenced_document(self):
+        self.change("DESIGN.md", "# New H3 contract\n")
+        self.assert_scope("h3-only", [], ".github/spark-proofs/h3.md")
+        self.change("crates/kernels/old.cu", "new shared input\n")
+        mixed = self.scope()
+        self.assertEqual((mixed["required_profiles"], mixed["required_crate_proofs"]),
+                         (["muse1", "deep4-switch"], [".github/spark-proofs/h3.md"]))
+        self.git("reset", "-q", "--hard", "main")
+        proven = self.proven_h3()
+        self.main_change("DESIGN.md", "# New H3 contract\n")
+        self.git("merge", "-q", "--no-edit", "main")
+        self.carry(proven, valid=False, reason="proof document changed: DESIGN.md")
 
     def test_crate_proof_refuses_renames_on_main_into_and_out_of_crate(self):
         proven = self.proven_h3()
@@ -1592,6 +1609,113 @@ class TestScript(unittest.TestCase):
                 self.git("reset", "-q", "--hard", "main")
                 proven = self.proven_h3(h3_dependencies=dependencies)
                 self.carry(proven, valid=False, reason="Cargo.toml")
+
+    def test_scope_keeps_unselected_feature_request_outside_shipped_binary(self):
+        root = (self.repo / "Cargo.toml").read_text(encoding="utf-8")
+        engine = (self.repo / "crates/engine/Cargo.toml").read_text(encoding="utf-8")
+        lock = '''version = 4
+[[package]]
+name = "fuego"
+version = "0.0.0"
+dependencies = ["kernels", "model", "rdma", "tokio"]
+[[package]]
+name = "kernels"
+version = "0.0.0"
+dependencies = ["cuda-build"]
+[[package]]
+name = "cuda-build"
+version = "0.0.0"
+[[package]]
+name = "model"
+version = "0.0.0"
+[[package]]
+name = "rdma"
+version = "0.0.0"
+[[package]]
+name = "tokio"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1111111111111111111111111111111111111111111111111111111111111111"
+'''
+        self.write("Cargo.lock", lock)
+        self.write("crates/engine/Cargo.toml", engine + 'tokio = "1"\n')
+        self.commit()
+        self.git("branch", "-f", "main", "HEAD")
+        self.write("Cargo.toml", root.replace('"crates/engine"', '"crates/extra", "crates/engine"'))
+        self.write("crates/extra/Cargo.toml", '[package]\nname = "extra"\nversion = "1.0.0"\n'
+                   '[dependencies]\ntokio = { version = "1", features = ["time"] }\n')
+        self.write("crates/extra/src/lib.rs", "")
+        self.write("Cargo.lock", lock + '[[package]]\nname = "extra"\nversion = "1.0.0"\n'
+                   'dependencies = ["tokio"]\n')
+        self.commit()
+        self.assert_scope("non-engine", [])
+        self.change("crates/engine/Cargo.toml", engine + 'tokio = { version = "1", features = ["time"] }\n')
+        self.assert_scope("shared", BOTH)
+
+    def test_scope_distinguishes_locked_versions_and_dependency_edges(self):
+        lock = '''version = 4
+[[package]]
+name = "fuego"
+version = "0.0.0"
+dependencies = ["kernels", "model", "rdma", "codec 1.0.0"]
+[[package]]
+name = "kernels"
+version = "0.0.0"
+dependencies = ["cuda-build"]
+[[package]]
+name = "cuda-build"
+version = "0.0.0"
+[[package]]
+name = "model"
+version = "0.0.0"
+[[package]]
+name = "rdma"
+version = "0.0.0"
+[[package]]
+name = "codec"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1111111111111111111111111111111111111111111111111111111111111111"
+[[package]]
+name = "codec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2222222222222222222222222222222222222222222222222222222222222222"
+'''
+        self.change("Cargo.lock", lock)
+        self.git("branch", "-f", "main", "HEAD")
+        self.change("Cargo.lock", lock.replace("2222222222222222", "3333333333333333"))
+        self.assert_scope("non-engine", [])
+        self.change("Cargo.lock", lock.replace('"codec 1.0.0"', '"codec 2.0.0"'))
+        self.assert_scope("shared", BOTH)
+
+    def test_tp1_receipt_leaves_tp2_pending_for_the_same_model(self):
+        self.change("crates/model/src/tp.rs")
+        code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed())
+        self.assertEqual((code, receipt["verified_profiles"], receipt["pending_maintainer_profiles"]),
+                         (0, ["muse1"], ["muse2", "deep4-switch"]), out)
+
+    def test_scope_reports_unprovable_build_inputs(self):
+        root = (self.repo / "Cargo.toml").read_text(encoding="utf-8")
+        engine = (self.repo / "crates/engine/Cargo.toml").read_text(encoding="utf-8")
+        model = (self.repo / "crates/model/Cargo.toml").read_text(encoding="utf-8")
+        cases = (
+            ("renamed package", "crates/model/Cargo.toml", model.replace('"model"', '"rebranded-model"'),
+             "package name"),
+            ("path outside workspace", "crates/engine/Cargo.toml", engine + 'other = { path = "../../../elsewhere" }\n',
+             "dependency path"),
+            ("patch table", "Cargo.toml", root + '\n[patch.crates-io]\ntokio = { path = "crates/model" }\n',
+             "patch"),
+            ("changed profile", "Cargo.toml", root + '\n[profile.release]\nlto = true\n',
+             "profile"),
+        )
+        for case, path, text, reason in cases:
+            with self.subTest(case=case):
+                self.git("reset", "-q", "--hard", "main")
+                self.change(path, text)
+                result = self.scope()
+                self.assertEqual((result["scope"], result["required_models"]), ("shared", BOTH))
+                self.assertIn(reason, result.get("reason", ""))
 
     def test_base_ref(self):
         self.assert_refused("no committed changes")
