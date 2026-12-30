@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Tests for scripts/ci_gate.py and the ci_spark.sh run around it. No GPU, no cargo, no network."""
+import hashlib
 import http.client
 import io
+import itertools
 import json
 import os
 import shutil
@@ -29,6 +31,18 @@ GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 GIT_ENV.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
 for role in ("AUTHOR", "COMMITTER"):
     GIT_ENV.update({f"GIT_{role}_NAME": "t", f"GIT_{role}_EMAIL": "t@example.invalid"})
+
+
+def muse_wire_stream(kind):
+    return (ROOT / "scripts" / "fixtures" / f"muse_{kind}.sse").read_bytes()
+
+
+def muse_wire_events(kind):
+    return [json.loads(event.removeprefix(b"data: ")) for event in muse_wire_stream(kind).split(b"\n\n")[:3]]
+
+
+def sse_events(*events):
+    return b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events) + b"data: [DONE]\n\n"
 
 
 class TestClassify(unittest.TestCase):
@@ -279,6 +293,64 @@ class TestSpeed(unittest.TestCase):
                 else:
                     self.assertRaises(ci_gate.GateError, spark_speed.server_pid)
 
+    def test_muse_sse_on_server_wire_bytes(self):
+        import sse_reader
+
+        for transport, request in (("chat", spark_speed.speed_chat), ("raw", spark_speed.sse_muse_raw)):
+            wire = muse_wire_stream(transport)
+            with self.subTest(transport=transport), \
+                 mock.patch.object(sse_reader.urllib.request, "urlopen", return_value=io.BytesIO(wire)):
+                reply = request("http://127.0.0.1:18080", "muse-glimmer-1.5-30b-nvfp4", "unused", 2)
+                self.assertEqual((reply["_text"], reply["completion_tokens"], reply["finish_reason"]),
+                                 ("answer line", 2, "length"))
+
+    def test_muse_raw_requires_one_visible_event_per_generated_token(self):
+        import sse_reader
+
+        first, second, last = muse_wire_events("raw")
+
+        def token(text):
+            return {**second, "choices": [{**second["choices"][0], "text": text}]}
+
+        for label, inserted, error in (
+            ("explicit-self", ("", "assistant to=self", ""), "event 2: token without visible text"),
+            ("empty-header", ("", ""), "event 2: token without visible text"),
+            ("bare-eom", ("",), "event 2: token without visible text"),
+            ("replacement-character", (" \ufffd fragment",), "event 2: token without visible text"),
+            ("merged-events", (), "raw TEXT event count does not match generated tokens"),
+        ):
+            generated = len(inserted) + 2 if inserted else 3
+            terminal = {
+                **last,
+                "timings": {**last["timings"], "completion_tokens": generated},
+                "usage": {**last["usage"], "completion_tokens": generated, "total_tokens": generated + 1},
+            }
+            wire = sse_events(first, *(token(text) for text in inserted), second, terminal)
+            with self.subTest(label=label), \
+                 mock.patch.object(sse_reader.urllib.request, "urlopen", return_value=io.BytesIO(wire)), \
+                 self.assertRaisesRegex(RuntimeError, error):
+                spark_speed.sse_muse_raw("http://127.0.0.1:18080", "muse-glimmer-1.5-30b-nvfp4", "unused", generated)
+
+    def test_muse_raw_rejects_bad_choice_index_at_either_event(self):
+        import sse_reader
+
+        events = muse_wire_events("raw")
+        for position in (0, 2):
+            for bad in (None, False, 1, 0.0):
+                changed = list(events)
+                event = events[position]
+                choice = dict(event["choices"][0])
+                if bad is None:
+                    del choice["index"]
+                else:
+                    choice["index"] = bad
+                changed[position] = {**event, "choices": [choice]}
+                with self.subTest(position=position, index=bad), \
+                     mock.patch.object(sse_reader.urllib.request, "urlopen",
+                                       return_value=io.BytesIO(sse_events(*changed))), \
+                     self.assertRaisesRegex(RuntimeError, "choice.*index"):
+                    spark_speed.sse_muse_raw("http://127.0.0.1:18080", "muse-glimmer-1.5-30b-nvfp4", "unused", 2)
+
     def test_fresh_process_logs_its_first_pass_but_only_counts_the_next_two(self):
         import sse_reader  # noqa: E402
 
@@ -290,68 +362,96 @@ class TestSpeed(unittest.TestCase):
             def __exit__(self, *a):
                 return False
 
-        def make_stream(empty: bool, max_tok: int, cold=False, cached=0, short=False):
-            generated = max_tok - short
-            ct = 0 if empty else generated - 1
-            lines = []
-            if not empty:
-                text_ev = {
-                    "id": "spark-stream",
-                    "object": "chat.completion.chunk",
-                    "model": "muse",
-                    "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}],
-                }
-                lines.extend([f"data: {json.dumps(text_ev)}\n".encode("utf-8"), b"\n"])
-            last = {
-                "id": "spark-stream",
-                "object": "chat.completion.chunk",
-                "model": "muse",
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop" if empty else "length"}],
+        served_model = "muse"
+        wire = {raw: muse_wire_events("raw" if raw else "chat") for raw in (False, True)}
+
+        def make_stream(empty: bool, max_tok: int, cold=False, cached=0, short=False, *, raw=False, prompt_tokens=16):
+            generated = 0 if empty else max_tok - short
+            text, _, last = wire[raw]
+            text_line = b"data: " + json.dumps({**text, "model": served_model}).encode() + b"\n\n"
+            terminal = {
+                **last,
+                "model": served_model,
+                "choices": [{**last["choices"][0], "finish_reason": "stop" if empty else "length"}],
                 "usage": {
-                    "prompt_tokens": 16, "completion_tokens": ct, "total_tokens": 16 + ct,
+                    **last["usage"],
+                    "prompt_tokens": prompt_tokens, "completion_tokens": generated, "total_tokens": prompt_tokens + generated,
                     "prompt_tokens_details": {"cached_tokens": cached},
-                    "completion_tokens_details": {"reasoning_tokens": 0},
                 },
                 "timings": {
-                    "mode": "tp1-dflash2", "prompt_tokens": 16, "cached_prefix_tokens": cached,
+                    **last["timings"],
+                    "mode": "tp1-dflash2" if served_model == "muse" else "ds1214-tp4-switch-dspark",
+                    "prompt_tokens": prompt_tokens, "cached_prefix_tokens": cached,
                     "completion_tokens": generated,
-                    "prefill_ms": 5.0, "decode_ms": 100.0 if not empty else 0.0,
-                    "tok_per_sec": 50.0 if not empty else 0.0,
+                    "decode_ms": 100.0 if not empty else 0.0, "tok_per_sec": 50.0 if not empty else 0.0,
                     "rounds": (99 if cold else 10) if not empty else 0,
                     "avg_tok_per_round": 2.0 if not empty else 0.0,
                     "draft_ms_avg": 1.0 if not empty else 0.0, "verify_ms_avg": 2.0 if not empty else 0.0,
-                    "saguaro_hits": 0, "saguaro_misses": 0,
                 },
             }
-            lines.extend([f"data: {json.dumps(last)}\n".encode("utf-8"), b"\n", b"data: [DONE]\n", b"\n"])
-            return lines
+            return ((text_line * generated) + sse_events(terminal)).splitlines(keepends=True)
 
         seen = set()
         has_prefix = False
+        chat_tokens = 16
+        raw_requests = []
 
         def fake_urlopen(req, timeout=None):
             nonlocal has_prefix
             body = json.loads(req.data.decode("utf-8"))
+            raw = req.full_url.endswith("/v1/completions")
             if body.get("use_spec") is False:
+                self.assertFalse(raw)
                 has_prefix = False
                 return _FakeSSEResp(make_stream(empty=True, max_tok=1))
-            prompt = body["messages"][0]["content"]
+            if raw:
+                raw_requests.append(body)
+            else:
+                self.assertEqual(req.full_url, "http://127.0.0.1:18080/v1/chat/completions")
+                self.assertEqual(body["reasoning_effort"], "none")
+            prompt = body["prompt"] if raw else body["messages"][0]["content"]
             cold = prompt not in seen
             seen.add(prompt)
             cached = 8 if has_prefix else 0
             has_prefix = True
-            return _FakeSSEResp(make_stream(empty=False, max_tok=body["max_tokens"], cold=cold, cached=cached))
+            return _FakeSSEResp(make_stream(empty=False, max_tok=body["max_tokens"], cold=cold, cached=cached,
+                                            raw=raw, prompt_tokens=16 if raw else chat_tokens))
 
         with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
              mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
-             mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])), \
+             mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])) as model_info, \
              mock.patch.object(spark_speed, "host_activity", side_effect=[
                  (None, None), (None, None), ((0.1, 0.2, 0.3), 1000), ((1.1, 1.2, 1.3), 1750),
+                 *((None, None),) * 8,
              ]), \
-             mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=fake_urlopen):
-            _, warmup = spark_speed.measure("http://127.0.0.1:18080", "warmup", "b" * 40)
-            seen.clear()  # Fresh process for the first measured session.
-            _, sess = spark_speed.measure("http://127.0.0.1:18080", "base", "b" * 40)
+             mock.patch.object(sse_reader.time, "perf_counter", side_effect=itertools.count(0, 0.01)), \
+             mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=fake_urlopen), \
+             mock.patch("builtins.print"):
+            measured = []
+            for i, build in enumerate(spark_speed.ORDER):
+                seen.clear()  # Fresh process for every session.
+                chat_tokens = 22 if build == "head" else 16
+                _, session = spark_speed.measure("http://127.0.0.1:18080", build, ("a" if build == "head" else "b") * 40)
+                session["server_pid"] = 100 + i
+                measured.append(session)
+            muse_request_count = len(raw_requests)
+            served_model = "deepseek-v4.1-flash-1214"
+            model_info.return_value = (served_model, 36864, ["none"])
+            _, deep = spark_speed.measure("http://127.0.0.1:18080", "base", "b" * 40)
+        self.assertEqual(len(raw_requests), muse_request_count)
+        self.assertEqual(deep["samples"][0]["prompt_sha256"],
+                         hashlib.sha256(spark_speed.WORKLOADS[0][1].encode()).hexdigest())
+        served_model = "muse"
+        warmup, sess = measured[:2]
+        self.check("passed", "", measured)
+        golden = (ROOT / "scripts" / "fixtures" / "muse_speed_prompt.txt").read_bytes()
+        first = raw_requests[0]
+        self.assertEqual(first["prompt"].encode(), golden)
+        self.assertEqual(sess["samples"][0]["prompt_sha256"], hashlib.sha256(golden).hexdigest())
+        self.assertEqual({key: first[key] for key in ("add_special_tokens", "use_spec", "temperature", "top_p",
+                                                       "ignore_eos", "stream", "max_tokens")},
+                         {"add_special_tokens": False, "use_spec": True, "temperature": 0.0, "top_p": 1.0,
+                          "ignore_eos": False, "stream": True, "max_tokens": 256})
         self.assertEqual(warmup["samples"], [])
         names = [name for name, _, _ in spark_speed.WORKLOADS]
         self.assertEqual(warmup["warmup_workloads"], names * spark_speed.WARMUP_ROUNDS)
@@ -363,7 +463,7 @@ class TestSpeed(unittest.TestCase):
         self.assertEqual(
             [(s["workload"], s["rounds"], s["cached_prefix_tokens"], s["completion_tokens"], s["generated_tokens"])
              for s in sess["samples"]],
-            [(name, 10, 8 if i else 0, 255, 256) for _ in range(2) for i, name in enumerate(names)],
+            [(name, 10, 8 if i else 0, 256, 256) for _ in range(2) for i, name in enumerate(names)],
         )
         # A measured workload returning empty completion must still fail.
         def invalid_workload(kind):
@@ -371,13 +471,14 @@ class TestSpeed(unittest.TestCase):
                 body = json.loads(req.data.decode("utf-8"))
                 reset = body.get("use_spec") is False
                 return _FakeSSEResp(make_stream(empty=reset or kind == "empty", max_tok=body["max_tokens"],
+                                                raw=req.full_url.endswith("/v1/completions"),
                                                 short=not reset and kind == "short"))
             return fake
         with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
              mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
              mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])), \
              mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=invalid_workload("empty")):
-            with self.assertRaisesRegex(RuntimeError, "no visible content tokens received"):
+            with self.assertRaisesRegex(ci_gate.GateError, "head pass 0 code_python: .*no visible content tokens received"):
                 spark_speed.measure("http://127.0.0.1:18080", "head", "a" * 40)
         with mock.patch.object(spark_speed, "server_pid", return_value=os.getpid()), \
              mock.patch.object(spark_speed, "get_health", return_value={"model": "muse", "tp_size": 1}), \
@@ -386,6 +487,51 @@ class TestSpeed(unittest.TestCase):
             for build in ("warmup", "head"):
                 with self.subTest(build=build), self.assertRaisesRegex(ci_gate.GateError, "generated 255/256"):
                     spark_speed.measure("http://127.0.0.1:18080", build, "a" * 40)
+
+        # Raw transport must not silently accept chat-shaped events.
+        lines = make_stream(False, 256)
+        with mock.patch.object(sse_reader.urllib.request, "urlopen", return_value=_FakeSSEResp(lines)):
+            with self.assertRaisesRegex(RuntimeError, r"event.object must be 'text_completion'"):
+                spark_speed.sse_muse_raw("http://127.0.0.1:18080", "muse", "framed", 256)
+
+    def test_muse_transport_parity_compares_all_passes_and_rejects_changes(self):
+        for mismatch in (None, "answer", "control"):
+            seen = []
+
+            def request(transport, budget):
+                seen.append(transport)
+                if transport == "raw" and mismatch == "control":
+                    raise RuntimeError("event 2: token without visible text: control token or incomplete character")
+                return {
+                    "prompt_tokens": 16, "completion_tokens": budget, "finish_reason": "length",
+                    "timings": {"completion_tokens": budget, "cached_prefix_tokens": 12, "rounds": 44},
+                    "_text": "candidate" if transport == "raw" and mismatch == "answer" else "reference",
+                    "decode_tps": 50.0,
+                }
+
+            with self.subTest(mismatch=mismatch), \
+                 mock.patch.object(spark_speed, "detect_model_info", return_value=("muse", 36864, ["none"])), \
+                 mock.patch.object(spark_speed, "server_pid", return_value=1234), \
+                 mock.patch.object(spark_speed, "reset_cache", side_effect=lambda *_: seen.append("reset")), \
+                 mock.patch.object(spark_speed, "speed_chat", side_effect=lambda *_args: request("chat", _args[-1])), \
+                 mock.patch.object(spark_speed, "sse_muse_raw", side_effect=lambda *_args: request("raw", _args[-1])), \
+                 mock.patch.object(sys, "argv", ["spark_speed.py", "muse-parity", "--url", "http://127.0.0.1"]), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO) as stdout, \
+                 mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                self.assertEqual(spark_speed.main(), int(mismatch is not None))
+            expected = [step for mode in ("chat", "raw", "raw", "chat")
+                        for step in ["reset"] + [mode] * len(spark_speed.WORKLOADS)]
+            if mismatch == "control":
+                self.assertEqual(seen, expected[:len(spark_speed.WORKLOADS) + 3])
+                self.assertIn("FAIL: raw code_python: event 2: token without visible text", stderr.getvalue())
+            elif mismatch == "answer":
+                self.assertEqual(seen, expected)
+                self.assertIn("FAIL: raw code_python answer_sha256", stderr.getvalue())
+            else:
+                self.assertEqual(seen, expected)
+                self.assertIn("PASS: Muse chat and raw speed workloads match", stdout.getvalue())
+            self.assertNotIn("candidate", stdout.getvalue() + stderr.getvalue())
+            self.assertNotIn("reference", stdout.getvalue() + stderr.getvalue())
 
     def test_spark_speed_strict_health_and_detect_model_info(self):
         import sse_reader  # noqa: E402

@@ -4,6 +4,7 @@
   run      1 Spark: run a throwaway base session, then measure separate base, head, head, base sessions.
   measure  Append one session of a server you started yourself (2 or 4 Sparks) to a measurement file.
   compare  Decide from a measurement file. scripts/ci_spark.sh --speed-file does the same for its speed gate.
+  muse-parity  Check raw/chat equivalence on one unchanged Muse base server, without comparing speed.
 
 Tokens per second is rounds per second times tokens per round. Tokens per round depends on the exact
 numerics: the same prompt after another cached prefix can need 80 rounds instead of 60. Therefore each
@@ -25,9 +26,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "bench"), str(ROOT / "scripts")]
-from ci_gate import DEFAULT_MAX_DROP_PCT, GateError, check_generation, check_reply, check_server, git, load_profiles  # noqa: E402
+from ci_gate import (DEFAULT_MAX_DROP_PCT, GateError, check_generation, check_reply, check_server,  # noqa: E402
+                     git, load_profiles, model_family)
 from ds1214_head_to_head import WORKLOADS, sse_chat  # noqa: E402
-from sse_reader import detect_model_info, http_open, loads_strict_json, strict_json_error_kind  # noqa: E402
+from sse_reader import detect_model_info, http_open, loads_strict_json, read_sse_stream, strict_json_error_kind  # noqa: E402
 
 ORDER = ("warmup", "base", "head", "head", "base")
 ROUNDS = 2
@@ -89,10 +91,100 @@ def get_health(url):
     return data
 
 
+def muse_speed_prompt(user_text):
+    """Freeze the legacy Muse thinking-off framing for the speed gate, not the live chat API."""
+    return (
+        "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\n"
+        "Reasoning strength: 0.\n\nUse the appropriate recipient for each message:\n\n"
+        '- "self": private reasoning and tool planning.\n- "user": final response to the user.\n\n'
+        '# Valid recipients: "self", "user".<|eot|><|start|>user<|message|>'
+        + user_text.replace("<|", "< |")
+        + "<|eot|><|start|>assistant to=user<|message|>"
+    )
+
+
+def sse_muse_raw(url, model, prompt, max_tokens):
+    # Match the thinking-off chat GenerateJob. The prompt already includes the special tokens.
+    body = {
+        "model": model, "prompt": prompt, "add_special_tokens": False, "max_tokens": max_tokens,
+        "temperature": 0.0, "top_p": 1.0, "use_spec": True, "ignore_eos": False, "stream": True,
+    }
+    path = "/v1/completions"
+    req = urllib.request.Request(
+        url.rstrip("/") + path, data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    t0 = time.perf_counter()
+    with http_open(req, timeout=300, ctx=path) as resp:
+        return read_sse_stream(resp, model=model, max_tokens=max_tokens, t0=t0, raw_completion=True)
+
+
+def speed_chat(url, model, prompt, max_tokens):
+    return sse_chat(url, model, [{"role": "user", "content": prompt}], max_tokens,
+                    extra={"reasoning_effort": "none"})
+
+
+def reset_cache(url, model):
+    # With one token and no drafts, both builds use plain AR and invalidate the prefix cache.
+    reset = sse_chat(
+        url, model, [{"role": "user", "content": "Say hello."}], 1,
+        extra={"reasoning_effort": "none", "use_spec": False}, allow_empty_completion=True,
+    )
+    check_reply(reset, 1)
+
+
+def muse_transport_parity(url):
+    """Compare four alternating passes on one base server, with the normal reset before each pass."""
+    model = detect_model_info(url)[0]
+    if model_family(model) != "muse":
+        raise GateError("muse-parity needs a Muse base server")
+    pid = server_pid()
+    reference = {}
+    mismatches = []
+    for transport in ("chat", "raw", "raw", "chat"):
+        reset_cache(url, model)
+        for name, text, budget in WORKLOADS:
+            if transport == "chat":
+                reply = speed_chat(url, model, text, budget)
+            else:
+                try:
+                    reply = sse_muse_raw(url, model, muse_speed_prompt(text), budget)
+                except RuntimeError as exc:
+                    raise GateError(f"raw {name}: {exc}") from None
+            check_reply(reply, budget)
+            if server_pid() != pid:
+                raise GateError("the server changed during the parity check")
+            timings = reply["timings"]
+            sample = {
+                "prompt_tokens": reply["prompt_tokens"],
+                "generated_tokens": timings["completion_tokens"],
+                "completion_tokens": reply["completion_tokens"],
+                "cached_prefix_tokens": timings["cached_prefix_tokens"],
+                "rounds": timings["rounds"],
+                "finish_reason": reply["finish_reason"],
+                "answer_sha256": hashlib.sha256(reply["_text"].encode("utf-8")).hexdigest(),
+            }
+            if sample["rounds"] <= 0:
+                raise GateError(f"{transport} {name}: no decode rounds")
+            expected = reference.setdefault(name, sample)
+            for key, value in sample.items():
+                if value != expected[key]:
+                    mismatches.append(f"{transport} {name} {key}: {value} != {expected[key]}")
+            print(f"{transport} {name}: {sample}; {reply['decode_tps']} tok/s", flush=True)
+    if mismatches:
+        raise GateError("; ".join(mismatches))
+
+
 def measure(url, build, commit):
     pid = server_pid()
     health = get_health(url)
     model = detect_model_info(url)[0]
+    muse = model_family(model) == "muse"
+    request = sse_muse_raw if muse else speed_chat
+    workloads = []
+    for name, text, budget in WORKLOADS:
+        prompt = muse_speed_prompt(text) if muse else text
+        workloads.append((name, prompt, budget, hashlib.sha256(prompt.encode("utf-8")).hexdigest()))
     session = {
         "build": build,
         "commit": commit,
@@ -112,18 +204,12 @@ def measure(url, build, commit):
     else:
         session["warmup_samples"] = []
     for pass_no in range(WARMUP_ROUNDS if thermal else ROUNDS + 1):
-        # A plain AR request clears the prefix cache. Start each pass the
-        # same way: the process warm-up and both measured passes get the same cache setup.
-        reset = sse_chat(
-            url, model, [{"role": "user", "content": "Say hello."}], 1,
-            extra={"reasoning_effort": "none", "use_spec": False}, allow_empty_completion=True,
-        )
-        check_reply(reset, 1)
-        for name, prompt, max_tokens in WORKLOADS:
-            r = sse_chat(
-                url, model, [{"role": "user", "content": prompt}], max_tokens,
-                extra={"reasoning_effort": "none"},
-            )
+        reset_cache(url, model)
+        for name, prompt, max_tokens, prompt_sha256 in workloads:
+            try:
+                r = request(url, model, prompt, max_tokens)
+            except RuntimeError as exc:
+                raise GateError(f"{build} pass {pass_no} {name}: {exc}") from None
             t = r["timings"]
             check_reply(r, max_tokens)
             if server_pid() != pid:
@@ -134,7 +220,7 @@ def measure(url, build, commit):
             rounds = t["rounds"]
             sample = {
                 "workload": name,
-                "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+                "prompt_sha256": prompt_sha256,
                 "prompt_tokens": r["prompt_tokens"],
                 "completion_tokens": r["completion_tokens"],
                 "generated_tokens": t["completion_tokens"],
@@ -356,8 +442,14 @@ def main():
     p.add_argument("--scope", help="gate mode: the JSON of 'ci_gate.py scope'; prints one line for the gate list")
     p.add_argument("--commit", help="gate mode: the PR head")
     p.add_argument("--profile", help="gate mode: the profile of the running server")
+    p = sub.add_parser("muse-parity", help="compare old chat and raw speed requests on the same Muse base build")
+    p.add_argument("--url", required=True)
     a = ap.parse_args()
     try:
+        if a.cmd == "muse-parity":
+            muse_transport_parity(a.url)
+            print("PASS: Muse chat and raw speed workloads match")
+            return 0
         if a.cmd == "measure":
             sessions = load(a.out) if Path(a.out).exists() else []
             builds = tuple(s["build"] for s in sessions) + (a.build,)
@@ -383,6 +475,9 @@ def main():
         print(f"{status}: {detail}")
         return 0 if status == "passed" else 1
     except (GateError, OSError, subprocess.CalledProcessError, KeyError, TypeError, RuntimeError) as e:
+        if a.cmd == "muse-parity":
+            print(f"FAIL: {e}", file=sys.stderr)
+            return 1
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
 
