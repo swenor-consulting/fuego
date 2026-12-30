@@ -12,7 +12,7 @@ Correctness work comes first. Video is the first native media target; the first 
 
 ### Recommended LLM setups
 
-The [Spark tier file](../spark-tiers.toml) owns the recommendations and Spark gate profiles.
+The [Spark tier file](../spark-tiers.toml) owns the recommendations and Spark gate profiles. See the [README](../README.md#pick-your-sparks) for the corresponding measurements and the [review policy](../.github/review-policy.md#required-ci) for when each profile runs.
 
 | Sparks | Recommended setup | Crate | Profile | Status |
 | --- | --- | --- | --- | --- |

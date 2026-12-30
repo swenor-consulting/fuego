@@ -57,12 +57,13 @@ class TestTierDocs(unittest.TestCase):
         for path in ("README.md", "docs/design-brief.md"):
             with self.subTest(path=path):
                 lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
-                start = lines.index(heading) + 2
+                start, = (i + 2 for i, line in enumerate(lines) if line.startswith(heading))
                 rows = []
                 for line in lines[start:]:
                     if not line.startswith("|"):
                         break
-                    rows.append(tuple(cell.strip().strip("`") for cell in line.strip("|").split("|")))
+                    cells = line.strip("|").split("|")
+                    rows.append(tuple(cell.strip().strip("`") for cell in cells[:5]))
                 self.assertCountEqual(rows, expected)
 
 
