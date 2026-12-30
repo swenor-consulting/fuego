@@ -176,15 +176,15 @@ def run(args, clock, sweep, sizes):
                         reasoning_effort=args.reasoning_effort, max_reasoning_tokens=max_reasoning_tokens,
                         **sampling_kwargs)
 
+    if sampling:
+        namespace, sweep["cache_salt_check"] = check_cache_salt(args.url, model)
+
     # Warmup (unmeasured; may end without visible text)
     _ = sse_chat(
         args.url, model, [{"role": "user", "content": "Say ready in one word."}],
         max_tokens=8, reasoning_effort="none", allow_empty_completion=True,
         cache_salt=uuid4().hex if sampling else None,
     )
-
-    if sampling:
-        namespace, sweep["cache_salt_check"] = check_cache_salt(args.url, model)
 
     sweep.update({
         "setup": args.setup,

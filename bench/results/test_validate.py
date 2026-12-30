@@ -904,7 +904,7 @@ class TestArtifactClaims(unittest.TestCase):
         # Fresh prompt_tokens out of +/- 32 range
         check_variant_speed_mutation("sp_pt", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].__setitem__("prompt_tokens", 100), "fresh prompt_tokens 100 outside 1024")
         # Fresh cached_prefix_tokens invalid (500)
-        check_variant_speed_mutation("sp_fresh_ct", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].__setitem__("cached_prefix_tokens", 500), "fresh cached_prefix_tokens must be 0 or 68")
+        check_variant_speed_mutation("sp_fresh_ct", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].__setitem__("cached_prefix_tokens", 500), "fresh cached_prefix_tokens must be 0,")
         # Followup cached_prefix_tokens exceeding the earlier conversation (while still < pt) must fail
         def bad_fup_gt_earlier(sp, q, art):
             fr = art["context_sweep"]["sizes"]["1024"]["fresh"][0]

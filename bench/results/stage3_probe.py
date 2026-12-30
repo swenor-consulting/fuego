@@ -38,6 +38,7 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
     wait_ms = 0
     holds_after = []
     overrun_seed = None
+    warm_seed = None
     cache_behavior = "honor"
     previous_probe = None
     eviction_after = None
@@ -109,8 +110,8 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
                     previous_probe = None
             elif cache_behavior == "interrupted" and seed in (101, 1001):
                 cached = 70
-            elif use_wait and seed in (102, 202, 301, 1002, 14000):
-                cached = 68  # Muse may report its built-in shared prefix on a cold request.
+            elif use_wait and seed is not None and seed == warm_seed:
+                cached = 68
             budget = body["max_tokens"] + body.get("max_reasoning_tokens", 0)
             ct = body["max_tokens"] if seed is None else 100 + seed % 10
             rt = 0 if seed is None else 25
@@ -199,6 +200,10 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
                 maintenance = [row for row in unmeasured if not row.get("ignore_eos")]
                 test.assertEqual(len(probes), 18)
                 test.assertEqual(len(maintenance), 14)  # Two warmups, three calibrations, nine resets.
+                for i, row in enumerate(unmeasured):
+                    if row["messages"][0]["content"].startswith(("Say hello", "Say ready")):
+                        test.assertTrue(all(preflight.get("ignore_eos") for preflight in unmeasured[i - 9:i]))
+                        test.assertGreaterEqual(i, 9)
                 test.assertTrue(all("cache_salt" in row for row in maintenance), "unsalted maintenance")
                 extra_salts = {row["cache_salt"] for row in maintenance}
                 test.assertEqual(len(extra_salts), len(maintenance))
@@ -284,6 +289,22 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
                     test.assertEqual([body["seed"] for body in requests[at:] if "seed" in body], [seed])
                     del requests[at:]
             cache_behavior = "honor"
+            if use_wait:
+                for main, args, seed in (
+                    (head.main, head_args, 102), (head.main, head_args, 202), (head.main, head_args, 301),
+                    (context.main, context_args, 1002), (head.main, head_args, 14000),
+                ):
+                    with test.subTest(case="68 warm runner tokens", seed=seed):
+                        at = len(requests)
+                        out = tmp / f"warm-{seed}.json"
+                        warm_seed = seed
+                        try:
+                            with test.assertRaisesRegex(RuntimeError, rf"cold trial seed={seed}: .*cached_prefix_tokens=68"):
+                                invoke(main, args, out)
+                            test.assertFalse(out.exists())
+                        finally:
+                            warm_seed = None
+                            del requests[at:]
             with test.subTest(case="duplicate concurrency levels"):
                 at = len(requests)
                 out = tmp / "duplicate-concurrency.json"
@@ -357,13 +378,13 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
     for artifact in (speed, speed["context_sweep"]):
         test.assertEqual(artifact["cache_salt_check"],
                          {"rounds": [{"prompt_tokens": 256, "first": 0, "same_salt": 120, "different_salt": 0}] * 3})
-    test.assertEqual(speed["concurrency"]["4"]["trials"][0]["cached_prefix_tokens"], 68 if use_wait else 0)
+    test.assertEqual(speed["concurrency"]["4"]["trials"][0]["cached_prefix_tokens"], 0)
     h2h.write_text(combined)
     test.assertEqual(speed["short_answer_count"], 1)
     test.assertIsNone(speed["avg_decode_tps"])
     test.assertIn("1/5 short answers", log.getvalue())
     test.assertIsNone(speed["prefix_cache"]["speedup_x"])
-    test.assertEqual(speed["prefix_cache"]["turn1_cached_tokens"], 68 if use_wait else 0)
+    test.assertEqual(speed["prefix_cache"]["turn1_cached_tokens"], 0)
     test.assertIsNone(speed["prefill"]["512"]["decode_tps"])
     test.assertGreater(speed["prefill"]["512"]["ttft_ms"], 0)
     test.assertEqual(speed["concurrency"]["4"]["agg_tps"], 0)
@@ -410,6 +431,28 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
             validate.check_speed_run(summary, speed, profile, effort, REVISION, "loopback")
 
         validate_run()
+        if use_wait:
+            prefill = speed["prefill"]["1024"]
+            # Keep the prefill rate internally consistent so only the cold requirement can fail.
+            original_rate = prefill["prefill_tps"]
+            for row, key, location in (
+                (speed["workloads"]["chat_tech"]["timings"], "cached_prefix_tokens", r"workloads\.chat_tech"),
+                (prefill, "cached_prefix_tokens", r"prefill\.1024"),
+                (speed["prefix_cache"], "turn1_cached_tokens", r"prefix_cache"),
+                (sizes["1024"]["fresh"][0], "cached_prefix_tokens", r"fresh\[0\]"),
+                (speed["concurrency"]["4"]["trials"][0], "cached_prefix_tokens", r"concurrency\.4\.trials\[0\]"),
+            ):
+                with test.subTest(case="68 warm registry tokens", location=location):
+                    row[key] = 68
+                    if row is prefill:
+                        prefill["prefill_tps"] = (prefill["prompt_tokens"] - 68) * 1000 / prefill["prefill_ms"]
+                    try:
+                        with test.assertRaisesRegex(ValueError, location + r".*cached.*0"):
+                            validate_run()
+                    finally:
+                        row[key] = 0
+                        if row is prefill:
+                            prefill["prefill_tps"] = original_rate
         for artifact, required in ((speed, 1), (speed["context_sweep"], 4)):
             with test.subTest(stage_count=required):
                 artifact.pop("short_answer_count")

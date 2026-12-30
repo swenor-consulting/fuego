@@ -127,6 +127,9 @@ def run(args, clock, results):
                                 allow_short_answer=allow_short_answer)
         return sse_chat(args.url, model, messages, budget, extra=workload_extra, api_key=api_key)
 
+    if sampling:
+        namespace, results["cache_salt_check"] = check_cache_salt(args.url, model, api_key=api_key)
+
     # Warmup (short 16-tok request so CUDA graphs & caches are warm; unmeasured, may end without visible text)
     warmup_extra = {"reasoning_effort": "none"}
     if sampling:
@@ -135,9 +138,6 @@ def run(args, clock, results):
         args.url, model, [{"role": "user", "content": "Say hello in five words."}], 16,
         extra=warmup_extra, api_key=api_key, allow_empty_completion=True,
     )
-
-    if sampling:
-        namespace, results["cache_salt_check"] = check_cache_salt(args.url, model, api_key=api_key)
 
     results.update({
         "label": args.label,
@@ -197,7 +197,7 @@ def run(args, clock, results):
         print(f"  >>> 5-Workload Mean Decode: {results['avg_decode_tps']:.2f} tok/s", flush=True)
 
     # 2. Cold Prefill (512, 1024, 2048, 4096 approx tokens, distinct leading digit per length!)
-    allowed_cold_cached = cold_cache_counts(model.startswith("muse"))
+    allowed_cold_cached = cold_cache_counts(model.startswith("muse"), isolated=bool(sampling))
     for target_len in [512, 1024, 2048, 4096]:
         if clock is not None:
             clock.before(f"prefill-{target_len}")

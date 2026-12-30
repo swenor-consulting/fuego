@@ -1015,7 +1015,7 @@ def check_sampled_trial(row, budget, seed, model_k, ctx, min_visible=1):
         check_decode_timing(total, ttft, ct, rate, ctx)
 
 
-def check_context_sweep_fresh_trials(trials, sz: int, ctx: str, is_ready: bool, eff=None, model_k=None, cs_mrt=None, seen_pids=None):
+def check_context_sweep_fresh_trials(trials, sz: int, ctx: str, is_ready: bool, eff=None, model_k=None, cs_mrt=None, seen_pids=None, *, isolated=False):
     """Validate the 3 fresh context-sweep trials for one size. Shared by Stage 3 and Stage 4 anchor checks."""
     req(isinstance(trials, list) and len(trials) == 3, f"{ctx}: expected 3 trials")
     if seen_pids is None:
@@ -1045,7 +1045,7 @@ def check_context_sweep_fresh_trials(trials, sz: int, ctx: str, is_ready: bool, 
             ct = tr.get("cached_prefix_tokens")
             req(type(ct) is int and 0 <= ct < pt, f"{tctx}: invalid cached_prefix_tokens {ct!r}")
             req(abs(pt - sz) <= 32, f"{tctx}: fresh prompt_tokens {pt} outside {sz}+/-32")
-            fresh_cache_counts = cold_cache_counts(model_k == "muse")
+            fresh_cache_counts = cold_cache_counts(model_k == "muse", isolated=isolated)
             req(ct in fresh_cache_counts,
                 f"{tctx}: fresh cached_prefix_tokens must be {' or '.join(map(str, fresh_cache_counts))}, got {ct!r}")
             if not sampled:
@@ -1108,6 +1108,7 @@ def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=Non
         check_context_sweep_fresh_trials(
             fresh_list, sz, f"{ctx}.context_sweep.{sz_k}.fresh",
             is_ready=is_ready, eff=eff, model_k=model_k, cs_mrt=cs_mrt, seen_pids=seen_pids,
+            isolated=sampled and cs.get("speed_protocol_version") == SPEED_PROTOCOL_VERSION,
         )
         trials = entry.get("followup")
         req(isinstance(trials, list) and len(trials) == 3, f"{ctx}.context_sweep.{sz_k}.followup: expected 3 trials")
@@ -1351,7 +1352,7 @@ def check_speed_run(sp_entry, sp_art, profile_key, effort, rev, ctx, is_legacy_p
     model_k, _, topo_k = PROFILES[profile_key]
     sampled = effort != "none"
     isolated = sampled and sp_art.get("speed_protocol_version") == SPEED_PROTOCOL_VERSION
-    allowed_cold_cached = cold_cache_counts(model_k == "muse")
+    allowed_cold_cached = cold_cache_counts(model_k == "muse", isolated=isolated)
     cold_cache_description = " or ".join(map(str, allowed_cold_cached))
     expected_model = {"muse": "muse-glimmer-1.5-30b-nvfp4", "deep": "deepseek-v4.1-flash"}[model_k]
     sp_fields = set(sp_entry) - {"model", "sparks", "topology", "source"}

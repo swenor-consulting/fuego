@@ -195,8 +195,8 @@ def sampled_metadata(effort: str) -> dict:
 MUSE_COLD_CACHED_TOKENS = 68
 
 
-def cold_cache_counts(is_muse: bool) -> tuple[int, ...]:
-    return (0, MUSE_COLD_CACHED_TOKENS) if is_muse else (0,)
+def cold_cache_counts(is_muse: bool, *, isolated: bool = False) -> tuple[int, ...]:
+    return (0, MUSE_COLD_CACHED_TOKENS) if is_muse and not isolated else (0,)
 
 
 _CACHE_SALT_CHECK_LOCATIONS = ("Kitchen shelves", "Pantry cabinets", "Storeroom racks")
@@ -261,7 +261,7 @@ def sampled_chat(url, model, messages, max_tokens, *, extra, decoding, seed, clo
     print(f"[stage3 trial seed={seed}] start_utc_ms={start} end_utc_ms={end} mode={result['timings']['mode']}", flush=True)
     if len(messages) == 1:
         cached = result["timings"]["cached_prefix_tokens"]
-        if cached not in cold_cache_counts(model.startswith("muse")):
+        if cached != 0:
             raise RuntimeError(f"Stage 3 cold trial seed={seed}: unexpected cached_prefix_tokens={cached}")
     result.update(seed=seed, start_utc_ms=start, end_utc_ms=end)
     result["generated_tokens"] = result["timings"]["completion_tokens"]
