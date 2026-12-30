@@ -599,9 +599,6 @@ impl BlockCase {
         let limits = case_limits(layer, limits)?;
         let limits_vs_fp32 = case_limits(layer, limits_vs_fp32)
             .map_err(|error| format!("FP32 limits: {error}"))?;
-        if limits.is_none() && limits_vs_fp32.is_some() {
-            return Err("FP32 limits also require independent BF16 A limits".into());
-        }
         let pack = pack.resolve(&directory)?;
         let pack_manifest = pack_manifest.resolve(&directory)?;
         let references = open_references([bf16_a, bf16_b_math, fp32], &directory, rows, layer)?;
@@ -699,7 +696,11 @@ impl BlockCase {
 
     fn comparison_results(&self) -> Result<([Option<TapResult>; TAP_COUNT], Verdicts), String> {
         let mut results = [None; TAP_COUNT];
-        let mut verdicts = Verdicts::default();
+        let mut verdicts = Verdicts {
+            both_limits_configured: self.limits.is_some() && self.limits_vs_fp32.is_some(),
+            first_over_limit: None,
+            first_over_limit_vs_fp32: None,
+        };
         for tap in Tap::ORDER.into_iter().filter(|tap| tap.applies(self.layer)) {
             let not_visible = tap.fusion();
             let index = tap as usize;
@@ -737,25 +738,28 @@ impl BlockCase {
     }
 
     fn policy(&self) -> &'static str {
-        if self.limits_vs_fp32.is_some() {
-            "BF16 A and FP32 limits configured"
-        } else if self.limits.is_some() {
-            "limits configured"
-        } else {
-            "measure-only"
+        match (self.limits.is_some(), self.limits_vs_fp32.is_some()) {
+            (true, true) => "BF16 A and FP32 limits configured",
+            (true, false) => "limits configured",
+            (false, true) => "FP32 limits configured",
+            (false, false) => "measure-only",
         }
     }
 
     pub fn report(&self, mut out: impl Write, mode: &str) -> Result<Verdicts, String> {
         let (results, verdicts) = self.comparison_results()?;
         let mut write = || -> std::io::Result<()> {
-            writeln!(
+            write!(
                 out,
                 "block L{:02} rows={} mode={mode} ({})",
                 self.layer,
                 self.rows,
                 self.policy()
             )?;
+            if verdicts.status() == CheckStatus::Measurement {
+                write!(out, "; {MEASUREMENT}")?;
+            }
+            writeln!(out)?;
             for result in results.iter().flatten() {
                 let tap = result.tap;
                 write!(out, "{}: ", tap.name())?;
@@ -831,6 +835,7 @@ impl BlockCase {
             rows: self.rows,
             mode,
             policy: self.policy(),
+            status: (verdicts.status() == CheckStatus::Measurement).then_some(MEASUREMENT),
             case_sha256,
             bf16_a_sha256: &a.sha256,
             bf16_b_math_sha256: &math.sha256,
@@ -852,22 +857,44 @@ impl BlockCase {
 const FP32_LIMIT_POLICY: &str =
     "Rule 2 was fixed after seeing the development values, before input 3 was available.";
 
+/// Completed comparisons, with their `check-block` exit codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum CheckStatus {
+    Pass = 0,
+    Over = 1,
+    Measurement = 3,
+}
+
+const MEASUREMENT: &str = "measured, not a proof";
+
 /// The first tap that exceeded each independent limit set, in pipeline order.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Verdicts {
+    both_limits_configured: bool,
     pub first_over_limit: Option<Tap>,
     pub first_over_limit_vs_fp32: Option<Tap>,
 }
 
 impl Verdicts {
-    pub fn require_pass(self, mode: &str) -> Result<(), String> {
+    pub fn status(self) -> CheckStatus {
+        if self.first_over_limit.is_some() || self.first_over_limit_vs_fp32.is_some() {
+            CheckStatus::Over
+        } else if self.both_limits_configured {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Measurement
+        }
+    }
+
+    pub fn over_limit_message(self, mode: &str) -> Option<String> {
         let a = self.first_over_limit.map(Tap::name);
         let fp32 = self.first_over_limit_vs_fp32.map(Tap::name);
         match (a, fp32) {
-            (None, None) => Ok(()),
-            (Some(a), None) => Err(format!("{mode}: rule 1 (BF16 A) first tap over limit: {a}")),
-            (None, Some(fp32)) => Err(format!("{mode}: rule 2 (FP32) first tap over limit: {fp32}")),
-            (Some(a), Some(fp32)) => Err(format!(
+            (None, None) => None,
+            (Some(a), None) => Some(format!("{mode}: rule 1 (BF16 A) first tap over limit: {a}")),
+            (None, Some(fp32)) => Some(format!("{mode}: rule 2 (FP32) first tap over limit: {fp32}")),
+            (Some(a), Some(fp32)) => Some(format!(
                 "{mode}: rule 1 (BF16 A) first tap over limit: {a}; rule 2 (FP32) first tap over limit: {fp32}"
             )),
         }
@@ -1308,6 +1335,9 @@ struct JsonReport<'a> {
     rows: usize,
     mode: &'a str,
     policy: &'static str,
+    // Preserve the receipt schema consumed by the sealed dual-rule gate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'static str>,
     case_sha256: &'a str,
     bf16_a_sha256: &'a str,
     bf16_b_math_sha256: &'a str,

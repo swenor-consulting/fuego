@@ -13,7 +13,7 @@
 //! Four-rank commands read the RDMA topology file named by `FUEGO_MAGI2_RING`.
 
 use fuego_magi2::{
-    check::{open_verified, BlockCase, Tap},
+    check::{open_verified, BlockCase, CheckStatus, Tap},
     config::*,
     cuda_ffi::*,
     engine::{Magi2Engine, SeqContext},
@@ -94,7 +94,7 @@ fn load_checked_block(case: &BlockCase, command: &str) -> Result<ResidentWeights
     ResidentWeights::load_pack(pack, manifest, Some(case.layer))
 }
 
-fn cmd_check_block(args: &[String]) -> Result<(), String> {
+fn cmd_check_block(args: &[String]) -> Result<CheckStatus, String> {
     if args.len() < 2 {
         return Err("Usage: fuego-magi2 check-block <case.json> <sha256> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8] [--json]".into());
     }
@@ -156,7 +156,11 @@ fn cmd_check_block(args: &[String]) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         case.report(&mut out, &mode)?
     };
-    verdicts.require_pass(&mode)
+    out.flush().map_err(|e| format!("write block comparison: {e}"))?;
+    if let Some(message) = verdicts.over_limit_message(&mode) {
+        eprintln!("ERROR: {message}");
+    }
+    Ok(verdicts.status())
 }
 
 fn replay_counts(modality: &[u8], rows: usize) -> ([usize; NUM_MODALITY], [usize; NUM_MODALITY]) {
@@ -493,7 +497,8 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let pack = deployment_pack(&pack, &manifest, rank, world)?;
     let listener = TcpListener::bind(bind_addr).map_err(|e| format!("rank {rank}: cannot bind configured endpoint: {e}"))?;
     println!("[rank {rank}/{world} {mode}] Connecting 4-Ring dual-rail 200 GbE RoCEv2...");
-    let ring = connect_ring4(rank, 32 * 1024 * 1024)?;
+    let mut ring = connect_ring4(rank, 32 * 1024 * 1024)?;
+    let ring_instance = fuego_magi2::serve::exchange_ring_instance(&mut ring, rank)?;
     let t0 = Instant::now();
     println!("[rank {rank}/{world} {mode}] Loading resident MAGI-2 pack...");
     let source = pack.source_checksums_sha256().to_owned();
@@ -505,7 +510,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     );
 
     let mut engine = Magi2Engine::new(weights, max_rows, ring, attn, experts)?;
-    if let Err(error) = run_daemon(&mut engine, listener, &workers, max_rows, &source) {
+    if let Err(error) = run_daemon(&mut engine, listener, &workers, max_rows, &source, ring_instance) {
         eprintln!("[rank {rank} {mode}] Stopping resident daemon: {error}");
         // A different rank can still be in a collective. Close the control
         // sockets before any possibly blocking GPU or RDMA teardown.
@@ -581,7 +586,14 @@ fn main() {
         std::process::exit(2);
     }
     let res = match args[1].as_str() {
-        "check-block" => cmd_check_block(&args[2..]),
+        "check-block" => match cmd_check_block(&args[2..]) {
+            Ok(CheckStatus::Pass) => return,
+            Ok(status) => std::process::exit(status as i32),
+            Err(error) => {
+                eprintln!("ERROR: {error}");
+                std::process::exit(2);
+            }
+        },
         "check-ring" => check_ring::run(&args[2..]),
         "time-block" => cmd_time_block(&args[2..]),
         "profile-layer" => cmd_profile_layer(&args[2..]),

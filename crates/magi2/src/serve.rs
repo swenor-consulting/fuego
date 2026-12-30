@@ -12,6 +12,7 @@ use crate::{
     cuda_ffi::DevBuf,
     engine::{Magi2Engine, SeqContext},
     frame::{read_frame, FrameSize},
+    ring_a2a::RingAllToAll,
     sampler::{step_deltas, step_times},
 };
 use serde::{Deserialize, Serialize};
@@ -274,9 +275,32 @@ fn build_modality_ctx(
     })
 }
 
-const CONTROL_VERSION: u8 = 1;
+const CONTROL_VERSION: u8 = 2;
 // Rank packs are large; a worker may reach its greeting before other ranks finish loading.
 const CONTROL_HELLO_LIMIT: Duration = Duration::from_secs(180);
+
+pub type RingInstance = [u8; 16];
+
+/// Bind the daemon to its RDMA peers before any rank starts loading weights.
+pub fn exchange_ring_instance(ring: &mut RingAllToAll, rank: usize) -> Result<RingInstance, String> {
+    let mut tag = RingInstance::default();
+    if rank == 0 {
+        // Send the reserved all-zero tag on RNG failure so peers can also fail
+        // startup, rather than leaving them in the first collective.
+        if std::fs::File::open("/dev/urandom").and_then(|mut rng| rng.read_exact(&mut tag)).is_err() {
+            tag.fill(0);
+        }
+    }
+    let mut received = [RingInstance::default(); 4];
+    let [r0, r1, r2, r3] = &mut received;
+    ring.all_to_all(&[tag.as_slice(); 4], &mut [r0, r1, r2, r3]);
+
+    let tag = received[0];
+    if tag == RingInstance::default() {
+        return Err("RDMA ring instance exchange did not receive a rank 0 tag".into());
+    }
+    Ok(tag)
+}
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -284,6 +308,7 @@ struct ControlHello<'a> {
     version: u8,
     rank: usize,
     world: usize,
+    ring_instance: RingInstance,
     source: &'a str,
     attention: &'a str,
     sol_alpha_millis: Option<u32>,
@@ -294,13 +319,15 @@ struct ControlHello<'a> {
 impl ControlHello<'_> {
     fn verify(&self, rank: usize, bytes: &[u8]) -> Result<(), String> {
         let peer: ControlHello<'_> = serde_json::from_slice(bytes)
-            .map_err(|error| format!("invalid control greeting from expected rank {rank}: {error}"))?;
+            .map_err(|_| format!("invalid control greeting from expected rank {rank}"))?;
         let difference = if peer.version != self.version {
             "protocol version"
         } else if peer.rank != rank {
             return Err(format!("expected control rank {rank}, got rank {}", peer.rank));
         } else if peer.world != self.world {
             "world size"
+        } else if peer.ring_instance != self.ring_instance {
+            "RDMA ring"
         } else if peer.source != self.source {
             "source checksum list"
         } else if peer.attention != self.attention || peer.sol_alpha_millis != self.sol_alpha_millis {
@@ -385,6 +412,7 @@ pub fn run_daemon(
     worker_addrs: &[SocketAddr],
     max_rows: usize,
     source: &str,
+    ring_instance: RingInstance,
 ) -> Result<(), String> {
     let rank = engine.weights.plan.rank;
     let world = engine.weights.plan.world_size;
@@ -392,7 +420,7 @@ pub fn run_daemon(
     let experts = engine.expert_tier().label();
     let mode = format!("attn={attention} experts={experts}");
     let local = ControlHello {
-        version: CONTROL_VERSION, rank, world, source, attention, experts, max_rows,
+        version: CONTROL_VERSION, rank, world, ring_instance, source, attention, experts, max_rows,
         sol_alpha_millis: match engine.attn_tier {
             AttentionTier::SolSparse { alpha } => Some(alpha),
             _ => None,
@@ -643,28 +671,37 @@ mod tests {
 
     fn greeting(rank: usize) -> ControlHello<'static> {
         ControlHello {
-            version: 1, rank, world: 4, source: "71c51730a7e9efc0218868cc5175ffbb61921174c916710a51589836726f42c5",
+            version: CONTROL_VERSION, rank, world: 4, ring_instance: [1; 16],
+            source: "71c51730a7e9efc0218868cc5175ffbb61921174c916710a51589836726f42c5",
             attention: "exact", sol_alpha_millis: None, experts: "exact (W4A16)", max_rows: 65_472,
         }
     }
 
     #[test]
     fn acknowledges_workers_only_when_every_endpoint_matches() {
-        for swapped in [false, true] {
+        for (different_ring, swapped_rank, expected_error) in [
+            (false, false, None),
+            (false, true, Some("expected control rank 2, got rank 3")),
+            (true, false, Some("control rank 2: RDMA ring mismatch")),
+        ] {
             let listener = listener();
             let mut peers = [connect(&listener), connect(&listener), connect(&listener)];
             let mut workers: Vec<_> = (0..3).map(|_| listener.accept().unwrap().0).collect();
             for (i, stream) in peers.iter_mut().enumerate() {
-                write_control_hello(stream, &serde_json::to_vec(&greeting(i + 1)).unwrap(), 0).unwrap();
+                let mut worker = greeting(i + 1);
+                if different_ring && i == 1 {
+                    worker.ring_instance = [2; 16];
+                }
+                write_control_hello(stream, &serde_json::to_vec(&worker).unwrap(), 0).unwrap();
             }
-            if swapped {
+            if swapped_rank {
                 workers.swap(1, 2);
             }
             let coordinator = greeting(0);
             let hello = serde_json::to_vec(&coordinator).unwrap();
             let result = verify_workers(&mut workers, &coordinator, &hello);
-            if swapped {
-                assert_eq!(result.unwrap_err(), "expected control rank 2, got rank 3");
+            if let Some(expected_error) = expected_error {
+                assert_eq!(result.unwrap_err(), expected_error);
                 drop(workers);
                 for mut peer in peers {
                     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
@@ -684,13 +721,28 @@ mod tests {
     }
 
     #[test]
+    fn greeting_from_a_different_ring_is_refused() {
+        let local = greeting(0);
+        let other_ring_worker = ControlHello { ring_instance: [2; 16], ..greeting(1) };
+        let bytes = serde_json::to_vec(&other_ring_worker).unwrap();
+        assert_eq!(local.verify(1, &bytes), Err("control rank 1: RDMA ring mismatch".into()));
+
+        let mut missing_tag = serde_json::to_value(greeting(1)).unwrap();
+        missing_tag.as_object_mut().unwrap().remove("ring_instance");
+        assert_eq!(
+            local.verify(1, &serde_json::to_vec(&missing_tag).unwrap()),
+            Err("invalid control greeting from expected rank 1".into()),
+        );
+    }
+
+    #[test]
     fn greeting_binds_all_deployment_fields() {
         let local = greeting(0);
         let mut received = greeting(1);
         let verify = |peer| local.verify(1, &serde_json::to_vec(&peer).unwrap());
         assert_eq!(verify(received), Ok(()));
         for (field, peer) in [
-            ("protocol version", ControlHello { version: 2, ..received }),
+            ("protocol version", ControlHello { version: 1, ..received }),
             ("world size", ControlHello { world: 1, ..received }),
             ("source checksum list", ControlHello { source: "different", ..received }),
             ("attention mode", ControlHello { attention: "fp8", ..received }),

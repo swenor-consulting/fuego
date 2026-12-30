@@ -140,10 +140,11 @@ With the published weights, `fuego-drama3 drama3-batch-check` must give every li
 On an exclusive DGX Spark at the exact, clean PR head, build the CUDA
 `fuego-magi2` binary and follow the [MAGI-2 checker guide](crates/magi2/README.md#check-a-captured-block).
 Run both the dense and routed-expert block checks against the operator's
-digest-pinned captures, using `--attn exact --experts exact`. Both checks must
-pass the per-tap relative and maximum limits fixed before the run. List fused
-taps that cannot be observed separately. Report the exact commit, hardware, CUDA
-version, case digests, commands and verdicts without publishing the private
+digest-pinned captures, using `--attn exact --experts exact`. Configure both
+limit sets with the per-tap relative and maximum limits fixed before the run.
+Both checks must exit 0; a measurement without both rules does not count. List
+fused taps that cannot be observed separately. Report the exact commit, hardware,
+CUDA version, case digests, commands and verdicts without publishing the private
 captures or weights.
 
 For a ring change, also compare four ranks with one for each captured block

@@ -38,6 +38,42 @@ fn time_gpu<F: FnMut()>(warmups: usize, iters: usize, mut f: F) -> f32 {
     mean_ms
 }
 
+fn alloc_filled_bytes(bytes: usize, value: u8) -> DevBuf {
+    let buf = DevBuf::alloc(bytes).unwrap();
+    check(unsafe { cudaMemset(buf.ptr, i32::from(value), buf.bytes) }, "bench input fill");
+    buf
+}
+
+// Seed the existing allocation and replicate in place from disjoint, initialized ranges.
+fn repeat_device_pattern(buf: &DevBuf, pattern: &[u8]) {
+    let mut filled = buf.bytes.min(pattern.len());
+    buf.upload(&pattern[..filled]).unwrap();
+    while filled < buf.bytes {
+        let bytes = filled.min(buf.bytes - filled);
+        buf.copy_from(filled, buf, 0, bytes).unwrap();
+        filled += bytes;
+    }
+}
+
+fn bench_activations(elements: usize) -> DevBuf {
+    let buf = DevBuf::alloc(elements * 2).unwrap();
+    // An odd period shifts the pattern between rows at the benchmark widths.
+    let pattern: [u16; 101] = std::array::from_fn(|i| {
+        f32_to_bf16((((i * 17) % 101) as f32 - 50.0) * 0.02)
+    });
+    repeat_device_pattern(&buf, bytemuck_u16(&pattern));
+    buf
+}
+
+fn bench_int4_weights(channels: usize, k: usize) -> (DevBuf, DevBuf) {
+    // Two signed INT4 values per byte: +3 in the low nibble, -2 in the high nibble.
+    let weights = alloc_filled_bytes(channels * (k / 2), 0xe3);
+    let scales = DevBuf::alloc(channels * 4).unwrap();
+    let pattern: [f32; 19] = std::array::from_fn(|i| 0.01 + i as f32 * 0.003);
+    repeat_device_pattern(&scales, bytemuck_f32(&pattern));
+    (weights, scales)
+}
+
 fn test_convrot256() {
     let rows = 64usize;
     let cols = 6144usize;
@@ -78,7 +114,7 @@ fn test_convrot256() {
 
     // Benchmark on exact 4-Spark Ulysses slice: [13437, 6144]
     let b_rows = 13437usize;
-    let b_in = DevBuf::alloc(b_rows * cols * 2).unwrap();
+    let b_in = bench_activations(b_rows * cols);
     let b_out = DevBuf::alloc(b_rows * cols * 2).unwrap();
     let ms = time_gpu(5, 20, || {
         check(
@@ -200,9 +236,7 @@ fn test_w4a16_gemm() {
 
     // 1b. MXFP8 parity check on exact same (m, n, k) input!
     let d_wfp8 = DevBuf::alloc(n * k).unwrap();
-    let s1 = vec![127u8; (n / 32) * (k / 32)];
-    let d_s1 = DevBuf::alloc(s1.len()).unwrap();
-    d_s1.upload(&s1).unwrap();
+    let d_s1 = alloc_filled_bytes((n / 32) * (k / 32), 127); // UE8M0 scale of 1.0.
     let d_ytmp = DevBuf::alloc(m * n * 2).unwrap();
     let d_ymx = DevBuf::alloc(m * n * 2).unwrap();
     check(
@@ -243,16 +277,13 @@ fn test_w4a16_gemm() {
         (1680, 4096, 512, "MoE GateUp [1680x4096x512]"),
         (1680, 512, 2048, "MoE Down [1680x512x2048]"),
     ] {
-        let bx = DevBuf::alloc(bm * bk * 2).unwrap();
-        let bw = DevBuf::alloc(bn * (bk / 2)).unwrap();
-        let bs = DevBuf::alloc(bn * 4).unwrap();
+        let bx = bench_activations(bm * bk);
+        let (bw, bs) = bench_int4_weights(bn, bk);
         let by = DevBuf::alloc(bm * bn * 2).unwrap();
         let by_tmp = DevBuf::alloc(bm * bn * 2).unwrap();
         let bw_bf16 = DevBuf::alloc(bn * bk * 2).unwrap();
         let bw_fp8 = DevBuf::alloc(bn * bk).unwrap();
-        let s_ones_vec = vec![127u8; (bn / 32) * (bk / 32)];
-        let bs_ones = DevBuf::alloc(s_ones_vec.len()).unwrap();
-        bs_ones.upload(&s_ones_vec).unwrap();
+        let bs_ones = alloc_filled_bytes((bn / 32) * (bk / 32), 127); // UE8M0 scale of 1.0.
         let ms = time_gpu(3, 10, || {
             check(
                 unsafe {
@@ -477,6 +508,30 @@ fn bytemuck_f32(s: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(s.as_ptr().cast(), s.len() * 4) }
 }
 
+fn moe_tiles(total_rows: usize, experts: usize, columns: usize) -> Vec<MoeTileDesc> {
+    let rows_per_expert = total_rows / experts;
+    let extra_rows = total_rows % experts;
+    let mut row_offset = 0;
+    let mut tiles = Vec::new();
+    for expert in 0..experts {
+        // Assign the remainder as well: the unfused activation reads every routed row.
+        let row_count = rows_per_expert + usize::from(expert < extra_rows);
+        for m_local in (0..row_count).step_by(64) {
+            for n_base in (0..columns).step_by(256) {
+                tiles.push(MoeTileDesc {
+                    expert_idx: expert as i32,
+                    row_offset: row_offset as i32,
+                    row_count: row_count as i32,
+                    m_local: m_local as i32,
+                    n_base: n_base as i32,
+                });
+            }
+        }
+        row_offset += row_count;
+    }
+    tiles
+}
+
 fn test_full_moe_head_bench() {
     // 1. Exact parity check: Fused Gate+Up+SwiGLU7+ConvRot256 vs Unfused W4A16 + swiglu7_convrot256!
     {
@@ -539,35 +594,19 @@ fn test_full_moe_head_bench() {
 
     // 2. Full realistic 1-head x 256-expert grouped MoE benchmark at Clip 1 (17,407) & Clip 2 (53,746)!
     // Multiply x4 to get exact 4-head per-Spark MoE layer time (1,024 local experts)!
-    let w_gu = DevBuf::alloc(256 * 4096 * 256).unwrap(); // 268 MB packed INT4
-    let s_gu = DevBuf::alloc(256 * 4096 * 4).unwrap();
-    let w_dn = DevBuf::alloc(256 * 512 * 1024).unwrap(); // 134 MB packed INT4
-    let s_dn = DevBuf::alloc(256 * 512 * 4).unwrap();
+    let experts = 256;
+    let (w_gu, s_gu) = bench_int4_weights(experts * 4096, 512);
+    let (w_dn, s_dn) = bench_int4_weights(experts * 512, 2048);
 
     for &(s_len, label) in &[(17407usize, "Clip1 (17,407)"), (53746usize, "Clip2 (53,746)")] {
         let total_routed = s_len * 8;
-        let x_sorted = DevBuf::alloc(total_routed * 512 * 2).unwrap();
+        let x_sorted = bench_activations(total_routed * 512);
         let pair_sorted = DevBuf::alloc(total_routed * 4096 * 2).unwrap();
         let h_sorted = DevBuf::alloc(total_routed * 2048 * 2).unwrap();
         let y_sorted = DevBuf::alloc(total_routed * 512 * 2).unwrap();
 
-        let per_e = total_routed / 256;
-        let mut tiles_up = Vec::new();
-        let mut tiles_dn = Vec::new();
-        for e in 0..256i32 {
-            let off = e * (per_e as i32);
-            let cnt = per_e as i32;
-            let mut ml = 0i32;
-            while ml < cnt {
-                for nb in (0..4096i32).step_by(256) {
-                    tiles_up.push(MoeTileDesc { expert_idx: e, row_offset: off, row_count: cnt, m_local: ml, n_base: nb });
-                }
-                for nb in (0..512i32).step_by(256) {
-                    tiles_dn.push(MoeTileDesc { expert_idx: e, row_offset: off, row_count: cnt, m_local: ml, n_base: nb });
-                }
-                ml += 64;
-            }
-        }
+        let tiles_up = moe_tiles(total_routed, experts, 4096);
+        let tiles_dn = moe_tiles(total_routed, experts, 512);
         let d_tup = DevBuf::alloc(tiles_up.len() * std::mem::size_of::<MoeTileDesc>()).unwrap();
         let d_tdn = DevBuf::alloc(tiles_dn.len() * std::mem::size_of::<MoeTileDesc>()).unwrap();
         d_tup.upload(unsafe { std::slice::from_raw_parts(tiles_up.as_ptr().cast(), tiles_up.len() * std::mem::size_of::<MoeTileDesc>()) }).unwrap();
@@ -580,18 +619,7 @@ fn test_full_moe_head_bench() {
             check(unsafe { magi2_swiglu7_convrot256(pair_sorted.ptr, h_sorted.ptr, total_routed as i32, 2048, 1, ptr::null_mut()) }, "moe act");
         });
         // Benchmark FUSED Gate+Up+SwiGLU7+ConvRot256 (ZERO pair_sorted traffic!)
-        let mut tiles_fused = Vec::new();
-        for e in 0..256i32 {
-            let off = e * (per_e as i32);
-            let cnt = per_e as i32;
-            let mut ml = 0i32;
-            while ml < cnt {
-                for nb in (0..2048i32).step_by(256) {
-                    tiles_fused.push(MoeTileDesc { expert_idx: e, row_offset: off, row_count: cnt, m_local: ml, n_base: nb });
-                }
-                ml += 64;
-            }
-        }
+        let tiles_fused = moe_tiles(total_routed, experts, 2048);
         let d_tfused = DevBuf::alloc(tiles_fused.len() * std::mem::size_of::<MoeTileDesc>()).unwrap();
         d_tfused.upload(unsafe { std::slice::from_raw_parts(tiles_fused.as_ptr().cast(), tiles_fused.len() * std::mem::size_of::<MoeTileDesc>()) }).unwrap();
         let ms_fused = time_gpu(1, 3, || {
@@ -627,4 +655,30 @@ fn main() {
     test_full_moe_head_bench();
     test_flash_attn_exact_and_sol();
     println!("=== ALL PERFORMED PARITY CHECKS PASSED ===");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::moe_tiles;
+
+    #[test]
+    fn moe_tiles_cover_every_routed_row() {
+        for rows in [17_407 * 8, 53_746 * 8] {
+            for columns in [4096, 2048, 512] {
+                let mut coverage = vec![0u16; rows];
+                for tile in moe_tiles(rows, 256, columns) {
+                    let start = (tile.row_offset + tile.m_local) as usize;
+                    let end = (tile.row_offset + tile.row_count.min(tile.m_local + 64)) as usize;
+                    let column_bit = 1u16 << (tile.n_base / 256);
+                    for mask in &mut coverage[start..end] {
+                        assert_eq!(*mask & column_bit, 0, "overlapping MoE tiles");
+                        *mask |= column_bit;
+                    }
+                }
+                let full = u16::MAX >> (16 - columns / 256);
+                let missing = coverage.iter().position(|&mask| mask != full);
+                assert_eq!(missing, None, "unwritten routed row for {rows} rows, N={columns}");
+            }
+        }
+    }
 }
