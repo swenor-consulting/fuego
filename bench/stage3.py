@@ -6,10 +6,11 @@ import re
 import time
 from pathlib import Path
 from time import monotonic, sleep
+from uuid import uuid4
 
 from sse_reader import loads_strict_json, sse_chat
 
-SPEED_PROTOCOL_VERSION = 2
+SPEED_PROTOCOL_VERSION = 3
 MIN_VISIBLE_ANSWER_TOKENS = 80
 WORKLOAD_SEEDS = dict(zip(("code_python", "code_rust", "chat_tech", "json_struct", "agentic_edit"), range(101, 106)))
 PREFILL_SEEDS = {512: 201, 1024: 202, 2048: 203, 4096: 204}
@@ -191,6 +192,30 @@ def sampled_metadata(effort: str) -> dict:
     return {"speed_protocol_version": SPEED_PROTOCOL_VERSION, "decoding": decoding_from_manifest(manifest)}
 
 
+def check_cache_salt(url, model, *, api_key=None) -> str:
+    """Check cache isolation over the same chat path as scored trials; return a fresh namespace."""
+    namespace = uuid4().hex
+    messages = [{"role": "user", "content": (
+        "Keep this inventory in order: copper kettles, linen towels, glass jars, maple trays.\n" * 24
+        + "Name one item from the inventory."
+    )}]
+    counts = []
+    for key in ("a", "a", "b"):
+        try:
+            result = sse_chat(url, model, messages, 4, extra={
+                "reasoning_effort": "none", "ignore_eos": True, "cache_salt": f"{namespace}:check:{key}",
+            }, api_key=api_key, timeout=5, allow_empty_completion=True)
+        except (RuntimeError, OSError) as exc:
+            raise RuntimeError(f"Stage 3 cache_salt preflight could not complete: {exc}") from exc
+        counts.append(result["timings"]["cached_prefix_tokens"])
+    first, same, different = counts
+    receipt = f"first={first}, same-salt={same}, different-salt={different} cached tokens"
+    if first != 0 or same <= 68 or different != 0:
+        raise RuntimeError(f"Stage 3 cache_salt preflight failed: expected a real same-salt hit and a cold different-salt request; {receipt}")
+    print(f"[stage3 cache_salt] {receipt}", flush=True)
+    return namespace
+
+
 def is_cut(finish_reason: str, generated_tokens: int, budget: int) -> bool:
     return finish_reason == "length" or generated_tokens == budget
 
@@ -212,6 +237,10 @@ def sampled_chat(url, model, messages, max_tokens, *, extra, decoding, seed, clo
         clock.intervals[seed] = (start, end)
         clock.check_request(seed, start, end)
     print(f"[stage3 trial seed={seed}] start_utc_ms={start} end_utc_ms={end} mode={result['timings']['mode']}", flush=True)
+    if len(messages) == 1:
+        cached = result["timings"]["cached_prefix_tokens"]
+        if cached != 0 and not (model.startswith("muse") and cached == 68):
+            raise RuntimeError(f"Stage 3 cold trial seed={seed}: unexpected cached_prefix_tokens={cached}")
     result.update(seed=seed, start_utc_ms=start, end_utc_ms=end)
     result["generated_tokens"] = result["timings"]["completion_tokens"]
     result["cut"] = is_cut(result["finish_reason"], result["generated_tokens"], budget)

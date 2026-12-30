@@ -1456,7 +1456,13 @@ def _mut_sampled_legacy_digest(f: FixtureEnv):
 
 
 def _mut_sampled_wrong_version(f: FixtureEnv):
-    f.speed_med_art["speed_protocol_version"] = 1
+    f.speed_med_art["speed_protocol_version"] = 2
+    f.speed_med_art["context_sweep"]["speed_protocol_version"] = 2
+    f.sync_all()
+
+
+def _mut_sampled_mixed_version(f: FixtureEnv):
+    f.speed_med_art["context_sweep"]["speed_protocol_version"] = 2
     f.sync_all()
 
 
@@ -2719,7 +2725,8 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         "sampled Stage 3 version, manifest decoding, exact per-trial seeds and non-negative `held_seconds` on both artifacts",
         [
             ("old speed digest cannot substitute for sampled evidence", _mut_sampled_legacy_digest, r"missing required keys .*speed_protocol_version"),
-            ("wrong speed protocol version", _mut_sampled_wrong_version, r"speed_protocol_version: must be 2"),
+            ("unpublished speed cannot use v2", _mut_sampled_wrong_version, r"speed_protocol_version: must be 3"),
+            ("context version cannot differ from speed", _mut_sampled_mixed_version, r"context_sweep.speed_protocol_version: must be 3"),
             ("wrong temperature", _mut_sampled_wrong_temperature, r"decoding must match the pinned quality manifest"),
             ("wrong context top_p", _mut_sampled_wrong_top_p, r"context_sweep: decoding must match the pinned quality manifest"),
             ("wrong workload seed", _mut_sampled_wrong_seed, r"seed: must be 101"),

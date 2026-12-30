@@ -940,16 +940,25 @@ def context_clock_rows(sizes):
                 yield row, ""
 
 
-def check_sampled_speed_schema(speed, effort, ctx):
+# These three published v2 files used time-varying input; preserve their measurements unchanged.
+PUBLISHED_SPEED_V2_SHAS = {
+    "3806bccd992bee4728f4f6baaec3c5133694ec38cd39785600364345c4aff60f",
+    "207ce55344f822943a86995a68d04ead821061adaa0dda6025473f6afbb7a557",
+    "9ac3bc21ddaea690489265b3b8237b40f7ee47ab8fd11343757ab3ca56f51cf7",
+}
+
+
+def check_sampled_speed_schema(speed, effort, ctx, *, verified_sha=None):
     req("void" not in speed, f"{ctx}: VOID Stage 3 artifact")
     sweep = speed.get("context_sweep")
     if isinstance(sweep, dict):
         req("void" not in sweep, f"{ctx}.context_sweep: VOID Stage 3 artifact")
     check_artifact_schema(speed, "sampled_speed", ctx)
     expected = decoding_from_manifest(load_local_protocol_manifest("quality_v1_6", effort))
+    version = 2 if verified_sha in PUBLISHED_SPEED_V2_SHAS else SPEED_PROTOCOL_VERSION
     for obj, rows, loc in ((speed, speed_clock_rows(speed), ctx),
                            (sweep, context_clock_rows(sweep["sizes"]), f"{ctx}.context_sweep")):
-        req_int(obj["speed_protocol_version"], f"{loc}.speed_protocol_version", eq=SPEED_PROTOCOL_VERSION)
+        req_int(obj["speed_protocol_version"], f"{loc}.speed_protocol_version", eq=version)
         req(obj["decoding"] == expected, f"{loc}: decoding must match the pinned quality manifest for {effort}")
         check_stage_clock(obj, rows, loc)
 
@@ -1168,7 +1177,7 @@ def check_ready_run(sp_entry, q_entry, profile_key, effort, ctx, is_variant=Fals
     sampled = effort != "none"
     if not is_legacy_pair:
         if sampled:
-            check_sampled_speed_schema(sp_art, effort, f"{ctx}.speed")
+            check_sampled_speed_schema(sp_art, effort, f"{ctx}.speed", verified_sha=sp_sha)
         else:
             check_artifact_schema(sp_art, "speed", f"{ctx}.speed")
         check_local_eval_schema(ev_art, f"{ctx}.eval")
@@ -1851,7 +1860,7 @@ def validate():
                         if section == "speed" and eff != "none":
                             source = sec["source"]
                             artifact = load_strict_json_file(ROOT / source["artifact"], ctx)
-                            check_sampled_speed_schema(artifact, eff, ctx)
+                            check_sampled_speed_schema(artifact, eff, ctx, verified_sha=source["sha256"])
                             req("revision" in source, f"{ctx}: requires source.revision")
                             check_speed_run(sec, artifact, prof, eff, source["revision"], f"variants.{slug}")
                         else:

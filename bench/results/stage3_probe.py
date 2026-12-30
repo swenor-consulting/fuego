@@ -38,6 +38,8 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
     wait_ms = 0
     holds_after = []
     overrun_seed = None
+    cache_behavior = "honor"
+    previous_probe = None
     avoid = "30:00-30:10"
     hour = 3_600_000
 
@@ -69,7 +71,7 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
                                               "supported_reasoning_efforts": ["none", effort]}]}).encode())
 
         def do_POST(self):
-            nonlocal wall
+            nonlocal wall, previous_probe
             assert self.path == "/v1/chat/completions"
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(body)
@@ -81,10 +83,10 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
             prompt = body["messages"][0]["content"]
             line_end = prompt.find("\n")
             tag = prompt if line_end == -1 else prompt[:line_end]
-            if tag.startswith("[CAL_"):
-                pt = int(tag.split("_", 2)[1])
-            elif tag.startswith("[FRESH_TRIAL_"):
-                pt = int(tag.rsplit("_", 4)[1])
+            if match := re.match(r"\[CAL_(\d+)", tag):
+                pt = int(match[1])
+            elif match := re.match(r"\[FRESH_TRIAL_(?:.*_)?(\d+)_R", tag):
+                pt = int(match[1])
             elif " [COLD_RUN_" in tag:
                 pt = int(tag.partition(" ")[0])
             else:
@@ -92,6 +94,11 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
             if len(body["messages"]) == 3:
                 pt += 140
             cached = 0
+            if seed is None and "cache_salt" in body:
+                pt = 256
+                key = (prompt, body["cache_salt"] if cache_behavior == "honor" else None)
+                cached = 120 if cache_behavior != "disabled" and previous_probe == key else 0
+                previous_probe = key
             budget = body["max_tokens"] + body.get("max_reasoning_tokens", 0)
             ct = body["max_tokens"] if seed is None else 100 + seed % 10
             rt = 0 if seed is None else 25
@@ -152,14 +159,69 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
             with patch.object(sys, "argv", [*args, *clock_args, "--out", str(out)]):
                 main()
 
+        def assert_repeatable():
+            nonlocal wall
+            at = len(requests)
+            # Shift both clocks by one hour without changing the dashboard schedule.
+            wall = initial_wall + hour
+            with patch.object(time, "time", lambda: wall / 1000):
+                invoke(head.main, head_args, tmp / "repeat-speed.json")
+                invoke(context.main, context_args, tmp / "repeat-context.json")
+            repeated = requests[at:]
+            first = {row["seed"]: row for row in requests[:at] if "seed" in row}
+            second = {row["seed"]: row for row in repeated if "seed" in row}
+            test.assertEqual(first.keys(), second.keys())
+            changed = sorted(seed for seed in first if first[seed]["messages"] != second[seed]["messages"])
+            test.assertEqual(changed, [], "same seeds carried different message bytes across clocks")
+            test.assertEqual(
+                [{k: v for k, v in first[seed].items() if k != "cache_salt"} for seed in sorted(first)],
+                [{k: v for k, v in second[seed].items() if k != "cache_salt"} for seed in sorted(second)],
+            )
+            pairs = [(301, 302), *((seed, seed + 10) for seed in
+                                   (1001, 1002, 1003, 1101, 1102, 1103, 1201, 1202, 1203))]
+            for rows, by_seed in ((requests[:at], first), (repeated, second)):
+                unmeasured = [row for row in rows if "seed" not in row and "cache_salt" in row]
+                test.assertEqual(len(unmeasured), 6)
+                probe_salts = [row["cache_salt"] for row in unmeasured]
+                for a, again, b in (probe_salts[:3], probe_salts[3:]):
+                    test.assertEqual(a, again)
+                    test.assertNotEqual(a, b)
+                salts = {row["cache_salt"] for row in by_seed.values()}
+                test.assertTrue(salts.isdisjoint(probe_salts))
+                test.assertEqual(len(salts), len(by_seed) - len(pairs))
+                for fresh, follow in pairs:
+                    test.assertEqual(by_seed[fresh]["cache_salt"], by_seed[follow]["cache_salt"])
+            test.assertTrue({row["cache_salt"] for row in first.values()}.isdisjoint(
+                row["cache_salt"] for row in second.values()))
+
+            def calibration(rows):
+                return [r["messages"] for r in rows if r["messages"][0]["content"].startswith("[CAL_")]
+
+            test.assertEqual(calibration(requests[:at]), calibration(repeated))
+            del requests[at:]
+
         with (redirect_stdout(log), patch.object(stage3, "sleep", advance_clock),
               patch.object(stage3, "monotonic", lambda: wait_ms / 1000),
               patch.object(stage3, "utc_ms", lambda: wall),
               patch.object(stage3.StageClock, "before", place_pair_at_last_start)):
-            invoke(head.main, head_args, h2h)
-            invoke(context.main, context_args, sweep)
+            initial_wall = wall
+            with patch.object(time, "time", lambda: wall / 1000):
+                invoke(head.main, head_args, h2h)
+                invoke(context.main, context_args, sweep)
             if use_wait:
                 test.assertEqual(holds_after, [None, 302, 1011])
+            assert_repeatable()
+            for cache_behavior in ("ignore", "disabled"):
+                for main, args in ((head.main, head_args), (context.main, context_args)):
+                    at = len(requests)
+                    out = tmp / f"refused-{main.__module__}.json"
+                    with test.assertRaisesRegex(RuntimeError, r"cache_salt.*same-salt.*different-salt"):
+                        invoke(main, args, out)
+                    test.assertFalse(out.exists())
+                    test.assertFalse(any("seed" in row for row in requests[at:]))
+                    del requests[at:]
+            cache_behavior = "honor"
+            if use_wait:
                 for main, args, seed in ((head.main, head_args, 302), (context.main, context_args, 1011)):
                     at = len(requests)
                     out = tmp / f"void-{seed}.json"
@@ -218,6 +280,7 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
     combined = json.dumps(speed)
     test.assertNotIn("synthetic visible", combined)
     test.assertNotIn("synthetic private thought", combined)
+    test.assertNotIn("cache_salt", combined)
     h2h.write_text(combined)
     test.assertEqual(speed["short_answer_count"], 1)
     test.assertIsNone(speed["avg_decode_tps"])

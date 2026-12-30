@@ -23,7 +23,7 @@ import urllib.request
 
 from sse_reader import detect_model_info, sse_chat
 from stage3 import (PREFILL_SEEDS, PREFIX_SEEDS, SAMPLED_TRIAL_FIELDS, TRIAL_FIELDS,
-                    WORKLOAD_SEEDS, add_clock_args, check_reasoning_budget, clock_from_args,
+                    WORKLOAD_SEEDS, add_clock_args, check_cache_salt, check_reasoning_budget, clock_from_args,
                     concurrency_seed, is_short_answer, metric, run_stage, sampled_chat, sampled_metadata)
 
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
@@ -115,9 +115,10 @@ def run(args, clock, results):
 
     sampling = sampled_metadata(args.reasoning_effort)
 
-    def trial(messages, budget, seed, *, allow_short_answer=False):
+    def trial(messages, budget, seed, *, pair_seed=None, allow_short_answer=False):
         if sampling:
-            return sampled_chat(args.url, model, messages, budget, extra=workload_extra,
+            extra = {**workload_extra, "cache_salt": f"{namespace}:{seed if pair_seed is None else pair_seed}"}
+            return sampled_chat(args.url, model, messages, budget, extra=extra,
                                 decoding=sampling["decoding"], seed=seed, clock=clock, api_key=api_key,
                                 allow_short_answer=allow_short_answer)
         return sse_chat(args.url, model, messages, budget, extra=workload_extra, api_key=api_key)
@@ -127,6 +128,8 @@ def run(args, clock, results):
         args.url, model, [{"role": "user", "content": "Say hello in five words."}], 16,
         extra={"reasoning_effort": "none"}, api_key=api_key, allow_empty_completion=True,
     )
+
+    namespace = check_cache_salt(args.url, model, api_key=api_key) if sampling else None
 
     results.update({
         "label": args.label,
@@ -190,7 +193,8 @@ def run(args, clock, results):
     for target_len in [512, 1024, 2048, 4096]:
         if clock is not None:
             clock.before(f"prefill-{target_len}")
-        p_txt = f"{target_len} [COLD_RUN_{args.label}_{target_len}_{int(time.time())}]\n" + make_filler_prompt(target_len)
+        tag = f"COLD_RUN_{target_len}" if sampling else f"COLD_RUN_{args.label}_{target_len}_{int(time.time())}"
+        p_txt = f"{target_len} [{tag}]\n" + make_filler_prompt(target_len)
         res = trial([{"role": "user", "content": p_txt}], 4, PREFILL_SEEDS[target_len])
         ptok = res["prompt_tokens"]
         if ptok <= 0:
@@ -229,7 +233,8 @@ def run(args, clock, results):
     # 3. Multi-turn Prefix KV Cache Reuse (~1024-tok shared doc)
     if clock is not None:
         clock.before("prefix")
-    shared_doc = f"[PREFIX_TEST_{int(time.time())}]\n" + make_filler_prompt(1024)
+    tag = "PREFIX_TEST" if sampling else f"PREFIX_TEST_{int(time.time())}"
+    shared_doc = f"[{tag}]\n" + make_filler_prompt(1024)
     t1 = trial([{"role": "user", "content": shared_doc}], 32, PREFIX_SEEDS["turn1"])
     t1_text = t1.pop("_text", None)
     if not isinstance(t1_text, str) or (not t1_text and not t1.get("cut")):
@@ -242,6 +247,7 @@ def run(args, clock, results):
         ],
         32,
         PREFIX_SEEDS["turn2"],
+        pair_seed=PREFIX_SEEDS["turn1"],
     )
     t2.pop("_text", None)
     t2_cached = t2["timings"]["cached_prefix_tokens"]
@@ -287,7 +293,10 @@ def run(args, clock, results):
     for c_str in [s.strip() for s in args.concurrency.split(",") if s.strip()]:
         c = int(c_str)
         def run_one(i):
-            prompt = f"[CONC_C{c}_U{i}_{int(time.time())}] " + conc_prompts[i % len(conc_prompts)]
+            tag = f"CONC_C{c}_U{i}"
+            if not sampling:
+                tag += f"_{int(time.time())}"
+            prompt = f"[{tag}] " + conc_prompts[i % len(conc_prompts)]
             return trial([{"role": "user", "content": prompt}], args.conc_tokens, concurrency_seed(c, i))
         if clock is not None:
             clock.before(f"concurrency-{c}")

@@ -49,9 +49,9 @@ v1.6 pins the exact bytes of all four existing JSONL files under each suite's `q
 
 ## Local Stage 3 speed, protocol v1.1
 
-Thinking Off retains the greedy format and existing checks. This includes the historical `deep4-ring` artifact, which has no effort field. No local Thinking On speed artifact was committed under the previous protocol, so there is no grandfathered Thinking On digest. Cloud and Stage 4 artifacts do not use this version.
+Thinking Off retains the greedy format and existing checks. This includes the historical `deep4-ring` artifact, which has no effort field. Cloud and Stage 4 artifacts do not use this version.
 
-A local sampled `speed.json` and its embedded `context_sweep` each carry integer `speed_protocol_version: 2` and `decoding: {"temperature": 1.0, "top_p": 0.95}` (validated against the pinned quality manifest for the effort). Each stage also records its own `avoid` (comma-separated recurring UTC `MM:SS-MM:SS` dashboard windows, including windows that wrap), integer `longest_unit_s`, and finite non-negative `held_seconds` (clock waiting outside measured units, zero if there was none). Thinking Off has none of these clock fields. Keep all existing fields and add:
+A new local sampled `speed.json` and its embedded `context_sweep` each carry integer `speed_protocol_version: 3` and `decoding: {"temperature": 1.0, "top_p": 0.95}` (validated against the pinned quality manifest for the effort). The three published version 2 speed files remain valid at their pinned digests. Each stage also records its own `avoid` (comma-separated recurring UTC `MM:SS-MM:SS` dashboard windows, including windows that wrap), integer `longest_unit_s`, and finite non-negative `held_seconds` (clock waiting outside measured units, zero if there was none). Thinking Off has none of these clock fields. Keep all existing fields and add:
 
 | Object | Sampled evidence |
 | --- | --- |
