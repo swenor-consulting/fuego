@@ -222,7 +222,7 @@ def check_cache_salt(url, model, *, api_key=None) -> tuple[str, dict[str, list[d
             try:
                 result = sse_chat(url, model, messages, 4, extra={
                     "reasoning_effort": "none", "ignore_eos": True, "cache_salt": f"{namespace}:check:{n}:{key}",
-                }, api_key=api_key, timeout=5, allow_empty_completion=True)
+                }, api_key=api_key, allow_empty_completion=True)
             except (RuntimeError, OSError) as exc:
                 raise RuntimeError(f"Stage 3 cache_salt preflight could not complete: {exc}. {exclusive}") from exc
             counts[label] = result["timings"]["cached_prefix_tokens"]
