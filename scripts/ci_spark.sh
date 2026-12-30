@@ -96,7 +96,10 @@ BASE_POLICY="$(git --no-replace-objects ls-tree --full-tree "$BASE_COMMIT" -- sp
 SCOPE_GATE="scripts/ci_gate.py"
 if [[ -n "$BASE_POLICY" ]]; then
     SCOPE_GATE="$WORK/ci_gate.py"
-    git --no-replace-objects show "${BASE_COMMIT}:scripts/ci_gate.py" > "$SCOPE_GATE" || exit 2
+    if ! git --no-replace-objects show "${BASE_COMMIT}:scripts/ci_gate.py" > "$SCOPE_GATE"; then
+        echo "cannot extract the trusted scope gate at $BASE_COMMIT" >&2
+        exit 2
+    fi
 else
     SHALLOW="$(git --no-replace-objects rev-parse --is-shallow-repository)" || exit 2
     POLICY_HISTORY="$(git --no-replace-objects rev-list -1 --full-history "$BASE_COMMIT" -- spark-tiers.toml)" || exit 2

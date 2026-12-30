@@ -1505,8 +1505,8 @@ def read_sse_stream(raw_lines, **options):
     def test_receipt_stops_if_the_installed_base_gate_cannot_answer(self):
         path = "scripts/ci_gate.py"
         gate = (self.repo / path).read_text(encoding="utf-8")
-        for broken, error in ((None, "does not exist"), ('raise SystemExit("unavailable trusted scope")\n',
-                                                        "unavailable trusted scope")):
+        for broken, error in ((None, "cannot extract the trusted scope gate"),
+                              ('raise SystemExit("unavailable trusted scope")\n', "unavailable trusted scope")):
             with self.subTest(error=error):
                 base = self.git("rev-parse", "main")
                 if broken is None:
