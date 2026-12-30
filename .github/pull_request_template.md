@@ -9,13 +9,11 @@ Describe what changed and why.
 
 ## DGX Spark & Cross-Model Regression Proof
 
-All model, kernel, RDMA, and server PRs must prove they run cleanly and do not regress other models:
-- **Muse-only PRs** and changes to other gate scripts or validators: require Muse Spark proof.
-- **Isolated crate PRs** (as classified by the trusted base gate): follow the crate proof linked by that gate instead of the text-model instructions below.
-- **DeepSeek-only PRs:** require DeepSeek 4-Spark proof.
-- **Shared PRs** (`crates/kernels/`, `crates/rdma/`, `crates/spec/`, `server.rs`, `main.rs`, build configuration, the scope gate or its list, or both models): require **both Muse and DeepSeek** proofs before merge to `main`.
+Run `scope` from the trusted base revision as shown in [CONTRIBUTING.md](https://github.com/swenor-consulting/fuego/blob/main/CONTRIBUTING.md#4-spark-hardware--sparkmodelbench-ci-gate). Follow every crate proof listed in `required_crate_proofs`. The current primary profiles are `muse1` and `deep4-switch`; network or split paths named in the tier file add `muse2`. Use the exact names returned in `required_profiles`, not the model families.
 
-Measure the decode speed of your commit against its merge base with `scripts/spark_speed.py` (see [CONTRIBUTING.md](https://github.com/swenor-consulting/fuego/blob/main/CONTRIBUTING.md#4-spark-hardware--sparkmodelbench-ci-gate)), then run `./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile <muse1|muse2|muse4|deep4-switch|deep4-ring> --speed-file <file>` against a clean commit on every model that fits on your Spark (e.g. `muse1` on a 1-Spark setup; add `--sparkmodelbench` for kernel, sampling, or serving changes) and paste the generated proof block below. A block marked `INCOMPLETE` is not a passing proof; explain each gate it lists. Any remaining multi-Spark model listed under `Pending Maintainer Check` will be verified by the maintainer on the 4-Spark cluster before merge.
+For each required profile you can serve, measure speed against the merge base with `scripts/spark_speed.py` and run `./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile <profile> --speed-file <file>` on the clean PR head. Add `--sparkmodelbench` for kernel, sampling, or serving changes. Paste the generated proof below. An `INCOMPLETE` block is not a passing proof.
+
+Before merging, the maintainer compares trusted scope with the exact-head receipts: every `required_profiles` entry must appear in `verified_profiles`, each `pending_maintainer_profiles` entry needs its own passing receipt, and every `required_crate_proofs` entry needs separate crate evidence.
 
 ```text
 <!-- Paste the "COPY-PASTE SPARK CI PROOF FOR PR" output from ./scripts/ci_spark.sh here -->

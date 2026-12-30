@@ -75,10 +75,10 @@ class TestTierDocs(unittest.TestCase):
             encoding="utf-8"))["shared_crate_exceptions"]
         # A guard for explicit and grouped paths, not Rust name resolution:
         # aliases, re-exports and indirect calls still need source review.
-        for path, tiers in exceptions.items():
+        for path, models in exceptions.items():
             source = (ROOT / path).read_text(encoding="utf-8")
-            for other, other_tiers in exceptions.items():
-                if set(tiers).isdisjoint(other_tiers):
+            for other, other_models in exceptions.items():
+                if set(models).isdisjoint(other_models):
                     with self.subTest(path=path, other=other):
                         stem = re.escape(Path(other).stem)
                         self.assertNotRegex(source, rf"\b{stem}(?:\s*(?:::|[,}}])|\s+as\b)",
@@ -1492,8 +1492,10 @@ def read_sse_stream(raw_lines, **options):
         path = "spark-tiers.toml"
         policy = (self.repo / path).read_text(encoding="utf-8")
         for invalid, expected in (
-            (policy.replace('= ["4"]', '= ["deep4-switch"]'), "invalid shared crate exception"),
-            (policy.replace('= ["4"]', '= []'), "invalid shared crate exception"),
+            (policy.replace('"crates/model/src/engram.rs" = ["deepseek"]',
+                            '"crates/model/src/engram.rs" = ["deep4-switch"]'), "invalid shared crate exception"),
+            (policy.replace('"crates/model/src/engram.rs" = ["deepseek"]',
+                            '"crates/model/src/engram.rs" = []'), "invalid shared crate exception"),
             (policy.replace('"crates/model/src/engram.rs"', '"crates/model/src/unknown.rs"'), "invalid tier path"),
             (policy + "\n[unknown]\n", "unknown or missing key"),
         ):
@@ -1504,6 +1506,25 @@ def read_sse_stream(raw_lines, **options):
                 self.change("crates/model/src/engram.rs")
                 self.assert_refused(f"require all models: {expected}")
                 self.main_change(path, policy)
+
+    def test_exceptions_refuse_build_inputs_and_nonmembers(self):
+        path = "spark-tiers.toml"
+        policy = (self.repo / path).read_text(encoding="utf-8")
+        base = self.git("rev-parse", "main")
+        for target in ("crates/engine/Cargo.toml", "crates/engine/build.rs", "crates/engine/src/build.rs",
+                       "crates/engine/src/.gitattributes", "crates/engine/src/engine.c",
+                       "crates/engine/src/engine.cu", "crates/engine/src/engine.h", "crates/other/src/lib.rs"):
+            with self.subTest(target=target):
+                self.git("reset", "-q", "--hard", base)
+                self.git("branch", "-f", "main", base)
+                if not (self.repo / target).exists():
+                    self.change(target, "fixture\n")
+                invalid = policy.replace("[shared_crate_exceptions]\n",
+                                         f'[shared_crate_exceptions]\n"{target}" = ["muse"]\n')
+                self.main_change(path, invalid)
+                self.git("merge", "-q", "--no-edit", "main")
+                self.change("crates/model/src/muse.rs")
+                self.assert_refused(f"invalid shared crate exception: {target}")
 
     def test_existing_profile_name_cannot_change_topology(self):
         path = "spark-tiers.toml"
@@ -1520,6 +1541,7 @@ def read_sse_stream(raw_lines, **options):
                        'health = { model = "muse-glimmer-1.5-30b-nvfp4", tp_size = 4, saguaro = false }\n'
                        'decode_mode = "tp4-dflash2"\nunreported = ["topology"]\n')
         self.change(path, policy.replace(original, replacement + "\n"))
+        swap = self.git("rev-parse", "HEAD")
         scope = self.scope()
         self.assertEqual(scope["required_profiles"], ["muse1", "muse2", "deep4-switch", "muse4-candidate"])
         code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-switch",
@@ -1537,6 +1559,10 @@ def read_sse_stream(raw_lines, **options):
                                            *self.speed(deep=True, same_binary=True))
         self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
         self.assertIn("both builds are the same binary", out)
+        self.git("reset", "-q", "--hard", swap)
+        self.git("branch", "-f", "main", swap)
+        self.change("crates/model/src/muse.rs")
+        self.assertEqual(self.scope()["required_profiles"], ["muse1", "muse2", "muse4-candidate"])
 
     def test_reopening_tier_does_not_remove_base_profile(self):
         path = "spark-tiers.toml"
@@ -1631,6 +1657,12 @@ def read_sse_stream(raw_lines, **options):
                          ["same pull request", "Spark receipt", "build inputs outside Git",
                           "The reviewer checks external sources reached by #[path], include!, include_bytes!,"
                           " include_str!, or build scripts; the gate does not follow them."])
+
+    def test_crate_proof_refuses_a_proven_head_with_shared_scope(self):
+        self.proven_h3()
+        self.change("crates/h3/.gitattributes", "*.cu text\n")
+        self.assertEqual(self.scope()["required_profiles"], ["muse1", "deep4-switch"])
+        self.carry(self.git("rev-parse", "HEAD"), valid=False, reason="head scope is shared")
 
     def test_crate_proof_refuses_unchanged_crate_symlink(self):
         path = "crates/h3/alias.cu"

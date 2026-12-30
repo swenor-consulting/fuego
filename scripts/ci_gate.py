@@ -177,8 +177,10 @@ def strings(values):
 
 
 def tier_policy(policy, commits=()):
-    if policy.keys() != {"tiers", "shared_crate_exceptions", "crate_proofs", "auxiliary_profiles"}:
+    if policy.keys() != {"models", "tiers", "shared_crate_exceptions", "crate_proofs", "auxiliary_profiles"}:
         raise ValueError(f"unknown or missing key in {TIERS}")
+    if not strings(policy["models"]):
+        raise ValueError("invalid model names")
     tiers, profiles, paths = {}, set(), set()
     fields = {"status", "model", "setup", "crate", "package", "profile", "health", "decode_mode"}
     for key, tier in sorted(policy["tiers"].items(), key=lambda item: int(item[0])):
@@ -188,6 +190,7 @@ def tier_policy(policy, commits=()):
             continue
         if (tier.keys() - (fields | {"requires_on", "unreported"}) or not fields <= tier.keys()
                 or tier["status"] != "ready" or not strings([tier[k] for k in fields - {"health"}])
+                or tier["model"] not in policy["models"]
                 or tier["health"]["tp_size"] != int(key) or tier["profile"] in profiles
                 or not tier["crate"].startswith("crates/")):
             raise ValueError(f"invalid Spark tier {key}")
@@ -202,9 +205,18 @@ def tier_policy(policy, commits=()):
     if not tiers:
         raise ValueError("the Spark tier policy needs a ready tier")
     exceptions, proofs = policy["shared_crate_exceptions"], policy["crate_proofs"]
+    members = set()
+    for commit in commits:
+        try:
+            members.update(committed_manifest(commit, ".")["workspace"]["members"])
+        except SCOPE_ERRORS:
+            continue  # Scope checks the unreadable tree separately and cannot narrow on it.
     for path, refs in exceptions.items():
-        if (not path.startswith("crates/") or path.endswith("/") or not strings(refs)
-                or not set(refs) <= policy["tiers"].keys()):
+        parts = PurePosixPath(path).parts
+        if (len(parts) < 4 or parts[0] != "crates" or parts[2] != "src"
+                or not path.endswith(".rs") or parts[-1] == "build.rs"
+                or (commits and "/".join(parts[:2]) not in members)
+                or not strings(refs) or any(model not in policy["models"] for model in refs)):
             raise ValueError(f"invalid shared crate exception: {path}")
         paths.add(path)
     for name, entry in proofs.items():
@@ -224,7 +236,8 @@ def tier_policy(policy, commits=()):
                     ("040000 tree ",) if path.endswith("/") else ("100644 blob ", "100755 blob "))
                 for commit in commits)):
             raise ValueError(f"invalid tier path: {path}")
-    return tiers, {path: refs for path, refs in exceptions.items() if not tiers.keys().isdisjoint(refs)}, proofs
+    active = {tier["model"] for tier in tiers.values()}
+    return tiers, {path: refs for path, refs in exceptions.items() if not active.isdisjoint(refs)}, proofs
 
 
 def validate_health(health, unreported):
@@ -290,12 +303,13 @@ def classify_commits(base, head, files, policy, *, fallback=None):
         same_binary = not shared and all(not path.startswith("crates/") for path in files)
         reach = {(crate, name): local_crates(base, crate, package_name=name) | local_crates(head, crate, package_name=name)
                  for crate, name in {(t["crate"], t["package"]) for t in tiers.values()}} if not shared else {}
-        for key, tier in tiers.items():
+        for tier in tiers.values():
             if any(path == glob or (glob.endswith("/") and under(path, glob[:-1]))
                    for glob in tier.get("requires_on", ()) for path in files):
                 required.add(tier["profile"])
             if "requires_on" not in tier and (shared or any(
-                    key in exceptions.get(path, tiers) and any(under(path, crate) for crate in reach[tier["crate"], tier["package"]])
+                    (path not in exceptions or tier["model"] in exceptions[path])
+                    and any(under(path, crate) for crate in reach[tier["crate"], tier["package"]])
                     for path in files)):
                 required.add(tier["profile"])
         if any(path in GATE_FILES or path.startswith(HARNESS_PREFIXES) for path in files):
@@ -450,20 +464,14 @@ def crate_proof(proven, base):
             check_proof_modes(h, head_tree, ())
         if git("merge-base", b, h).strip() != b:
             raise ValueError("head is not up to date with base")
-        if committed_file(b, SCOPE_GATE) != Path(__file__).read_text(encoding="utf-8"):
-            raise ValueError("trusted current base policy unavailable")
-        tiers, _, proofs = tier_policy(tomllib.loads(committed_file(b, TIERS)))
+        _, _, proofs = tier_policy(tomllib.loads(committed_file(b, TIERS)))
         files = changed_paths(b, h)
         eligible = [(name, entry) for name, entry in proofs.items()
-                    if any(under(path, entry["crate"]) for path in files)
-                    and all(under(path, entry["crate"]) or is_documentation(path) for path in files)]
+                    if any(under(path, entry["crate"]) for path in files)]
         if len(eligible) != 1:
             raise ValueError("head scope is shared, not an isolated crate")
         name, entry = eligible[0]
         crate = result["crate"] = entry["crate"]
-        if any(under(path, crate) for package in {tier["crate"] for tier in tiers.values()}
-               for path in local_crates(h, package)):
-            raise ValueError(f"{crate} is a selected package dependency")
         try:
             git("merge-base", "--is-ancestor", p, h)
         except GateError as e:
@@ -472,13 +480,16 @@ def crate_proof(proven, base):
         check_proof_modes(p, proven_tree, crates)
         if p != h:
             check_proof_modes(h, head_tree, crates)
+        proof = entry["proof"]
+        prior, current = (committed_file(commit, proof) for commit in (p, h))
+        scope = diff_scope(b, head=h)
+        if scope.get("required_crate_proof") != proof:
+            raise ValueError(f"head scope is {scope['scope']}, not an isolated crate: {scope['reason']}")
         for path in paths:
             if proof_input(path, crates):
                 raise ValueError(f"proof input changed: {path}")
         committed_blob(h, "Cargo.lock")
         check_proof_blobs(h, head_tree, crates)
-        proof = entry["proof"]
-        prior, current = (committed_file(commit, proof) for commit in (p, h))
         if not (prior.strip() and current.strip()):
             raise ValueError(f"empty proof file {proof!r}")
         if prior != current:
