@@ -88,7 +88,24 @@ GATES="$WORK/gates.tsv"
 record() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$GATES"; }
 
 echo "=== [CI Gate 0: Diff Scope & Required Cross-Model Proofs] ==="
-SCOPE_JSON="$(python3 scripts/ci_gate.py scope --base "$BASE_REF")"
+if ! BASE_COMMIT="$(git --no-replace-objects rev-parse --verify --end-of-options "${BASE_REF}^{commit}")"; then
+    echo "base ref '$BASE_REF' not found" >&2
+    exit 2
+fi
+BASE_POLICY="$(git --no-replace-objects ls-tree --full-tree "$BASE_COMMIT" -- spark-tiers.toml)" || exit 2
+SCOPE_GATE="scripts/ci_gate.py"
+if [[ -n "$BASE_POLICY" ]]; then
+    SCOPE_GATE="$WORK/ci_gate.py"
+    git --no-replace-objects show "${BASE_COMMIT}:scripts/ci_gate.py" > "$SCOPE_GATE" || exit 2
+else
+    SHALLOW="$(git --no-replace-objects rev-parse --is-shallow-repository)" || exit 2
+    POLICY_HISTORY="$(git --no-replace-objects rev-list -1 --full-history "$BASE_COMMIT" -- spark-tiers.toml)" || exit 2
+    if [[ "$SHALLOW" != false || -n "$POLICY_HISTORY" ]]; then
+        echo "spark-tiers.toml missing on the trusted base after installation, or its history is incomplete" >&2
+        exit 2
+    fi
+fi
+SCOPE_JSON="$(python3 -I "$SCOPE_GATE" scope --base "$BASE_COMMIT")" || exit 2
 echo "Scope: $SCOPE_JSON"
 PREFLIGHT=(--scope "$SCOPE_JSON" --url "$URL" --profile "$PROFILE" --max-drop-pct "$MAX_DROP_PCT" --server-out "$WORK/server.json")
 if [[ "$RUN_REGRESSION" -eq 0 ]]; then PREFLIGHT+=(--skip-regression); fi

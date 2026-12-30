@@ -1476,6 +1476,50 @@ def read_sse_stream(raw_lines, **options):
         self.assert_scope("shared", BOTH, gate=trusted)
         self.assert_scope("shared", BOTH)
 
+    def test_receipt_uses_the_same_scope_as_the_documented_trusted_gate(self):
+        path = "scripts/ci_gate.py"
+        gate = (self.repo / path).read_text(encoding="utf-8")
+        base = self.git("rev-parse", "main")
+        trusted = self.tmp / "trusted_gate.py"
+        trusted.write_bytes(subprocess.check_output(
+            ["git", "--no-replace-objects", "show", f"{base}:{path}"], cwd=self.repo, env=GIT_ENV))
+        for name, candidate in (
+            ("comment", gate + "\n# comment-only change\n"),
+            ("asks for nothing", gate.replace("            print(json.dumps(diff_scope(a.base)))",
+                                              '            print(json.dumps({"required_profiles": [], "same_binary_ok": True}))')),
+        ):
+            with self.subTest(candidate=name):
+                self.git("reset", "-q", "--hard", base)
+                self.change(path, candidate)
+                documented = json.loads(subprocess.check_output(
+                    [sys.executable, "-I", str(trusted), "scope", "--base", base],
+                    cwd=self.repo, env=GIT_ENV, text=True))
+                code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed(same_binary=True))
+                self.assertEqual(code, 0, out)
+                actual = json.loads(next(line.removeprefix("Scope: ") for line in out.splitlines()
+                                         if line.startswith("Scope: ")))
+                self.assertEqual(actual, documented)
+                self.assertEqual((receipt["required_profiles"], receipt["verified_profiles"], actual["same_binary_ok"]),
+                                 (["muse1", "deep4-switch"], ["muse1"], True))
+
+    def test_receipt_stops_if_the_installed_base_gate_cannot_answer(self):
+        path = "scripts/ci_gate.py"
+        gate = (self.repo / path).read_text(encoding="utf-8")
+        for broken, error in ((None, "does not exist"), ('raise SystemExit("unavailable trusted scope")\n',
+                                                        "unavailable trusted scope")):
+            with self.subTest(error=error):
+                base = self.git("rev-parse", "main")
+                if broken is None:
+                    (self.repo / path).unlink()
+                else:
+                    self.write(path, broken)
+                self.commit()
+                self.git("branch", "-f", "main", "HEAD")
+                self.change(path, gate)
+                self.assert_refused(error)
+                self.git("branch", "-f", "main", base)
+                self.git("reset", "-q", "--hard", base)
+
     def test_scope_gate_installation_cannot_reduce_old_base_requirements(self):
         policy = (ROOT / "spark-tiers.toml").read_text(encoding="utf-8")
         self.git("checkout", "--orphan", "pre-install")
@@ -1626,7 +1670,8 @@ def read_sse_stream(raw_lines, **options):
         self.git("rm", path)
         self.commit()
         self.git("branch", "-f", "main", "HEAD")
-        self.change(path, correct)
+        self.write(path, correct)
+        self.change("scripts/ci_gate.py", 'raise SystemExit("candidate must not be used")\n')
         self.assert_refused("missing on the trusted base after installation")
 
     def test_scope_requires_two_sparks_only_for_configured_network_or_split(self):
