@@ -165,7 +165,8 @@ def local_crates(head, crate, *, package_name=None):
 
 def is_documentation(path):
     return path.startswith((".omp/", "docs/", ".github/workflows/")) or (
-        path.endswith(".md") and PurePosixPath(path).parent.as_posix() in (".", ".github"))
+        path.endswith(".md") and (PurePosixPath(path).parent.as_posix() in (".", ".github")
+                                 or PurePosixPath("/" + path).match("/crates/*/README.md")))
 
 
 def under(path, folder):
@@ -201,8 +202,9 @@ def tier_policy(policy, commits=()):
                 raise ValueError(f"invalid trigger list for Spark tier {key}")
             paths.update(tier["requires_on"])
         tiers[key] = tier
-    if not tiers:
-        raise ValueError("the Spark tier policy needs a ready tier")
+    primary_models = {t["model"] for t in tiers.values() if "requires_on" not in t}
+    if not tiers or "requires_on" in next(iter(tiers.values())) or primary_models != {t["model"] for t in tiers.values()}:
+        raise ValueError("the lowest ready tier and at least one ready tier per model must have no requires_on")
     exceptions, proofs = policy["shared_crate_exceptions"], policy["crate_proofs"]
     members = set()
     for commit in commits:
@@ -274,18 +276,16 @@ def classify_commits(base, head, files, policy, *, fallback=None):
         blobs = set()
         for before, after, blobs_and_modes in changes(base, head):
             if (before.startswith("crates/") or after.startswith("crates/")) and before.split("/", 2)[:2] != after.split("/", 2)[:2]:
-                fallback = fallback or f"rename across crates: {before} -> {after}"
+                raise ValueError(f"rename across crates: {before} -> {after}")
             for mode, blob in blobs_and_modes:
                 if mode not in ("000000", "100644", "100755"):
-                    fallback = fallback or f"not a regular committed file: {before}"
+                    raise ValueError(f"not a regular committed file: {before}")
                 if mode != "000000":
                     blobs.add(blob)
         types = git("cat-file", "--batch-check=%(objecttype)",
                     input="".join(f"{oid}\n" for oid in blobs).encode()).splitlines()
         if len(types) != len(blobs) or set(types) - {"blob"}:
-            fallback = fallback or "unreadable changed object"
-        if fallback:
-            raise ValueError(fallback)
+            raise ValueError("unreadable changed object")
         members = [committed_manifest(c, ".")["workspace"]["members"] for c in (base, head)]
         if any(m != [] and not strings(m) for m in members):
             raise ValueError("invalid workspace members in Cargo.toml")
@@ -299,7 +299,11 @@ def classify_commits(base, head, files, policy, *, fallback=None):
                 raise ValueError(f"unknown input: {path}")
             if path.endswith("/Cargo.toml") and (folder := path.removesuffix("/Cargo.toml")) in members[1]:
                 committed_manifest(head, folder)
-        same_binary = not shared and all(not path.startswith("crates/") for path in files)
+        same_binary = all(PurePosixPath(path).name != ".gitattributes" and (
+            path in GATE_FILES or path in (SCOPE_GATE, "scripts/ci_spark.sh", TIERS) or is_documentation(path)
+            or path.startswith((*HARNESS_PREFIXES, ".github/spark-proofs/"))) for path in files)
+        if fallback:
+            raise ValueError(fallback)
         reach = {(crate, name): local_crates(base, crate, package_name=name) | local_crates(head, crate, package_name=name)
                  for crate, name in {(t["crate"], t["package"]) for t in tiers.values()}} if not shared else {}
         for tier in tiers.values():
@@ -320,7 +324,7 @@ def classify_commits(base, head, files, policy, *, fallback=None):
             reason = "tier policy changed"
     except SCOPE_ERRORS as e:
         required = {tier["profile"] for tier in tiers.values()}
-        same_binary = False
+        same_binary = same_binary and fallback == FIRST_INSTALL
         reason = str(e)
     selected = {t["profile"]: t["model"] for t in tiers.values() if t["profile"] in required}
     models = list(dict.fromkeys(selected.values()))
@@ -339,7 +343,8 @@ SCOPE_ERRORS = (GateError, ValueError, TypeError, KeyError, AttributeError, OSEr
 
 def active_profiles(tiers):
     keys = ("model", "crate", "package", "setup", "health", "decode_mode")
-    return {tier["profile"]: dict(((k, tier[k]) for k in keys), sparks=int(key), unreported=tier.get("unreported", []))
+    return {tier["profile"]: dict(((k, tier[k]) for k in keys), sparks=int(key), unreported=tier.get("unreported", []),
+                                  requires_on=sorted(tier.get("requires_on", [])))
             for key, tier in tiers.items()}
 
 
@@ -360,8 +365,10 @@ def attach_profiles(decision, policy, tiers, speed, proposed, first_install):
     elif proposed is not None:
         for name, rule in proposed.items():
             existing = baseline.get(name)
-            if existing is not None and any(rule[key] != value for key, value in existing.items()):
+            if existing is not None and any(rule[k] != v for k, v in existing.items() if k != "requires_on"):
                 raise ValueError(f"profile {name!r} changed definition; choose a new profile name")
+            if name in active and rule["requires_on"] != existing["requires_on"]:
+                decision["reason"] += f"; requires_on changed for {name}"
             if name not in active:
                 definitions[name] = rule
                 sources[name] = "defined by this change"

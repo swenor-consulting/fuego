@@ -1482,11 +1482,51 @@ def read_sse_stream(raw_lines, **options):
         (self.repo / "spark-tiers.toml").unlink()
         self.commit()
         self.change("spark-tiers.toml", policy)
-        result = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed(base=self.git("rev-parse", "HEAD^")),
-                               base="HEAD^")
+        self.write("crates/bundle/README.md", "# Bundle\n")
+        self.commit()
+        base = self.git("rev-parse", "HEAD~2")
+        result = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed(base=base, same_binary=True), base=base)
         code, out, receipt = result
         self.assertEqual((code, receipt["required_models"]), (0, BOTH), out)
         self.assertIn("first installation: profile definitions from this change, to be confirmed by the reviewer", out)
+
+    def test_a_trigger_cannot_remove_the_primary_proof(self):
+        path = "spark-tiers.toml"
+        policy = (self.repo / path).read_text(encoding="utf-8")
+        base = self.git("rev-parse", "main")
+        for count in (1, 4):
+            with self.subTest(count=count):
+                self.git("reset", "-q", "--hard", base)
+                self.git("branch", "-f", "main", base)
+                marker = f'[tiers."{count}"]\n'
+                self.change(path, policy.replace(marker, marker + 'requires_on = ["crates/rdma/"]\n'))
+                self.assert_refused("at least one ready tier per model must have no requires_on")
+                self.git("branch", "-f", "main", "HEAD")
+                self.change("crates/model/src/engram.rs")
+                self.assert_refused("at least one ready tier per model must have no requires_on")
+
+    def test_changed_rank_triggers_are_reported_without_renaming_the_profile(self):
+        path = "spark-tiers.toml"
+        policy = (self.repo / path).read_text(encoding="utf-8")
+        self.change(path, policy.replace("requires_on = [", 'requires_on = ["crates/engine/Cargo.toml", ', 1))
+        result = self.scope()
+        self.assertEqual(result["required_profiles"], ["muse1", "muse2", "deep4-switch"])
+        self.assertEqual(result["reason"], "tier policy changed; requires_on changed for muse2")
+
+    def test_changed_harness_accepts_equal_digests_but_build_inputs_do_not(self):
+        path = "scripts/ci_spark.sh"
+        self.change(path, (self.repo / path).read_text(encoding="utf-8") + "\n# harness-only delta\n")
+        harness = self.git("rev-parse", "HEAD")
+        url = self.serve()
+        code, out, receipt = self.run_gate(*url, "--profile", "muse1", *self.speed(same_binary=True))
+        self.assertEqual((code, receipt["verified_profiles"], receipt["required_profiles"]),
+                         (0, ["muse1"], ["muse1", "deep4-switch"]), out)
+        for build_input in ("Cargo.lock", "crates/kernels/new.cu"):
+            with self.subTest(build_input=build_input):
+                self.git("reset", "-q", "--hard", harness)
+                self.change(build_input)
+                self.assert_incomplete(["speed: inconclusive (both builds are the same binary although engine code changed)"],
+                                       *url, "--profile", "muse1", *self.speed(same_binary=True))
 
     def test_invalid_installed_policy_cannot_grant_relief(self):
         path = "spark-tiers.toml"
@@ -1998,7 +2038,7 @@ def read_sse_stream(raw_lines, **options):
                     trusted = None
                 result = self.scope(trusted)
                 self.assertEqual(result["required_profiles"], ["muse1", "deep4-switch"])
-                self.assertFalse(result["same_binary_ok"])
+                self.assertEqual(result["same_binary_ok"], path == "scripts/ci_gate.py")
                 self.change("crates/kernels/csrc/muse_ops.cu")
                 self.assertEqual(self.scope(trusted)["required_profiles"], ["muse1", "muse2", "deep4-switch"])
 
