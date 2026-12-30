@@ -66,6 +66,7 @@ impl RoutedReport {
             && self.row_q95.passes()
             && self.rows.max.passes()
             && self.row_heads.max.passes()
+            && self.cohorts.eligible_groups != 0
             && self.cohorts.failures == 0
     }
 }
@@ -425,8 +426,10 @@ mod tests {
             .cycle()
             .take(4 * MOE_NUM_HEADS * MOE_TOP_K)
             .collect::<Vec<_>>();
+        let small = routed_distance(&reference, &reference, &reference, &ids).unwrap();
+        assert_eq!(small.cohorts.eligible_groups, 0);
+        assert!(!small.passes());
         let result = routed_distance(&reference, &c, &reference, &ids).unwrap();
-        assert_eq!(result.cohorts.eligible_groups, 0);
         assert_eq!(result.rows.floored_groups, 1);
         assert_eq!(result.row_heads.floored_groups, 17);
         assert!((result.rows.norm_floor - 0.8907263859635234).abs() < 1e-14);

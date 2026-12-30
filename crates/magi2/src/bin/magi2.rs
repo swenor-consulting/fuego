@@ -107,11 +107,8 @@ fn bind_case(
     Ok((case.open_captures()?, pack))
 }
 
-fn cmd_check_block(args: &[String]) -> Result<CheckStatus, String> {
-    if args.len() < 2 {
-        return Err("Usage: fuego-magi2 check-block <case.json> <sha256> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8] [--proof] [--json]".into());
-    }
-    let (flags, json) = match &args[2..] {
+fn block_modes(flags: &[String]) -> Result<(AttentionTier, ExpertTier, bool), String> {
+    let (flags, json) = match flags {
         [flags @ .., last] if last == "--json" => (flags, true),
         flags => (flags, false),
     };
@@ -123,6 +120,14 @@ fn cmd_check_block(args: &[String]) -> Result<CheckStatus, String> {
     if proof && !matches!((attn, experts), (AttentionTier::Exact, ExpertTier::Exact)) {
         return Err("check-block --proof requires exact attention and experts".into());
     }
+    Ok((attn, experts, json))
+}
+
+fn cmd_check_block(args: &[String]) -> Result<CheckStatus, String> {
+    if args.len() < 2 {
+        return Err("Usage: fuego-magi2 check-block <case.json> <sha256> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8] [--proof] [--json]".into());
+    }
+    let (attn, experts, json) = block_modes(&args[2..])?;
     let mode = format!("attn={} experts={}", attn.label(), experts.label());
     let case = BlockCaseMetadata::open(Path::new(&args[0]), &args[1])?;
     let (mut case, pack) = bind_case(case, |case| check_block_pack(case, "check-block"))?;
@@ -629,7 +634,9 @@ mod tests {
     }
 
     #[test]
-    fn block_proof_refuses_approximate_modes_before_reading_the_case() {
+    fn block_proof_refuses_approximate_modes() {
+        let exact = ["--attn", "exact", "--experts", "exact", "--proof", "--json"].map(str::to_owned);
+        assert!(matches!(block_modes(&exact), Ok((AttentionTier::Exact, ExpertTier::Exact, true))));
         for (flag, value) in [
             ("--attn", "snap1"),
             ("--attn", "snap1-block"),
@@ -637,12 +644,12 @@ mod tests {
             ("--attn", "sol"),
             ("--experts", "int8"),
         ] {
-            let args = ["nonexistent", &"ab".repeat(32), flag, value, "--proof", "--json"]
-                .map(str::to_owned);
+            let args = [flag, value, "--proof", "--json"].map(str::to_owned);
             assert_eq!(
-                cmd_check_block(&args).err().unwrap(),
+                block_modes(&args).err().unwrap(),
                 "check-block --proof requires exact attention and experts"
             );
+            assert!(block_modes(&args[..2]).is_ok());
         }
     }
 
