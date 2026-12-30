@@ -1,0 +1,8 @@
+data: {"choices":[{"finish_reason":null,"index":0,"text":"answer"}],"id":"spark-cmpl-stream","model":"muse-glimmer-1.5-30b-nvfp4","object":"text_completion"}
+
+data: {"choices":[{"finish_reason":null,"index":0,"text":" line"}],"id":"spark-cmpl-stream","model":"muse-glimmer-1.5-30b-nvfp4","object":"text_completion"}
+
+data: {"choices":[{"finish_reason":"length","index":0,"text":""}],"id":"spark-cmpl-stream","model":"muse-glimmer-1.5-30b-nvfp4","object":"text_completion","timings":{"avg_tok_per_round":2.0,"cached_prefix_tokens":0,"completion_tokens":2,"decode_ms":10.0,"draft_ms_avg":1.0,"mode":"tp1-dflash2","prefill_ms":4.0,"prompt_tokens":1,"rounds":1,"saguaro_hits":0,"saguaro_misses":0,"tok_per_sec":200.0,"verify_ms_avg":2.0},"usage":{"completion_tokens":2,"completion_tokens_details":{"reasoning_tokens":0},"prompt_tokens":1,"prompt_tokens_details":{"cached_tokens":0},"total_tokens":3}}
+
+data: [DONE]
+

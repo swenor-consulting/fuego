@@ -1573,7 +1573,8 @@ fn format_muse_chat(
         }
     }
     if effort == "0" && !has_tools {
-        s.push_str("<|start|>assistant to=user<|message|>");
+        // Close an empty reasoning message before starting the visible reply.
+        s.push_str("<|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>");
     } else {
         s.push_str("<|start|>assistant");
     }
@@ -3407,10 +3408,14 @@ pub fn run_http_server(
             .with_state(state);
 
         let listener = tokio::net::TcpListener::bind(http_bind).await.expect("bind HTTP");
+        let (endpoint, warning) =
+            crate::cli::http_listener_start(listener.local_addr().expect("HTTP listener address"));
         println!(
-            "fuego v0.2 OpenAI server listening on http://{} (TP={}, Saguaro={}, 64k-NVFP4-KV + SpecSched Continuous Batching)",
-            http_bind, tp_size, has_saguaro
+            "fuego v0.2 OpenAI server listening on {endpoint} (TP={tp_size}, Saguaro={has_saguaro}, 64k-NVFP4-KV + SpecSched Continuous Batching)"
         );
+        if let Some(warning) = warning {
+            eprintln!("{warning}");
+        }
         axum::serve(listener, app).await.expect("axum serve");
     });
 }
@@ -3648,6 +3653,56 @@ mod tests {
         worker.join().unwrap();
     }
 
+    #[tokio::test]
+    async fn muse_sse_wire_fixtures() {
+        let model = tokenizers::models::wordlevel::WordLevel::builder()
+            .vocab([("[UNK]".into(), 0), ("answer".into(), 30), ("line".into(), 31)].into_iter().collect())
+            .unk_token("[UNK]".into()).build().unwrap();
+        let (job_tx, job_rx) = mpsc::channel::<GenerateJob>();
+        let state = AppState {
+            job_tx, tokenizer: Tokenizer::new(model).into(),
+            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512,
+        };
+        let worker = std::thread::spawn(move || {
+            for job in job_rx {
+                let stream = job.stream_tx.unwrap();
+                let token_ids = vec![30, 31];
+                for &id in &token_ids {
+                    stream.send(StreamItem::Token(id)).unwrap();
+                }
+                stream.send(StreamItem::Done(GenerateOut {
+                    token_ids,
+                    finish_reason: "length".into(),
+                    timings: Timings {
+                        prompt_tokens: job.prompt_ids.len(), cached_prefix_tokens: 0, completion_tokens: 2,
+                        prefill_ms: 4.0, decode_ms: 10.0, tok_per_sec: 200.0, rounds: 1,
+                        avg_tok_per_round: 2.0, draft_ms_avg: 1.0, verify_ms_avg: 2.0,
+                        saguaro_hits: 0, saguaro_misses: 0, mode: "tp1-dflash2".into(),
+                    },
+                })).unwrap();
+            }
+        });
+        let chat = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "test"}], "reasoning_effort": "none",
+            "stream": true, "max_tokens": 2
+        })).unwrap();
+        let completion = serde_json::from_value(serde_json::json!({
+            "prompt": [30], "stream": true, "max_tokens": 2
+        })).unwrap();
+        let chat = handle_chat(State(state.clone()), Json(chat)).await;
+        let raw = handle_completions(State(state.clone()), Json(completion)).await;
+        for (response, fixture) in [
+            (chat, &include_bytes!("../../../scripts/fixtures/muse_chat.sse")[..]),
+            (raw, &include_bytes!("../../../scripts/fixtures/muse_raw.sse")[..]),
+        ] {
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            assert_eq!(std::str::from_utf8(&bytes).unwrap(), std::str::from_utf8(fixture).unwrap());
+        }
+        drop(state);
+        worker.join().unwrap();
+    }
+
     fn mock_decode(ids: &[u32]) -> String {
         let mut s = String::new();
         for &id in ids {
@@ -3708,12 +3763,18 @@ mod tests {
 
     #[test]
     fn muse_thinking_off_zero_reasoning_and_no_leak() {
-        let toks = vec![30, 31, EOS_EOT];
+        let toks = [30, 31, EOS_EOT];
         let (rsn, vis, vis_n, rsn_n) = parse_all(&toks, true);
         assert!(rsn.is_none());
         assert_eq!(vis, "Final answer!");
         assert_eq!(vis_n, 2);
         assert_eq!(rsn_n, 0);
+
+        let mut stream = MuseChannelParser::new(true, Vec::new());
+        assert_eq!(stream.push_token(toks[0], mock_decode), MuseDelta::Content("Final ".into()));
+        assert_eq!(stream.push_token(toks[1], mock_decode), MuseDelta::Content("answer!".into()));
+        assert_eq!(stream.visible_tokens, vis_n);
+        assert_eq!(stream.reasoning_tokens, rsn_n);
     }
 
     #[test]
@@ -3758,24 +3819,20 @@ mod tests {
     }
 
     #[test]
-    fn muse_chat_template_reasoning_efforts() {
+    fn muse_chat_template_thinking_off_closes_empty_reasoning() {
         let msgs = vec![ChatMessage { role: "user".into(), content: Some("Hi".into()), ..Default::default() }];
         let off = format_muse_chat(&msgs, Some("none"), None);
         assert!(off.contains("Reasoning strength: 0."));
-        assert!(off.ends_with("<|start|>assistant to=user<|message|>"));
+        assert!(
+            off.ends_with("<|eot|><|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>"),
+            "unexpected generation suffix: {}",
+            off.rsplit_once("<|eot|>").unwrap().1,
+        );
+    }
 
-        let def = format_muse_chat(&msgs, None, None);
-        assert!(def.contains("Reasoning strength: 32."));
-        assert!(def.ends_with("<|start|>assistant"));
-
-        let low = format_muse_chat(&msgs, Some("low"), None);
-        assert!(low.contains("Reasoning strength: 8."));
-        assert!(low.ends_with("<|start|>assistant"));
-
-        let med = format_muse_chat(&msgs, Some("medium"), None);
-        assert!(med.contains("Reasoning strength: 32."));
-        assert!(med.ends_with("<|start|>assistant"));
-
+    #[test]
+    fn muse_chat_template_other_reasoning_efforts() {
+        let msgs = vec![ChatMessage { role: "user".into(), content: Some("Hi".into()), ..Default::default() }];
         let high = format_muse_chat(&msgs, Some("high"), None);
         assert!(high.contains("Reasoning strength: 256."));
         assert!(high.ends_with("<|start|>assistant"));
@@ -4017,16 +4074,28 @@ Use the appropriate recipient for each message:
 12:00
 </tool_output><|eot|><|start|>assistant to=user<|message|>31 C at noon.<|eot|><|start|>user<|message|>Thanks<|eot|><|start|>assistant"##;
         assert_eq!(prompt(body), expected);
+        let req = chat(body);
+        assert_eq!(
+            format_muse_chat(&req.messages, Some("0"), req.tools.as_deref()),
+            expected.replacen("Reasoning strength: 32.", "Reasoning strength: 0.", 1),
+        );
     }
 
     #[test]
     fn muse_prompt_without_tools_is_unchanged() {
         let body = r#"{"messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi <b> | <x|"},
             {"role": "assistant", "content": "Hello", "reasoning_content": "greet"}, {"role": "user", "content": "Bye"}]}"#;
-        assert_eq!(
-            prompt(body),
-            "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nBe brief.\n\nReasoning strength: 32.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"user\": final response to the user.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hi <b> | <x|<|eot|><|start|>assistant to=user<|message|>Hello<|eot|><|start|>user<|message|>Bye<|eot|><|start|>assistant"
-        );
+        let req = chat(body);
+        let expected = "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nBe brief.\n\nReasoning strength: 32.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"user\": final response to the user.\n\n# Valid recipients: \"self\", \"user\".<|eot|><|start|>user<|message|>Hi <b> | <x|<|eot|><|start|>assistant to=user<|message|>Hello<|eot|><|start|>user<|message|>Bye<|eot|><|start|>assistant";
+        for effort in [None, Some("medium"), Some("32")] {
+            assert_eq!(format_muse_chat(&req.messages, effort, None), expected);
+        }
+        for effort in ["low", "8"] {
+            assert_eq!(
+                format_muse_chat(&req.messages, Some(effort), None),
+                expected.replacen("Reasoning strength: 32.", "Reasoning strength: 8.", 1),
+            );
+        }
     }
 
     #[test]
