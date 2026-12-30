@@ -39,11 +39,11 @@ GATE_FILES = {
     "bench/results/test_validate.py",
 }
 BUILD_FILES = {"Cargo.toml", "Cargo.lock"}
-SHARED_PREFIXES = ("crates/", ".cargo/", "rust-toolchain")
+SHARED_PREFIXES = ("crates/", ".cargo/", "rust-toolchain", ".github/spark-proofs/")
 SCOPE_GATE = "scripts/ci_gate.py"
 ISOLATED_CRATES = {
-    "crates/h3": ("h3-only", "CONTRIBUTING.md#h3-isolated-crate-proof"),
-    "crates/drama3": ("drama3-only", "CONTRIBUTING.md#drama-3-isolated-crate-proof"),
+    "crates/h3": ("h3-only", ".github/spark-proofs/h3.md"),
+    "crates/drama3": ("drama3-only", ".github/spark-proofs/drama3.md"),
 }
 SERVER_CRATE = "crates/engine"
 DEPENDENCY_TABLES = (
@@ -97,22 +97,35 @@ def classify(files):
     return {"scope": scope, "required_models": required, "changed_files": len(files)}
 
 
-def git(*args):
+def git(*args, input=None):
     r = subprocess.run(
         ["git", "--no-replace-objects", "--literal-pathspecs", *args],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        # Older Git may still attempt a lazy fetch; deny every transport there too.
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+        input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     if r.returncode != 0:
         raise GateError(f"git {' '.join(args)}: {os.fsdecode(r.stderr).strip()}")
     return os.fsdecode(r.stdout)
 
 
-def committed_manifest(head, folder):
-    path = (PurePosixPath(folder) / "Cargo.toml").as_posix()
+def committed_blob(head, path):
     entry = git("ls-tree", "--full-tree", head, "--", path)
     if not entry.startswith(("100644 blob ", "100755 blob ")):
-        raise ValueError(f"{path} is not a regular committed manifest")
-    return tomllib.loads(git("show", f"{head}:{path}"))
+        raise ValueError(f"{path!r} is not a regular committed file at {head}")
+    return entry.split(maxsplit=3)[2]
+
+
+def committed_file(head, path):
+    oid = committed_blob(head, path)
+    try:
+        return git("cat-file", "blob", oid)
+    except GateError as e:
+        raise GateError(f"cannot read committed blob for {path!r} at {head}: {e}") from None
+
+
+def committed_manifest(head, folder):
+    return tomllib.loads(committed_file(head, (PurePosixPath(folder) / "Cargo.toml").as_posix()))
 
 
 def local_dependency(parent, path):
@@ -133,65 +146,105 @@ def local_dependency(parent, path):
     return PurePosixPath(*parts).as_posix()
 
 
-def server_isolated(head, crate):
+def check_workspace_manifest(folder, manifest):
+    if "workspace" in manifest or "workspace" in manifest.get("package", {}):
+        raise ValueError(f"nested Cargo workspace, proof cannot carry: {folder}/Cargo.toml")
+
+
+def check_source_path(folder, path):
+    if not isinstance(path, str):
+        raise ValueError(f"invalid explicit Cargo source path in {folder}/Cargo.toml")
+    normalized = PurePosixPath(os.path.normpath(path))
+    if normalized.is_absolute() or normalized.parts[:1] == ("..",) or "\\" in path:
+        raise ValueError(f"explicit Cargo source path {path!r} leaves {folder}")
+
+
+def check_source_paths(folder, manifest, package):
+    build = package.get("build", False)
+    if not isinstance(build, bool):
+        check_source_path(folder, build)
+    library = manifest.get("lib", {})
+    if "path" in library:
+        check_source_path(folder, library["path"])
+    for kind in ("bin", "test", "bench", "example"):
+        for target in manifest.get(kind, ()):
+            if "path" in target:
+                check_source_path(folder, target["path"])
+
+
+def local_crates(head, crate, *, check_targets=False):
+    """Walk committed path dependencies regardless of features, target or dependency kind."""
+    root = committed_manifest(head, ".")
+    if "patch" in root or "replace" in root or git("ls-tree", "--full-tree", head, "--", ".cargo"):
+        raise ValueError("Cargo source/path overrides are not supported")
+    inherited = root["workspace"].get("dependencies", {})
+    todo = [crate]
+    seen = set()
+    checked_workspaces = {PurePosixPath(".")}
+    while todo:
+        folder = todo.pop()
+        if folder in seen:
+            continue
+        seen.add(folder)
+        manifest = committed_manifest(head, folder)
+        check_workspace_manifest(folder, manifest)
+        directory = PurePosixPath(folder)
+        for parent in directory.parents:
+            if parent in checked_workspaces:
+                break
+            if git("ls-tree", "--full-tree", head, "--", (parent / "Cargo.toml").as_posix()):
+                check_workspace_manifest(parent, committed_manifest(head, parent))
+            checked_workspaces.add(parent)
+        checked_workspaces.add(directory)
+        package = manifest["package"]
+        name = package["name"]
+        if not isinstance(name, str) or (folder == SERVER_CRATE and name != "fuego"):
+            raise ValueError(f"unexpected package name in {folder}/Cargo.toml")
+        if check_targets:
+            check_source_paths(folder, manifest, package)
+        for table in (manifest, *manifest.get("target", {}).values()):
+            for key in DEPENDENCY_TABLES:
+                for name, spec in table.get(key, {}).items():
+                    parent = folder
+                    if isinstance(spec, dict) and "workspace" in spec:
+                        if spec["workspace"] is not True:
+                            raise ValueError(f"invalid workspace dependency {name} in {folder}/Cargo.toml")
+                        spec, parent = inherited[name], "."
+                    if isinstance(spec, str):
+                        continue  # Registry version; not a local edge.
+                    if not isinstance(spec, dict) or "git" in spec or "workspace" in spec:
+                        raise ValueError(f"unsupported dependency {name} in {folder}/Cargo.toml")
+                    if "path" in spec:
+                        if not isinstance(spec["path"], str):
+                            raise ValueError(f"invalid path of {name} in {folder}/Cargo.toml")
+                        todo.append(local_dependency(parent, spec["path"]))
+                    elif not isinstance(spec["version"], str):
+                        raise ValueError(f"invalid version of {name} in {folder}/Cargo.toml")
+    return seen
+
+
+def server_isolated(head, crate, *, explain_git_error=False):
     """Prove non-reachability in the committed local graph, not in Cargo's active feature set."""
     try:
-        root = committed_manifest(head, ".")
-        if "patch" in root or "replace" in root or git("ls-tree", "--full-tree", head, "--", ".cargo"):
-            return False  # Source/path overrides are not covered by the manifest walk.
-        inherited = root["workspace"].get("dependencies", {})
         if not isinstance(committed_manifest(head, crate)["package"]["name"], str):
             return False
-        todo = [SERVER_CRATE]
-        seen = set()
-        while todo:
-            folder = todo.pop()
-            if folder == crate or folder.startswith(crate + "/"):
-                return False
-            if folder in seen:
-                continue
-            seen.add(folder)
-            manifest = committed_manifest(head, folder)
-            package = manifest["package"]
-            if "workspace" in package or "workspace" in manifest:
-                return False
-            name = package["name"]
-            if not isinstance(name, str) or (folder == SERVER_CRATE and name != "fuego"):
-                return False
-            for table in (manifest, *manifest.get("target", {}).values()):
-                for key in DEPENDENCY_TABLES:
-                    for name, spec in table.get(key, {}).items():
-                        parent = folder
-                        if isinstance(spec, dict) and "workspace" in spec:
-                            if spec["workspace"] is not True:
-                                return False
-                            spec, parent = inherited[name], "."
-                        if isinstance(spec, str):
-                            continue  # Registry version; not a local edge.
-                        if not isinstance(spec, dict) or "git" in spec or "workspace" in spec:
-                            return False
-                        if "path" in spec:
-                            path = spec["path"]
-                            if not isinstance(path, str):
-                                return False
-                            todo.append(local_dependency(parent, path))
-                        elif not isinstance(spec["version"], str):
-                            return False
-    except (GateError, ValueError, TypeError, KeyError, AttributeError):
+        return not any(path == crate or path.startswith(crate + "/") for path in local_crates(head, SERVER_CRATE))
+    except (GateError, ValueError, TypeError, KeyError, AttributeError) as e:
+        if explain_git_error and isinstance(e, GateError):
+            raise
         return False
-    return True
 
 
 def is_documentation(path):
     return path != "CONTRIBUTING.md" and path.endswith(".md") and ("/" not in path or path.startswith("docs/"))
 
 
-def diff_scope(base):
+def diff_scope(base, *, head=None, explain_git_error=False):
     try:
         base_commit = git("rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}").strip()
     except GateError as e:
         raise GateError(f"base ref {base!r} not found; fetch it or pass --base <ref> ({e})") from None
-    head = git("rev-parse", "--verify", "HEAD").strip()
+    head = head or git("rev-parse", "--verify", "HEAD").strip()
     merge_base = git("merge-base", base_commit, head).strip()
     files = [
         f for f in git("diff", "-z", "--no-renames", "--no-relative", "--name-only", merge_base, head).split("\0")
@@ -216,16 +269,132 @@ def diff_scope(base):
             return result
         if merge_base != base_commit or base_source != Path(__file__).read_text(encoding="utf-8"):
             return result
-    except (GateError, OSError, SyntaxError, UnicodeError):
+    except (GateError, OSError, SyntaxError, UnicodeError) as e:
+        if explain_git_error and isinstance(e, GateError):
+            raise
         return {**result, "scope": "shared", "required_models": ["muse", "deepseek"]}
     for crate, (scope, proof) in ISOLATED_CRATES.items():
         prefix = crate + "/"
         if (any(f.startswith(prefix) for f in files)
                 and all(f.startswith(prefix) or is_documentation(f) for f in files)
-                and server_isolated(head, crate)):
+                and server_isolated(head, crate, explain_git_error=explain_git_error)):
             result.update(scope=scope, required_models=[], required_crate_proof=proof)
             break
     return result
+
+
+def proof_entry(head, crate):
+    entries = [
+        node.value for node in ast.parse(committed_file(head, SCOPE_GATE)).body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "ISOLATED_CRATES" for t in node.targets)
+    ]
+    if len(entries) != 1 or not isinstance(entries[0], ast.Dict):
+        raise ValueError(f"cannot read the isolated-crate list in {SCOPE_GATE}")
+    values = [
+        ast.literal_eval(value) for key, value in zip(entries[0].keys, entries[0].values)
+        if isinstance(key, ast.Constant) and key.value == crate
+    ]
+    if len(values) != 1:
+        raise ValueError(f"cannot read the {crate} entry in {SCOPE_GATE}")
+    return values[0]
+
+
+def proof_file(head, path):
+    contents = committed_file(head, path)
+    if not contents.strip():
+        raise ValueError(f"empty proof file {path!r} at {head}")
+    return contents
+
+
+def proof_input(path, crates):
+    if path in BUILD_FILES or path == ".cargo" or path.startswith((".cargo/", "rust-toolchain")):
+        return True
+    if any(path == crate or path.startswith(crate + "/") for crate in crates):
+        return True
+    # Ancestor attributes affect checkout; ancestor manifests can supply Cargo workspace settings.
+    if path == ".gitattributes" or path.endswith(("/.gitattributes", "/Cargo.toml")):
+        prefix = path[:path.rfind("/") + 1]
+        return any(crate.startswith(prefix) for crate in crates)
+    return False
+
+
+def check_proof_modes(commit, entries, crates):
+    for entry in entries:
+        if entry and not entry.startswith(("100644 blob ", "100755 blob ")):
+            path = entry.split("\t", 1)[1]
+            if proof_input(path, crates):
+                raise ValueError(f"{path!r} is not a regular committed file at {commit}")
+
+
+def check_proof_blobs(commit, entries, crates):
+    # With no proof-input diff, checking the final tree also covers the proven blobs.
+    blobs = {}
+    for entry in entries:
+        if entry:
+            metadata, path = entry.split("\t", 1)
+            if proof_input(path, crates):
+                blobs.setdefault(metadata.rsplit(" ", 1)[1], path)
+    try:
+        checks = git("cat-file", "--batch-check=%(objecttype) %(objectname)",
+                     input="".join(f"{oid}\n" for oid in blobs).encode("ascii"))
+    except GateError as e:
+        raise GateError(f"cannot verify proof-input blobs at {commit}: {e}") from None
+    for (oid, path), check in zip(blobs.items(), checks.splitlines(), strict=True):
+        if check != f"blob {oid}":
+            raise ValueError(f"cannot verify proof-input blobs at {commit}: missing or invalid {oid} for {path!r}")
+
+
+def crate_proof(proven, base):
+    result = dict(proven=None, head=None, base=None, crate=None, changed_paths=None, status="NOT VALID",
+                  not_checked=["same pull request", "Spark receipt", "build inputs outside Git",
+                               "The reviewer checks external sources reached by #[path], include!, include_bytes!,"
+                               " include_str!, or build scripts; the gate does not follow them."])
+    try:
+        for key, ref in (("proven", proven), ("head", "HEAD"), ("base", base)):
+            result[key] = git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").strip()
+        p, h, b = result["proven"], result["head"], result["base"]
+        paths = git("diff", "-z", "--no-renames", "--no-relative", "--ignore-submodules=none",
+                    "--name-only", p, h).split("\0")[:-1]
+        result["changed_paths"] = paths
+        proven_tree = git("ls-tree", "-r", "-z", "--full-tree", p).split("\0")
+        head_tree = proven_tree if p == h else git("ls-tree", "-r", "-z", "--full-tree", h).split("\0")
+        # Give a path and commit for workspace inputs before Cargo can reject isolation.
+        check_proof_modes(p, proven_tree, ())
+        if p != h:
+            check_proof_modes(h, head_tree, ())
+        scope = diff_scope(b, head=h, explain_git_error=True)
+        if scope["merge_base"] != b:
+            raise ValueError("head is not up to date with base")
+        crate = next((path for path, (name, _) in ISOLATED_CRATES.items() if name == scope["scope"]), None)
+        if not crate:
+            raise ValueError(f"head scope is {scope['scope']}, not an isolated crate")
+        result["crate"] = crate
+        try:
+            git("merge-base", "--is-ancestor", p, h)
+        except GateError as e:
+            raise ValueError(f"proven commit is not a verified ancestor of head ({e})") from None
+        crates = local_crates(p, crate, check_targets=True)
+        if p != h:
+            crates |= local_crates(h, crate, check_targets=True)
+        check_proof_modes(p, proven_tree, crates)
+        if p != h:
+            check_proof_modes(h, head_tree, crates)
+        for path in paths:
+            if proof_input(path, crates):
+                raise ValueError(f"proof input changed: {path}")
+        # The lockfile must be present in the tree as well as readable without a fetch.
+        committed_blob(h, "Cargo.lock")
+        check_proof_blobs(h, head_tree, crates)
+        entry = ISOLATED_CRATES[crate]
+        proof = entry[1]
+        if proof_file(p, proof) != proof_file(h, proof):
+            raise ValueError(f"proof file changed: {proof}")
+        if proof_entry(p, crate) != entry:
+            raise ValueError(f"{crate} entry changed in {SCOPE_GATE}")
+    except (GateError, ValueError, TypeError, KeyError, AttributeError, SyntaxError, OSError) as e:
+        return {**result, "reason": str(e)}
+    return {**result, "status": "VALID", "reason": "crate proof inputs unchanged"}
 
 
 def model_family(model_id):
@@ -407,6 +576,9 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("scope")
     p.add_argument("--base", required=True)
+    p = sub.add_parser("crate-proof", help="check whether isolated-crate proof inputs match an earlier head")
+    p.add_argument("--base", required=True)
+    p.add_argument("--proven", required=True)
     p = sub.add_parser("preflight")
     p.add_argument("--scope", required=True)
     p.add_argument("--url", default="")
@@ -420,12 +592,16 @@ def main():
     p.add_argument("--max-drop-pct", type=float, required=True)
     a = ap.parse_args()
     try:
-        if a.cmd != "scope":
+        if a.cmd in ("preflight", "report"):
             proof = json.loads(a.scope).get("required_crate_proof")
             if proof:
                 raise GateError(f"text-model gate does not prove this scope; use the DGX Spark proof in {proof}")
         if a.cmd == "scope":
             print(json.dumps(diff_scope(a.base)))
+        elif a.cmd == "crate-proof":
+            result = crate_proof(a.proven, a.base)
+            print(json.dumps(result))
+            return 0 if result["status"] == "VALID" else 1
         elif a.cmd == "preflight":
             print(preflight(a.url, a.profile, a.skip_regression, a.max_drop_pct))
         else:

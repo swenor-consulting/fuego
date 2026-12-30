@@ -65,7 +65,17 @@ This checks live HTTP/SSE invariants and prints how many checks ran and passed, 
 
 Running `ci_spark.sh` on a pull request executes that pull request’s code as your user, including `validate.py`, tests and `build.rs`. Read the diff first and use an account without credentials.
 
-The text-model commands below do not apply when the [base gate classifies the PR as isolated](.github/review-policy.md#required-ci). To classify, run `python3 -I /path/to/trusted-base/scripts/ci_gate.py scope --base <base-commit>` from the candidate repository root, not the candidate's copy of the gate. Read the proof and any instructions it references from that same base, but run the checks on the exact candidate head.
+The text-model commands below do not apply when the [base gate classifies the PR as isolated](.github/review-policy.md#required-ci). From the candidate repository root, fetch upstream `main` and run its gate from a temporary directory, not from the candidate's copy:
+
+```bash
+git fetch https://github.com/swenor-consulting/fuego.git main &&
+base=$(git rev-parse FETCH_HEAD) &&
+trusted=$(mktemp -d) &&
+git --no-replace-objects show "${base}:scripts/ci_gate.py" > "$trusted/ci_gate.py" &&
+python3 -I "$trusted/ci_gate.py" scope --base "$base"
+```
+
+Read the proof and any instructions it references from that same base. Run the checks on the exact candidate head, or reuse an earlier isolated-crate proof as described below.
 
 First compare the decode speed of your commit with its merge base. Nothing else may use the GPU, so stop your own server. On 1 Spark this command builds both commits under `target/`, starts their servers in turn and measures them:
 
@@ -100,40 +110,27 @@ A separate quality sentinel runs the same 24 fixed, short-answer tasks alone and
 
 It exits 0 only when every gate your diff needs ran and passed. Otherwise it prints `INCOMPLETE` with the missing or failed gates, writes them to the receipt and exits 1. It exits 2 when the run cannot start. Skipping a required gate, or `--allow-dirty`, always gives `INCOMPLETE`. So does a speed measurement that proves nothing: other builds than the merge base and your commit, a missing session, a length claim without a full generated count, requests that differ in prompt, generated or visible token count, or cached prefix, or more spread within one build than the limit (measure again on an idle Spark). A DeepSeek proof you cannot produce is listed as pending and does not make a Muse run incomplete.
 
-### H3 isolated-crate proof
+### Reusing an isolated-crate proof after updating a PR
 
-On an exclusive DGX Spark with CUDA enabled and at the exact, clean PR head:
+Before updating the branch, post the clean proven head's SHA and Spark receipt on the PR. Merge `main` into the PR branch rather than rebasing: if the proven commit is no longer in the branch history, its proof cannot carry. Fetch and extract the current gate again as shown above. From the final head, set `proven` to the recorded SHA and run:
 
 ```bash
-cargo build --locked --release -p fuego-h3 --features cuda --bin h3-block-check
-cargo test --locked --release -p fuego-h3 --features cuda -- --ignored --nocapture --test-threads=1
+python3 -I "$trusted/ci_gate.py" crate-proof --proven "$proven" --base "$base"
 ```
 
-Run all tests in `crates/h3` marked for a Spark. The synthetic block test
-must pass both recipes against the FP64 scalar oracle.
-Follow the [H3 README](crates/h3/README.md#run-on-a-spark) for the local checker.
-Use the operator's pinned case records for both recipes at blocks 0, 25 and
-49, with 8,192 MiB and five runs each; require 6/6 parity passes. For the
-wrong-block refusal, use a negative case record with the correct fixture digest
-but a block number whose tensor is absent from that fixture; pass the negative
-record's digest. For the exchanged-reference refusal, keep the valid case
-record and swap in a different FP32 file. Require exit 2 for both, with a
-missing fixture tensor and a SHA-256 mismatch respectively. Record the revision,
-hardware, CUDA version, commands, results and refusal reasons in the PR without
-private captures or measurements. See [PR #40](https://github.com/swenor-consulting/fuego/pull/40) for the reference run.
+A Spark proof from an earlier head of this same PR can carry only if the command returns `VALID`: the final head must still be isolated, contain the proven commit, and match its crate, local dependencies, build inputs and proof requirements. Inputs include `.gitattributes` and `Cargo.toml` files above or inside the counted crates; nested Cargo workspaces or workspace pointers prevent carry. The gate requires regular committed files at both heads and refuses symlinks, submodules, and missing objects without fetching. Include the two head SHAs and the command's full output in the PR with the original Spark proof.
+
+`VALID` alone does not authorize carry. Before approval to merge, the reviewer and maintainer must verify that the proven commit was a published head of this PR and that the Spark receipt recorded on this PR names that commit, the required commands, and the Rust and CUDA versions. They must also verify that other inputs have not changed in ways that affect the proof: Git metadata, packages pinned in `Cargo.lock`, installed Rust, C/C++ and CUDA toolchains, system libraries, and any extra files read by build scripts, such as generated headers. Review and required CI still run on the exact final head. The reviewer also reads the changes between the proven and final heads. Text-model proofs cannot carry over under this rule.
+
+The gate compares the entire committed proof file. A proof from a commit without its proof file cannot carry.
+
+### H3 isolated-crate proof
+
+Follow the [H3 Spark proof requirements](.github/spark-proofs/h3.md).
 
 ### Drama 3 isolated-crate proof
 
-On an exclusive DGX Spark with CUDA enabled and at the exact, clean PR head:
-
-```bash
-cargo build --locked --release -p fuego-drama3
-cargo test --locked --release -p fuego-drama3
-cargo test --locked --release -p fuego-drama3 -- --ignored --skip clips_get_the_codes_of_sglang --skip server:: --test-threads=1
-cargo test --locked --release -p fuego-drama3 server::tests:: -- --ignored --test-threads=1
-```
-
-With the published weights, `fuego-drama3 drama3-batch-check` must give every line its own bytes alone and together with others, and `crates/drama3/scripts/check_server.py` must pass against the running server. Follow the [Drama 3 README](crates/drama3/README.md) for both. A change that is meant to alter codes or sound says so and shows a comparison with SGLang-Omni. The test skipped by name needs codes made by SGLang-Omni; run it when they are at hand and say so if not. Record the revision, hardware, CUDA version, commands and results in the PR, without voice clips, spoken texts or recordings.
+Follow the [Drama 3 Spark proof requirements](.github/spark-proofs/drama3.md).
 
 ## Repo Rules & Standards
 
