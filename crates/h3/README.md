@@ -26,7 +26,7 @@ cargo run --locked --release -p fuego-h3 --features cuda --bin h3-block-check --
   the exports against those sources, then record the file digests. Do not
   produce this record from the exporter's labels. Pass the digest of that
   trusted record as `CASE-SHA256`. Keep the local files stable while loading.
-- `BUNDLE` follows the [local bundle contract](../bundle/README.md#local-bundle-format-and-admission):
+- `BUNDLE` follows the [local bundle contract](../../DESIGN.md#local-bundle-format-and-admission):
   identity recipe `h3`, variant equal to `RECIPE`, a digest-checked `block.json` marked
   as configuration containing `{"block":0}` for block 0, and the ten indexed
   tensors below. Weights already include the desired adapter strength. The loader
