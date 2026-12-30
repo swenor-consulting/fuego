@@ -83,10 +83,11 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
             prompt = body["messages"][0]["content"]
             line_end = prompt.find("\n")
             tag = prompt if line_end == -1 else prompt[:line_end]
-            if match := re.match(r"\[CAL_(\d+)", tag):
-                pt = int(match[1])
-            elif match := re.match(r"\[FRESH_TRIAL_(?:.*_)?(\d+)_R", tag):
-                pt = int(match[1])
+            fresh_prefix = "[FRESH_TRIAL_" if seed is not None else f"[FRESH_TRIAL_{profile}_"
+            if tag.startswith("[CAL_"):
+                pt = int(tag.removeprefix("[CAL_").split("_", 1)[0].removesuffix("]"))
+            elif tag.startswith(fresh_prefix):
+                pt = int(tag.removeprefix(fresh_prefix).split("_", 1)[0])
             elif " [COLD_RUN_" in tag:
                 pt = int(tag.partition(" ")[0])
             else:
