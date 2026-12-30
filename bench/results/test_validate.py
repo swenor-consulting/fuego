@@ -453,10 +453,6 @@ class TestArtifactClaims(unittest.TestCase):
                     fu["decode_tps"] = round(1000.0 * (fu["completion_tokens"] - 1) / (fu["total_ms"] - fu["ttft_ms"]), 2)
 
         if effort != "none":
-            # These mutable v3 controls borrow timings from the published v2 files,
-            # whose workload cache counts are not evidence of v3 cache isolation.
-            for workload in sp_art["workloads"].values():
-                workload["timings"]["cached_prefix_tokens"] = 0
             add_sampled_evidence(sp_art)
 
         ev_rel = f"bench/results/runs/muse1/eval_{tag}.json"

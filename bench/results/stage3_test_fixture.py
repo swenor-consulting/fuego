@@ -19,11 +19,15 @@ def add_sampled_evidence(speed):
                     cache_salt_check={"rounds": [{"prompt_tokens": 256, "first": 0, "same_salt": 120,
                                                   "different_salt": 0} for _ in range(3)]},
                     avoid="59:52-02:00", longest_unit_s=60, held_seconds=0.0)
+    # These synthetic v3 controls can borrow timings, but not warm v2 cache counts.
     for i, key in enumerate(("code_python", "code_rust", "chat_tech", "json_struct", "agentic_edit"), 101):
         row = speed["workloads"][key]
+        row["timings"]["cached_prefix_tokens"] = 0
         row.update(recorded(row, i))
     for i, size in enumerate(("512", "1024", "2048", "4096"), 201):
         row = speed["prefill"][size]
+        if row["cached_prefix_tokens"]:
+            row.update(cached_prefix_tokens=0, prefill_tps=round(1000 * row["prompt_tokens"] / row["prefill_ms"], 1))
         row.update(reasoning_tokens=30, finish_reason="stop")
         row.update(timings(row["completion_tokens"], row["ttft_ms"], row["ttft_ms"] + 80))
         row.update(recorded(row, i))
@@ -51,4 +55,6 @@ def add_sampled_evidence(speed):
     for i, size in enumerate(("1024", "8192", "32768")):
         for turn, key in enumerate(("fresh", "followup")):
             for rep, row in enumerate(speed["context_sweep"]["sizes"][size][key], 1):
+                if turn == 0:
+                    row["cached_prefix_tokens"] = 0
                 row.update(recorded(row, 1000 + 100 * i + 10 * turn + rep))
