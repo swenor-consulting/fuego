@@ -14,7 +14,7 @@ If our server gets a new field one day, the reader changes in the same PR.
 Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere).
 Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309).
 Token counts come only as exact ints from usage with no fallback to timings, and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens == timings.completion_tokens for ds1214-tp<N>-<topo>-... and <= timings.completion_tokens for tp<N>-... (any other timings.mode stops), with timings.completion_tokens <= max_tokens + max_reasoning_tokens (0 if not sent)).
-Measured requests require visible content except sampled cut trials (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content in delta and non-zero reasoning_tokens, and refusal errors (including HTTPError and http.client.HTTPException in the shared HTTP wrapper) never echo server text, keys, or values.
+Measured requests require visible content except sampled cuts and short answers (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content in delta and non-zero reasoning_tokens, and refusal errors (including HTTPError and http.client.HTTPException in the shared HTTP wrapper) never echo server text, keys, or values.
 """
 from contextlib import contextmanager
 import http.client
@@ -100,6 +100,7 @@ def http_open(req, *, timeout: float, ctx: str):
 EVENT_TEXT_KEYS = frozenset({"id", "object", "model", "choices"})
 EVENT_LAST_KEYS = frozenset({"id", "object", "model", "choices", "usage", "timings"})
 CHOICE_KEYS = frozenset({"index", "delta", "finish_reason"})
+RAW_CHOICE_KEYS = frozenset({"index", "text", "finish_reason"})
 TEXT_DELTA_KEYS = frozenset({"content", "reasoning_content"})
 USAGE_KEYS = frozenset({
     "prompt_tokens",
@@ -346,7 +347,9 @@ def read_sse_stream(
     allow_empty_completion: bool = False,
     sampled_trial: bool = False,
     t0: float | None = None,
+    raw_completion: bool = False,
 ) -> dict:
+    """Read the chat protocol above, or opt into raw text completion events with the same SSE envelope."""
     if type(model) is not str or not model:
         raise ValueError("model must be a non-empty str")
     if t0 is None:
@@ -360,6 +363,7 @@ def read_sse_stream(
     need_blank: str | None = None
     line_no = 0
     ev_no = 0
+    expected_object = "text_completion" if raw_completion else "chat.completion.chunk"
 
     for raw in raw_lines:
         line_no += 1
@@ -434,8 +438,8 @@ def read_sse_stream(
         elif ev_id != stream_id:
             raise RuntimeError(f"{ev_ctx}: event.id mismatch")
         ev_object = obj["object"]
-        if type(ev_object) is not str or ev_object != "chat.completion.chunk":
-            raise RuntimeError(f"{ev_ctx}: event.object must be 'chat.completion.chunk', got {type(ev_object).__name__}")
+        if type(ev_object) is not str or ev_object != expected_object:
+            raise RuntimeError(f"{ev_ctx}: event.object must be {expected_object!r}, got {type(ev_object).__name__}")
         ev_model = obj["model"]
         if type(ev_model) is not str or ev_model != model:
             raise RuntimeError(f"{ev_ctx}: event.model mismatch, got {type(ev_model).__name__}")
@@ -443,38 +447,53 @@ def read_sse_stream(
         choices = obj["choices"]
         if type(choices) is not list or len(choices) != 1:
             raise RuntimeError(f"{ev_ctx}: event.choices must be list of length 1, got {type(choices).__name__}")
-        ch = _require_closed_dict(choices[0], CHOICE_KEYS, "choice", ev_ctx)
+        ch = _require_closed_dict(choices[0], RAW_CHOICE_KEYS if raw_completion else CHOICE_KEYS, "choice", ev_ctx)
         idx = ch["index"]
         if type(idx) is not int or idx != 0:
             raise RuntimeError(f"{ev_ctx}: choice.index must be 0, got {type(idx).__name__}")
-        delta = ch["delta"]
-        if type(delta) is not dict:
-            raise RuntimeError(f"{ev_ctx}: choice.delta must be dict, got {type(delta).__name__}")
+        if raw_completion:
+            val = ch["text"]
+            if type(val) is not str:
+                raise RuntimeError(f"{ev_ctx}: choice.text must be str, got {type(val).__name__}")
+        else:
+            delta = ch["delta"]
+            if type(delta) is not dict:
+                raise RuntimeError(f"{ev_ctx}: choice.delta must be dict, got {type(delta).__name__}")
         fr = ch["finish_reason"]
 
         if fr is None:
             for key in ("usage", "timings"):
                 if key in obj:
                     raise RuntimeError(f"{ev_ctx}: unexpected {key} in TEXT event")
-            if not delta:
-                raise RuntimeError(f"{ev_ctx}: TEXT choice.delta must not be empty")
-            if not delta.keys() <= TEXT_DELTA_KEYS:
-                raise RuntimeError(f"{ev_ctx}: TEXT choice.delta has unknown key")
-            if len(delta) != 1:
-                raise RuntimeError(f"{ev_ctx}: TEXT choice.delta must have exactly one of content or reasoning_content")
-            field = next(iter(delta))
-            if reasoning_effort == "none" and field == "reasoning_content":
-                raise RuntimeError(f"{ev_ctx}: unexpected reasoning_content in choice.delta while reasoning_effort is none")
-            val = delta[field]
-            if type(val) is not str:
-                raise RuntimeError(f"{ev_ctx}: choice.delta.{field} must be str, got {type(val).__name__}")
-            if val and field == "content":
+            if raw_completion:
+                # Raw SSE can emit an empty delta for controls or a replacement for partial UTF-8.
+                if not val or "\ufffd" in val:
+                    raise RuntimeError(f"{ev_ctx}: token without visible text: control token or incomplete character")
+            else:
+                if not delta:
+                    raise RuntimeError(f"{ev_ctx}: TEXT choice.delta must not be empty")
+                if not delta.keys() <= TEXT_DELTA_KEYS:
+                    raise RuntimeError(f"{ev_ctx}: TEXT choice.delta has unknown key")
+                if len(delta) != 1:
+                    raise RuntimeError(f"{ev_ctx}: TEXT choice.delta must have exactly one of content or reasoning_content")
+                field = next(iter(delta))
+                if reasoning_effort == "none" and field == "reasoning_content":
+                    raise RuntimeError(f"{ev_ctx}: unexpected reasoning_content in choice.delta while reasoning_effort is none")
+                val = delta[field]
+                if type(val) is not str:
+                    raise RuntimeError(f"{ev_ctx}: choice.delta.{field} must be str, got {type(val).__name__}")
+                if field == "reasoning_content":
+                    continue
+            if val:
                 if t_first is None:
                     t_first = time.perf_counter()
                 text_parts.append(val)
         elif type(fr) is str and fr in ("stop", "length"):
             _require_closed_dict(obj, EVENT_LAST_KEYS, "LAST event", ev_ctx)
-            if delta:
+            if raw_completion:
+                if val:
+                    raise RuntimeError(f"{ev_ctx}: LAST choice.text must be empty")
+            elif delta:
                 raise RuntimeError(f"{ev_ctx}: LAST choice.delta must be empty")
             usage = obj["usage"]
             if type(usage) is not dict:
@@ -504,6 +523,11 @@ def read_sse_stream(
         allow_empty_completion=allow_empty_completion or sampled_trial,
         ctx=f"event {last_ev_no}",
     )
+    if raw_completion:
+        if reasoning_toks != 0 or comp_toks != valid_timings["completion_tokens"]:
+            raise RuntimeError(f"event {last_ev_no}: raw completion usage must count all generated tokens and no reasoning")
+        if last_ev_no - 1 != valid_timings["completion_tokens"]:
+            raise RuntimeError(f"event {last_ev_no}: raw TEXT event count does not match generated tokens")
 
     ttft_ms = ((t_first - t0) * 1e3) if t_first is not None else ((t_end - t0) * 1e3)
     total_ms = (t_end - t0) * 1e3

@@ -10,7 +10,8 @@ describes the stock behavior.
 
 Use this route only when the [pinned policy](review-policy.md#choose-the-independent-reviewer)
 requires local independent review. Projects using only the Review App skip it.
-Use Bash, Git 2.41+, jq, gh and stock omp on Linux or macOS; no Python runner.
+Use Bash, Git 2.41+, jq, gh, stock omp and system `iconv` on Linux or macOS;
+no Python runner.
 
 Set `REVIEW_REPO` from Fleet config or the intended GitHub.com PR, `PR_NUMBER`
 from that PR, and `REVIEW_TARGET_BRANCH` from project policy or Main, **not**
@@ -40,8 +41,8 @@ Omit `"$brief_file"` only when the brief has no context. Include all current
 brief invariants and non-goals, not a recommended verdict, exclusions or old
 draft. The runner checks the actual PR and origin, refuses URL rewrites and
 requires its own exact bytes on the fetched target tip. It uses that target's
-overlay and policy, a raw Git tree and a patch derived with the target's
-attributes. The [pinned helper](review-attr-source.sh) renders changed
+overlay and policy, a raw Git tree and a patch using fixed Git diff settings
+and the target's attributes. The [pinned helper](review-attr-source.sh) renders changed
 attributes as text, warns about target BOMs and refuses candidate BOMs.
 Keep the printed private `REVIEW_DIR` path; no secret or raw log goes on Pad or GitHub.
 
@@ -53,28 +54,50 @@ file refuses review. The old `REVIEW_POLICY_PATHS` variable no longer counts.
 
 Main saves `check-review.sh` via `pinned_review_tool check-review.sh` and runs it
 on the same review host, from the repository with both recorded Git commits
-available. If the head is missing locally, fetch the PR from the verified
-GitHub.com repository before checking.
+available. Use the runner's printed `REVIEW_DIR`, the PR number Main was asked
+to check, and the repository and target branch from Main's own project config
+and policy, not from the packet. If the head is missing locally, fetch the PR
+from the verified GitHub.com repository before checking.
 
 ```bash
-bash "$review_tools/check-review.sh" "$REVIEW_DIR"
+bash "$review_tools/check-review.sh" "$REVIEW_DIR" "$PR_NUMBER" "$REVIEW_REPO" "$REVIEW_TARGET_BRANCH"
 ```
 
-Require exit zero, the applicable verdict, and matching PR, target, head and
-session. The check verifies the scripts and packet, exact prompt and session,
-Sol medium without fallback, reviewer exit, complete patch and policy reads,
-final standalone verdict and live target/head. Exit zero on `WITHHOLD` verifies
-the evidence, not permission to publish. After the pinned target adopts these
-tools, hand-run reviews and old receipts no longer count. An older folder can
-be inspected for diagnosis; rerun to qualify.
+Require exit zero, an eligible verdict, and matching PR, target, head and
+session. The checker verifies the pinned packet, exact prompt, Sol medium
+without fallback, reviewer exit, embedded policy, complete patch and listed skill
+reads, at least one pinned head file read or grep match, and live target/head.
+Read mode is not a criterion: each numbered line must match both the file and
+the text delivered to the reviewer. Use `:raw` to avoid shortening long lines;
+the checker names unproved ranges. Read every listed `code-review` and
+`intended-vs-implemented` SKILL.md in full, even for source-only changes:
+a contract can live in source code alone. Open the listed code-review references
+needed by the selected review dimensions; the checker does not verify reference
+reads. Unlisted skills fall back to the bundled policy.
 
-Main reads the full printed context and matches it to the current brief. Check
-the actual findings and relevant head reads; require successful reads of listed
-applicable `SKILL.md` files (both for docs, policy or contracts; otherwise
-`code-review` only). An unlisted skill falls back to the prompt, not a failed
-listed read. The overlay and tool flags disable discovery, fallback, advisors
-and delegation; they are not an OS sandbox. Do not resume or override the run.
-A changed brief requires a fresh review even without a new head.
+The last stdout line is the verified verdict. Exit 0 verifies a genuine verdict,
+not its eligibility. The shared policy does not permit `BASELINE-ONLY` by itself;
+the pinned project's policy decides whether it is eligible (My Palate and the bot
+repository permit it under their conditions). The checker verifies that the
+verdict is genuine, not that it is eligible.
+Exit 3 means a genuine `WITHHOLD` that blocks publication.
+Exit 1 is refusal with no verdict line. Hand-run reviews and old receipts
+do not qualify after adoption; inspect for diagnosis and rerun to qualify.
+
+Main uses the printed manual checks for brief and threat-model fit,
+coverage, findings and exact-head CI. The binary-summary list shows both
+patch labels (`/dev/null` for an absent side). Distinguish real binaries
+from text: verify deleted text on the pinned base and require a text diff
+for other text changes. A summary or failed call alone does not refuse.
+The head-file report lists every file opened with `read`, then the count and
+first ten files matched only by `grep`. The other-runs list shows sibling folders
+for the same repo (ignoring case), PR and head, with directory modification time
+(UTC), exit state and any readable verdict. It cannot
+see runs on other hosts, under other temporary directories, or in deleted folders.
+Retry the same review on the same head only if it ended without a verdict, and tell Main.
+The overlay and tool flags disable discovery, fallback, advisors and delegation;
+they are not an OS sandbox. Do not resume or override the run. A changed brief
+requires fresh review even without a new head.
 
 ### Apply both publication gates
 

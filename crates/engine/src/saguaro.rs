@@ -286,10 +286,8 @@ pub fn run_saguaro_worker(
     let d_feats = DeviceBuf::alloc(SAGUARO_MAX_PAYLOAD);
 
     println!(
-        "[Saguaro v0.2 Dual-Drafter Worker] Loaded Fused Graphed DFlash2 in {:.2}s. Connecting to {}:{}...",
-        t0.elapsed().as_secs_f64(),
-        server_ip,
-        port
+        "[Saguaro v0.2 Dual-Drafter Worker] Loaded Fused Graphed DFlash2 in {:.2}s. Connecting to the target rank on port {port} (address not logged)",
+        t0.elapsed().as_secs_f64()
     );
 
     let peer = RdmaPeer::connect(false, server_ip, port, dev0, gid0, dev1, SAGUARO_MAX_PAYLOAD)

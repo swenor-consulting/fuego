@@ -18,7 +18,7 @@ if _BENCH_DIR not in sys.path:
 from sse_reader import loads_strict_json, mode_setup, timings_mode_family  # noqa: E402
 from stage3 import (CONTEXT_SIZES, PREFILL_SEEDS, PREFIX_SEEDS, SPEED_PROTOCOL_VERSION,
                     WORKLOAD_SEEDS, StageClock, concurrency_seed, context_seed,
-                    decoding_from_manifest, is_cut)  # noqa: E402
+                    decoding_from_manifest, is_cut, is_short_answer)  # noqa: E402
 
 
 def load_strict_json_file(path: Path, ctx: str):
@@ -81,6 +81,8 @@ LOCAL_MANIFEST_SHAS = {"quality_v1_5": V15_MANIFEST_SHAS, "quality_v1_6": V16_MA
 # Add the in-flight 1214 Thinking On and Muse low/medium evals in their publication PRs only; then this list is closed.
 V15_ACCEPTED_EVALS = {
     "426c27ed984b0671b722c4ffb4b03f3c37d50768615f569b1d811ae3ea8b76e5",  # deep4-switch 1214 Thinking Off
+    "cf838ca509868294d88b5d8ea084fde1fc378dda31356d5f99e5f59ea30f36a8",  # muse1-low frozen v1.5
+    "b914d2ea75bdd5b9a4ae18c16c52144485690a6c6feffa3b0d46bf879e19f9ed",  # muse1-medium frozen v1.5
 }
 
 MAX_SHORT_TEXT = 128
@@ -394,6 +396,7 @@ SAMPLED_METADATA_SCHEMA = {
     "speed_protocol_version": "int",
     "decoding": ("schema", "stage3_decoding"),
     "max_reasoning_tokens": "int",
+    "short_answer_count": "int",
 }
 ARTIFACT_SCHEMAS.update({
     "stage3_decoding": {"temperature": "number", "top_p": "number"},
@@ -459,6 +462,12 @@ OPTIONAL_ARTIFACT_KEYS: dict[str, dict[str, str]] = {
     },
     "context_sweep": {
         "max_reasoning_tokens": "needed iff reasoning_effort != 'none'",
+    },
+    "sampled_speed": {
+        "short_answer_count": "may be omitted only if no workload ended short",
+    },
+    "sampled_context_sweep": {
+        "short_answer_count": "may be omitted only if no context trial ended short",
     },
     "stage4": {
         "stop_rule": "present only on useful_v1.1 sweeps",
@@ -923,8 +932,8 @@ def speed_clock_rows(speed):
             yield row, ""
 
 
-def context_clock_rows(sweep):
-    for size in sweep["sizes"].values():
+def context_clock_rows(sizes):
+    for size in sizes.values():
         for arm in ("fresh", "followup"):
             for row in size[arm]:
                 yield row, ""
@@ -938,10 +947,15 @@ def check_sampled_speed_schema(speed, effort, ctx):
     check_artifact_schema(speed, "sampled_speed", ctx)
     expected = decoding_from_manifest(load_local_protocol_manifest("quality_v1_6", effort))
     for obj, rows, loc in ((speed, speed_clock_rows(speed), ctx),
-                           (sweep, context_clock_rows(sweep), f"{ctx}.context_sweep")):
+                           (sweep, context_clock_rows(sweep["sizes"]), f"{ctx}.context_sweep")):
         req_int(obj["speed_protocol_version"], f"{loc}.speed_protocol_version", eq=SPEED_PROTOCOL_VERSION)
         req(obj["decoding"] == expected, f"{loc}: decoding must match the pinned quality manifest for {effort}")
         check_stage_clock(obj, rows, loc)
+
+
+def check_short_answer_count(artifact, trials, ctx):
+    count = sum(is_short_answer(row) for row in trials)
+    req_int(artifact.get("short_answer_count", 0), f"{ctx}.short_answer_count", eq=count)
 
 
 def check_sampled_trial(row, budget, seed, model_k, ctx, min_visible=1):
@@ -982,7 +996,7 @@ def check_context_sweep_fresh_trials(trials, sz: int, ctx: str, is_ready: bool, 
         if is_ready:
             check_artifact_schema(tr, "sampled_sweep_trial" if sampled else "sweep_trial", tctx)
         if sampled:
-            check_sampled_trial(tr, 256 + cs_mrt, context_seed(sz, False, ti + 1), model_k, tctx, min_visible=80)
+            check_sampled_trial(tr, 256 + cs_mrt, context_seed(sz, False, ti + 1), model_k, tctx, min_visible=0)
         else:
             ct_out = tr.get("completion_tokens")
             req(type(ct_out) is int and ct_out == 256, f"{tctx}: completion_tokens must be 256")
@@ -1071,7 +1085,7 @@ def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=Non
             if is_ready:
                 check_artifact_schema(tr, "sampled_sweep_trial" if sampled else "sweep_trial", tctx)
             if sampled:
-                check_sampled_trial(tr, 256 + cs_mrt, context_seed(sz, True, ti + 1), model_k, tctx, min_visible=80)
+                check_sampled_trial(tr, 256 + cs_mrt, context_seed(sz, True, ti + 1), model_k, tctx, min_visible=0)
             else:
                 ct_out = tr.get("completion_tokens")
                 req(type(ct_out) is int and ct_out == 256, f"{tctx}: completion_tokens must be 256")
@@ -1104,6 +1118,9 @@ def check_context_sweep(cs, ctx, is_ready, expected_effort=None, profile_key=Non
                     rt = tr.get("reasoning_tokens")
                     req(type(rt) is int and rt >= 0, f"{tctx}: missing reasoning_tokens")
                     req(rt == 0, f"{tctx}: effort=none requires reasoning_tokens=0")
+    if sampled:
+        check_short_answer_count(cs, (row for row, _ in context_clock_rows(sz_map)),
+                                 f"{ctx}.context_sweep")
 
 
 def check_v16_evidence(ev_art: dict, manifest: dict, ctx: str):
@@ -1335,7 +1352,7 @@ def check_speed_run(sp_entry, sp_art, profile_key, effort, rev, ctx, is_legacy_p
         req(type(wrt) is int and wrt >= 0, f"{ctx}.speed.workloads.{wk}: missing reasoning_tokens")
         if sampled:
             check_sampled_trial(sample, 256 + sp_mrt, WORKLOAD_SEEDS[wk], model_k,
-                                f"{ctx}.speed.workloads.{wk}", min_visible=80)
+                                f"{ctx}.speed.workloads.{wk}", min_visible=0)
         else:
             req(is_exact_int(wct) and wct == 256, f"{ctx}.speed.workloads.{wk}: completion_tokens must be 256, got {wct!r}")
             req(wrt == 0, f"{ctx}.speed.workloads.{wk}: effort=none requires reasoning_tokens=0, got {wrt!r}")
@@ -1380,8 +1397,11 @@ def check_speed_run(sp_entry, sp_art, profile_key, effort, rev, ctx, is_legacy_p
             pos(sample.get("ttft_ms"), f"{ctx}.speed.workloads.{wk}.ttft_ms")
             pos(sample.get("total_ms"), f"{ctx}.speed.workloads.{wk}.total_ms")
             check_decode_timing(sample["total_ms"], sample["ttft_ms"], wct, sample["decode_tps"], f"{ctx}.speed.workloads.{wk}")
-    if sampled and any(w["cut"] for w in sp_art["workloads"].values()):
-        req(sp_art["avg_decode_tps"] is None, f"{ctx}.speed: avg_decode_tps must be null when a workload was cut")
+    workloads = sp_art["workloads"].values()
+    if sampled:
+        check_short_answer_count(sp_art, workloads, f"{ctx}.speed")
+    if sampled and any(w["cut"] or is_short_answer(w) for w in workloads):
+        req(sp_art["avg_decode_tps"] is None, f"{ctx}.speed: avg_decode_tps must be null when a workload was cut or short")
     elif not is_legacy_pair or "avg_decode_tps" in sp_art:
         req("avg_decode_tps" in sp_art, f"{ctx}.speed: artifact missing avg_decode_tps")
         pos(sp_art["avg_decode_tps"], f"{ctx}.speed.avg_decode_tps")
@@ -1484,7 +1504,7 @@ def check_speed_run(sp_entry, sp_art, profile_key, effort, rev, ctx, is_legacy_p
     req("context_sweep" in sp_art, f"{ctx}: speed artifact must include 18-trial context_sweep")
     if isinstance(sp_art["context_sweep"], dict):
         check_shared_fields(sp_art, sp_art["context_sweep"], f"{ctx}.speed.context_sweep",
-                        skip=frozenset(STAGE_CLOCK_SCHEMA))
+                        skip=frozenset((*STAGE_CLOCK_SCHEMA, "short_answer_count")))
     check_context_sweep(
         sp_art["context_sweep"],
         f"{ctx}.speed",

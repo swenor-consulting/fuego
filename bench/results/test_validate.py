@@ -918,7 +918,7 @@ class TestArtifactClaims(unittest.TestCase):
         check_variant_speed_mutation("sp_nofr", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].pop("finish_reason"), r"missing required keys \['finish_reason'\]")
         # Missing reasoning_tokens
         check_variant_speed_mutation("sp_nort", lambda sp, q, art: art["context_sweep"]["sizes"]["1024"]["fresh"][0].pop("reasoning_tokens"), r"missing required keys \['reasoning_tokens'\]")
-        # Thinking sweep missing/mismatched max_reasoning_tokens, exceeding 256+max_reasoning_tokens, or below 80 visible tokens
+        # Thinking sweep missing/mismatched max_reasoning_tokens or exceeding 256+max_reasoning_tokens
         check_variant_speed_mutation("sp_nomrt", lambda sp, q, art: art.pop("max_reasoning_tokens"), r"missing required keys \['max_reasoning_tokens'\]")
         check_variant_speed_mutation("sp_cs_nomrt", lambda sp, q, art: art["context_sweep"].pop("max_reasoning_tokens"), r"missing required keys \['max_reasoning_tokens'\]")
         check_variant_speed_mutation("sp_cs_diffmrt", lambda sp, q, art: art["context_sweep"].__setitem__("max_reasoning_tokens", 2048), "variants.muse1-medium.speed.context_sweep: artifact mismatch max_reasoning_tokens")
@@ -926,11 +926,6 @@ class TestArtifactClaims(unittest.TestCase):
             tr = art["context_sweep"]["sizes"]["1024"]["fresh"][0]
             tr["reasoning_tokens"] = 4353 - tr["completion_tokens"]
         check_variant_speed_mutation("sp_sweep_rsn_lim", bad_sweep_rsn_limit, "generated_tokens must reconcile")
-        def bad_sweep_short(sp, q, art):
-            tr = art["context_sweep"]["sizes"]["1024"]["fresh"][0]
-            tr["completion_tokens"] = 79
-            tr["decode_tps"] = round(1000.0 * 78 / (tr["total_ms"] - tr["ttft_ms"]), 2)
-        check_variant_speed_mutation("sp_sweep_short", bad_sweep_short, "thinking completion_tokens must be in 80..16384")
         # max_reasoning_tokens > 16384 rejected in validator (P2)
         def bad_mrt_over(sp, q, art):
             art["max_reasoning_tokens"] = 16385
@@ -957,8 +952,7 @@ class TestArtifactClaims(unittest.TestCase):
         # Removing required context_sweep metadata (model / setup / topology / engine_revision)
         check_variant_speed_mutation("sp_nomodel", lambda sp, q, art: art["context_sweep"].pop("model"), r"context_sweep: missing required keys \['model'\]")
         check_variant_speed_mutation("sp_nosetup", lambda sp, q, art: art["context_sweep"].pop("setup"), r"context_sweep: missing required keys \['setup'\]")
-        # Workload with 0 visible completion_tokens, missing timestamps, negative TTFT, missing reasoning_tokens, or over-limit reasoning
-        check_variant_speed_mutation("sp_wl0", lambda sp, q, art: art["workloads"]["code_python"].__setitem__("completion_tokens", 0), "thinking completion_tokens must be in 80..16384")
+        # Workload with missing timestamps, negative TTFT, missing reasoning_tokens, or over-limit reasoning
         check_variant_speed_mutation("sp_wl_notimes", lambda sp, q, art: (art["workloads"]["code_python"].pop("ttft_ms"), art["workloads"]["code_python"].pop("total_ms")), r"missing required keys \['total_ms', 'ttft_ms'\]")
         check_variant_speed_mutation("sp_wl_negttft", lambda sp, q, art: art["workloads"]["code_python"].__setitem__("ttft_ms", -100.0), "ttft_ms: must be finite > 0")
         check_variant_speed_mutation("sp_wl_nort", lambda sp, q, art: art["workloads"]["code_python"].pop("reasoning_tokens"), r"missing required keys \['reasoning_tokens'\]")

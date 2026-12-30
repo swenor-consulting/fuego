@@ -24,7 +24,7 @@ import urllib.request
 from sse_reader import detect_model_info, sse_chat
 from stage3 import (PREFILL_SEEDS, PREFIX_SEEDS, SAMPLED_TRIAL_FIELDS, TRIAL_FIELDS,
                     WORKLOAD_SEEDS, add_clock_args, check_reasoning_budget, clock_from_args,
-                    concurrency_seed, metric, run_stage, sampled_chat, sampled_metadata)
+                    concurrency_seed, is_short_answer, metric, run_stage, sampled_chat, sampled_metadata)
 
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
 ZERO_SHA = "0" * 40
@@ -115,10 +115,11 @@ def run(args, clock, results):
 
     sampling = sampled_metadata(args.reasoning_effort)
 
-    def trial(messages, budget, seed):
+    def trial(messages, budget, seed, *, allow_short_answer=False):
         if sampling:
             return sampled_chat(args.url, model, messages, budget, extra=workload_extra,
-                                decoding=sampling["decoding"], seed=seed, clock=clock, api_key=api_key)
+                                decoding=sampling["decoding"], seed=seed, clock=clock, api_key=api_key,
+                                allow_short_answer=allow_short_answer)
         return sse_chat(args.url, model, messages, budget, extra=workload_extra, api_key=api_key)
 
     # Warmup (short 16-tok request so CUDA graphs & caches are warm; unmeasured, may end without visible text)
@@ -148,13 +149,18 @@ def run(args, clock, results):
 
     # 1. 5 Decode workloads
     tps_list = []
+    cut_count = short_answer_count = 0
     for name, prompt, max_tok in WORKLOADS:
         if clock is not None:
             clock.before(name)
-        res = trial([{"role": "user", "content": prompt}], max_tok, WORKLOAD_SEEDS[name])
+        res = trial([{"role": "user", "content": prompt}], max_tok, WORKLOAD_SEEDS[name], allow_short_answer=True)
         res.pop("_text", None)
         results["workloads"][name] = res
-        if not res.get("cut"):
+        cut = res.get("cut", False)
+        short = bool(sampling) and is_short_answer(res)
+        cut_count += cut
+        short_answer_count += short
+        if not (cut or short):
             tps_list.append(res["decode_tps"])
         tm = res.get("timings") or {}
         extra = ""
@@ -165,14 +171,17 @@ def run(args, clock, results):
             )
         print(
             f"  [{name:12s}] {res['completion_tokens']:3d} tok | TTFT={metric(res['ttft_ms'], '6.1f')}ms | "
-            f"decode={metric(res['decode_tps'], '6.2f')} tok/s{extra}" + (" | CUT" if res.get("cut") else ""),
+            f"decode={metric(res['decode_tps'], '6.2f')} tok/s{extra}"
+            + (" | CUT" if cut else " | SHORT ANSWER" if short else ""),
             flush=True,
         )
     results["avg_decode_tps"] = (
         round(sum(tps_list) / len(tps_list), 2) if len(tps_list) == len(WORKLOADS) else None
     )
+    if short_answer_count:
+        results["short_answer_count"] = short_answer_count
     if results["avg_decode_tps"] is None:
-        print(f"  >>> 5-Workload Mean Decode: not measurable ({len(WORKLOADS) - len(tps_list)}/5 cut)", flush=True)
+        print(f"  >>> 5-Workload Mean Decode: not measurable ({cut_count}/5 cut, {short_answer_count}/5 short answers)", flush=True)
     else:
         print(f"  >>> 5-Workload Mean Decode: {results['avg_decode_tps']:.2f} tok/s", flush=True)
 

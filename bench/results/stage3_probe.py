@@ -93,16 +93,22 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
                 pt += 140
             cached = 0
             budget = body["max_tokens"] + body.get("max_reasoning_tokens", 0)
-            ct = min(body["max_tokens"], 100) if seed is None else 100 + seed % 10
+            ct = body["max_tokens"] if seed is None else 100 + seed % 10
             rt = 0 if seed is None else 25
             finish = "stop"
-            if seed in (101, 301, 1101, 1201, 14000, 14001, 14002, 14003):
+            if (seed == 101 and use_wait) or seed in (301, 1101, 1201, 14000, 14001, 14002, 14003):
                 ct, rt, finish = 0, budget, "length"
             elif seed in (201, 1111):
                 ct, rt, finish = 1, budget - 1, "length"
             elif seed == 1202:
                 # Muse can count a generated control token outside visible/reasoning usage.
                 ct, rt = 41, budget - 41 - (effort == "medium")
+            elif seed in (102, 1001, 1102, 1212):
+                ct = 79
+            elif seed in (103, 1002):
+                ct = 80
+            elif seed == 1211:
+                ct = 0
             generated = budget if seed == 1202 else ct + rt
             visible = f"synthetic visible {seed}" if ct else ""
             if seed is not None:
@@ -133,7 +139,8 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
     thread.start()
     try:
         url = f"http://127.0.0.1:{server.server_port}"
-        h2h, sweep = tmp / "speed.json", tmp / "context.json"
+        h2h, sweep = tmp / "speed.json", tmp / "context-raw.json"
+        off_sweep = tmp / "context-off.json"
         common = ["--url", url, "--topology", topology, "--reasoning-effort", effort,
                   "--max-reasoning-tokens", str(cap), "--engine-revision", REVISION]
         schedule = ["--avoid", avoid, "--longest-unit-s", "10"]
@@ -177,6 +184,11 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
                         invoke(main, args, tmp / "refused.json", schedule_args)
                     test.assertEqual(exc.exception.code, 2)
                 test.assertEqual(len(requests), at)  # Reject bad schedules before any HTTP request.
+            else:
+                invoke(context.main,
+                       ["context", "--url", url, "--setup", profile, "--topology", topology,
+                        "--reasoning-effort", "none", "--engine-revision", REVISION],
+                       off_sweep, [])
     finally:
         server.shutdown()
         thread.join()
@@ -193,7 +205,7 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
         else:
             test.assertEqual((body["temperature"], body["top_p"], body["max_reasoning_tokens"]), (1.0, 0.95, cap))
     by_seed = {body["seed"]: body for body in measured}
-    for fresh, follow in ((301, 302), (1101, 1111), (1202, 1212)):
+    for fresh, follow in ((301, 302), (1001, 1011), (1101, 1111), (1102, 1112), (1202, 1212)):
         test.assertEqual(by_seed[follow]["messages"][1], {"role": "assistant", "content": seen_text[fresh]})
 
     speed = json.loads(h2h.read_text())
@@ -207,19 +219,35 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
     test.assertNotIn("synthetic visible", combined)
     test.assertNotIn("synthetic private thought", combined)
     h2h.write_text(combined)
+    test.assertEqual(speed["short_answer_count"], 1)
     test.assertIsNone(speed["avg_decode_tps"])
+    test.assertIn("1/5 short answers", log.getvalue())
     test.assertIsNone(speed["prefix_cache"]["speedup_x"])
     test.assertIsNone(speed["prefill"]["512"]["decode_tps"])
     test.assertGreater(speed["prefill"]["512"]["ttft_ms"], 0)
     test.assertEqual(speed["concurrency"]["4"]["agg_tps"], 0)
 
+    test.assertEqual(speed["context_sweep"]["short_answer_count"], 4)
     sizes = speed["context_sweep"]["sizes"]
-    for size, ncuts in (("1024", 0), ("8192", 1), ("32768", 2)):
-        arm = sizes[size]["fresh"]
-        summary = summarize_arm(arm)
-        test.assertEqual(summary["cut_count"], ncuts)
-        rates = sorted((1000 * row["completion_tokens"] / row["total_ms"] for row in arm if not row["cut"]), reverse=True)
-        test.assertEqual(summary["effective_tps"], rates[1] if ncuts < 2 else None)
+    short, boundary, complete = sizes["1024"]["fresh"]
+    test.assertEqual((short["completion_tokens"], short["finish_reason"], short["cut"]), (79, "stop", False))
+    test.assertEqual((boundary["completion_tokens"], boundary["finish_reason"], boundary["cut"]), (80, "stop", False))
+    for size, kind, ncuts, nshort in (("1024", "fresh", 0, 1), ("8192", "fresh", 1, 1),
+                                       ("32768", "fresh", 2, 0), ("32768", "followup", 0, 2)):
+        stats = summarize_arm(sizes[size][kind])
+        test.assertEqual((stats["cut_count"], stats["short_answer_count"]), (ncuts, nshort))
+        if (size, kind) == ("1024", "fresh"):
+            rates = [1000 * row["completion_tokens"] / row["total_ms"] for row in (boundary, complete)]
+            test.assertEqual(stats["effective_tps"], min(rates))
+            test.assertEqual(stats["decode_tps"], min(boundary["decode_tps"], complete["decode_tps"]))
+            test.assertEqual(stats["ttft_ms"], max(boundary["ttft_ms"], complete["ttft_ms"]))
+        else:
+            test.assertEqual((stats["effective_tps"], stats["decode_tps"], stats["ttft_ms"]), (None, None, None))
+        test.assertRegex(log.getvalue(), rf"ctx={size} {kind}\] median effective rate: .+ "
+                                         rf"\({ncuts}/3 cut, {nshort}/3 short answers\)")
+    zero = sizes["32768"]["followup"][0]
+    test.assertEqual((zero["completion_tokens"], zero["finish_reason"], zero["cut"]), (0, "stop", False))
+    test.assertEqual((zero["ttft_ms"], zero["decode_tps"]), (None, None))
     no_text, partial, _ = sizes["32768"]["fresh"]
     test.assertEqual((no_text["ttft_ms"], no_text["decode_tps"]), (None, None))
     test.assertGreater(no_text["total_ms"], 0)
@@ -237,4 +265,24 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
     }
     validate.check_sampled_speed_schema(speed, effort, "loopback")
     with patch.object(validate, "ROOT", tmp):
-        validate.check_speed_run(summary, speed, profile, effort, REVISION, "loopback")
+        def validate_run():
+            validate.check_speed_run(summary, speed, profile, effort, REVISION, "loopback")
+
+        validate_run()
+        for artifact, required in ((speed, 1), (speed["context_sweep"], 4)):
+            with test.subTest(stage_count=required):
+                artifact.pop("short_answer_count")
+                with test.assertRaisesRegex(ValueError, rf"short_answer_count: must be {required}, got 0"):
+                    validate_run()
+                artifact["short_answer_count"] = required + 1
+                with test.assertRaisesRegex(ValueError, rf"short_answer_count: must be {required}, got {required + 1}"):
+                    validate_run()
+                artifact["short_answer_count"] = required
+
+    if not use_wait:
+        off = json.loads(off_sweep.read_text())
+        validate.check_context_sweep(off, "greedy", is_ready=True, expected_effort="none", profile_key=profile)
+        test.assertNotIn("short_answer_count", off)
+        off["sizes"]["1024"]["fresh"][0]["completion_tokens"] = 79
+        with test.assertRaisesRegex(ValueError, "completion_tokens must be 256"):
+            validate.check_context_sweep(off, "greedy", is_ready=True, expected_effort="none", profile_key=profile)

@@ -114,9 +114,13 @@ End with exactly one standalone verdict:
 | `PASS` | Complete evidence; no blocking INTRODUCED findings. Advisory FOLLOW-UP is allowed. |
 | `WITHHOLD` | A blocking INTRODUCED finding, missing required evidence, or uncertain attribution of an otherwise blocking finding. |
 
-Do not emit `BASELINE-ONLY` under this policy. For reviews pinned to older
-policy, record the actual verdict and apply that policy's eligibility rules.
-Never rename a verdict or use a manual verdict as arming evidence.
+Do not emit `BASELINE-ONLY` under this policy. The shared policy does not permit
+`BASELINE-ONLY` by itself; the pinned project's policy decides whether it is
+eligible (My Palate and the bot repository permit it under their conditions).
+The checker verifies that the verdict is genuine, not that it is eligible.
+For reviews pinned to older policy, record the actual verdict and apply that
+policy's eligibility rules. Never rename a verdict or use a manual verdict as
+arming evidence.
 
 ## Calibration examples (from owner overrides)
 
