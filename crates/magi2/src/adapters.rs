@@ -146,7 +146,6 @@ pub fn run_pre_adapter(
         let d_out_bf16 = DevBuf::alloc(slab_max * WIDE_HIDDEN * 2)?;
 
         let mut h_in = vec![0.0f32; slab_max * in_ch];
-        let mut h_out = vec![0u8; slab_max * WIDE_HIDDEN * 2];
 
         let mut done = 0usize;
         while done < rows.len() {
@@ -186,9 +185,8 @@ pub fn run_pre_adapter(
                 "pre_adapter bf16",
             )?;
             check(unsafe { cudaDeviceSynchronize() }, "pre_adapter sync")?;
-            d_out_bf16.download(&mut h_out[..n * WIDE_HIDDEN * 2])?;
 
-            // Scatter back into hidden_seq_dev (contiguous ranges are common so coalesce runs!)
+            // Keep the BF16 bits on device and coalesce consecutive destinations.
             let mut i = 0usize;
             while i < n {
                 let mut run = 1usize;
@@ -201,9 +199,9 @@ pub fn run_pre_adapter(
                     unsafe {
                         cudaMemcpy(
                             (hidden_seq_dev as *mut u8).add(dst_r * WIDE_HIDDEN * 2).cast(),
-                            h_out.as_ptr().add(i * WIDE_HIDDEN * 2).cast(),
+                            d_out_bf16.ptr.cast::<u8>().add(i * WIDE_HIDDEN * 2).cast(),
                             bytes,
-                            CUDA_MEMCPY_H2D,
+                            CUDA_MEMCPY_D2D,
                         )
                     },
                     "pre_adapter scatter",
