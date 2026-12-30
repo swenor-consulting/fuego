@@ -183,7 +183,8 @@ def run(args, clock, sweep, sizes):
         cache_salt=uuid4().hex if sampling else None,
     )
 
-    namespace = check_cache_salt(args.url, model) if sampling else None
+    if sampling:
+        namespace, sweep["cache_salt_check"] = check_cache_salt(args.url, model)
 
     sweep.update({
         "setup": args.setup,

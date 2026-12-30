@@ -16,6 +16,7 @@ def add_sampled_evidence(speed):
 
     for root in (speed, speed["context_sweep"]):
         root.update(speed_protocol_version=3, decoding={"temperature": 1.0, "top_p": 0.95},
+                    cache_salt_check={"prompt_tokens": 256, "first": 0, "same_salt": 120, "different_salt": 0},
                     avoid="59:52-02:00", longest_unit_s=60, held_seconds=0.0)
     for i, key in enumerate(("code_python", "code_rust", "chat_tech", "json_struct", "agentic_edit"), 101):
         row = speed["workloads"][key]
@@ -41,7 +42,7 @@ def add_sampled_evidence(speed):
         level["trials"] = []
         for slot in range(users):
             ct = visible + (slot < remainder)
-            row = {"prompt_tokens": 30, "completion_tokens": ct, "reasoning_tokens": 40,
+            row = {"prompt_tokens": 30, "cached_prefix_tokens": 0, "completion_tokens": ct, "reasoning_tokens": 40,
                    "finish_reason": "stop", "ttft_ms": ttft, **timings(ct, ttft, total)}
             row.update(recorded(row, 10000 + 1000 * users + slot))
             level["trials"].append(row)

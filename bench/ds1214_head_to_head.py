@@ -136,7 +136,8 @@ def run(args, clock, results):
         extra=warmup_extra, api_key=api_key, allow_empty_completion=True,
     )
 
-    namespace = check_cache_salt(args.url, model, api_key=api_key) if sampling else None
+    if sampling:
+        namespace, results["cache_salt_check"] = check_cache_salt(args.url, model, api_key=api_key)
 
     results.update({
         "label": args.label,
@@ -345,7 +346,8 @@ def run(args, clock, results):
         }
         if sampling:
             results["concurrency"][str(c)]["trials"] = [
-                {k: o[k] for k in ("prompt_tokens", *TRIAL_FIELDS, *SAMPLED_TRIAL_FIELDS)} for o in outs
+                {**{k: o[k] for k in ("prompt_tokens", *TRIAL_FIELDS, *SAMPLED_TRIAL_FIELDS)},
+                 "cached_prefix_tokens": o["timings"]["cached_prefix_tokens"]} for o in outs
             ]
         acc_str = f" | acc={avg_acc:.2f}" if avg_acc > 0 else ""
         dv_str = f" | dr={avg_dr:.1f}ms ver={avg_vr:.1f}ms" if (avg_dr > 0 or avg_vr > 0) else ""

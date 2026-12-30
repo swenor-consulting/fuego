@@ -97,13 +97,14 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
             cached = 0
             if body.get("ignore_eos") and "cache_salt" in body:
                 pt = 256
-                key = (prompt, body["cache_salt"] if cache_behavior == "honor" else None)
-                cached = 120 if cache_behavior != "disabled" and previous_probe == key else 0
+                key = (prompt, body["cache_salt"] if cache_behavior in ("honor", "full_hit") else None)
+                if cache_behavior != "disabled" and previous_probe == key:
+                    cached = pt if cache_behavior == "full_hit" else 120
                 # A foreign request evicts the salt-ignoring server's snapshot after the A hit.
                 previous_probe = None if cache_behavior == "interrupted" and cached else key
             elif cache_behavior == "interrupted" and seed in (101, 1001):
                 cached = 70
-            elif use_wait and seed in (102, 202, 301, 1002):
+            elif use_wait and seed in (102, 202, 301, 1002, 14000):
                 cached = 68  # Muse may report its built-in shared prefix on a cold request.
             budget = body["max_tokens"] + body.get("max_reasoning_tokens", 0)
             ct = body["max_tokens"] if seed is None else 100 + seed % 10
@@ -229,11 +230,14 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
                 test.assertEqual(holds_after, [None, 302, 1011])
             with test.subTest(case="salt isolation for unmeasured requests"):
                 assert_repeatable()
-            for cache_behavior in ("ignore", "disabled"):
+            for cache_behavior in ("ignore", "disabled", "full_hit"):
                 for main, args in ((head.main, head_args), (context.main, context_args)):
+                    previous_probe = None
                     at = len(requests)
                     out = tmp / f"refused-{main.__module__}.json"
-                    with test.assertRaisesRegex(RuntimeError, r"cache_salt.*same-salt.*different-salt"):
+                    counts = (r"first=0, same-salt=256, different-salt=0" if cache_behavior == "full_hit"
+                              else r"same-salt.*different-salt")
+                    with test.assertRaisesRegex(RuntimeError, rf"cache_salt.*{counts}"):
                         invoke(main, args, out)
                     test.assertFalse(out.exists())
                     test.assertFalse(any("seed" in row for row in requests[at:]))
@@ -319,7 +323,11 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
     combined = json.dumps(speed)
     test.assertNotIn("synthetic visible", combined)
     test.assertNotIn("synthetic private thought", combined)
-    test.assertNotIn("cache_salt", combined)
+    test.assertNotIn('"cache_salt":', combined)
+    for artifact in (speed, speed["context_sweep"]):
+        test.assertEqual(artifact["cache_salt_check"],
+                         {"prompt_tokens": 256, "first": 0, "same_salt": 120, "different_salt": 0})
+    test.assertEqual(speed["concurrency"]["4"]["trials"][0]["cached_prefix_tokens"], 68 if use_wait else 0)
     h2h.write_text(combined)
     test.assertEqual(speed["short_answer_count"], 1)
     test.assertIsNone(speed["avg_decode_tps"])

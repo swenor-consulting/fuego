@@ -1466,6 +1466,22 @@ def _mut_sampled_mixed_version(f: FixtureEnv):
     f.sync_all()
 
 
+def _mut_sampled_missing_context_receipt(f: FixtureEnv):
+    del f.speed_med_art["context_sweep"]["cache_salt_check"]
+    f.sync_all()
+
+
+def _mut_sampled_full_cache_receipt(f: FixtureEnv):
+    f.speed_med_art["cache_salt_check"]["same_salt"] = 256
+    f.sync_all()
+
+
+def _mut_sampled_warm_concurrency(f: FixtureEnv):
+    trial = f.speed_med_art["concurrency"]["4"]["trials"][2]
+    trial.update(prompt_tokens=100, cached_prefix_tokens=70)
+    f.sync_all()
+
+
 def _mut_sampled_warm_workload(f: FixtureEnv):
     f.speed_med_art["workloads"]["code_rust"]["timings"]["cached_prefix_tokens"] = 70
     f.sync_all()
@@ -2739,6 +2755,9 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
             ("context version cannot differ from speed", _mut_sampled_mixed_version, r"context_sweep.speed_protocol_version: must be 3"),
             ("v3 refuses a warm workload", _mut_sampled_warm_workload, r"workloads\.code_rust: cold timings.cached_prefix_tokens"),
             ("v3 refuses a warm first turn", _mut_sampled_warm_turn1, r"prefix_cache: cold turn1_cached_tokens"),
+            ("v3 requires the context preflight receipt", _mut_sampled_missing_context_receipt, r"context_sweep\.cache_salt_check: require"),
+            ("v3 requires the same-salt hit below the prompt length", _mut_sampled_full_cache_receipt, r"speed\.cache_salt_check: require"),
+            ("v3 refuses a warm concurrency slot", _mut_sampled_warm_concurrency, r"concurrency\.4\.trials\[2\]: cold cached_prefix_tokens"),
             ("wrong temperature", _mut_sampled_wrong_temperature, r"decoding must match the pinned quality manifest"),
             ("wrong context top_p", _mut_sampled_wrong_top_p, r"context_sweep: decoding must match the pinned quality manifest"),
             ("wrong workload seed", _mut_sampled_wrong_seed, r"seed: must be 101"),

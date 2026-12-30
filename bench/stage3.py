@@ -199,29 +199,35 @@ def cold_cache_counts(is_muse: bool) -> tuple[int, ...]:
     return (0, MUSE_COLD_CACHED_TOKENS) if is_muse else (0,)
 
 
-def check_cache_salt(url, model, *, api_key=None) -> str:
-    """Check salt isolation on an exclusive server; return a fresh namespace."""
+def valid_cache_salt_check(prompt_tokens: int, first: int, same_salt: int, different_salt: int) -> bool:
+    return first == different_salt == 0 and MUSE_COLD_CACHED_TOKENS < same_salt < prompt_tokens
+
+
+def check_cache_salt(url, model, *, api_key=None) -> tuple[str, dict[str, int]]:
+    """Check salt isolation on an exclusive server; return a fresh namespace and public counts."""
     exclusive = "Keep the server exclusive: no other clients from this check to the end of the run."
     namespace = uuid4().hex
     messages = [{"role": "user", "content": (
         "Keep this inventory in order: copper kettles, linen towels, glass jars, maple trays.\n" * 24
         + "Name one item from the inventory."
     )}]
-    counts = []
-    for key in ("a", "a", "b"):
+    counts = {}
+    for label, key in (("first", "a"), ("same_salt", "a"), ("different_salt", "b")):
         try:
             result = sse_chat(url, model, messages, 4, extra={
                 "reasoning_effort": "none", "ignore_eos": True, "cache_salt": f"{namespace}:check:{key}",
             }, api_key=api_key, timeout=5, allow_empty_completion=True)
         except (RuntimeError, OSError) as exc:
             raise RuntimeError(f"Stage 3 cache_salt preflight could not complete: {exc}. {exclusive}") from exc
-        counts.append(result["timings"]["cached_prefix_tokens"])
-    first, same, different = counts
-    receipt = f"first={first}, same-salt={same}, different-salt={different} cached tokens"
-    if first != 0 or same <= MUSE_COLD_CACHED_TOKENS or different != 0:
-        raise RuntimeError(f"Stage 3 cache_salt preflight failed: expected a real same-salt hit and a cold different-salt request; {receipt}. {exclusive}")
+        counts[label] = result["timings"]["cached_prefix_tokens"]
+        if label == "same_salt":
+            counts["prompt_tokens"] = result["prompt_tokens"]
+    receipt = (f"first={counts['first']}, same-salt={counts['same_salt']}, "
+               f"different-salt={counts['different_salt']} cached tokens (prompt_tokens={counts['prompt_tokens']})")
+    if not valid_cache_salt_check(**counts):
+        raise RuntimeError(f"Stage 3 cache_salt preflight failed: expected a real same-salt hit and cold first and different-salt requests; {receipt}. {exclusive}")
     print(f"[stage3 cache_salt] {receipt}. {exclusive}", flush=True)
-    return namespace
+    return namespace, counts
 
 
 def is_cut(finish_reason: str, generated_tokens: int, budget: int) -> bool:

@@ -18,7 +18,7 @@ if _BENCH_DIR not in sys.path:
 from sse_reader import loads_strict_json, mode_setup, timings_mode_family  # noqa: E402
 from stage3 import (CONTEXT_SIZES, PREFILL_SEEDS, PREFIX_SEEDS, SPEED_PROTOCOL_VERSION,
                     WORKLOAD_SEEDS, StageClock, cold_cache_counts, concurrency_seed, context_seed,
-                    decoding_from_manifest, is_cut, is_short_answer)  # noqa: E402
+                    decoding_from_manifest, is_cut, is_short_answer, valid_cache_salt_check)  # noqa: E402
 
 
 def load_strict_json_file(path: Path, ctx: str):
@@ -396,11 +396,13 @@ SAMPLED_METADATA_SCHEMA = {
     **STAGE_CLOCK_SCHEMA,
     "speed_protocol_version": "int",
     "decoding": ("schema", "stage3_decoding"),
+    "cache_salt_check": ("schema", "stage3_cache_salt_check"),
     "max_reasoning_tokens": "int",
     "short_answer_count": "int",
 }
 ARTIFACT_SCHEMAS.update({
     "stage3_decoding": {"temperature": "number", "top_p": "number"},
+    "stage3_cache_salt_check": {"prompt_tokens": "int", "first": "int", "same_salt": "int", "different_salt": "int"},
     "sampled_workload": {**ARTIFACT_SCHEMAS["workload"], **SAMPLED_TRIAL_SCHEMA},
     "sampled_prefill": {**ARTIFACT_SCHEMAS["prefill"], **SAMPLED_TRIAL_SCHEMA},
     "sampled_prefix_cache": {
@@ -409,7 +411,7 @@ ARTIFACT_SCHEMAS.update({
         "speedup_x": "nullable_number",
         "turn1_cached_tokens": "int",
     },
-    "sampled_concurrency_trial": {"prompt_tokens": "int", **SAMPLED_TRIAL_SCHEMA},
+    "sampled_concurrency_trial": {"prompt_tokens": "int", "cached_prefix_tokens": "int", **SAMPLED_TRIAL_SCHEMA},
     "sampled_concurrency": {
         **ARTIFACT_SCHEMAS["concurrency"],
         "avg_ttft_ms": "nullable_number",
@@ -467,9 +469,14 @@ OPTIONAL_ARTIFACT_KEYS: dict[str, dict[str, str]] = {
     },
     "sampled_speed": {
         "short_answer_count": "may be omitted only if no workload ended short",
+        "cache_salt_check": "required for version 3 only",
     },
     "sampled_context_sweep": {
         "short_answer_count": "may be omitted only if no context trial ended short",
+        "cache_salt_check": "required for version 3 only",
+    },
+    "sampled_concurrency_trial": {
+        "cached_prefix_tokens": "required for version 3 by check_speed_run",
     },
     "sampled_prefix_cache": {
         "turn1_cached_tokens": "required for version 3 by check_speed_run",
@@ -963,6 +970,12 @@ def check_sampled_speed_schema(speed, effort, ctx, *, verified_sha=None):
     for obj, rows, loc in ((speed, speed_clock_rows(speed), ctx),
                            (sweep, context_clock_rows(sweep["sizes"]), f"{ctx}.context_sweep")):
         req_int(obj["speed_protocol_version"], f"{loc}.speed_protocol_version", eq=version)
+        if version == SPEED_PROTOCOL_VERSION:
+            receipt = obj.get("cache_salt_check")
+            req(receipt is not None and valid_cache_salt_check(**receipt),
+                f"{loc}.cache_salt_check: require first and different_salt to be 0 and 68 < same_salt < prompt_tokens")
+        else:
+            req("cache_salt_check" not in obj, f"{loc}.cache_salt_check: not allowed in version 2")
         req(obj["decoding"] == expected, f"{loc}: decoding must match the pinned quality manifest for {effort}")
         check_stage_clock(obj, rows, loc)
 
@@ -1506,6 +1519,10 @@ def check_speed_run(sp_entry, sp_art, profile_key, effort, rev, ctx, is_legacy_p
             for slot, trial in enumerate(trials):
                 check_sampled_trial(trial, 128 + sp_mrt, concurrency_seed(cv["users"], slot), model_k, f"{cctx}.trials[{slot}]")
                 pos_int(trial["prompt_tokens"], f"{cctx}.trials[{slot}].prompt_tokens")
+                if isolated:
+                    cached = trial.get("cached_prefix_tokens")
+                    req(type(cached) is int and cached in allowed_cold_cached and cached < trial["prompt_tokens"],
+                        f"{cctx}.trials[{slot}]: cold cached_prefix_tokens must be {cold_cache_description} and less than prompt_tokens, got {cached!r}")
                 req(trial["total_ms"] <= cv["wall_s"] * 1000 + 1, f"{cctx}: trial exceeds wall_s")
             req(cv["total_tokens"] == sum(t["completion_tokens"] for t in trials), f"{cctx}: total_tokens must match trials")
             for aggregate, field, digits in (("per_user_tps", "decode_tps", 2), ("avg_ttft_ms", "ttft_ms", 1)):
@@ -1528,7 +1545,7 @@ def check_speed_run(sp_entry, sp_art, profile_key, effort, rev, ctx, is_legacy_p
     req("context_sweep" in sp_art, f"{ctx}: speed artifact must include 18-trial context_sweep")
     if isinstance(sp_art["context_sweep"], dict):
         check_shared_fields(sp_art, sp_art["context_sweep"], f"{ctx}.speed.context_sweep",
-                        skip=frozenset((*STAGE_CLOCK_SCHEMA, "short_answer_count")))
+                        skip=frozenset((*STAGE_CLOCK_SCHEMA, "short_answer_count", "cache_salt_check")))
     check_context_sweep(
         sp_art["context_sweep"],
         f"{ctx}.speed",
