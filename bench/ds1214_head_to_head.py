@@ -305,7 +305,7 @@ def run(args, clock, results):
             if not sampling:
                 tag += f"_{int(time.time())}"
             prompt = f"[{tag}] " + conc_prompts[i % len(conc_prompts)]
-            return trial([{"role": "user", "content": prompt}], args.conc_tokens, concurrency_seed(c, i))
+            return trial([{"role": "user", "content": prompt}], args.conc_tokens, concurrency_seed(c, i), pair_seed=f"concurrency:{c}:{i}")
         if clock is not None:
             clock.before(f"concurrency-{c}")
         t_c0 = time.perf_counter()

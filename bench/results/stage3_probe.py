@@ -249,6 +249,19 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
                 test.assertEqual(holds_after, [None, 302, 1011])
             with test.subTest(case="salt isolation for unmeasured requests"):
                 assert_repeatable()
+            if use_wait:
+                with test.subTest(case="distinct concurrency salts despite equal seeds"):
+                    at = len(requests)
+                    args = [*head_args[:-1], "1001,1002"]
+                    with patch.object(head.concurrent.futures, "ThreadPoolExecutor") as executor:
+                        executor.return_value.__enter__.return_value.map.side_effect = (
+                            lambda run_one, slots: [run_one(1000 if len(slots) == 1001 else 0)]
+                        )
+                        invoke(head.main, args, tmp / "collision-speed.json")
+                    rows = [row for row in requests[at:] if row.get("seed") == 1012000]
+                    del requests[at:]
+                    test.assertEqual(len(rows), 2)
+                    test.assertNotEqual(rows[0]["cache_salt"], rows[1]["cache_salt"])
             for cache_behavior in ("ignore", "disabled", "full_hit"):
                 for main, args in ((head.main, head_args), (context.main, context_args)):
                     previous_probe = None
