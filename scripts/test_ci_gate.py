@@ -1725,6 +1725,8 @@ def read_sse_stream(raw_lines, **options):
                          bare.as_uri(), str(partial))
                 self.git("-C", str(partial), "branch", "main", "origin/main")
                 self.git("-C", str(partial), "restore", "--source=HEAD", "--worktree", "--", *sorted(files - {path}))
+                # Scope reads both sides of the diff; omit only the intended input.
+                self.git("-C", str(partial), "cat-file", "blob", "main:crates/h3/block.cu")
                 oid = self.git("rev-parse", f"HEAD:{path}")
 
                 def missing():
