@@ -113,13 +113,9 @@ def generate(url, model, case, spec, barrier=None, *, force_length=True, allow_e
     prompt, budget = case
     if barrier is not None:
         barrier.wait(timeout=10)
-    result = sse_chat(url, model, [{"role": "user", "content": prompt}], budget, extra={
+    return sse_chat(url, model, [{"role": "user", "content": prompt}], budget, extra={
         "reasoning_effort": "none", "use_spec": spec, "ignore_eos": force_length, "cache_salt": uuid.uuid4().hex,
-    }, timeout=90, allow_empty_completion=allow_empty)
-    # Anchor the SSE parser's measured duration on the same clock for every peer.
-    end = time.perf_counter()
-    result["interval"] = (end - (result["total_ms"] - result["ttft_ms"]) / 1000, end)
-    return result
+    }, timeout=90, allow_empty_completion=allow_empty, include_interval=barrier is not None and force_length)
 
 
 def accepted_draft(result):

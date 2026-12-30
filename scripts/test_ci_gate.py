@@ -314,6 +314,18 @@ class TestSpeed(unittest.TestCase):
                 self.assertEqual((reply["_text"], reply["completion_tokens"], reply["finish_reason"]),
                                  ("answer line", 2, "length"))
 
+    def test_parity_interval_uses_wire_events_not_response_teardown(self):
+        import sse_reader
+
+        model = "muse-glimmer-1.5-30b-nvfp4"
+        with mock.patch.object(sse_reader.urllib.request, "urlopen",
+                               return_value=io.BytesIO(muse_wire_stream("chat"))), \
+             mock.patch.object(sse_reader.time, "perf_counter",
+                               side_effect=[100.0, 100.002, 100.003, 110.0]):
+            reply = spark_parity.generate("http://127.0.0.1:18080", model, ("unused", 2),
+                                          True, threading.Barrier(1))
+        self.assertEqual(reply["interval"], (100.002, 100.003))
+
     def test_muse_raw_requires_one_visible_event_per_generated_token(self):
         import sse_reader
 
@@ -743,13 +755,17 @@ class FakeServer(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
+        if width > 1 and not quality:
+            wave = (n - 9) // 2 if width == 2 else 2
+            # A barrier proves the mock peers reached the same wave. The test
+            # clock gives that wave a defined interval, independent of OS timing.
+            self.server.waves[wave].wait(timeout=10)
+            start = n if scenario == "no-overlap" else wave
+            self.send_header("X-Test-Decode-Interval", f"{start},{start + 1}")
         self.end_headers()
         if text:
             self.wfile.write(f"data: {json.dumps(first)}\n\n".encode())
             self.wfile.flush()
-        if width > 1 and not quality:
-            self.server.waves[(n - 9) // 2 if width == 2 else 2].wait(timeout=3)
-            time.sleep(0.025)
         self.wfile.write(f"data: {json.dumps(last)}\n\ndata: [DONE]\n\n".encode())
 
     def log_message(self, *args):
@@ -829,6 +845,21 @@ class TestScript(unittest.TestCase):
                      "bench/ds1214_head_to_head.py", "bench/sse_reader.py", "bench/stage3.py", "bench/results/v1.json",
                      "spark-tiers.toml"):
             self.write(name, (ROOT / name).read_text(encoding="utf-8"))
+        reader = self.repo / "bench/sse_reader.py"
+        with reader.open("a", encoding="utf-8") as out:
+            out.write('''
+
+# Use fixture timing for this local fake server only, after validating real SSE.
+_parse_fixture_stream = read_sse_stream
+
+def read_sse_stream(raw_lines, **options):
+    result = _parse_fixture_stream(raw_lines, **options)
+    if options.get("include_interval"):
+        interval = raw_lines.headers.get("X-Test-Decode-Interval")
+        if interval is not None:
+            result["interval"] = tuple(map(float, interval.split(",")))
+    return result
+''')
         self.write("DESIGN.md", "# Design\n")
         self.write("bench/results/validate.py", "")
         for test in ("bench/results/test_validate.py", "scripts/test_ci_gate.py"):
@@ -1080,6 +1111,12 @@ class TestScript(unittest.TestCase):
                 code, out, receipt = self.run_gate(*self.serve(scenario=scenario), "--profile", "muse1", *self.speed())
                 self.assertEqual(code, expected, out)
                 self.assertIn(detail, receipt["exact_ar_parity"])
+
+    def test_batch_width_does_not_replace_overlapping_intervals(self):
+        self.change()
+        code, out, receipt = self.run_gate(*self.serve(scenario="no-overlap"), "--profile", "muse1", *self.speed())
+        self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
+        self.assertIn("decode streams did not all overlap", receipt["exact_ar_parity"])
 
     def test_overlapping_muse_requests_do_not_prove_speculative_batch_width(self):
         self.change()

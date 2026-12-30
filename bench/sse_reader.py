@@ -348,6 +348,7 @@ def read_sse_stream(
     sampled_trial: bool = False,
     t0: float | None = None,
     raw_completion: bool = False,
+    include_interval: bool = False,
 ) -> dict:
     """Read the chat protocol above, or opt into raw text completion events with the same SSE envelope."""
     if type(model) is not str or not model:
@@ -535,7 +536,7 @@ def read_sse_stream(
     decode_tps = ((comp_toks - 1) / gen_s) if comp_toks > 1 else (comp_toks / max(total_ms * 1e-3, 1e-6))
     if sampled_trial and (t_first is None) != (comp_toks == 0):
         raise RuntimeError(f"event {last_ev_no}: visible content disagrees with usage.completion_tokens")
-    return {
+    result = {
         "prompt_tokens": prompt_toks,
         "completion_tokens": comp_toks,
         "reasoning_tokens": reasoning_toks,
@@ -549,6 +550,9 @@ def read_sse_stream(
         "timings": valid_timings,
         "_text": "".join(text_parts),
     }
+    if include_interval:
+        result["interval"] = (t_first if t_first is not None else t_end, t_end)
+    return result
 
 
 def sse_chat(
@@ -562,6 +566,7 @@ def sse_chat(
     timeout: float = 300,
     allow_empty_completion: bool = False,
     sampled_trial: bool = False,
+    include_interval: bool = False,
 ) -> dict:
     body = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0.0, "stream": True}
     if extra:
@@ -587,4 +592,5 @@ def sse_chat(
             allow_empty_completion=allow_empty_completion,
             sampled_trial=sampled_trial,
             t0=t0,
+            include_interval=include_interval,
         )
