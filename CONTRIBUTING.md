@@ -85,7 +85,7 @@ Prose and review tooling do not require a Spark run. Harness, benchmark and regi
 
 A change to the weight packer (`scripts/shard_ds1214_tp4.py` or `scripts/export_engram_token_map.py`) cannot be proven with an old pack; the maintainer requests a DeepSeek gate run on a newly made pack.
 
-Live and speed runs must match the profile's required `/health` values, including model, rank count and, where reported, topology. The DeepSeek 1214 profile requires the attested checkpoint. Every speed sample records the server's actual decode mode and must match the profile; AR does not prove DSpark. The receipt distinguishes unreported topology from observed topology. Speed sessions must also match live context, thinking settings and any reported Engram state. Regression requests select Thinking Off. These checks do not attest the draft artifact's identity.
+Live and speed runs must match the profile's `/health` values for model, rank count, topology, Saguaro, Engram and checkpoint. A reported value outside the profile is not accepted. The DeepSeek 1214 profile requires the attested checkpoint. The gate checks live identity before and after the suites, including reported limits and process identity when available. Every speed sample records the server's actual decode mode and must match the profile; AR does not prove DSpark. Speed sessions must also match live context and thinking settings. Regression requests select Thinking Off. These checks do not attest the draft artifact's identity.
 
 First compare the decode speed of your commit with its merge base. Nothing else may use the GPU, so stop your own server. On 1 Spark this command builds both commits under `target/`, starts their servers in turn and measures them:
 

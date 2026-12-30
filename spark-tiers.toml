@@ -46,7 +46,7 @@ setup = "DeepSeek V4.1 Flash 1214 + DSpark (switch)"
 crate = "crates/engine"
 package = "fuego"
 profile = "deep4-switch"
-health = { model = "deepseek-v4.1-flash", tp_size = 4, topology = "switch", weights_checkpoint = { release = "DeepSeek-V4.1-Flash-1214", index_sha256 = "defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e", attested_commit = "1589ebaad349c28fa53ee02584ff0b48c1728522" } }
+health = { model = "deepseek-v4.1-flash", tp_size = 4, topology = "switch", engram = true, weights_checkpoint = { release = "DeepSeek-V4.1-Flash-1214", index_sha256 = "defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e", attested_commit = "1589ebaad349c28fa53ee02584ff0b48c1728522" } }
 decode_mode = "ds1214-tp4-switch-dspark"
 # DeepSeek does not report Saguaro: it has no such path.
 
@@ -61,7 +61,7 @@ unreported = ["topology"]
 decode_mode = "tp4-dflash2"
 
 [auxiliary_profiles.deep4-ring]
-health = { model = "deepseek-v4.1-flash", tp_size = 4, topology = "ring", weights_checkpoint = { release = "DeepSeek-V4.1-Flash-1214", index_sha256 = "defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e", attested_commit = "1589ebaad349c28fa53ee02584ff0b48c1728522" } }
+health = { model = "deepseek-v4.1-flash", tp_size = 4, topology = "ring", engram = true, weights_checkpoint = { release = "DeepSeek-V4.1-Flash-1214", index_sha256 = "defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e", attested_commit = "1589ebaad349c28fa53ee02584ff0b48c1728522" } }
 decode_mode = "ds1214-tp4-ring-dspark"
 
 # Temporary until the model crates are split. Only member src/*.rs files can

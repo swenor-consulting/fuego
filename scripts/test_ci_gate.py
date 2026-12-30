@@ -145,7 +145,7 @@ class TestProfile(unittest.TestCase):
                     "supported_reasoning_efforts": ["none"]}
         muse = {**settings, "model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 1, "saguaro": False}
         deep = {**settings, "model": "deepseek-v4.1-flash", "tp_size": 4, "topology": "switch",
-                "weights_checkpoint": CHECKPOINT_1214}
+                "engram": True, "weights_checkpoint": CHECKPOINT_1214}
         self.assertIn("not applicable", ci_gate.check_server("muse1", profiles, muse))
         self.assertIn("not reported", ci_gate.check_server("muse2", profiles, {**muse, "tp_size": 2}))
         self.assertIn("not reported", ci_gate.check_server("muse4", profiles, {**muse, "tp_size": 4}))
@@ -670,6 +670,9 @@ class FakeServer(BaseHTTPRequestHandler):
                 health.update(prefill_chunk_tokens=1024, draft_history_tokens=2048)
                 if self.server.saguaro is not None:
                     health["saguaro"] = self.server.saguaro
+            if self.server.health_override is not None and not self.server.health_override(self.server, health):
+                self.send_error(503)
+                return
             self.reply(health)
         else:
             self.reply({"data": [{"id": model}]})
@@ -687,7 +690,7 @@ class FakeServer(BaseHTTPRequestHandler):
         ct = body["max_tokens"]
         prompt = body["messages"][0]["content"]
         pt = len(prompt.split()) + 8
-        setup, draft = (("ds1214-tp4-switch", "dspark") if model == self.deep_model
+        setup, draft = ((f"ds1214-tp4-{self.server.topology}", "dspark") if model == self.deep_model
                         else (f"tp{self.server.tp_size}", "dflash2"))
         forced = body["ignore_eos"]
         quality = not forced and ct == 256
@@ -953,11 +956,12 @@ def read_sse_stream(raw_lines, **options):
         self.write(name, text)
         self.commit()
 
-    def serve(self, *, scenario="equal", deep=False, topology="switch", tp_size=None, saguaro=False):
+    def serve(self, *, scenario="equal", deep=False, topology="switch", tp_size=None, saguaro=False, health_override=None):
         server = ThreadingHTTPServer(("127.0.0.1", 0), FakeServer)
         server.model = FakeServer.deep_model if deep else FakeServer.model
         server.scenario = scenario
         server.topology = topology
+        server.health_override = health_override
         server.tp_size = (4 if deep else 1) if tp_size is None else tp_size
         server.saguaro = saguaro
         server.arrival_lock = threading.Lock()
@@ -1187,6 +1191,42 @@ def read_sse_stream(raw_lines, **options):
                 self.assertEqual(code, 1, out)
                 self.assertIn(f"draft acceptance at speculative batch width {width}: {mode}", receipt["exact_ar_parity"])
 
+    def test_live_identity_is_rechecked_after_the_suites(self):
+        self.change()
+        marker = self.tmp / "build-completed"
+        self.tool("cargo", f': > "{marker}"')
+        for change, expected in (("ring", "needs topology 'switch'"),
+                                 ("pid", "live /health changed during the gate: pid"),
+                                 ("unreachable", "HTTP 503")):
+            with self.subTest(change=change):
+                marker.unlink(missing_ok=True)
+
+                def after_build(server, health):
+                    built = marker.is_file()
+                    if change == "ring" and built:
+                        server.topology = health["topology"] = "ring"
+                    if change == "pid":
+                        health["pid"] = 1002 if built else 1001
+                    return change != "unreachable" or server.arrivals < 27
+
+                url = self.serve(deep=True, health_override=after_build)
+                code, out, receipt = self.run_gate(*url, "--profile", "deep4-switch", *self.speed(deep=True))
+                self.assertEqual((code, receipt["overall_status"], receipt["verified_profiles"]),
+                                 (1, "INCOMPLETE", []), out)
+                self.assertTrue(receipt["exact_ar_parity"].startswith("passed"), out)
+                self.assertIn(expected, receipt["live_server_identity"])
+
+    def test_omitting_topology_cannot_accept_a_live_or_measured_topology(self):
+        path = "spark-tiers.toml"
+        policy = (self.repo / path).read_text(encoding="utf-8").replace('profile = "deep4-switch"', 'profile = "deep4-candidate"')
+        self.change(path, policy.replace(', topology = "switch"', ""))
+        self.assert_refused("expected no topology report", *self.serve(deep=True, topology="ring"),
+                            "--profile", "deep4-candidate", *self.speed(deep=True))
+        code, out, receipt = self.run_gate(*self.serve(deep=True, topology=None), "--profile", "deep4-candidate",
+                                           *self.speed(deep=True))
+        self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
+        self.assertIn("speed session reports 'switch'", out)
+
     def test_switch_profile_refuses_wrong_or_missing_live_topology(self):
         self.change()
         for topology in ("ring", "unknown", None):
@@ -1241,7 +1281,7 @@ def read_sse_stream(raw_lines, **options):
                 path.write_text(json.dumps(data), encoding="utf-8")
                 code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-switch", *speed)
                 self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
-                self.assertIn("differs from live /health" if key == "engram" else "needs weights_checkpoint", out)
+                self.assertIn(f"needs {key}", out)
 
     def test_dspark_speed_requires_observed_speculation(self):
         self.change()
@@ -1622,11 +1662,13 @@ def read_sse_stream(raw_lines, **options):
     def test_new_profile_cannot_drop_checkpoint_attestation(self):
         path = "spark-tiers.toml"
         policy = (self.repo / path).read_text(encoding="utf-8").replace('profile = "deep4-switch"', 'profile = "deep4-candidate"')
-        for count, error in ((1, "inconsistent weights_checkpoint for deepseek"), (0, "cannot drop weights_checkpoint for deepseek")):
-            with self.subTest(error=error):
+        for count, label, error in ((1, "deepseek", "inconsistent"), (0, "deepseek", "cannot drop"),
+                                    (1, "deep", "inconsistent")):
+            with self.subTest(count=count, label=label):
                 self.git("reset", "-q", "--hard", "main")
-                self.change(path, re.sub(r", weights_checkpoint = \{[^}]+\}", "", policy, count=count))
-                self.assert_refused(error, "--profile", "deep4-candidate")
+                edited = re.sub(r", weights_checkpoint = \{[^}]+\}", "", policy, count=count)
+                self.change(path, edited.replace('model = "deepseek"', f'model = "{label}"'))
+                self.assert_refused(f"{error} weights_checkpoint for deepseek-v4.1-flash", "--profile", "deep4-candidate")
         self.git("reset", "-q", "--hard", "main")
         self.change(path, policy)
         code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-candidate",

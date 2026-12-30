@@ -200,6 +200,14 @@ META
     fi
 fi
 
+if [[ -n "$URL" ]]; then
+    if IDENTITY_DETAIL="$(python3 scripts/ci_gate.py preflight "${PREFLIGHT[@]}" --recheck 2>&1)"; then
+        record identity passed "live /health unchanged"
+    else
+        record identity failed "$IDENTITY_DETAIL"
+    fi
+fi
+
 python3 scripts/ci_gate.py report --out "$PROOF_OUT" --gates "$GATES" --scope "$SCOPE_JSON" --server-file "$WORK/server.json" \
     --commit "$GIT_SHA" --dirty "$GIT_DIRTY" --arch "$ARCH" --gpu "$GPU_INFO" --cuda "$NVCC_VER" \
     --timestamp "$TIMESTAMP_UTC" --model "$MODEL_ID" --profile "$PROFILE" --max-drop-pct "$MAX_DROP_PCT"

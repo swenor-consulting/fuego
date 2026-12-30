@@ -348,7 +348,8 @@ def profile_definitions(policy, tiers, speed):
         profiles[name] = {**rule, "model": {"deep": "deepseek"}.get(result["model"], result["model"]), "sparks": result["sparks"]}
     with_checkpoint, without = set(), set()
     for rule in profiles.values():
-        (with_checkpoint if "weights_checkpoint" in rule["health"] else without).add(rule["model"])
+        health = rule["health"]
+        (with_checkpoint if "weights_checkpoint" in health else without).add(health["model"])
     if with_checkpoint & without:
         raise ValueError(f"inconsistent weights_checkpoint for {', '.join(sorted(with_checkpoint & without))}")
     return profiles, with_checkpoint, without
@@ -525,6 +526,8 @@ def check_profile(profile, profiles):
 SERVER_FIELDS = ("model", "tp_size", "topology", "max_model_len",
                  "default_reasoning_effort", "supported_reasoning_efforts")
 OPTIONAL_SERVER_FIELDS = ("saguaro", "engram", "weights_checkpoint")
+LIVE_IDENTITY_FIELDS = ("prefill_chunk_tokens", "draft_history_tokens", "pid", "server_pid", "process_id",
+                        "process_start", "process_start_time", "process_started_at")
 
 
 def server_observation(health):
@@ -541,8 +544,8 @@ def check_server(profile, profiles, health, *, source="/health"):
         seen = health.get(key)
         if type(seen) is not type(expected) or seen != expected:
             raise GateError(f"--profile {profile} needs {key} {expected!r}, but {source} reports {seen!r}")
-    for key in rule.get("unreported", ()):
-        if health.get(key) is not None:
+    for key in ("topology", *OPTIONAL_SERVER_FIELDS):
+        if key not in rule["health"] and health.get(key) is not None:
             raise GateError(f"--profile {profile} expected no {key} report, but {source} reports {health[key]!r}")
     topology = (f"{health['topology']} (observed)" if "topology" in rule["health"] else
                 "not applicable (one Spark)" if rule["sparks"] == 1 else
@@ -572,7 +575,7 @@ def get_json(url, path):
         raise GateError(f"cannot read {url}{path}: {type(e).__name__}") from None
 
 
-def preflight(scope, url, profile, skip_regression, max_drop_pct, server_out):
+def preflight(scope, url, profile, skip_regression, max_drop_pct, server_out, recheck=False):
     """Return the served model id and write the observed profile inputs."""
     if not (math.isfinite(max_drop_pct) and max_drop_pct >= 0):
         raise GateError("--max-drop-pct must be a finite number >= 0")
@@ -582,7 +585,10 @@ def preflight(scope, url, profile, skip_regression, max_drop_pct, server_out):
     if url and not profile and not skip_regression:
         raise GateError(f"--url needs --profile <{'|'.join(sorted(profiles))}> (or --skip-regression)")
     if url:
-        served = server_observation(get_json(url, "/health"))
+        health = get_json(url, "/health")
+        if not isinstance(health, dict):
+            raise GateError("/health must return an object")
+        served = {**server_observation(health), **{k: health[k] for k in LIVE_IDENTITY_FIELDS if k in health}}
         served["topology_check"] = check_server(profile, profiles, served)
         try:
             model = get_json(url, "/v1/models")["data"][0]["id"]
@@ -590,7 +596,15 @@ def preflight(scope, url, profile, skip_regression, max_drop_pct, server_out):
             raise GateError(f"{url}/v1/models lists no model") from None
         if profile and model != served["model"]:
             raise GateError(f"/v1/models reports {model!r}, but /health reports {served['model']!r}")
-    Path(server_out).write_text(json.dumps(served), encoding="utf-8")
+    if recheck:
+        before = json.loads(Path(server_out).read_text(encoding="utf-8"))
+        changed = [key for key in sorted(before.keys() | served.keys())
+                   if key not in before or key not in served
+                   or type(before[key]) is not type(served[key]) or before[key] != served[key]]
+        if changed:
+            raise GateError(f"live /health changed during the gate: {', '.join(changed)}")
+    else:
+        Path(server_out).write_text(json.dumps(served), encoding="utf-8")
     return model
 
 
@@ -615,7 +629,7 @@ def verdict(required, gates, served, dirty, *, primary):
     if dirty:
         missing.append(f"clean commit: {dirty} uncommitted files")
 
-    proven = served in required and not dirty and not any(problem(g) for g in HOST_GATES + LIVE_GATES)
+    proven = served in required and not missing
     return dict(overall_status="INCOMPLETE" if missing else "PASSED", missing_gates=missing,
                 verified_profiles=[served] if proven else [],
                 pending_maintainer_profiles=[profile for profile in required if profile != target])
@@ -635,7 +649,8 @@ def report(a):
         return list(dict.fromkeys(scope["profile_models"][profile] for profile in profiles))
 
     fields = dict(registry="registry_and_validator", cargo="cargo_test", contract="engine_contract_suite",
-                  parity="exact_ar_parity", speed="decode_speed_check", sparkmodelbench="sparkmodelbench", needles="needles")
+                  parity="exact_ar_parity", speed="decode_speed_check", sparkmodelbench="sparkmodelbench",
+                  needles="needles", identity="live_server_identity")
     receipt = dict(v, commit=a.commit, base_ref=scope["base"], dirty_files=a.dirty, measured_at_utc=a.timestamp,
                    diff_scope=scope["scope"], verified_models=models(v["verified_profiles"]),
                    pending_maintainer_models=models(v["pending_maintainer_profiles"]),
@@ -690,6 +705,7 @@ def main():
             p.add_argument("--url", default="")
             p.add_argument("--profile", default="")
             p.add_argument("--skip-regression", action="store_true")
+            p.add_argument("--recheck", action="store_true")
         if cmd == "report":
             p.add_argument("--dirty", type=int, required=True)
     a = ap.parse_args()
@@ -705,7 +721,7 @@ def main():
             print(json.dumps(result))
             return 0 if result["status"] == "VALID" else 1
         elif a.cmd == "preflight":
-            print(preflight(json.loads(a.scope), a.url, a.profile, a.skip_regression, a.max_drop_pct, a.server_out))
+            print(preflight(json.loads(a.scope), a.url, a.profile, a.skip_regression, a.max_drop_pct, a.server_out, a.recheck))
         else:
             return report(a)
     except GateError as e:
