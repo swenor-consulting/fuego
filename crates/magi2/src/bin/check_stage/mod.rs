@@ -7,7 +7,8 @@ use fuego_magi2::{
     ring_a2a::RingAllToAll,
     stage::{
         RoutedReport, RouterBlindShare, RouterReport, Routes, StageOutput, StageReference,
-        check_router, routed_distance, router_blind_share, transpose_heads, validate_routes,
+        check_original_router, check_router, routed_distance, router_blind_share, transpose_heads,
+        validate_routes,
     },
 };
 use serde::Serialize;
@@ -79,7 +80,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         ids: &a_ids,
         weights: &a_weights,
     };
-    let control = check_router(a(), a(), &reference.sigmoid, &reference)?;
+    let control = check_original_router(a(), &reference)?;
     let routed_control = routed_distance(&a_routed, &a_routed, &reference.routed, &a_ids)?;
     if !control.passes() || !routed_control.passes() {
         return Err("unchanged original A did not pass stage qualification".into());

@@ -1,13 +1,14 @@
 use std::{
     fs,
     io::Read,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 use fuego_magi2::{
     check::{BlockCase, Tap, open_verified},
+    stage::StageReference,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -56,6 +57,34 @@ fn visible(layer: usize) -> impl DoubleEndedIterator<Item = Tap> {
 
 fn sha(bytes: &[u8]) -> String {
     String::from_utf8(fuego_bundle::digest_hex(Sha256::digest(bytes).as_ref()).to_vec()).unwrap()
+}
+
+#[test]
+fn stage_reference_opens_pinned_tensors_from_a_relative_manifest() {
+    let fixture = Fixture::new_in(Path::new("."), 2, 256);
+    let case_sha = "ab".repeat(32);
+    let mut manifest = json!({"case_sha256": case_sha});
+    for (field, value, count) in [
+        ("a_scores", 0.125f32, 4096),
+        ("fp64_scores_f32", 0.25, 4096),
+        ("fp64_sigmoid_f32", 0.375, 4096),
+        ("score_radius", 0.5, 4096),
+        ("fp32_routed", 0.625, 8192),
+    ] {
+        let bytes = value.to_le_bytes().repeat(count);
+        let relative = format!("data/{field}.f32");
+        fs::write(fixture.dir.join(&relative), &bytes).unwrap();
+        manifest[field] = json!({"path": relative, "sha256": sha(&bytes)});
+    }
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let path = fixture.dir.join("stage.json");
+    fs::write(&path, &bytes).unwrap();
+    let loaded = StageReference::open(&path, &sha(&bytes), &case_sha, 1).unwrap();
+    assert!(loaded.a_scores.iter().all(|&x| x == 0.125));
+    assert!(loaded.scores.iter().all(|&x| x == 0.25));
+    assert!(loaded.sigmoid.iter().all(|&x| x == 0.375));
+    assert!(loaded.radius.iter().all(|&x| x == 0.5));
+    assert_eq!(loaded.routed, vec![0.625; 8192]);
 }
 
 struct Entry {
@@ -155,8 +184,12 @@ struct Fixture {
 
 impl Fixture {
     fn new(layer: usize, rope_width: usize) -> Self {
+        Self::new_in(&std::env::temp_dir(), layer, rope_width)
+    }
+
+    fn new_in(parent: &Path, layer: usize, rope_width: usize) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = parent.join(format!(
             "magi2-check-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)

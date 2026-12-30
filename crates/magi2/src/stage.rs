@@ -71,16 +71,21 @@ impl StageReference {
         if !spec.case_sha256.eq_ignore_ascii_case(case_digest) {
             return Err("stage reference belongs to a different block case".into());
         }
-        let directory = path.parent().unwrap_or_else(|| Path::new("."));
+        let directory = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()
+            .map_err(|e| format!("resolve stage directory: {e}"))?;
         let n = rows
             .checked_mul(MOE_NUM_HEADS * MOE_EXPERTS_PER_HEAD)
             .ok_or("stage size overflow")?;
         Ok(Self {
-            a_scores: read_f32(spec.a_scores, directory, n)?,
-            scores: read_f32(spec.fp64_scores_f32, directory, n)?,
-            sigmoid: read_f32(spec.fp64_sigmoid_f32, directory, n)?,
-            radius: read_f32(spec.score_radius, directory, n)?,
-            routed: read_f32(spec.fp32_routed, directory, rows * MOE_SPLIT_DIM)?,
+            a_scores: read_f32(spec.a_scores, &directory, n)?,
+            scores: read_f32(spec.fp64_scores_f32, &directory, n)?,
+            sigmoid: read_f32(spec.fp64_sigmoid_f32, &directory, n)?,
+            radius: read_f32(spec.score_radius, &directory, n)?,
+            routed: read_f32(spec.fp32_routed, &directory, rows * MOE_SPLIT_DIM)?,
         })
     }
 }
@@ -273,6 +278,9 @@ pub struct RouterReport {
     pub scores: StageDistance,
     pub a_weight_max_abs: f64,
     pub candidate_weight_max_abs: f64,
+    /// Relative to the weight computed from native sigmoids; JSON null if
+    /// unavailable or unbounded (a nonzero weight with zero expected).
+    pub candidate_weight_max_relative_deviation: Option<f64>,
     pub outside_score_bounds: usize,
     pub outside_sigmoid_bounds: usize,
     pub harmless_swaps: usize,
@@ -323,6 +331,11 @@ fn swaps(old: &[i32], new: &[i32], scores: &[f32], radius: &[f32]) -> Option<usi
     (lo <= hi).then_some(removed / 2)
 }
 
+const NORMALIZER_FLOOR: f64 = 1e-12f32 as f64;
+// 16 FP32 unit roundoffs cover the eight-term positive sum, one division
+// and one multiplication, including a different summation order.
+const WEIGHT_REL_SLACK: f64 = 8.0 * f32::EPSILON as f64;
+
 fn weight_intervals(ids: &[i32], sigmoid: &[f32], radii: &[f32]) -> [(f64, f64, f64); MOE_TOP_K] {
     let mut parts = [(0.0, 0.0, 0.0); MOE_TOP_K];
     let mut sums = [0.0; 3];
@@ -337,16 +350,24 @@ fn weight_intervals(ids: &[i32], sigmoid: &[f32], radii: &[f32]) -> [(f64, f64, 
         sums[2] += part.2;
     }
     let scale = f64::from(MOE_ROUTE_SCALE);
-    let normalizer_floor = f64::from(1e-12f32);
     parts.map(|(p, lo, hi)| {
-        let center = scale * p / sums[0].max(normalizer_floor);
-        let lower = scale * lo / (lo + sums[2] - hi).max(normalizer_floor);
-        let upper = scale * hi / (hi + sums[1] - lo).max(normalizer_floor);
-        // FP32 positive sum (8 terms), division and multiply. Allow 16 unit
-        // roundoffs of the output magnitude, also covering per-path reordering.
-        let rel_slack = 8.0 * f64::from(f32::EPSILON);
-        (center, lower * (1.0 - rel_slack), upper * (1.0 + rel_slack))
+        let center = scale * p / sums[0].max(NORMALIZER_FLOOR);
+        let lower = scale * lo / (lo + sums[2] - hi).max(NORMALIZER_FLOOR);
+        let upper = scale * hi / (hi + sums[1] - lo).max(NORMALIZER_FLOOR);
+        (
+            center,
+            lower * (1.0 - WEIGHT_REL_SLACK),
+            upper * (1.0 + WEIGHT_REL_SLACK),
+        )
     })
+}
+
+pub fn check_original_router(
+    a: Routes<'_>,
+    reference: &StageReference,
+) -> Result<RouterReport, String> {
+    // A's sigmoids were not captured; judge its weights only by the intervals.
+    check_router_impl(&a, &a, None, reference)
 }
 
 pub fn check_router(
@@ -355,8 +376,19 @@ pub fn check_router(
     candidate_sigmoid: &[f32],
     reference: &StageReference,
 ) -> Result<RouterReport, String> {
+    check_router_impl(&a, &candidate, Some(candidate_sigmoid), reference)
+}
+
+fn check_router_impl(
+    a: &Routes<'_>,
+    candidate: &Routes<'_>,
+    candidate_sigmoid: Option<&[f32]>,
+    reference: &StageReference,
+) -> Result<RouterReport, String> {
     validate_routes(a.ids, a.weights)?;
-    validate_routes(candidate.ids, candidate.weights)?;
+    if candidate_sigmoid.is_some() {
+        validate_routes(candidate.ids, candidate.weights)?;
+    }
     let e = MOE_EXPERTS_PER_HEAD;
     let k = MOE_TOP_K;
     let expected = a.ids.len() / k * e;
@@ -365,13 +397,13 @@ pub fn check_router(
         || [
             a.scores,
             candidate.scores,
-            candidate_sigmoid,
             &reference.scores,
             &reference.sigmoid,
             &reference.radius,
         ]
         .iter()
         .any(|b| b.len() != expected)
+        || candidate_sigmoid.is_some_and(|sigmoid| sigmoid.len() != expected)
         || reference.sigmoid.iter().any(|v| !(0.0..=1.0).contains(v))
     {
         return Err("router stage shapes or probabilities invalid".into());
@@ -387,6 +419,7 @@ pub fn check_router(
         scores,
         a_weight_max_abs: 0.0,
         candidate_weight_max_abs: 0.0,
+        candidate_weight_max_relative_deviation: None,
         outside_score_bounds: 0,
         outside_sigmoid_bounds: 0,
         harmless_swaps: 0,
@@ -402,7 +435,7 @@ pub fn check_router(
         let native = &candidate.scores[bounds.clone()];
         let r = &reference.scores[bounds.clone()];
         let radius = &reference.radius[bounds.clone()];
-        let native_sigmoid = &candidate_sigmoid[bounds.clone()];
+        let native_sigmoid = candidate_sigmoid.map(|sigmoid| &sigmoid[bounds.clone()]);
         let sigmoid = &reference.sigmoid[bounds];
         if !selected_scores_valid(a_ids, original)
             || !(0..e).all(|i| score_in_bounds(original[i], r[i], radius[i]))
@@ -415,12 +448,14 @@ pub fn check_router(
             .filter(|&i| !score_in_bounds(native[i], r[i], radius[i]))
             .count();
         out.outside_score_bounds += outside;
-        out.outside_sigmoid_bounds += (0..e)
-            .filter(|&i| {
-                !(0.0..=1.0).contains(&native_sigmoid[i])
-                    || !score_in_bounds(native_sigmoid[i], sigmoid[i], radius[i])
-            })
-            .count();
+        if let Some(native_sigmoid) = native_sigmoid {
+            out.outside_sigmoid_bounds += (0..e)
+                .filter(|&i| {
+                    !(0.0..=1.0).contains(&native_sigmoid[i])
+                        || !score_in_bounds(native_sigmoid[i], sigmoid[i], radius[i])
+                })
+                .count();
+        }
         match swaps(a_ids, ids, r, radius) {
             Some(n) if outside == 0 && selected_scores_valid(ids, native) => {
                 out.harmless_swaps += n
@@ -429,10 +464,17 @@ pub fn check_router(
         }
         let old_intervals = weight_intervals(a_ids, sigmoid, radius);
         let intervals = weight_intervals(ids, sigmoid, radius);
-        for ((&w, &(center, lo, hi)), (&got, &(expected, c_lo, c_hi))) in a.weights[route.clone()]
-            .iter()
-            .zip(&old_intervals)
-            .zip(candidate.weights[route].iter().zip(&intervals))
+        let native_normalizer = native_sigmoid.and_then(|sigmoid| {
+            let sum = ids.iter().try_fold(0.0, |sum, &id| {
+                let p = f64::from(sigmoid[id as usize]);
+                (0.0..=1.0).contains(&p).then_some(sum + p)
+            })?;
+            Some((sigmoid, sum.max(NORMALIZER_FLOOR)))
+        });
+        let original_weights = a.weights[route.clone()].iter().zip(&old_intervals);
+        let candidate_weights = candidate.weights[route].iter().zip(&intervals);
+        for (slot, ((&w, &(center, lo, hi)), (&got, &(expected, c_lo, c_hi)))) in
+            original_weights.zip(candidate_weights).enumerate()
         {
             let w = f64::from(w);
             let got = f64::from(got);
@@ -441,9 +483,20 @@ pub fn check_router(
             }
             out.a_weight_max_abs = out.a_weight_max_abs.max((w - center).abs());
             out.candidate_weight_max_abs = out.candidate_weight_max_abs.max((got - expected).abs());
-            if got < c_lo || got > c_hi {
-                out.weight_faults += 1;
+            let mut weight_fault = got < c_lo || got > c_hi;
+            if let Some((sigmoid, denominator)) = native_normalizer {
+                let normalized =
+                    f64::from(MOE_ROUTE_SCALE) * f64::from(sigmoid[ids[slot] as usize]) / denominator;
+                let rel = if got == normalized {
+                    0.0
+                } else {
+                    (got - normalized).abs() / normalized
+                };
+                let max = out.candidate_weight_max_relative_deviation.get_or_insert(0.0);
+                *max = max.max(rel);
+                weight_fault |= rel > WEIGHT_REL_SLACK;
             }
+            out.weight_faults += usize::from(weight_fault);
         }
     }
     Ok(out)
@@ -552,6 +605,94 @@ mod tests {
         assert_eq!(outside.outside_sigmoid_bounds, 1);
         assert_eq!(outside.outside_score_bounds, 0);
         assert!(!outside.passes());
+    }
+
+    fn check_weight_inflation(count: usize) {
+        let (mut reference, ids, mut weights) = fixture();
+        reference.sigmoid[..8].fill(0.5);
+        reference.scores[..8].fill(0.5);
+        reference.a_scores[..8].fill(0.5);
+        weights[..8].fill(0.645);
+        let mut inflated = weights.clone();
+        for w in &mut inflated[..count] {
+            *w *= 1.00001;
+        }
+        let report = check_router(
+            routes(&reference.a_scores, &ids, &weights),
+            routes(&reference.scores, &ids, &inflated),
+            &reference.sigmoid,
+            &reference,
+        )
+        .unwrap();
+        assert_eq!(report.weight_faults, count, "{report:?}");
+        assert!(!report.passes());
+        assert!((9.9e-6..1.02e-5).contains(&report.candidate_weight_max_relative_deviation.unwrap()));
+        let original = check_original_router(
+            routes(&reference.a_scores, &ids, &inflated),
+            &reference,
+        )
+        .unwrap();
+        assert!(original.passes(), "{original:?}");
+        assert_eq!(original.candidate_weight_max_relative_deviation, None);
+    }
+
+    #[test]
+    fn eight_weights_inflated_together_fail() {
+        check_weight_inflation(8);
+    }
+
+    #[test]
+    fn one_weight_inflated_alone_fails() {
+        check_weight_inflation(1);
+    }
+
+    #[test]
+    fn native_fp32_normalization_accepts_both_orders_and_the_floor() {
+        let (mut reference, ids, mut weights) = fixture();
+        reference.sigmoid[..8]
+            .copy_from_slice(&[0.75, 4e-8, 4e-8, 4e-8, 4e-8, 4e-8, 4e-8, 4e-8]);
+        let sum: f32 = reference.sigmoid[..8].iter().sum();
+        for (w, &p) in weights.iter_mut().zip(&reference.sigmoid[..8]) {
+            *w = p * (MOE_ROUTE_SCALE / sum);
+        }
+        let a = || routes(&reference.a_scores, &ids, &weights);
+        let mut reversed = weights.clone();
+        let sum: f32 = reference.sigmoid[..8].iter().rev().sum();
+        for (w, &p) in reversed.iter_mut().zip(&reference.sigmoid[..8]) {
+            *w = p * (MOE_ROUTE_SCALE / sum);
+        }
+        assert_ne!(reversed[0], weights[0]);
+        for native in [&weights, &reversed] {
+            let report = check_router(
+                a(),
+                routes(&reference.scores, &ids, native),
+                &reference.sigmoid,
+                &reference,
+            )
+            .unwrap();
+            assert!(report.passes(), "{report:?}");
+        }
+
+        reference.sigmoid[..8]
+            .copy_from_slice(&[0.0, 1e-14, 2e-14, 3e-14, 4e-14, 5e-14, 6e-14, 7e-14]);
+        let mut floored = weights;
+        for (w, &p) in floored.iter_mut().zip(&reference.sigmoid[..8]) {
+            *w = p * (MOE_ROUTE_SCALE / 1e-12f32);
+        }
+        let native = || routes(&reference.scores, &ids, &floored);
+        let report = check_router(native(), native(), &reference.sigmoid, &reference).unwrap();
+        assert!(report.passes(), "{report:?}");
+        let mut corrupted = floored.clone();
+        corrupted[0] = 0.00001;
+        let report = check_router(
+            native(),
+            routes(&reference.scores, &ids, &corrupted),
+            &reference.sigmoid,
+            &reference,
+        )
+        .unwrap();
+        assert_eq!(report.weight_faults, 1);
+        assert_eq!(report.candidate_weight_max_relative_deviation, Some(f64::INFINITY));
     }
 
     #[test]
