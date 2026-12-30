@@ -1517,8 +1517,7 @@ def read_sse_stream(raw_lines, **options):
         path = "scripts/ci_spark.sh"
         self.change(path, (self.repo / path).read_text(encoding="utf-8") + "\n# harness-only delta\n")
         harness = self.git("rev-parse", "HEAD")
-        url = self.serve()
-        code, out, receipt = self.run_gate(*url, "--profile", "muse1", *self.speed(same_binary=True))
+        code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed(same_binary=True))
         self.assertEqual((code, receipt["verified_profiles"], receipt["required_profiles"]),
                          (0, ["muse1"], ["muse1", "deep4-switch"]), out)
         for build_input in ("Cargo.lock", "crates/kernels/new.cu"):
@@ -1526,7 +1525,7 @@ def read_sse_stream(raw_lines, **options):
                 self.git("reset", "-q", "--hard", harness)
                 self.change(build_input)
                 self.assert_incomplete(["speed: inconclusive (both builds are the same binary although engine code changed)"],
-                                       *url, "--profile", "muse1", *self.speed(same_binary=True))
+                                       *self.serve(), "--profile", "muse1", *self.speed(same_binary=True))
 
     def test_invalid_installed_policy_cannot_grant_relief(self):
         path = "spark-tiers.toml"
