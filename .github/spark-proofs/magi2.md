@@ -10,7 +10,7 @@ Follow the [checker guide](../../crates/magi2/README.md#check-a-captured-block).
 
 ## Block and fixed-input L02 stage proof
 
-Before execution, the operator pins the entire input roster, L00/L02 pairings, run order and the single authorized held-out start. The checkers enforce L02 case identity between block and stage, not the roster, pairing, order or held-out release.
+Before execution, the operator pins the entire input roster, L00/L02 pairings, run order and the single authorized held-out start.
 
 ```sh
 fuego-magi2 check-block "$L00_CASE" "$L00_SHA" --attn exact --experts exact --proof --json
@@ -18,11 +18,11 @@ fuego-magi2 check-block "$L02_CASE" "$L02_SHA" --attn exact --experts exact --pr
 fuego-magi2 check-stage "$L02_CASE" "$L02_SHA" "$L02_STAGE" "$L02_STAGE_SHA"
 ```
 
-All three must exit 0 for every case in the pinned set. `--proof` refuses any non-exact attention or expert mode; a diagnostic run without it can exit 0 in an approximate mode and does not count. A partial set, CPU tests or source review cannot replace the proof. Require a new held-out set only when the rule itself or its numerical bounds change. Do not select or substitute cases after candidate results are read.
+`check-stage` binds its reference to the supplied case; neither command reads the other's receipt. The operator uses the same pinned L02 case for both commands and checks both receipts. All three commands must exit 0 for every input in the pinned set. `--proof` refuses any non-exact attention or expert mode; a diagnostic run without it can exit 0 in an approximate mode and does not count. A partial set, CPU tests or source review cannot replace the proof. Require a new held-out set only when the rule itself or its numerical bounds change. Do not select or substitute cases after candidate results are read.
 
 1. Block: on L00 float taps and L02 through `tap.mlp.split`, FP32-relative L2 must be at most `1.10 ×` the larger A or MATH error on the same input and tap. The committed original-only `stage-broad-guard.json` bounds visible maxima and visible L02 taps after `tap.mlp.split`; it is a guard, not an accuracy claim. The per-group router-ID mismatch maximum cannot fail by construction (the bound is 1, the largest possible mismatch), so it is diagnostic only. Report fused taps that cannot be observed separately.
-2. Router: observe the candidate router once on A's split. Keep the existing FP64 score and weight intervals, require overlap for cutoff changes against A, and report the reference blind share. A's sigmoids are not captured, so judge A's weights by the intervals only. The empirical intervals are not worst-case bounds.
-3. Experts: on A's split, IDs and weights, require whole relative L2 and row q95 at most `1.10 ×` A's corresponding FP32 error, and largest row and row/head errors at most `1.5 ×` A's corresponding maxima. Floor the denominator at 1% of the median reference norm separately for rows and row/heads; report counts and q95/q99.9. For each (head, expert) with at least eight selected rows, require pooled head-output error at most `1.25 ×` A on the same rows. Report smaller cohorts without using them to decide. These checks do not prove a specific rounding sequence, sensitivity to rarely selected experts, or accuracy of the merge in isolation.
+2. Router: observe the candidate router once on A's split. Keep the existing FP64 score and weight intervals, require overlap for cutoff changes against A, and report the reference blind share. A's sigmoid and shared-sum checks are unavailable, not zero-fault observations; judge A's weights by the intervals only. `harmless_swaps` counts replaced experts, not row/head groups. Router score q95 is a nearest-rank diagnostic, not a gate. The empirical intervals are not worst-case bounds.
+3. Experts: on A's split, IDs and weights, require whole relative L2 and row q95 at most `1.10 ×` A's corresponding FP32 error, and largest row and row/head errors at most `1.5 ×` A's corresponding maxima. Floor the denominator at 1% of the median reference norm separately for rows and row/heads; zero norm with no positive floor falls back to absolute L2. Routed q95/q99.9 are linearly interpolated. For each (head, expert) with at least eight selected rows, require pooled head-output error at most `1.25 ×` A on the same rows. Small nonempty cohorts contribute only a count and the worst such cohort, neither used for the verdict. These checks do not prove a specific rounding sequence, sensitivity to rarely selected experts, or accuracy of the merge in isolation.
 
 - **A's split → native sigmoid:** compare every entry with independent FP64 rounded to F32, within `radius / 25`.
 - **Native sigmoid + device bias → biased score:** require exact numeric FP32 equality at every row, head and expert, including subnormals. The crate's NVCC invocation does not enable fast math or flush-to-zero; an addition has no product to contract. Report `router.score_consistency_faults` first, and require zero.
@@ -82,7 +82,9 @@ fuego-magi2 check-ring dump "$CASE" "$CASE_SHA" "rank$RANK.dump" "$RANK" "$PACK"
 fuego-magi2 check-ring gather "$CASE" "$CASE_SHA" ring.bf16 rank0.dump "$SHA0" rank1.dump "$SHA1" rank2.dump "$SHA2" rank3.dump "$SHA3"
 ```
 
-Use the independently pinned SHA-256 of each rank's pack. Both `.bf16` outputs are little-endian BF16 `[case rows, 24576]` in original capture order. Rows must be divisible by four; neither run pads. Run solo and ring twice per case, require whole-output byte repeatability within each path, and compare solo against ring with the operator's relative and maximum limits fixed before execution. Report any change to the reference computation after a result, even if the limits stay fixed.
+Use each rank's independently pinned pack and manifest SHA-256. Four-rank dump takes only the pack digest; the operator checks the local manifest digest. The case's solo pack and solo manifest paths must resolve on every rank, although four-rank dump does not open the solo pack. Gather verifies and joins shards; it proves neither parity nor that all shards came from one execution.
+
+Both `.bf16` outputs are little-endian BF16 `[case rows, 24576]` in original capture order. Rows must be divisible by four; neither run pads. Run solo and ring twice per case, require whole-output byte repeatability within each path, and compare solo against ring with the operator's relative and maximum limits fixed before execution. Report any change to the reference computation after a result, even if the limits stay fixed.
 
 ## Resident service recovery
 
