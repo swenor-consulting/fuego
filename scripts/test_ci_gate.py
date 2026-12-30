@@ -1314,7 +1314,9 @@ class TestScript(unittest.TestCase):
         self.assertEqual(result["changed_paths"],
                          [".github/spark-proofs/drama3.md", "crates/drama3/build.rs", "scripts/ci_gate.py"])
         self.assertEqual(result["not_checked"],
-                         ["same pull request", "Spark receipt", "build inputs outside Git"])
+                         ["same pull request", "Spark receipt", "build inputs outside Git",
+                          "The reviewer checks external sources reached by #[path], include!, include_bytes!,"
+                          " include_str!, or build scripts; the gate does not follow them."])
 
     def test_crate_proof_refuses_unchanged_crate_symlink(self):
         path = "crates/h3/alias.cu"
@@ -1459,6 +1461,31 @@ class TestScript(unittest.TestCase):
                 self.main_change("crates/support/actual/src/lib.rs", "pub fn changed() {}\n")
                 self.git("merge", "-q", "--no-edit", "main")
                 self.carry(proven, valid=False, reason=f"nested Cargo workspace, proof cannot carry: {offending}")
+
+    def test_crate_proof_refuses_explicit_targets_outside_their_crate(self):
+        start = self.git("rev-parse", "HEAD")
+        outside = "../support/target.rs"
+        cases = [
+            (f'build = "{outside}"\n', outside, False),
+            ('build = "/tmp/fuego-fixture.rs"\n', "/tmp/fuego-fixture.rs", False),
+            (f'\n[lib]\npath = "{outside}"\n', outside, False),
+            *[(f'\n[[{kind}]]\nname = "fixture"\npath = "{outside}"\n', outside, False)
+              for kind in ("bin", "test", "bench", "example")],
+            ('build = false\n\n[[bin]]\nname = "fixture"\npath = "src/./bin/../target.rs"\n',
+             "src/./bin/../target.rs", True),
+        ]
+        for manifest, path, valid in cases:
+            with self.subTest(manifest=manifest):
+                self.git("reset", "-q", "--hard", start)
+                self.git("branch", "-f", "main", start)
+                self.write("crates/support/target.rs", "fn main() {}\n")
+                self.write("crates/h3/src/bin/.gitkeep", "")
+                self.write("crates/h3/src/target.rs", "fn main() {}\n")
+                proven = self.proven_h3(h3_dependencies=manifest)
+                self.main_change("crates/support/target.rs", "fn main() { println!(\"changed\"); }\n")
+                self.git("merge", "-q", "--no-edit", "main")
+                reason = "inputs unchanged" if valid else f"explicit Cargo source path {path!r} leaves crates/h3"
+                self.carry(proven, valid=valid, reason=reason)
 
     def test_crate_proof_refuses_changed_candidate_inputs(self):
         proven = self.proven_h3(h3_dependencies='[dependencies]\nkernels = { path = "../kernels", optional = true }\n')

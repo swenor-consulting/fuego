@@ -151,7 +151,28 @@ def check_workspace_manifest(folder, manifest):
         raise ValueError(f"nested Cargo workspace, proof cannot carry: {folder}/Cargo.toml")
 
 
-def local_crates(head, crate):
+def check_source_path(folder, path):
+    if not isinstance(path, str):
+        raise ValueError(f"invalid explicit Cargo source path in {folder}/Cargo.toml")
+    normalized = PurePosixPath(os.path.normpath(path))
+    if normalized.is_absolute() or normalized.parts[:1] == ("..",) or "\\" in path:
+        raise ValueError(f"explicit Cargo source path {path!r} leaves {folder}")
+
+
+def check_source_paths(folder, manifest, package):
+    build = package.get("build", False)
+    if not isinstance(build, bool):
+        check_source_path(folder, build)
+    library = manifest.get("lib", {})
+    if "path" in library:
+        check_source_path(folder, library["path"])
+    for kind in ("bin", "test", "bench", "example"):
+        for target in manifest.get(kind, ()):
+            if "path" in target:
+                check_source_path(folder, target["path"])
+
+
+def local_crates(head, crate, *, check_targets=False):
     """Walk committed path dependencies regardless of features, target or dependency kind."""
     root = committed_manifest(head, ".")
     if "patch" in root or "replace" in root or git("ls-tree", "--full-tree", head, "--", ".cargo"):
@@ -179,6 +200,8 @@ def local_crates(head, crate):
         name = package["name"]
         if not isinstance(name, str) or (folder == SERVER_CRATE and name != "fuego"):
             raise ValueError(f"unexpected package name in {folder}/Cargo.toml")
+        if check_targets:
+            check_source_paths(folder, manifest, package)
         for table in (manifest, *manifest.get("target", {}).values()):
             for key in DEPENDENCY_TABLES:
                 for name, spec in table.get(key, {}).items():
@@ -324,7 +347,9 @@ def check_proof_blobs(commit, entries, crates):
 
 def crate_proof(proven, base):
     result = dict(proven=None, head=None, base=None, crate=None, changed_paths=None, status="NOT VALID",
-                  not_checked=["same pull request", "Spark receipt", "build inputs outside Git"])
+                  not_checked=["same pull request", "Spark receipt", "build inputs outside Git",
+                               "The reviewer checks external sources reached by #[path], include!, include_bytes!,"
+                               " include_str!, or build scripts; the gate does not follow them."])
     try:
         for key, ref in (("proven", proven), ("head", "HEAD"), ("base", base)):
             result[key] = git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").strip()
@@ -349,9 +374,9 @@ def crate_proof(proven, base):
             git("merge-base", "--is-ancestor", p, h)
         except GateError as e:
             raise ValueError(f"proven commit is not a verified ancestor of head ({e})") from None
-        crates = local_crates(p, crate)
+        crates = local_crates(p, crate, check_targets=True)
         if p != h:
-            crates |= local_crates(h, crate)
+            crates |= local_crates(h, crate, check_targets=True)
         check_proof_modes(p, proven_tree, crates)
         if p != h:
             check_proof_modes(h, head_tree, crates)
