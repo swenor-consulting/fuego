@@ -1401,16 +1401,31 @@ class TestScript(unittest.TestCase):
                 self.git("merge", "-q", "--no-edit", "main")
                 self.carry(proven, valid=False, reason=f"proof input changed: {path}")
 
-    def test_crate_proof_refuses_changed_checkout_attributes(self):
-        proven = self.proven_h3()
+    def test_crate_proof_checks_ancestor_inputs(self):
+        root = (self.repo / "Cargo.toml").read_text(encoding="utf-8")
+        self.write("Cargo.toml", root + 'exclude = ["crates/support/helper"]\n')
+        workspace = '[workspace]\nmembers = ["helper"]\n[workspace.package]\nedition = "{}"\n'
+        self.write("crates/support/Cargo.toml", workspace.format("2021"))
+        self.write("crates/support/helper/Cargo.toml",
+                   '[package]\nname = "helper"\nversion = "0.1.0"\nedition.workspace = true\n')
+        self.write("crates/support/helper/src/lib.rs", "pub fn helper() {}\n")
+        proven = self.proven_h3(h3_dependencies='[dependencies]\nhelper = { path = "../support/helper" }\n')
         old_main = self.git("rev-parse", "main")
-        for path in (".gitattributes", "crates/.gitattributes"):
+        attrs = "* text eol=crlf\n"
+        for path, content, valid in (
+            (".gitattributes", attrs, False),
+            ("crates/.gitattributes", attrs, False),
+            ("crates/support/.gitattributes", attrs, False),
+            ("crates/supp/.gitattributes", attrs, True),
+            ("crates/support/Cargo.toml", workspace.format("2024"), False),
+        ):
             with self.subTest(path=path):
                 self.git("reset", "-q", "--hard", proven)
                 self.git("branch", "-f", "main", old_main)
-                self.main_change(path, "*.cu text eol=crlf\n")
+                self.main_change(path, content)
                 self.git("merge", "-q", "--no-edit", "main")
-                self.carry(proven, valid=False, reason=f"proof input changed: {path}")
+                reason = "inputs unchanged" if valid else f"proof input changed: {path}"
+                self.carry(proven, valid=valid, reason=reason)
 
     def test_crate_proof_refuses_changed_candidate_inputs(self):
         proven = self.proven_h3(h3_dependencies='[dependencies]\nkernels = { path = "../kernels", optional = true }\n')

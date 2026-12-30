@@ -292,9 +292,15 @@ def proof_section(head, proof):
 
 
 def proof_input(path, crates):
-    return (path in BUILD_FILES or path in (".cargo", ".gitattributes", "crates/.gitattributes")
-            or path.startswith((".cargo/", "rust-toolchain"))
-            or any(path == crate or path.startswith(crate + "/") for crate in crates))
+    if path in BUILD_FILES or path == ".cargo" or path.startswith((".cargo/", "rust-toolchain")):
+        return True
+    if any(path == crate or path.startswith(crate + "/") for crate in crates):
+        return True
+    # Ancestor attributes affect checkout; ancestor manifests can supply Cargo workspace settings.
+    if path == ".gitattributes" or path.endswith(("/.gitattributes", "/Cargo.toml")):
+        prefix = path[:path.rfind("/") + 1]
+        return any(crate.startswith(prefix) for crate in crates)
+    return False
 
 
 def check_proof_modes(commit, entries, crates):
