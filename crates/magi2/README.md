@@ -15,7 +15,13 @@ Supply the model directory and a trusted `sha256sum` list with bare filenames fo
 fuego-magi2-pack "$MODEL_DIR" "$PACK_DIR" 0 1 "$SHA256SUMS" --layers 0,2
 ```
 
-For a resident four-rank deployment, pack ranks 0 through 3 with world size 4, without `--layers`. Rebuild legacy packs into a new output directory: packing refuses to overwrite an existing pack or manifest. The daemon checks the header against the manifest at startup without hashing all tensor bytes. For a full-file integrity check, run `fuego-magi2-pack verify "$PACK_FILE" "$MANIFEST_FILE"` before deployment.
+For a resident four-rank deployment, pack ranks 0 through 3 with world size 4, without `--layers`. The daemon checks the header against the manifest at startup without hashing all tensor bytes. For a full-file integrity check, run `fuego-magi2-pack verify "$PACK_FILE" "$MANIFEST_FILE"` before deployment.
+
+### Packs from before
+
+The daemon refuses `FMAGI2P1` packs. Make V2 packs and manifests from the trusted checkpoint in a new directory; the packer never overwrites existing outputs.
+
+To reuse a legacy full rank pack, first stop all readers. Obtain the V2 manifest and full-file `pack_sha256` from a V2 pack made from the trusted source for the same rank and world size. Check the legacy file's length and V1 magic. Hash the proposed V2 header (the eight bytes `FMAGI2P2` followed by the 32 binary bytes of `pack_id`) followed by the legacy bytes at offset 40 through EOF. If the digest differs from the trusted `pack_sha256`, do not write anything; rebuild instead. On a match, replace exactly the first 40 bytes, install the matching V2 manifest, and run `fuego-magi2-pack verify "$PACK_FILE" "$MANIFEST_FILE"` before serving. Repeat for each rank. Never convert in place on storage where writes are prohibited.
 
 ## Run on a Spark
 

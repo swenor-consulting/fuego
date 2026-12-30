@@ -446,4 +446,3 @@ pub fn build_rank_pack(
     manifest_output.keep = true;
     Ok(manifest)
 }
-
