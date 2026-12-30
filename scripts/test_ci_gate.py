@@ -81,10 +81,13 @@ class TestTierDocs(unittest.TestCase):
                         self.assertNotRegex(source, rf"\b{stem}(?:\s*(?:::|[,}}])|\s+as\b)",
                                             f"{path} depends on excepted module {other}")
 
-    def test_document_exemptions_have_no_tracked_code_reader(self):
-        for path in sorted(ci_gate.DOCUMENTATION):
-            with self.subTest(path=path):
-                self.assertEqual(ci_gate.documentation_readers(path), [])
+    def test_workspace_crates_do_not_embed_exempt_documents(self):
+        head = ci_gate.git("rev-parse", "HEAD").strip()
+        paths = ci_gate.git("ls-tree", "-r", "--name-only", "-z", head, "--", "crates").split("\0")
+        crates = {str(Path(path).parent) for path in paths if path.endswith("/Cargo.toml")}
+        external = ci_gate.external_inputs(head, crates)
+        self.assertIn("scripts/fixtures/muse_chat.sse", external)
+        self.assertEqual(sorted(path for path in external if ci_gate.is_documentation(path)), [])
 
 
 class TestVerdict(unittest.TestCase):
@@ -880,8 +883,7 @@ def read_sse_stream(raw_lines, **options):
             result["interval"] = tuple(map(float, interval.split(",")))
     return result
 ''')
-        self.design_doc = next(path for path in ci_gate.DOCUMENTATION if Path(path).stem == "DESIGN")
-        self.write(self.design_doc, "# Design\n")
+        self.write("DESIGN.md", "# Design\n")
         self.write("bench/results/validate.py", "")
         for test in ("bench/results/test_validate.py", "scripts/test_ci_gate.py"):
             self.write(test, "import unittest\nclass T(unittest.TestCase):\n    def test(self): pass\n")
@@ -1342,7 +1344,7 @@ def read_sse_stream(raw_lines, **options):
 
     def test_drama3_only_and_markdown(self):
         self.change("crates/drama3/src/engine.rs")
-        self.change(next(path for path in ci_gate.DOCUMENTATION if Path(path).parent == Path("docs")))
+        self.change("docs/decision-rights.md")
         proof = ".github/spark-proofs/drama3.md"
         self.assert_scope("drama3-only", [], proof)
         self.change("crates/h3/block.cu")
@@ -1352,7 +1354,7 @@ def read_sse_stream(raw_lines, **options):
         self.change("crates/h3/build.rs")
         proof = ".github/spark-proofs/h3.md"
         self.assert_scope("h3-only", [], proof)
-        self.change(self.design_doc)
+        self.change("DESIGN.md")
         trusted = self.tmp / "base_gate.py"
         trusted.write_text(self.git("show", "main:scripts/ci_gate.py") + "\n", encoding="utf-8")
         self.assert_scope("h3-only", [], proof, gate=trusted)
@@ -1484,7 +1486,7 @@ def read_sse_stream(raw_lines, **options):
             ("crates/model/src/tp.rs", ["muse1", "muse2", "deep4-switch"]),
             ("crates/engine/src/saguaro.rs", ["muse1", "muse2"]),
             ("crates/rdma/src/lib.rs", ["muse1", "muse2", "deep4-switch"]),
-            (self.design_doc, []),
+            ("DESIGN.md", []),
             ("bench/test_engine_contract.py", ["muse1"]),
         )
         for path, profiles in cases:
@@ -1785,7 +1787,7 @@ def read_sse_stream(raw_lines, **options):
         self.carry(proven, valid=False, reason="crates/h3 entry changed in spark-tiers.toml")
 
     def test_docs_only_change_does_not_require_sparks(self):
-        for path in (self.design_doc, *sorted(p for p in ci_gate.DOCUMENTATION if p.startswith("bench/"))):
+        for path in ("README.md", "CONTRIBUTING.md", "DESIGN.md", "docs/design-brief.md", ".github/review-policy.md"):
             self.change(path, "# Editorial revision\n")
             result = self.scope()
             self.assertEqual((result["scope"], result["required_profiles"], result["required_crate_proofs"]),
@@ -1793,11 +1795,41 @@ def read_sse_stream(raw_lines, **options):
         self.change("crates/h3/block.cu")
         self.assert_scope("h3-only", [], ".github/spark-proofs/h3.md")
 
-    def test_new_reader_removes_documentation_exemption(self):
+    def test_review_and_ci_readers_do_not_require_hardware(self):
+        self.change("DESIGN.md")
+        self.change(".github/workflows/doc.yml", "run: cat DESIGN.md\n")
+        self.assert_scope("non-engine", [])
+        self.git("reset", "-q", "--hard", "main")
+        self.change("DESIGN.md")
+        self.change(".github/review-policy.md")
+        self.change(".omp/skills/fleet/SKILL.md")
+        self.assert_scope("non-engine", [])
         self.change("crates/h3/block.cu")
-        self.change(self.design_doc)
         self.assert_scope("h3-only", [], ".github/spark-proofs/h3.md")
-        self.change(".github/workflows/doc.yml", f"run: cat {self.design_doc}\n")
+
+    def test_protocol_alone_requires_primary_profile(self):
+        self.change("bench/TESTING_PROTOCOL.md")
+        self.assert_scope("gate-scripts", ["muse"])
+
+    def test_external_include_is_a_committed_build_input(self):
+        self.main_change("crates/engine/src/main.rs", 'const DOC: &str = include_str!("../../../DESIGN.md");\n')
+        self.git("merge", "-q", "--no-edit", "main")
+        self.change("DESIGN.md", "# Embedded configuration changed\n")
+        self.assertIn("external crate input changed: DESIGN.md", self.scope()["reason"])
+        self.assert_scope("shared", BOTH)
+
+    def test_crate_proof_refuses_changed_embedded_document_after_main_sync(self):
+        self.write("crates/h3/src/lib.rs", 'const DOC: &str = include_str!("../../../DESIGN.md");\n')
+        proven = self.proven_h3()
+        self.main_change("DESIGN.md", "# Different embedded input\n")
+        self.git("merge", "-q", "--no-edit", "main")
+        self.carry(proven, valid=False, reason="proof input changed: DESIGN.md")
+
+    def test_external_build_input_cannot_hide_behind_documentation(self):
+        self.main_change("crates/engine/build.rs", 'fn main() { std::fs::read("../../DESIGN.md").unwrap(); }\n')
+        self.git("merge", "-q", "--no-edit", "main")
+        self.change("DESIGN.md", "# Build configuration changed\n")
+        self.assertIn("external crate input changed: DESIGN.md", self.scope()["reason"])
         self.assert_scope("shared", BOTH)
 
     def test_crate_proof_counts_dependency_contract(self):

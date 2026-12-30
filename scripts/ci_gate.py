@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -17,21 +18,6 @@ DEFAULT_MAX_DROP_PCT = 2.0
 TIERS = "spark-tiers.toml"
 RESULTS = "bench/results/v1.json"
 FIRST_INSTALL = "first installation: profile definitions from this change, to be confirmed by the reviewer"
-DOCUMENTATION = frozenset({
-    ".omp/skills/fleet/references/builder-threads.md",
-    ".omp/skills/fleet/references/macos-onboarding.md",
-    ".omp/skills/fleet/references/main-inbox.md",
-    ".omp/skills/fleet/references/onboarding.md",
-    ".omp/skills/fleet/references/orca-restart.md",
-    ".omp/skills/fleet/references/pr-create-recovery.md",
-    ".omp/skills/fleet/references/quota-and-park.md",
-    ".omp/skills/fleet/references/retirement-and-recovery.md",
-    ".omp/skills/fleet/templates/new-project/docs/decision-rights.md",
-    "bench/results/SCHEMA.md",
-    "bench/results/runs/deep4-switch/ERRATUM.md",
-    "DESIGN.md",
-    "docs/decision-rights.md",
-})
 GATE_FILES = {
     "scripts/ci_spark.sh",
     "scripts/ci_gate.py",
@@ -44,6 +30,7 @@ GATE_FILES = {
     "bench/test_engine_contract.py",
     "bench/results/validate.py",
     "bench/results/test_validate.py",
+    "bench/TESTING_PROTOCOL.md",
 }
 BUILD_FILES = {"Cargo.toml", "Cargo.lock"}
 SCOPE_GATE = "scripts/ci_gate.py"
@@ -237,14 +224,66 @@ def local_crates(head, crate, *, check_targets=False, manifests=None, verify_nam
     return seen
 
 
-def documentation_readers(path, *, commit=None):
-    # This includes tests, scripts, workflows and build inputs, without relying
-    # on language extensions. Ignore prose and the declaration in this gate.
-    tree = (commit,) if commit else ()
-    refs = git("grep", "-l", "-z", "-I", "-F", "-e", PurePosixPath(path).name, *tree, "--",
-               allow_no_match=True).split("\0")
-    paths = (ref.removeprefix(commit + ":") if commit else ref for ref in refs if ref)
-    return [p for p in paths if p != SCOPE_GATE and not p.endswith(".md")]
+def is_documentation(path):
+    if path.startswith((".omp/", "docs/")):
+        return True
+    folder = PurePosixPath(path).parent.as_posix()
+    return folder in (".", ".github") and path.endswith(".md")
+
+
+RUST_PATH = re.compile(r'\binclude(?:_str|_bytes)?\s*!\s*[\(\{\[]\s*|#\s*\[\s*path\s*=\s*')
+PATH_LITERAL = re.compile(r'"([^"\\\n]+)"')
+UPWARD_LITERAL = re.compile(r'"(?:cargo::?rerun-if-changed=)?((?:\.\./)+[^"\\\n]*)"')
+
+
+def external_inputs(commit, crates, *, manifests=None):
+    """Collect literal Git inputs outside their owning crate; no build execution."""
+    if not crates:
+        return {}
+    if manifests is None:
+        manifests = {}
+    builds = set()
+    for crate in crates:
+        manifest = manifests.get(crate)
+        if manifest is None:
+            manifest = committed_manifest(commit, crate)
+        build = manifest["package"].get("build", True)
+        if build is not False:
+            builds.add(f"{crate}/{build if isinstance(build, str) else 'build.rs'}")
+    refs = git("grep", "-l", "-z", "-I", "-E",
+               "-e", r'include(_str|_bytes)?[[:space:]]*!|#[[:space:]]*\[[[:space:]]*path[[:space:]]*=',
+               "-e", r'\.\./', commit, "--", *sorted(crates), allow_no_match=True)
+    inputs = defaultdict(set)
+    locations = sorted(crates, key=lambda crate: (-len(crate), crate))
+    for ref in refs.split("\0"):
+        source = ref.removeprefix(commit + ":")
+        if not (source.endswith(".rs") or source in builds):
+            continue
+        owner = next(crate for crate in locations if under(source, crate))
+        directory = PurePosixPath(source).parent.as_posix()
+        contents = committed_file(commit, source)
+
+        def record(literal, parent, *, compiler):
+            path = local_dependency(parent, literal)
+            if under(path, owner) or path in BUILD_FILES:
+                return
+            # A build script can pass directories to commands such as git
+            # status for provenance. Only direct file reads are extracted here.
+            entry = git("ls-tree", "--full-tree", commit, "--", path)
+            if not compiler and entry.startswith("040000 tree "):
+                return
+            committed_blob(commit, path)
+            inputs[path].add(owner)
+
+        for match in RUST_PATH.finditer(contents):
+            literal = PATH_LITERAL.match(contents, match.end())
+            if literal is None:
+                raise ValueError(f"unresolved compiler input in {source}")
+            record(literal[1], directory, compiler=True)
+        if source in builds:
+            for literal in UPWARD_LITERAL.findall(contents):
+                record(literal, owner, compiler=False)
+    return inputs
 
 
 def changed_paths(base, head):
@@ -400,10 +439,20 @@ def compare_inputs(base, head, files, policy, proof_hits):
     changed_members = members[0] ^ members[1]
     if any(under(crate, member) or under(member, crate) for crate in local for member in changed_members):
         raise ValueError("selected workspace membership changed")
+    external_changes = {}
+    for i, (commit, declared, parsed) in enumerate(zip(commits, members, manifests, strict=True)):
+        check_crates = declared | set().union(*(pair[i] for pair in by_package.values()))
+        external = external_inputs(commit, check_crates, manifests=parsed)
+        for path in files:
+            if path in external:
+                external_changes.setdefault(path, set()).update(external[path])
+    if external_changes:
+        owners = set().union(*external_changes.values())
+        proof_hits.update({key: entry for key, entry in policy[2].items()
+                           if any(under(crate, entry["crate"]) for crate in owners)})
+        raise ValueError(f"external crate input changed: {', '.join(external_changes)}")
     # Count registered crate changes, but retain the existing both-model fallback
     # when more than one proof or mixed isolated/non-isolated work is required.
-    docs = set(files) & DOCUMENTATION
-    docs = {path for path in docs if not any(documentation_readers(path, commit=commit) for commit in commits)}
     isolated = None
     if proof_hits:
         if len(proof_hits) != 1:
@@ -411,7 +460,7 @@ def compare_inputs(base, head, files, policy, proof_hits):
         name, entry = next(iter(proof_hits.items()))
         crate = entry["crate"]
         if (any(under(path, crate) for path in local) or not all(
-                under(path, crate) or path in BUILD_FILES or path in docs for path in files)):
+                under(path, crate) or path in BUILD_FILES or is_documentation(path) for path in files)):
             raise ValueError(f"mixed changes or selected dependency for {crate}")
         committed_manifest(head, crate)
         isolated = (name, entry["proof"])
@@ -436,8 +485,8 @@ def compare_inputs(base, head, files, policy, proof_hits):
             owners.intersection_update(exceptions.get(path, owners))
             affected.update(owners)
             reasons.append(path)
-        elif not (path in BUILD_FILES or path in docs or path == ".gitignore"
-                  or (not path.endswith(".md") and path.startswith(("bench/", ".omp/", ".github/workflows/")))
+        elif not (path in BUILD_FILES or is_documentation(path) or path == ".gitignore"
+                  or path.startswith(("bench/", ".github/workflows/"))
                   or path == "scripts/eval_broad.py" or any(under(path, folder) for folder in known_members)
                   or (isolated and under(path, proof_hits[isolated[0]]["crate"]))):
             raise ValueError(f"unclassified path: {path}")
@@ -617,8 +666,7 @@ def check_proof_blobs(commit, entries, crates):
 def crate_proof(proven, base):
     result = dict(proven=None, head=None, base=None, crate=None, changed_paths=None, status="NOT VALID",
                   not_checked=["same pull request", "Spark receipt", "build inputs outside Git",
-                               "The reviewer checks external sources reached by #[path], include!, include_bytes!,"
-                               " include_str!, or build scripts; the gate does not follow them."])
+                               "computed or indirect build-script inputs; review follows the actual build commands"])
     try:
         for key, ref in (("proven", proven), ("head", "HEAD"), ("base", base)):
             result[key] = git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").strip()
@@ -646,13 +694,16 @@ def crate_proof(proven, base):
         except GateError as e:
             raise ValueError(f"proven commit is not a verified ancestor of head ({e})") from None
         crates = local_crates(p, crate, check_targets=True)
+        external = set(external_inputs(p, crates))
         if p != h:
-            crates |= local_crates(h, crate, check_targets=True)
+            head_crates = local_crates(h, crate, check_targets=True)
+            crates |= head_crates
+            external.update(external_inputs(h, head_crates))
         check_proof_modes(p, proven_tree, crates)
         if p != h:
             check_proof_modes(h, head_tree, crates)
         for path in paths:
-            if proof_input(path, crates):
+            if proof_input(path, crates) or path in external:
                 raise ValueError(f"proof input changed: {path}")
         # The lockfile must be present in the tree as well as readable without a fetch.
         committed_blob(h, "Cargo.lock")
