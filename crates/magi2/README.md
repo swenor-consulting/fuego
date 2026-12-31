@@ -37,6 +37,18 @@ To start the daemon, fill in a private copy of [the launcher config](scripts/lau
 
 Run the same build on all four Sparks: the routed expert weights alone take 216 GiB on one. Use numeric IP addresses and ports for all endpoints. Before loading weights, rank 0 sends a fresh instance tag over the RDMA ring. Before accepting jobs, the ranks check that their TCP control peers came from that ring, along with protocol version, rank ordering, world size, source checksum list, attention and expert modes, and row limit. The ring tag catches mismatched deployments; it is not authentication. Use only a trusted, isolated network: the coordinator's client port and the workers' control ports have no authentication or TLS. A job may request 1–64 denoising steps; the model normally uses 16. The request's attention mode must match the daemon. The client has 60 seconds each to send a complete request and receive its response, excluding inference.
 
+### Approximate denoising step cache (off by default)
+
+Omit `compute_steps` and `cache_order` to run the model on every step without allocating a velocity cache. To try approximate denoising, add these fields to the existing request JSON (example for `steps: 16`):
+
+```json
+{"compute_steps":[0,1,2,3,5,7,9,11,13,15],"cache_order":2}
+```
+
+The list contains zero-based model steps, must start at 0, and must be strictly increasing with all indices below `steps`. The final step may be omitted. `single_step_only` cannot be combined with a list. `cache_order` requires a list and can be 0 (hold), 1 (linear), or 2 (quadratic, the default). Skipped steps still take an Euler update, using separate velocity extrapolations on the video and audio grids. With too few or nearly coincident sample times, that modality uses a lower order. No prediction is kept as a history sample.
+
+An admitted explicit plan adds `step_cache` to the job response with `compute_steps`, `cache_order` (requested maximum order), and `approximate` (true if the plan omits steps). On success, `step_times_s` still contains a time for every denoising step. Mixed control protocol versions are refused before jobs are accepted; upgrade all ranks together. Approximate denoising can change picture and sound. Compare it against all-step denoising on your own inputs before relying on it.
+
 `MAX_ROWS` limits the total padded request rows and tensor frames. For four ranks, set a multiple of four from 4 through 131,008. This is one 64-row tile below Sol attention's 2,048-tile limit so even the routed hidden element count stays below the signed 32-bit boundary. Single-rank block diagnostics still stop at 65,535 rows: the local mHC row count occupies CUDA grid Y. Attention handles partial tiles. These are geometry limits, not guarantees of available memory or throughput.
 
 To stop the deployment, stop submitting jobs and wait for any active job to finish. Send `SIGTERM` to the operator-owned coordinator; workers stop when its control channels close. Confirm all four processes have exited before restarting, and signal any remaining operator-owned processes manually if startup was incomplete. The job protocol cannot stop the deployment, and the launcher does not stop existing processes.
