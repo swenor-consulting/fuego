@@ -56,7 +56,7 @@ for rank in 1 2 3 0; do
   if (( rank == 0 )); then
     args+=("${WORKERS[@]}")
   fi
-  args+=(--attn "${ATTN_MODE:-exact}" --experts "${EXPERT_MODE:-exact}")
+  args+=(--attn "${ATTN_MODE:-exact}" --projections "${PROJECTION_MODE:-exact}" --experts "${EXPERT_MODE:-exact}")
   printf 'Rank %s launch:\n' "$rank" >&"$diagnostics_fd"
   # Keep the entire SSH response private while extracting the expected PID.
   if ! {

@@ -119,9 +119,10 @@ impl ShardPlan {
 }
 
 /// Attention execution tier (kept strictly separate per exact-baseline parity discipline).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AttentionTier {
     /// 100% exact BF16 full bidirectional attention over all valid tokens with learned sinks.
+    #[default]
     Exact,
     /// Historical BF16 SDPA kernel within the current block (for diagnostics).
     Snap1,
@@ -134,6 +135,16 @@ pub enum AttentionTier {
 }
 
 impl AttentionTier {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Snap1 => "snap1",
+            Self::Snap1Block => "snap1-block",
+            Self::ExactFp8 => "fp8",
+            Self::SolSparse { .. } => "sol",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Exact => "exact",
@@ -145,21 +156,96 @@ impl AttentionTier {
     }
 }
 
+/// Grouped INT4 projection precision, excluding routed experts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProjectionTier {
+    #[default]
+    Exact,
+    Fp8,
+}
+
+impl ProjectionTier {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Fp8 => "fp8",
+        }
+    }
+}
+
 /// Routed-expert execution tier, independent of SDPA and projection precision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExpertTier {
     /// Historical W4A16 kernels with BF16 activations.
+    #[default]
     Exact,
     /// W4A8 kernels with quantized activations.
     Int8,
 }
 
 impl ExpertTier {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Int8 => "int8",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Exact => "exact (W4A16)",
             Self::Int8 => "int8 (W4A8, approximate, quality not proven)",
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExecutionModes {
+    pub attention: AttentionTier,
+    pub projections: ProjectionTier,
+    pub experts: ExpertTier,
+}
+
+impl ExecutionModes {
+    pub fn parse(args: &[String]) -> Result<Self, String> {
+        let mut modes = Self::default();
+        let mut flags = args.chunks_exact(2);
+        for flag in &mut flags {
+            match (flag[0].as_str(), flag[1].as_str()) {
+                ("--attn", "exact") => modes.attention = AttentionTier::Exact,
+                ("--attn", "snap1") => modes.attention = AttentionTier::Snap1,
+                ("--attn", "snap1-block") => modes.attention = AttentionTier::Snap1Block,
+                ("--attn", "fp8") => modes.attention = AttentionTier::ExactFp8,
+                ("--attn", "sol") => modes.attention = AttentionTier::SolSparse { alpha: 1000 },
+                ("--projections", "exact") => modes.projections = ProjectionTier::Exact,
+                ("--projections", "fp8") => modes.projections = ProjectionTier::Fp8,
+                ("--experts", "exact") => modes.experts = ExpertTier::Exact,
+                ("--experts", "int8") => modes.experts = ExpertTier::Int8,
+                (name, value) => return Err(format!("invalid option: {name} {value}")),
+            }
+        }
+        if let [name] = flags.remainder() {
+            return Err(format!("missing value for {name}"));
+        }
+        Ok(modes)
+    }
+
+    pub(crate) fn quality_label(self) -> Option<&'static str> {
+        (matches!(self.attention, AttentionTier::ExactFp8 | AttentionTier::SolSparse { .. })
+            || self.projections == ProjectionTier::Fp8
+            || self.experts == ExpertTier::Int8)
+            .then_some("approximate, quality not proven")
+    }
+}
+
+impl std::fmt::Display for ExecutionModes {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "attn={} projections={} experts={}",
+            self.attention.name(), self.projections.name(), self.experts.name())?;
+        if let Some(quality) = self.quality_label() {
+            write!(out, " ({quality})")?;
+        }
+        Ok(())
     }
 }
 

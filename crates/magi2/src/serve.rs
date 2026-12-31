@@ -42,13 +42,35 @@ pub struct SampleRequest {
     pub at: Vec<f32>,            // length steps + 1
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SampleResponse {
-    pub ok: bool,
-    pub error: Option<String>,
-    pub elapsed_s: f64,
-    pub step_times_s: Vec<f64>,
-    pub out_floats: usize,
+#[derive(Serialize)]
+struct SampleResponse {
+    ok: bool,
+    error: Option<String>,
+    elapsed_s: f64,
+    step_times_s: Vec<f64>,
+    out_floats: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    modes: Option<ExecutedModes>,
+}
+
+#[derive(Serialize)]
+struct ExecutedModes {
+    attention: &'static str,
+    projections: &'static str,
+    experts: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quality: Option<&'static str>,
+}
+
+impl From<ExecutionModes> for ExecutedModes {
+    fn from(modes: ExecutionModes) -> Self {
+        Self {
+            attention: modes.attention.name(),
+            projections: modes.projections.name(),
+            experts: modes.experts.name(),
+            quality: modes.quality_label(),
+        }
+    }
 }
 
 // Bound each complete ingress/egress exchange, not just idle time between chunks.
@@ -103,15 +125,19 @@ fn write_msg(stream: &mut impl Write, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn write_client_response(stream: &mut TcpStream, mode: &str, json: &[u8], output: Option<&[u8]>) {
+fn write_client_response(
+    stream: &mut TcpStream, mode: &str, response: &SampleResponse, output: Option<&[u8]>,
+) -> Result<(), String> {
+    let json = serde_json::to_vec(response).map_err(|e| e.to_string())?;
     let mut client = ClientIo::new(stream);
-    let response = write_msg(&mut client, json).and_then(|()| match output {
+    let response = write_msg(&mut client, &json).and_then(|()| match output {
         Some(bytes) => write_msg(&mut client, bytes),
         None => Ok(()),
     });
     if let Err(error) = response {
         eprintln!("[rank 0 {mode}] Client response not delivered: {error}");
     }
+    Ok(())
 }
 
 const REQUEST_BYTES: usize = 64 * 1024;
@@ -152,7 +178,7 @@ fn read_request(
     }
     let matches = match attn {
         AttentionTier::Exact => req.attn_mode == "exact",
-        AttentionTier::ExactFp8 => matches!(req.attn_mode.as_str(), "fp8" | "exact-fp8"),
+        AttentionTier::ExactFp8 => req.attn_mode == "fp8",
         AttentionTier::SolSparse { alpha } => {
             req.attn_mode == "sol" && (req.sol_alpha * 1000.0).round() == alpha as f32
         }
@@ -304,7 +330,7 @@ fn build_modality_ctx(
     })
 }
 
-const CONTROL_VERSION: u8 = 3;
+const CONTROL_VERSION: u8 = 4;
 // Rank packs are large; a worker may reach its greeting before other ranks finish loading.
 const CONTROL_HELLO_LIMIT: Duration = Duration::from_secs(180);
 
@@ -341,6 +367,7 @@ struct ControlHello<'a> {
     source: &'a str,
     attention: &'a str,
     sol_alpha_millis: Option<u32>,
+    projections: &'a str,
     experts: &'a str,
     max_rows: usize,
 }
@@ -361,6 +388,8 @@ impl ControlHello<'_> {
             "source checksum list"
         } else if peer.attention != self.attention || peer.sol_alpha_millis != self.sol_alpha_millis {
             "attention mode"
+        } else if peer.projections != self.projections {
+            "projection mode"
         } else if peer.experts != self.experts {
             "expert mode"
         } else if peer.max_rows != self.max_rows {
@@ -445,12 +474,14 @@ pub fn run_daemon(
 ) -> Result<(), String> {
     let rank = engine.weights.plan.rank;
     let world = engine.weights.plan.world_size;
-    let attention = engine.attn_tier.label();
-    let experts = engine.expert_tier().label();
-    let mode = format!("attn={attention} experts={experts}");
+    let modes = engine.modes();
+    let mode = modes.to_string();
     let local = ControlHello {
-        version: CONTROL_VERSION, rank, world, ring_instance, source, attention, experts, max_rows,
-        sol_alpha_millis: match engine.attn_tier {
+        version: CONTROL_VERSION, rank, world, ring_instance, source, max_rows,
+        attention: modes.attention.name(),
+        projections: modes.projections.name(),
+        experts: modes.experts.name(),
+        sol_alpha_millis: match modes.attention {
             AttentionTier::SolSparse { alpha } => Some(alpha),
             _ => None,
         },
@@ -477,14 +508,16 @@ pub fn run_daemon(
         for incoming in listener.incoming() {
             let mut stream = incoming.map_err(|e| e.to_string())?;
             let _ = stream.set_nodelay(true);
-            let accepted = read_client_job(&mut ClientIo::new(&mut stream), world, max_rows, engine.attn_tier);
+            let accepted = read_client_job(&mut ClientIo::new(&mut stream), world, max_rows, modes.attention);
             let (req_bytes, req, input) = match accepted {
                 Ok(job) => job,
                 Err(error) => {
                     eprintln!("[rank 0 {mode}] Refused request");
-                    let response = SampleResponse { ok: false, error: Some(error), elapsed_s: 0.0, step_times_s: Vec::new(), out_floats: 0 };
-                    let json = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
-                    write_client_response(&mut stream, &mode, &json, None);
+                    let response = SampleResponse {
+                        ok: false, error: Some(error), elapsed_s: 0.0, step_times_s: Vec::new(),
+                        out_floats: 0, modes: None,
+                    };
+                    write_client_response(&mut stream, &mode, &response, None)?;
                     continue;
                 }
             };
@@ -528,9 +561,9 @@ pub fn run_daemon(
                 let response = SampleResponse {
                     ok: false, error: Some("job produced nonfinite activations".into()),
                     elapsed_s: t_job.elapsed().as_secs_f64(), step_times_s: step_times, out_floats: 0,
+                    modes: Some(modes.into()),
                 };
-                let json = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
-                write_client_response(&mut stream, &mode, &json, None);
+                write_client_response(&mut stream, &mode, &response, None)?;
                 continue;
             };
 
@@ -551,9 +584,9 @@ pub fn run_daemon(
                 elapsed_s: t_job.elapsed().as_secs_f64(),
                 step_times_s: step_times,
                 out_floats: full_out.len(),
+                modes: Some(modes.into()),
             };
-            let resp_json = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
-            write_client_response(&mut stream, &mode, &resp_json, Some(f32_to_bytes(&full_out)));
+            write_client_response(&mut stream, &mode, &resp, Some(f32_to_bytes(&full_out)))?;
         }
         Ok(())
     } else {
@@ -569,7 +602,7 @@ pub fn run_daemon(
 
         loop {
             let req_bytes = read_frame(&mut ctrl, "worker request", FrameSize::AtMost(REQUEST_BYTES))?;
-            let req = read_request(&req_bytes, world, max_rows, engine.attn_tier)?;
+            let req = read_request(&req_bytes, world, max_rows, modes.attention)?;
             let lr = req.total_rows / world;
             let SampleInput { x: x_local, text: text_local, positions: rope_local, modality: mod_local } =
                 read_inputs(&mut ctrl, lr, req.text_rows.min(lr), ("RoPE", ROPE_CH))?;
@@ -718,24 +751,28 @@ mod tests {
         ControlHello {
             version: CONTROL_VERSION, rank, world: 4, ring_instance: [1; 16],
             source: "71c51730a7e9efc0218868cc5175ffbb61921174c916710a51589836726f42c5",
-            attention: "exact", sol_alpha_millis: None, experts: "exact (W4A16)", max_rows: 65_472,
+            attention: "exact", sol_alpha_millis: None, projections: "exact", experts: "exact", max_rows: 65_472,
         }
     }
 
     #[test]
     fn acknowledges_workers_only_when_every_endpoint_matches() {
-        for (different_ring, swapped_rank, expected_error) in [
-            (false, false, None),
-            (false, true, Some("expected control rank 2, got rank 3")),
-            (true, false, Some("control rank 2: RDMA ring mismatch")),
+        for (different_ring, swapped_rank, projections, expected_error) in [
+            (false, false, "exact", None),
+            (false, true, "exact", Some("expected control rank 2, got rank 3")),
+            (true, false, "exact", Some("control rank 2: RDMA ring mismatch")),
+            (false, false, "fp8", Some("control rank 2: projection mode mismatch")),
         ] {
             let listener = listener();
             let mut peers = [connect(&listener), connect(&listener), connect(&listener)];
             let mut workers: Vec<_> = (0..3).map(|_| listener.accept().unwrap().0).collect();
             for (i, stream) in peers.iter_mut().enumerate() {
                 let mut worker = greeting(i + 1);
-                if different_ring && i == 1 {
-                    worker.ring_instance = [2; 16];
+                if i == 1 {
+                    if different_ring {
+                        worker.ring_instance = [2; 16];
+                    }
+                    worker.projections = projections;
                 }
                 write_control_hello(stream, &serde_json::to_vec(&worker).unwrap(), 0).unwrap();
             }
@@ -800,6 +837,45 @@ mod tests {
         received.sol_alpha_millis = Some(900);
         let expected = ControlHello { sol_alpha_millis: Some(1000), ..received };
         assert_eq!(expected.verify(1, &serde_json::to_vec(&received).unwrap()), Err("control rank 1: attention mode mismatch".into()));
+    }
+
+    #[test]
+    fn client_receives_resident_modes_and_keeps_tensor_framing() {
+        let listener = listener();
+        for (projections, experts, expected) in [
+            (ProjectionTier::Exact, ExpertTier::Int8, serde_json::json!({
+                "attention": "exact", "projections": "exact", "experts": "int8",
+                "quality": "approximate, quality not proven",
+            })),
+            (ProjectionTier::Fp8, ExpertTier::Exact, serde_json::json!({
+                "attention": "exact", "projections": "fp8", "experts": "exact",
+                "quality": "approximate, quality not proven",
+            })),
+        ] {
+            let modes = ExecutionModes { attention: AttentionTier::Exact, projections, experts };
+            let mut peer = connect(&listener);
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let output = 1.0_f32.to_le_bytes();
+            let response = SampleResponse {
+                ok: true, error: None, elapsed_s: 1.0, step_times_s: vec![1.0],
+                out_floats: 1, modes: Some(modes.into()),
+            };
+            write_client_response(&mut stream, &modes.to_string(), &response, Some(&output)).unwrap();
+            let frame = read_frame(&mut peer, "response", FrameSize::AtMost(1024)).unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(json["modes"], expected);
+            assert_eq!(read_frame(&mut peer, "output", FrameSize::Exactly(4)).unwrap(), output);
+        }
+    }
+
+    #[test]
+    fn refuses_different_client_attention_before_reading_tensors() {
+        let mut frames = Vec::new();
+        let request = SampleRequest { attn_mode: "fp8".into(), ..sample_request() };
+        write_msg(&mut frames, &serde_json::to_vec(&request).unwrap()).unwrap();
+        let result = read_client_job(&mut frames.as_slice(), 4, 4, AttentionTier::Exact);
+        assert_eq!(result.err().unwrap(), "request attention mode must match resident exact");
     }
 
     #[test]
@@ -1049,13 +1125,19 @@ mod tests {
         let _first = connect(&listener);
         let (mut closed, _) = listener.accept().unwrap();
         closed.shutdown(Shutdown::Write).unwrap();
-        write_client_response(&mut closed, "test", b"first", Some(b"ignored"));
+        let response = SampleResponse {
+            ok: true, error: None, elapsed_s: 1.0, step_times_s: vec![1.0],
+            out_floats: 1, modes: Some(ExecutionModes::default().into()),
+        };
+        write_client_response(&mut closed, "test", &response, Some(b"skip")).unwrap();
 
         let mut healthy = connect(&listener);
         healthy.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
-        write_client_response(&mut stream, "test", b"second", Some(b"data"));
-        assert_eq!(read_frame(&mut healthy, "json", FrameSize::Exactly(6)).unwrap(), b"second");
+        write_client_response(&mut stream, "test", &response, Some(b"data")).unwrap();
+        let frame = read_frame(&mut healthy, "json", FrameSize::AtMost(1024)).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(json["out_floats"], 1);
         assert_eq!(read_frame(&mut healthy, "data", FrameSize::Exactly(4)).unwrap(), b"data");
     }
 }
