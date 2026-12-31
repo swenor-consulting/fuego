@@ -2,7 +2,7 @@
 
 use crate::commands::{base_of, by_way_of, clear_output, generate, inputs_of, last_line, load_tokenizer, read_json, write, Request};
 use fuego_drama3::{BatchError, Drama3Batch, Drama3Config, Drama3Runner, Frame, JoinedPrompts, LineId, Prompt, SamplerParams, Snapshot, StepOut, MAX_LINES, PROMPT_TIME};
-use fuego_drama3::codec::{wav_pcm16, ClipEncoder, ClipMode, ClipSamples, Codec, FRAME_SAMPLES, SAMPLE_RATE};
+use fuego_drama3::codec::{wav_pcm16, ClipEncoder, ClipMode, ClipSamples, Codec, CodecFile, FRAME_SAMPLES, SAMPLE_RATE};
 use fuego_drama3::record::engine_with;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -895,8 +895,9 @@ pub fn run_bench(model_dir: &str, request: &str, out: &str, max_seq: usize, code
         return Err(format!("line {i} has no clip; every line needs one"));
     }
     const STEPS: usize = 64;
+    let codec_file = codec_dir.map(CodecFile::open).transpose()?;
     let mut runner = load(model_dir, max_seq, joined)?;
-    let mut codec = codec_dir.map(Codec::load).transpose()?;
+    let mut codec = codec_file.clone().map(Codec::of).transpose()?;
     let t = Instant::now();
     let (voices, lines) = read_lines(&mut runner, model_dir, request)?;
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
@@ -1011,7 +1012,7 @@ pub fn run_bench(model_dir: &str, request: &str, out: &str, max_seq: usize, code
             scenes.push(report);
             if way == Way::ReadAgain { made = sounds }
         }
-        let encoder = ClipEncoder::start(codec_dir.unwrap(), &ClipMode::Exact)?;
+        let encoder = ClipEncoder::start_with(codec_file.as_ref().unwrap(), &ClipMode::Exact)?;
         for group in [1, 3, 6, 12] {
             let (report, sounds) = run_beside(&mut batch, codec, &encoder, &lines, &clips, group, max_seq)?;
             scenes.push(report);

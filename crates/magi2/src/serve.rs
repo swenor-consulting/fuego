@@ -268,9 +268,11 @@ fn read_client_job(
     let req = read_request(&bytes, world, max_rows, attn)?;
     let mut input = read_inputs(stream, req.total_rows, req.text_rows, ("coordinates", COORD_CH))?;
     let audio_end = req.video_rows + req.audio_rows;
+    let conditioning = &input.modality[audio_end..req.valid];
     if input.modality[..req.video_rows].iter().any(|&m| m != MOD_VIDEO)
         || input.modality[req.video_rows..audio_end].iter().any(|&m| m != MOD_AUDIO)
-        || input.modality[audio_end..].iter().any(|&m| m != MOD_TEXT)
+        || conditioning.iter().skip_while(|&&m| m == MOD_TEXT).any(|&m| m != MOD_VIDEO)
+        || input.modality[req.valid..].iter().any(|&m| m != MOD_TEXT)
         || input.text.len() / TEXT_IN_CH != req.text_rows
     {
         return Err("modality does not match the request's video, audio, text or padding counts".into());
@@ -1026,24 +1028,67 @@ mod tests {
     #[test]
     fn padded_large_clip_uses_allocated_rows_for_admission() {
         let request = SampleRequest {
-            total_rows: 123_864, valid: 123_861, video_rows: 123_360, audio_rows: 218,
+            total_rows: 123_864, valid: 123_861, video_rows: 115_200, audio_rows: 218,
             text_rows: 286, frame0_rows: 3600, ..sample_request()
         };
+        let mut modality = vec![MOD_VIDEO; 123_864];
+        modality[115_200..115_418].fill(MOD_AUDIO);
+        modality[115_418..115_701].fill(MOD_TEXT);
+        modality[123_861..].fill(MOD_TEXT);
+        assert!(admit_modalities(&request, &modality).is_ok());
         let request = serde_json::to_vec(&request).unwrap();
-        let admitted = read_request(&request, 4, 131_008, AttentionTier::Exact).unwrap();
-        assert_eq!((admitted.total_rows, admitted.valid), (123_864, 123_861));
         assert_eq!(read_request(&request, 4, 123_860, AttentionTier::Exact).unwrap_err(),
                    "total_rows 123864 must be in 4..=123860 and divisible by 4");
     }
 
-    fn admission(req: &SampleRequest, x: &[f32], text: &[f32], coords: &[f32]) -> Result<SampleInput, String> {
+    const SMALL_MODALITY: [u8; 4] = [MOD_VIDEO, MOD_AUDIO, MOD_TEXT, MOD_TEXT];
+
+    fn admission(req: &SampleRequest, x: &[f32], text: &[f32], coords: &[f32], modality: &[u8]) -> Result<SampleInput, String> {
         let mut frames = Vec::new();
         write_msg(&mut frames, &serde_json::to_vec(req).unwrap()).unwrap();
         for tensor in [x, text, coords] {
             write_msg(&mut frames, f32_to_bytes(tensor)).unwrap();
         }
-        write_msg(&mut frames, &[MOD_VIDEO, MOD_AUDIO, MOD_TEXT, MOD_TEXT]).unwrap();
-        read_client_job(&mut frames.as_slice(), 4, 4, AttentionTier::Exact).map(|(_, _, input)| input)
+        write_msg(&mut frames, modality).unwrap();
+        read_client_job(&mut frames.as_slice(), 4, req.total_rows, AttentionTier::Exact).map(|(_, _, input)| input)
+    }
+
+    fn admit_modalities(req: &SampleRequest, modality: &[u8]) -> Result<SampleInput, String> {
+        let latents = vec![0.0; req.total_rows * LATENT_CH];
+        let texts = modality.iter().filter(|&&m| m == MOD_TEXT).count();
+        let text = vec![0.0; texts * TEXT_IN_CH];
+        let mut coords = vec![0.0; req.total_rows * COORD_CH];
+        for row in coords.chunks_exact_mut(COORD_CH).take(req.valid) {
+            row[4..].fill(1.0);
+        }
+        admission(req, &latents, &text, &coords, modality)
+    }
+
+    #[test]
+    fn admits_s07_reference_rows_without_padding() {
+        let req = SampleRequest {
+            total_rows: 53_880, valid: 53_880, video_rows: 45_240, audio_rows: 197,
+            text_rows: 283, ..sample_request()
+        };
+        let mut modality = vec![MOD_VIDEO; 53_880];
+        modality[45_240..45_437].fill(MOD_AUDIO);
+        modality[45_437..45_720].fill(MOD_TEXT);
+        let admitted = admit_modalities(&req, &modality).unwrap();
+        assert_eq!(admitted.modality, modality);
+    }
+
+    #[test]
+    fn admits_reference_rows_before_padding() {
+        let req = SampleRequest {
+            total_rows: 58_476, valid: 58_473, video_rows: 49_920, audio_rows: 218,
+            text_rows: 178, ..sample_request()
+        };
+        let mut modality = vec![MOD_VIDEO; 58_476];
+        modality[49_920..50_138].fill(MOD_AUDIO);
+        modality[50_138..50_313].fill(MOD_TEXT);
+        modality[58_473..].fill(MOD_TEXT);
+        let admitted = admit_modalities(&req, &modality).unwrap();
+        assert_eq!(admitted.modality, modality);
     }
 
     #[test]
@@ -1057,7 +1102,7 @@ mod tests {
         for row in coords.chunks_exact_mut(COORD_CH).take(3) {
             row[4..].fill(1.0);
         }
-        let input = admission(&sample_request(), &[0.0; 4 * LATENT_CH], &[0.0; 2 * TEXT_IN_CH], &coords).unwrap();
+        let input = admission(&sample_request(), &[0.0; 4 * LATENT_CH], &[0.0; 2 * TEXT_IN_CH], &coords, &SMALL_MODALITY).unwrap();
         for row in input.positions.chunks_exact(ROPE_CH) {
             assert_eq!(row[..48], [0.0; 48]);
             assert_eq!(row[48..], [1.0; 48]);
@@ -1066,35 +1111,54 @@ mod tests {
 
     #[test]
     fn invalid_modality_layout_is_rejected_before_next_job_is_admitted() {
-        let latents = [0.0; 4 * LATENT_CH];
-        let text = [0.0; 2 * TEXT_IN_CH];
-        let mut coords = [0.0; 4 * COORD_CH];
-        for row in coords.chunks_exact_mut(COORD_CH).take(3) {
-            row[4..].fill(1.0);
-        }
-        let admit = |modality: [u8; 4], text_rows: usize| {
-            let req = SampleRequest { text_rows, ..sample_request() };
-            let mut frames = Vec::new();
-            write_msg(&mut frames, &serde_json::to_vec(&req).unwrap()).unwrap();
-            for tensor in [&latents[..], &text[..text_rows * TEXT_IN_CH], &coords[..]] {
-                write_msg(&mut frames, f32_to_bytes(tensor)).unwrap();
-            }
-            write_msg(&mut frames, &modality).unwrap();
-            read_client_job(&mut frames.as_slice(), 4, 4, AttentionTier::Exact)
-        };
-
-        // Match the declared text count and frame length to the tags so only the layout is invalid.
-        for modality in [
-            [MOD_VIDEO, MOD_AUDIO, MOD_VIDEO, MOD_TEXT],
-            [MOD_VIDEO, MOD_AUDIO, MOD_AUDIO, MOD_TEXT],
-            [MOD_VIDEO, MOD_AUDIO, MOD_TEXT, MOD_VIDEO],
+        let req = SampleRequest { valid: 4, text_rows: 1, ..sample_request() };
+        let refusal = "modality does not match the request's video, audio, text or padding counts";
+        for (request, modality) in [
+            (req.clone(), [MOD_VIDEO, MOD_AUDIO, MOD_VIDEO, MOD_TEXT]),
+            (req.clone(), [MOD_VIDEO, MOD_AUDIO, MOD_AUDIO, MOD_TEXT]),
+            (SampleRequest { text_rows: 1, ..sample_request() }, [MOD_VIDEO, MOD_AUDIO, MOD_TEXT, MOD_VIDEO]),
+            (SampleRequest { text_rows: 2, ..req }, [MOD_VIDEO, MOD_AUDIO, MOD_TEXT, MOD_VIDEO]),
         ] {
-            assert_eq!(
-                admit(modality, 1).err().expect("invalid modality layout admitted"),
-                "modality does not match the request's video, audio, text or padding counts",
-            );
+            assert_eq!(admit_modalities(&request, &modality).err().expect("invalid modality admitted"), refusal);
         }
-        assert!(admit([MOD_VIDEO, MOD_AUDIO, MOD_TEXT, MOD_TEXT], 2).is_ok());
+        assert!(admit_modalities(&sample_request(), &SMALL_MODALITY).is_ok());
+    }
+
+    #[test]
+    fn ordinary_job_keeps_conditioning_latents_unchanged() {
+        let req = SampleRequest {
+            total_rows: 8, valid: 7, video_rows: 2, audio_rows: 1, text_rows: 2,
+            steps: 2, vt: vec![1.0, 0.5, 0.0], at: vec![0.75, 0.25, 0.0],
+            ..sample_request()
+        };
+        // Rank 2 is all reference rows; rank 3 has one reference row and one pad row.
+        let modality = [MOD_VIDEO, MOD_VIDEO, MOD_AUDIO, MOD_TEXT, MOD_VIDEO, MOD_VIDEO, MOD_VIDEO, MOD_TEXT];
+        let input = admit_modalities(&req, &modality).unwrap();
+        let lr = req.total_rows / 4;
+        for (row_start, expected, times) in [
+            (0, [4.0f32, 3.0], [[0.0, 1.0], [0.0, 0.5]]),
+            (2, [3.25, 4.0], [[0.75, 0.0], [0.25, 0.0]]),
+            (4, [-0.0, -0.0], [[0.0, 0.0]; 2]),
+            (6, [-0.0, 4.0], [[0.0, 0.0]; 2]),
+        ] {
+            let mut x = [4.0; 2 * LATENT_CH];
+            for (row, &m) in input.modality[row_start..row_start + lr].iter().enumerate() {
+                if row_start + row >= 4 && m == MOD_VIDEO {
+                    x[row * LATENT_CH..(row + 1) * LATENT_CH].fill(-0.0);
+                }
+            }
+            let initial = x;
+            let x = denoise_local(&req, row_start, x.to_vec(), &mut (), |_, _, step| {
+                assert_eq!(build_local_raw_t(&req, row_start, lr, step), times[step]);
+                Ok(Some(vec![1.0; 2 * LATENT_CH]))
+            }, |_, failed| failed, |_, _, _| {}).unwrap().unwrap();
+            for (row, values) in x.chunks_exact(LATENT_CH).enumerate() {
+                assert_eq!(values[0].to_bits(), expected[row].to_bits());
+                if row_start + row >= 3 {
+                    assert!(values.iter().zip(&initial[row * LATENT_CH..]).all(|(a, b)| a.to_bits() == b.to_bits()));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1107,7 +1171,7 @@ mod tests {
             row[4..].fill(1.0);
         }
         let rejection = |req: &_, x: &_, text: &_, coords: &_| {
-            admission(req, x, text, coords).err().expect("invalid request admitted")
+            admission(req, x, text, coords, &SMALL_MODALITY).err().expect("invalid request admitted")
         };
         request.vt[0] = f32::MAX;
         assert!(rejection(&request, &x[..], &text[..], &coords[..]).starts_with("video times"));
@@ -1145,13 +1209,13 @@ mod tests {
         // away from it (odd stored LSB) to infinity, symmetrically by sign.
         x[0] = f32::from_bits(0x7f7f_7fff);
         text[0] = f32::from_bits(0xff7f_7fff);
-        assert!(admission(&request, &x, &text, &coords).is_ok());
+        assert!(admission(&request, &x, &text, &coords, &SMALL_MODALITY).is_ok());
         x[0] = f32::from_bits(0x7f7f_8000);
-        assert_eq!(admission(&request, &x, &text, &coords).err().unwrap(),
+        assert_eq!(admission(&request, &x, &text, &coords, &SMALL_MODALITY).err().unwrap(),
                    "latents rounds to nonfinite BF16 at element 0");
         x[0] = 0.0;
         text[0] = f32::from_bits(0xff7f_8000);
-        assert_eq!(admission(&request, &x, &text, &coords).err().unwrap(),
+        assert_eq!(admission(&request, &x, &text, &coords, &SMALL_MODALITY).err().unwrap(),
                    "text rounds to nonfinite BF16 at element 0");
     }
 

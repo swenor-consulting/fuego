@@ -28,7 +28,7 @@ use axum::middleware::{from_fn, from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use fuego_drama3::codec::{self, limited_codes, pcm16, wav_header, wav_pcm16, Clip, ClipEncoder, ClipMode, ClipSamples, Codec, StreamState, SAMPLE_RATE};
+use fuego_drama3::codec::{limited_codes, pcm16, wav_header, wav_pcm16, Clip, ClipEncoder, ClipMode, ClipSamples, Codec, CodecFile, StreamState, SAMPLE_RATE};
 use fuego_drama3::{build_prompt, SpokenPart, BatchError, Drama3Batch, Drama3Config, Drama3Runner, Frame, JoinedPrompts, LineId, Prompt, SamplerParams, Snapshot, StepOut, MAX_LINES, NUM_CODEBOOKS};
 use fuego_drama3::record::codebooks;
 use clips::Clips;
@@ -707,11 +707,13 @@ pub fn serve(options: Options) -> Result<(), String> {
     let mode = ClipMode::open(bf16_encoder.as_deref().map(std::path::Path::new)).map_err(of("--bf16-encoder"))?;
     let clip_codes = (!mode.is_exact()).then(|| mode.name());
     let prompt_products = joined.then_some(JoinedPrompts::NAME);
-    // The model takes long to load, and the codec comes after it.
-    codec::is_in(&codec_dir).map_err(of("--codec-dir"))?;
+    // All of the codec's file is read here, before the model, which takes much longer.
+    let codec_file = CodecFile::open(&codec_dir).map_err(of("--codec-dir"))?;
     let tokenizer = load_tokenizer(&model_dir).map_err(of("--model-dir"))?;
+    let config = Drama3Config::load(&model_dir).map_err(of("--model-dir"))?;
+    config.check_context(max_seq).map_err(of("--max-seq"))?;
     let cx = Context {
-        semantic_begin: Drama3Config::load(&model_dir).map_err(of("--model-dir"))?.semantic_begin, max_seq,
+        semantic_begin: config.semantic_begin, max_seq,
         encode: Box::new(move |s| Ok(tokenizer.encode(s, true).map_err(|e| format!("tokenize: {e}"))?.get_ids().to_vec())),
         samples: Box::new({ let mode = mode.clone(); move |clip| mode.samples(clip) }),
         frames: Box::new({ let mode = mode.clone(); move |clip| mode.frames(clip) }), clip_codes, prompt_products,
@@ -719,14 +721,14 @@ pub fn serve(options: Options) -> Result<(), String> {
     println!("fuego-drama3: clip codes: {}", mode.name());
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     runtime.block_on(async {
-        // Before the weights are read, so that a taken port fails at once.
+        // Before the weights are read.
         let listener = Connections::bind(&bind, IDLE).await.map_err(|e| not_bound(&bind, &e))?;
         run(listener, Setup { slots, beside_streams, queue, keep_voices: Duration::from_secs(voice_minutes as u64 * 60), waits: worker::WAITS }, cx, move |cx| {
             let joined = joined.then(JoinedPrompts::prepare).transpose()?;
             let mut runner = Drama3Runner::load(&model_dir, max_seq)?;
             if let Some(joined) = joined { runner.join_prompts(joined) }
             let batch = Drama3Batch::new(runner, slots)?;
-            let (mut engine, clips, mut decoder) = (Native(batch), ClipEncoder::start(&codec_dir, &mode)?, Codec::load(&codec_dir)?);
+            let (mut engine, clips, mut decoder) = (Native(batch), ClipEncoder::start_with(&codec_file, &mode)?, Codec::of(codec_file)?);
             warm_up(&mut engine, &clips, &mut decoder, cx)?;
             Ok((engine, clips, decoder))
         }).await

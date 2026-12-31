@@ -115,11 +115,11 @@ impl Drama3Config {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
-    fn config() -> Value {
+    pub(crate) fn config() -> Value {
         json!({
             "eos_token_id": 248046, "semantic_start_token_id": 248099, "semantic_end_token_id": 252194,
             "text_config": {

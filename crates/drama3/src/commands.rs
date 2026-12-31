@@ -593,6 +593,16 @@ fn read_cases(input: &str) -> Result<Vec<(String, Codes)>, String> {
     Ok(cases)
 }
 
+/// Whether the two longest of these lines, which come shortest first, have the frames that `drama3-stream-check` needs:
+/// two pieces of 17 to measure a call after the first one, and one piece of 4.
+fn enough_to_stream(frames: &[usize]) -> Result<(), String> {
+    match frames {
+        [.., second, first] if *first >= 2 * 17 && *second >= 4 => Ok(()),
+        [.., second, first] => Err(format!("the two longest lines have {first} and {second} frames; the check needs at least 34 and 4")),
+        _ => Err("the check needs two lines".into()),
+    }
+}
+
 /// `frames` cut into pieces of these sizes, over and over.
 fn pieces<'a>(frames: &'a [[u16; NUM_CODEBOOKS]], sizes: &'a [usize]) -> impl Iterator<Item = &'a [[u16; NUM_CODEBOOKS]]> {
     let (mut rest, mut sizes) = (frames, sizes.iter().cycle());
@@ -648,7 +658,7 @@ fn over_limits(line: &str, blocks: &serde_json::Map<String, Value>, sound: f64) 
 }
 
 /// `drama3-stream-check[-f32] --model-dir CODEC_DIR --request DIR --out DIR`: decodes every NAME.json with
-/// codes in DIR as a whole and in pieces. Writes the samples (NAME.whole.bin and NAME.PIECES.bin,
+/// codes in DIR as a whole and in pieces. The longest needs 34 frames and the next 4. Writes the samples (NAME.whole.bin and NAME.PIECES.bin,
 /// float32) and per block the relative RMS of the joined pieces against the whole (blocks.json). Checks that
 /// `upsample.1` and the sound are within their limits for every line and all PIECES, and that streams do not touch
 /// each other, and measures. Hold the GPU alone for the times; with STREAM_ALONE set, the longest part of a whole
@@ -657,6 +667,7 @@ pub fn run_stream_check(codec_dir: &str, input: &str, out: &str, float32: bool) 
     clear_output(&Path::new(out).join("blocks.json"), &[Path::new(input).join("blocks.json")])?;
     const PIECES: [(&str, &[usize]); 5] = [("1", &[1]), ("4", &[4]), ("5", &[5]), ("17", &[17]), ("mixed", &[3, 1, 130, 17, 2, 64, 5])];
     let cases = read_cases(input)?;
+    enough_to_stream(&cases.iter().map(|(_, frames)| frames.len()).collect::<Vec<_>>()).map_err(|e| format!("{input}: {e}"))?;
     let raw = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
     let mut codec = if float32 { Codec::load_float32(codec_dir)? } else { Codec::load(codec_dir)? };
     let (mut blocks, mut over, mut largest) = (serde_json::Map::new(), Vec::new(), 0.0f64);
@@ -1274,6 +1285,11 @@ mod tests {
         refused("drama3-batch-bench", bench(&no_line), "no requests");
         refused("drama3-batch-bench", bench(&dir.file("clip.list", r#"[{"text":"Hi.","references":[{"text":"Hi.","codes":"a.json"}]},{"text":"Hi."}]"#)), "line 1 has no clip");
         refused("drama3-overlap-check", crate::overlap_check::run("none", &one_line, out, 4096, Some("none"), None), "needs 12 lines");
+        // The codec's file and the mode of the clip encoder are looked at before the model.
+        let twelve = dir.file("twelve.list", &json!(vec![json!({"text": "Hi.", "references": [{"text": "Hi.", "codes": "a.json"}]}); 12]).to_string());
+        refused("drama3-batch-bench", crate::batch_check::run_bench("none", &twelve, out, 4096, Some("no-codec"), false), "no-codec/model.safetensors");
+        refused("drama3-overlap-check", crate::overlap_check::run("none", &twelve, out, 4096, Some("no-codec"), None), "no-codec/model.safetensors");
+        refused("drama3-overlap-check", crate::overlap_check::run("none", &twelve, out, 4096, Some("no-codec"), Some("no-mode")), "no-mode/filters/model.safetensors");
         refused("drama3-encode-as-sglang", run_encode_as_sglang("none", Some("none"), input, out), "0 files NAME.wav");
         for files in ["0 files", "1 files"] {
             refused("drama3-codec-check", run_codec_check("none", input, out, false), files);
@@ -1282,6 +1298,24 @@ mod tests {
             dir.file("a.json", &json!({"codes": vec![vec![1]; 10]}).to_string());
             dir.file("a.wav", "");
         }
+    }
+
+    #[test]
+    fn lines_too_short_to_stream_are_refused_before_anything_is_loaded() {
+        let dir = Dir::new("short");
+        let check = |frames: [usize; 2]| {
+            for (name, n) in ["a.json", "b.json"].into_iter().zip(frames) {
+                dir.file(name, &json!({"codes": vec![vec![1; n]; 10]}).to_string());
+            }
+            run_stream_check("none", dir.0.to_str().unwrap(), dir.0.join("out").to_str().unwrap(), false).unwrap_err()
+        };
+        for frames in [[1, 1], [2, 3], [33, 33], [3, 34], [100, 3]] {
+            let (first, second) = (frames[0].max(frames[1]), frames[0].min(frames[1]));
+            let e = check(frames);
+            assert!(e.contains(&format!("have {first} and {second} frames; the check needs at least 34 and 4")), "{e}");
+        }
+        // Enough: the next thing is the codec's file.
+        assert!(check([4, 34]).contains("none/model.safetensors"));
     }
 
     /// A model directory as Hugging Face keeps it: links to files elsewhere.
