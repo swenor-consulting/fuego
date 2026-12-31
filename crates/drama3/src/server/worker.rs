@@ -10,7 +10,7 @@ use fuego_drama3::codec::{frame_codes, FRAME_SAMPLES, SAMPLE_RATE};
 use fuego_drama3::{build_prompt, BatchError, Frame, Prompt, SamplerParams, SpokenPart, StepOut, NUM_CODEBOOKS};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{oneshot, OwnedSemaphorePermit};
@@ -77,10 +77,56 @@ pub trait Engine {
     }
 }
 
+/// A scene that is played while it is made, one line after the other. Only the line that is played now has to keep up;
+/// nobody hears the sound of later ones yet.
+#[derive(Default)]
+struct Heard { now: usize, played: Option<Instant>, lines: Vec<(Duration, bool)> }
+
+/// The turn of a line in its scene, which is over when this is dropped.
+pub struct Turn { scene: Arc<Mutex<Heard>>, line: usize }
+
+impl Turn {
+    pub fn of_all(n: usize) -> impl Iterator<Item = Self> {
+        let scene = Arc::new(Mutex::new(Heard { lines: vec![Default::default(); n], ..Default::default() }));
+        (0..n).map(move |line| Self { scene: scene.clone(), line })
+    }
+
+    /// Adds sound of this line. If it is its turn: when the player will have played all that it can, as in `Speaking`.
+    fn played(&self, sound: Duration) -> Option<Instant> {
+        let mut scene = self.scene.lock().unwrap();
+        scene.lines[self.line].0 += sound;
+        loop {
+            let (now, last) = (scene.now, scene.lines.len() - 1);
+            let new = std::mem::take(&mut scene.lines[now].0);
+            if !new.is_zero() {
+                scene.played = Some(play_on(scene.played, new));
+            }
+            if now == last || !scene.lines[now].1 {
+                return scene.played.filter(|_| now == self.line);
+            }
+            scene.now += 1;
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.scene.lock().unwrap().lines[self.line].1 = true;
+    }
+}
+
+/// When a player that has sound until `played` will have played `new` too. It begins `RESERVE` after the first sound.
+fn play_on(played: Option<Instant>, new: Duration) -> Instant {
+    let now = Instant::now();
+    played.map_or(now + RESERVE, |t| t.max(now)) + new
+}
+
 pub struct Job {
     pub line: Line,
     /// Send the sound as it is made.
     pub stream: bool,
+    /// For a line of a scene that is a stream.
+    pub turn: Option<Turn>,
     pub sent: Instant,
     /// Keep the voice for later lines. Not for one that the client had deleted meanwhile.
     pub keep_voice: bool,
@@ -284,6 +330,16 @@ struct Waiting<E: Engine> {
 }
 
 impl<E: Engine> Waiting<E> {
+    /// Its voice was read or is being read before it has a place.
+    fn is_ahead(&self) -> bool {
+        self.reading.is_some() || self.state.is_some()
+    }
+
+    /// Both are lines of the same streamed scene.
+    fn is_with(&self, other: &Self) -> bool {
+        matches!((&self.job.turn, &other.job.turn), (Some(a), Some(b)) if Arc::ptr_eq(&a.scene, &b.scene))
+    }
+
     fn new(line: u64, job: Job) -> Self {
         Self { line, job, asked: 0, parts: Vec::new(), references: None, reading: None, not_ahead: false, state: None, times: Times::default() }
     }
@@ -337,7 +393,8 @@ pub const LOST: &str = "the engine failed and has to start again";
 
 /// Sound that every stream could lose before its player has less than `RESERVE`; None if nobody listens.
 fn spare<E: Engine>(speaking: &[Speaking<E>]) -> Option<Duration> {
-    speaking.iter().filter_map(|s| s.played).map(|t| t.saturating_duration_since(Instant::now()).saturating_sub(RESERVE)).min()
+    // A line whose voice is being read has made no sound. If it is its turn in a scene, nothing is more urgent than that.
+    speaking.iter().filter(|s| !s.reads()).filter_map(|s| s.job.turn.as_ref().map_or(s.played, |t| t.played(Duration::ZERO))).map(|t| t.saturating_duration_since(Instant::now()).saturating_sub(RESERVE)).min()
 }
 
 fn take<E: Engine>(
@@ -508,6 +565,11 @@ fn start<E: Engine>(
     let mut at = 0;
     let mut held = false;
     while at < waiting.len() && room(engine, waiting, speaking) > 0 {
+        let is_ready = waiting[at].state.is_some() || voices.has(&waiting[at].job.line.voice);
+        if is_ready && first(waiting, at, false).count() >= room(engine, waiting, speaking) {
+            at += 1;
+            continue;
+        }
         let w = &mut waiting[at];
         if w.state.is_none() {
             let Some(saved) = voices.get(&w.job.line.voice).filter(|_| !held) else {
@@ -560,7 +622,9 @@ fn read_voices<E: Engine>(
 ) -> Result<(), String> {
     let ahead = ahead_of(waiting) + speaking.iter().filter(|s| s.reads()).count();
     let together = if has_streams(waiting, speaking) { TOGETHER } else { usize::MAX };
-    let most = together.saturating_sub(ahead).min(engine.free_slots());
+    // If nobody speaks and all that are ahead wait for a line without a voice, that one is read too, or nothing would go on.
+    let is_due = speaking.is_empty() && (0..waiting.len()).all(|at| !waiting[at].is_ahead() || leaves_its_place(waiting, at));
+    let most = together.saturating_sub(ahead).max(is_due as usize).min(engine.free_slots());
     let mut new: Vec<usize> = Vec::new();
     for (at, w) in waiting.iter().enumerate() {
         // One of several lines with the same voice; the others then find it saved.
@@ -609,7 +673,6 @@ fn read_voices<E: Engine>(
     }
     let new = ready;
     // Lines with the same voice go with the first, as far as there are places: the engine reads it once for all.
-    let places = places.saturating_sub(ahead_of(waiting)); // those whose voice was read ahead come first
     let mut with_text = new.clone();
     for &first in &new {
         let (voice, references) = (waiting[first].job.line.voice, waiting[first].references.clone());
@@ -621,7 +684,13 @@ fn read_voices<E: Engine>(
         }
     }
     with_text.sort_unstable();
-    with_text.truncate(places);
+    let mut entering = Vec::new();
+    for at in with_text {
+        if entering.len() + first(waiting, at, true).filter(|e| !entering.contains(e)).count() < places {
+            entering.push(at);
+        }
+    }
+    let with_text = entering;
     let slots = engine.free_slots() - with_text.len();
     let ahead = new.into_iter().filter(|&at| !with_text.contains(&at) && !waiting[at].not_ahead).take(slots);
     let mut enter: Vec<(usize, bool)> = with_text.iter().map(|&at| (at, true)).chain(ahead.map(|at| (at, false))).collect();
@@ -656,6 +725,22 @@ fn read_voices<E: Engine>(
     Ok(())
 }
 
+/// The waiting lines for which line `at` leaves a place: the earlier ones of its streamed scene, because it is heard after
+/// them. If its voice `is_new`, also those of others whose voice was read ahead, unless they leave a place themselves for a
+/// line that has none yet.
+fn first<E: Engine>(waiting: &VecDeque<Waiting<E>>, at: usize, is_new: bool) -> impl Iterator<Item = usize> + '_ {
+    (0..waiting.len()).filter(move |&o| if waiting[o].is_with(&waiting[at]) {
+        o < at
+    } else {
+        is_new && waiting[o].is_ahead() && !leaves_its_place(waiting, o)
+    })
+}
+
+/// Whether an earlier line of its streamed scene waits and has no voice yet.
+fn leaves_its_place<E: Engine>(waiting: &VecDeque<Waiting<E>>, at: usize) -> bool {
+    waiting.iter().take(at).any(|w| w.is_with(&waiting[at]) && !w.is_ahead())
+}
+
 /// A stream that waits counts too, or it would never find room.
 fn has_streams<E: Engine>(waiting: &VecDeque<Waiting<E>>, speaking: &[Speaking<E>]) -> bool {
     speaking.iter().any(|s| s.job.stream) || waiting.iter().any(|w| w.job.stream)
@@ -663,7 +748,7 @@ fn has_streams<E: Engine>(waiting: &VecDeque<Waiting<E>>, speaking: &[Speaking<E
 
 /// Lines whose voice was read or is being read before they have a place.
 fn ahead_of<E: Engine>(waiting: &VecDeque<Waiting<E>>) -> usize {
-    waiting.iter().filter(|w| w.reading.is_some() || w.state.is_some()).count()
+    waiting.iter().filter(|w| w.is_ahead()).count()
 }
 
 /// Takes the voices that a step has read ahead, and frees their slots.
@@ -743,8 +828,11 @@ fn hand_over<E: Engine>(engine: &E, speaking: &mut [Speaking<E>], work: &mpsc::S
             pieces.push(Piece { line: s.line, to: s.to.clone(), codes: s.codes[s.sounded..].to_vec() });
             let samples: usize = s.codes[s.sounded..].iter().map(|c| engine.samples_of(c)).sum();
             s.sounded = s.codes.len();
-            let now = Instant::now();
-            s.played = Some(s.played.map_or(now + RESERVE, |t| t.max(now)) + Duration::from_secs(1) * samples as u32 / SAMPLE_RATE);
+            let sound = Duration::from_secs(1) * samples as u32 / SAMPLE_RATE;
+            s.played = match &s.job.turn {
+                Some(turn) => turn.played(sound),
+                None => Some(play_on(s.played, sound)),
+            };
         }
     }
     if pieces.is_empty() {
@@ -826,7 +914,7 @@ mod tests {
             let (reply, client) = tokio::sync::mpsc::unbounded_channel();
             let line = Line { text: "Hello.".into(), clips: Default::default(), voice: [0; 32], earlier: Vec::new(), params: SamplerParams::with_seed(0), limit: 1 };
             let place = Arc::new(places.clone().try_acquire_owned().unwrap());
-            (Job { line, stream: false, sent: Instant::now(), keep_voice: true, _place: place, reply, asks: asks.clone() }, client)
+            (Job { line, stream: false, turn: None, sent: Instant::now(), keep_voice: true, _place: place, reply, asks: asks.clone() }, client)
         };
         let ((first, first_client), (second, second_client)) = (job(), job());
         let queue = ClipQueue::default();

@@ -43,7 +43,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc as channel, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
-use worker::{Ask, Engine, Finished, Job, Load, Reply, Waits};
+use worker::{Ask, Engine, Finished, Job, Load, Reply, Turn, Waits};
 
 /// For a client that sends nothing of its request, or takes nothing of its answer.
 const IDLE: Duration = Duration::from_secs(30);
@@ -204,10 +204,10 @@ impl Places {
 
 impl Server {
     /// Gives a line to the engine.
-    fn open(&self, line: Line, streamed: bool, place: Arc<OwnedSemaphorePermit>) -> Result<Open, ApiError> {
+    fn open(&self, line: Line, streamed: bool, turn: Option<Turn>, place: Arc<OwnedSemaphorePermit>) -> Result<Open, ApiError> {
         let (reply, from) = channel::unbounded_channel();
         let (text, seed) = (line.text.clone(), line.params.seed);
-        let job = Job { line, stream: streamed, sent: Instant::now(), keep_voice: true, _place: place.clone(), reply, asks: self.asks.clone() };
+        let job = Job { line, stream: streamed, turn, sent: Instant::now(), keep_voice: true, _place: place.clone(), reply, asks: self.asks.clone() };
         self.asks.send(Ask::Speak(job)).map_err(|_| ApiError::stopped())?;
         Ok(Open { text, seed, from, frames: Vec::new(), started: Instant::now(), first_sound: None, waited: Duration::ZERO, place })
     }
@@ -251,10 +251,8 @@ async fn speech(State(server): State<Server>, request: Request) -> Result<Respon
     let version = request.version();
     let ((line, delivery), mut places) = read(&server, request, |body, cx, _| request::parse(body, cx)).await?;
     let streamed = delivery == Delivery::Stream;
-    if streamed && version < Version::HTTP_11 {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", "stream needs HTTP/1.1: before it, a client cannot tell a complete answer from one that broke off"));
-    }
-    let mut open = server.open(line, streamed, places.one())?;
+    can_stream(streamed, version)?;
+    let mut open = server.open(line, streamed, None, places.one())?;
     let mut head = vec![("x-fuego-seed", open.seed.to_string())];
     if !streamed {
         let sound = open.all().await?;
@@ -274,12 +272,23 @@ async fn speech(State(server): State<Server>, request: Request) -> Result<Respon
     Ok(respond("audio/pcm", head, body, places))
 }
 
+fn can_stream(streamed: bool, version: Version) -> Result<(), ApiError> {
+    if streamed && version < Version::HTTP_11 {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", "stream needs HTTP/1.1: before it, a client cannot tell a complete answer from one that broke off"));
+    }
+    Ok(())
+}
+
 /// Experimental: lines of several characters, spoken together, or one of them again.
 async fn scene(State(server): State<Server>, request: Request) -> Result<Response, ApiError> {
+    let version = request.version();
     let ((lines, cutting), mut places) = read(&server, request, |body, cx, places| request::parse_scene(body, cx, |n| places.grow(n))).await?;
+    let streamed = matches!(cutting, Cutting::Stream);
+    can_stream(streamed, version)?;
     let mut open = Vec::new();
-    for line in lines {
-        open.push(server.open(line, false, places.one())?);
+    let turns = Turn::of_all(lines.len());
+    for (line, turn) in lines.into_iter().zip(turns) {
+        open.push(server.open(line, streamed, streamed.then_some(turn), places.one())?);
     }
     let seeds: Vec<_> = open.iter().map(|o| o.seed).collect();
     match cutting {
@@ -330,6 +339,13 @@ async fn scene(State(server): State<Server>, request: Request) -> Result<Respons
             parts.push(b"]}".to_vec());
             Ok(answer("application/json", Vec::new(), parts, open.into_iter().map(|o| o.place).collect()))
         }
+        Cutting::Stream => {
+            let (to, body) = pieces();
+            // What is held back counts with the place of its line, so all are kept until the answer is sent.
+            let held = open.iter().map(|o| o.place.clone()).collect();
+            tokio::spawn(send_scene(open, to));
+            Ok(respond("application/x-ndjson", vec![("x-fuego-play-after-ms", worker::RESERVE.as_millis().to_string())], body, held))
+        }
     }
 }
 
@@ -359,6 +375,48 @@ async fn send_sound(mut open: Open, first: Option<Vec<f32>>, to: channel::Sender
         };
     }
     let _ = to.send(Piece::End).await;
+}
+
+/// What a scene as a stream says. Only `written` knows its form.
+enum Said<'a> { Sound(&'a [f32]), Made(&'a Open), Failed(&'a Open, &'a ApiError) }
+
+/// One JSON object on a line of text, about line `i` of the scene; None is the end of the scene.
+fn written(said: Option<(usize, Said)>) -> Vec<u8> {
+    let object = match said {
+        Some((i, Said::Sound(sound))) => json!({"line": i, "audio": base64::encode(pcm16(sound))}),
+        Some((i, Said::Made(o))) => json!({"line": i, "seed": o.seed, "take": {"input": o.text, "codes": codebooks(&o.frames)}}),
+        Some((i, Said::Failed(o, e))) => json!({"line": i, "seed": o.seed, "error": e.json()}),
+        None => json!({"done": true}),
+    };
+    format!("{object}\n").into_bytes()
+}
+
+/// Sends the lines in their order. What later ones have ready waits in their channels. Returning early drops all that
+/// are left, which frees their slots. The places stay with the answer (`Held`).
+async fn send_scene(open: Vec<Open>, to: channel::Sender<Piece>) {
+    for (i, mut line) in open.into_iter().enumerate() {
+        loop {
+            let next = tokio::select! {
+                next = line.next() => next,
+                _ = to.closed() => return,
+            };
+            let said = match &next {
+                Ok(Some(sound)) => Said::Sound(sound),
+                Ok(None) => Said::Made(&line),
+                // The other lines are still good.
+                Err(e) => Said::Failed(&line, e),
+            };
+            if to.send(Piece::Sound(written(Some((i, said))))).await.is_err() {
+                return;
+            }
+            if !matches!(next, Ok(Some(_))) {
+                break;
+            }
+        }
+    }
+    if to.send(Piece::Sound(written(None))).await.is_ok() {
+        let _ = to.send(Piece::End).await;
+    }
 }
 
 /// A web page can have its own name lead to this machine and then read answers. A server that is bound to this
