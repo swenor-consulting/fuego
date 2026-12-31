@@ -50,6 +50,15 @@ impl ClipMode {
             Self::Sglang(maker) => ClipSamples { samples: maker.of(clip)?, as_sglang: true },
         })
     }
+
+    /// How many frames of codes the clip gives, without the work of making its samples.
+    pub fn frames(&self, clip: &Clip) -> usize {
+        let samples = match self {
+            Self::Exact => clip.len_44k(),
+            Self::Sglang(maker) => maker.length(clip),
+        };
+        samples.div_ceil(FRAME_SAMPLES)
+    }
 }
 
 impl ClipSamples {

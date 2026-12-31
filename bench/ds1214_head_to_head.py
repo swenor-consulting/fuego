@@ -20,11 +20,12 @@ import re
 import sys
 import time
 import urllib.request
+from uuid import uuid4
 
 from sse_reader import detect_model_info, sse_chat
 from stage3 import (PREFILL_SEEDS, PREFIX_SEEDS, SAMPLED_TRIAL_FIELDS, TRIAL_FIELDS,
-                    WORKLOAD_SEEDS, add_clock_args, check_reasoning_budget, clock_from_args,
-                    concurrency_seed, is_short_answer, metric, run_stage, sampled_chat, sampled_metadata)
+                    WORKLOAD_SEEDS, add_clock_args, check_cache_salt, check_reasoning_budget, clock_from_args,
+                    cold_cache_counts, concurrency_seed, is_short_answer, metric, run_stage, sampled_chat, sampled_metadata)
 
 HEX40 = re.compile(r"^[0-9a-f]{40}\Z")
 ZERO_SHA = "0" * 40
@@ -98,6 +99,9 @@ def run(args, clock, results):
     if not HEX40.match(args.engine_revision) or args.engine_revision == ZERO_SHA:
         raise ValueError(f"--engine-revision must be a non-zero 40-char lowercase git SHA, got {args.engine_revision!r}")
     import os
+    levels = [int(level) for level in args.concurrency.split(",") if level.strip()]
+    if args.reasoning_effort != "none" and len(levels) != len(set(levels)):
+        raise ValueError("Thinking On requires distinct --concurrency levels")
     api_key = args.api_key or os.environ.get("OPENAI_API_KEY")
     base_extra = {"reasoning_effort": args.reasoning_effort} if args.reasoning_effort else None
     max_rsn = args.max_reasoning_tokens
@@ -115,17 +119,24 @@ def run(args, clock, results):
 
     sampling = sampled_metadata(args.reasoning_effort)
 
-    def trial(messages, budget, seed, *, allow_short_answer=False):
+    def trial(messages, budget, seed, *, pair_seed=None, allow_short_answer=False):
         if sampling:
-            return sampled_chat(args.url, model, messages, budget, extra=workload_extra,
+            extra = {**workload_extra, "cache_salt": f"{namespace}:{seed if pair_seed is None else pair_seed}"}
+            return sampled_chat(args.url, model, messages, budget, extra=extra,
                                 decoding=sampling["decoding"], seed=seed, clock=clock, api_key=api_key,
                                 allow_short_answer=allow_short_answer)
         return sse_chat(args.url, model, messages, budget, extra=workload_extra, api_key=api_key)
 
+    if sampling:
+        namespace, results["cache_salt_check"] = check_cache_salt(args.url, model, api_key=api_key)
+
     # Warmup (short 16-tok request so CUDA graphs & caches are warm; unmeasured, may end without visible text)
+    warmup_extra = {"reasoning_effort": "none"}
+    if sampling:
+        warmup_extra["cache_salt"] = uuid4().hex
     _ = sse_chat(
         args.url, model, [{"role": "user", "content": "Say hello in five words."}], 16,
-        extra={"reasoning_effort": "none"}, api_key=api_key, allow_empty_completion=True,
+        extra=warmup_extra, api_key=api_key, allow_empty_completion=True,
     )
 
     results.update({
@@ -186,18 +197,19 @@ def run(args, clock, results):
         print(f"  >>> 5-Workload Mean Decode: {results['avg_decode_tps']:.2f} tok/s", flush=True)
 
     # 2. Cold Prefill (512, 1024, 2048, 4096 approx tokens, distinct leading digit per length!)
-    allowed_cold_cached = (0, 68) if model.startswith("muse") else (0,)
+    allowed_cold_cached = cold_cache_counts(model.startswith("muse"), isolated=bool(sampling))
     for target_len in [512, 1024, 2048, 4096]:
         if clock is not None:
             clock.before(f"prefill-{target_len}")
-        p_txt = f"{target_len} [COLD_RUN_{args.label}_{target_len}_{int(time.time())}]\n" + make_filler_prompt(target_len)
+        tag = f"COLD_RUN_{target_len}" if sampling else f"COLD_RUN_{args.label}_{target_len}_{int(time.time())}"
+        p_txt = f"{target_len} [{tag}]\n" + make_filler_prompt(target_len)
         res = trial([{"role": "user", "content": p_txt}], 4, PREFILL_SEEDS[target_len])
         ptok = res["prompt_tokens"]
         if ptok <= 0:
             raise RuntimeError(f"Prefill ~{target_len} missing measured prompt_tokens")
         pf_cached = res["timings"]["cached_prefix_tokens"]
         if pf_cached not in allowed_cold_cached:
-            allowed_desc = "0 or 68" if model.startswith("muse") else "0"
+            allowed_desc = " or ".join(map(str, allowed_cold_cached))
             raise RuntimeError(
                 f"Prefill ~{target_len} timings.cached_prefix_tokens must be {allowed_desc}"
             )
@@ -229,7 +241,8 @@ def run(args, clock, results):
     # 3. Multi-turn Prefix KV Cache Reuse (~1024-tok shared doc)
     if clock is not None:
         clock.before("prefix")
-    shared_doc = f"[PREFIX_TEST_{int(time.time())}]\n" + make_filler_prompt(1024)
+    tag = "PREFIX_TEST" if sampling else f"PREFIX_TEST_{int(time.time())}"
+    shared_doc = f"[{tag}]\n" + make_filler_prompt(1024)
     t1 = trial([{"role": "user", "content": shared_doc}], 32, PREFIX_SEEDS["turn1"])
     t1_text = t1.pop("_text", None)
     if not isinstance(t1_text, str) or (not t1_text and not t1.get("cut")):
@@ -242,6 +255,7 @@ def run(args, clock, results):
         ],
         32,
         PREFIX_SEEDS["turn2"],
+        pair_seed=PREFIX_SEEDS["turn1"],
     )
     t2.pop("_text", None)
     t2_cached = t2["timings"]["cached_prefix_tokens"]
@@ -263,6 +277,7 @@ def run(args, clock, results):
         ),
     }
     if sampling:
+        pc_rec["turn1_cached_tokens"] = t1["timings"]["cached_prefix_tokens"]
         for turn, row in (("turn1", t1), ("turn2", t2)):
             pc_rec.update({f"{turn}_{k}": row[k] for k in (*TRIAL_FIELDS, *SAMPLED_TRIAL_FIELDS)})
     results["prefix_cache"] = pc_rec
@@ -284,11 +299,13 @@ def run(args, clock, results):
         "Compare RoCEv2 and InfiniBand flow control (PFC + ECN vs credit-based).",
         "Write a Go worker pool that processes jobs concurrently with context cancellation.",
     ]
-    for c_str in [s.strip() for s in args.concurrency.split(",") if s.strip()]:
-        c = int(c_str)
+    for c in levels:
         def run_one(i):
-            prompt = f"[CONC_C{c}_U{i}_{int(time.time())}] " + conc_prompts[i % len(conc_prompts)]
-            return trial([{"role": "user", "content": prompt}], args.conc_tokens, concurrency_seed(c, i))
+            tag = f"CONC_C{c}_U{i}"
+            if not sampling:
+                tag += f"_{int(time.time())}"
+            prompt = f"[{tag}] " + conc_prompts[i % len(conc_prompts)]
+            return trial([{"role": "user", "content": prompt}], args.conc_tokens, concurrency_seed(c, i), pair_seed=f"concurrency:{c}:{i}")
         if clock is not None:
             clock.before(f"concurrency-{c}")
         t_c0 = time.perf_counter()
@@ -329,7 +346,8 @@ def run(args, clock, results):
         }
         if sampling:
             results["concurrency"][str(c)]["trials"] = [
-                {k: o[k] for k in ("prompt_tokens", *TRIAL_FIELDS, *SAMPLED_TRIAL_FIELDS)} for o in outs
+                {**{k: o[k] for k in ("prompt_tokens", *TRIAL_FIELDS, *SAMPLED_TRIAL_FIELDS)},
+                 "cached_prefix_tokens": o["timings"]["cached_prefix_tokens"]} for o in outs
             ]
         acc_str = f" | acc={avg_acc:.2f}" if avg_acc > 0 else ""
         dv_str = f" | dr={avg_dr:.1f}ms ver={avg_vr:.1f}ms" if (avg_dr > 0 or avg_vr > 0) else ""

@@ -80,3 +80,7 @@ proof = ".github/spark-proofs/h3.md"
 [crate_proofs.drama3]
 crate = "crates/drama3"
 proof = ".github/spark-proofs/drama3.md"
+
+[crate_proofs.magi2]
+crate = "crates/magi2"
+proof = ".github/spark-proofs/magi2.md"

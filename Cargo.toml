@@ -9,6 +9,7 @@ members = [
     "crates/model",
     "crates/engine",
     "crates/h3",
+    "crates/magi2",
     "crates/drama3",
     "crates/drama3/build-commit",
 ]

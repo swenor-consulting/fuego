@@ -157,6 +157,11 @@ impl Clip {
         out.iter_mut().for_each(|s| *s = s.clamp(-1.0, 1.0));
         out
     }
+
+    /// How many samples `to_mono_44k` gives.
+    pub(super) fn len_44k(&self) -> usize {
+        (self.samples.len() / self.channels * SAMPLE_RATE as usize).div_ceil(self.rate as usize)
+    }
 }
 
 fn gcd(a: usize, b: usize) -> usize {

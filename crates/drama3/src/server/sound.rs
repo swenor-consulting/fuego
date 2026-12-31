@@ -40,6 +40,12 @@ impl Listener {
     pub fn is_over(&self) -> bool {
         self.failed.load(Ordering::Relaxed) || self.reply.is_closed()
     }
+
+    /// Nobody waits for more, and not because its sound could not be made. After such an error the request ends too, so
+    /// `failed` is looked at last.
+    pub fn has_left(&self) -> bool {
+        self.reply.is_closed() && !self.failed.load(Ordering::Relaxed)
+    }
 }
 
 pub fn failed(message: String) -> Reply {

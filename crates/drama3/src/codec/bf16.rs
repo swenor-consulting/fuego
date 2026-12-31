@@ -203,6 +203,14 @@ impl SglangSamples {
         out.iter_mut().for_each(|s| *s = s.clamp(-1.0, 1.0));
         Ok(out)
     }
+
+    /// How many samples `of` gives. For a sample rate that it refuses, as many as the exact mode has.
+    pub(super) fn length(&self, clip: &Clip) -> usize {
+        match self.filters.iter().find(|(rate, _)| *rate == clip.rate) {
+            Some((rate, filter)) => filter.length(clip.samples.len() / clip.channels, filter.step(*rate as usize)),
+            None => clip.len_44k(),
+        }
+    }
 }
 
 impl Filter {
@@ -210,6 +218,11 @@ impl Filter {
     fn new(rows: &[f32], taps: usize) -> Self {
         let period = rows.len() / taps;
         Self { taps, period, weights: (0..taps).flat_map(|i| (0..period).map(move |p| rows[p * taps + i])).collect() }
+    }
+
+    /// Input samples per period.
+    fn step(&self, rate: usize) -> usize {
+        self.period * rate / SAMPLE_RATE as usize
     }
 
     /// Samples that `n` give. torchaudio rounds the length to float32 before it rounds up, which makes 2 to 3 of 100 clips a
@@ -220,7 +233,7 @@ impl Filter {
     }
 
     fn run(&self, x: &[f32], rate: usize) -> Vec<f32> {
-        let step = self.period * rate / SAMPLE_RATE as usize; // input samples per period
+        let step = self.step(rate);
         let width = (self.taps - step) / 2; // zeros before the first sample
         let mut out = vec![0.0f32; self.length(x.len(), step)];
         for (block, sums) in out.chunks_mut(self.period).enumerate() {
@@ -289,6 +302,7 @@ fn tensor_names() -> Vec<String> {
 mod tests {
     use super::*;
     use super::super::{read_wav, ClipEncoder, ClipMode};
+    use std::sync::Arc;
 
     /// Every output sample by itself: the products one after another, `fused` with the sum or rounded before it, or from the end.
     fn one_by_one(x: &[f32], rows: &[f32], taps: usize, step: usize, count: usize, order: impl Fn(f32, f32, f32) -> f32, backwards: bool) -> Vec<f32> {
@@ -318,6 +332,21 @@ mod tests {
         let filter = Filter::new(&[0.0; 94 * 147], 94);
         // Exactly 262,180.01 and 495,616.01, so an exact calculation would give one more.
         assert_eq!([142_683, 269_723, 80, 81, 720_000].map(|n| filter.length(n, 80)), [262_180, 495_616, 147, 149, 1_323_000]);
+    }
+
+    #[test]
+    fn the_frames_of_a_clip_are_counted_as_its_samples_are_made() {
+        let filters = vec![(24_000, Filter::new(&[0.0; 94 * 147], 94))];
+        let sglang = ClipMode::Sglang(Arc::new(SglangSamples { dir: PathBuf::new(), filters }));
+        // The clip at 24 kHz gives 495,616 samples, 242 whole frames; an exact calculation gives one sample more.
+        for (mode, rate, samples, frames) in [
+            (&sglang, 44_100, 2048, 1), (&sglang, 44_100, 2049, 2), (&sglang, 24_000, 269_723, 242),
+            (&ClipMode::Exact, 44_100, 2048, 1), (&ClipMode::Exact, 44_100, 2049, 2), (&ClipMode::Exact, 24_000, 269_723, 243),
+        ] {
+            let clip = Clip { rate, channels: 2, samples: vec![0.0; 2 * samples] };
+            let made = mode.samples(&clip).unwrap().len().div_ceil(FRAME_SAMPLES);
+            assert_eq!((mode.frames(&clip), made), (frames, frames), "{}: {samples} samples at {rate} Hz", mode.name());
+        }
     }
 
     #[test]

@@ -1,0 +1,1087 @@
+//! Persistent 4-Ring-Spark Resident Daemon (`fuego-magi2 serve`)!
+//!
+//! Keeps all 40 layers (68.87 GB/Spark) 100% resident in GB10 unified memory across shots.
+//! Rank 0 accepts binary job requests over TCP on the configured bind endpoint,
+//! distributes rank-local slices to ranks 1..3 over TCP, runs all `steps`
+//! Euler denoising steps natively in Rust+CUDA+RoCEv2 across all 4 Ring Sparks, and returns
+//! the denoised video & audio latents to the client!
+
+use crate::{
+    adapters::{COORD_CH, ROPE_CH, compute_fourier_rope_4axis, compute_time_features, run_post_adapter, run_pre_adapter},
+    config::*,
+    cuda_ffi::DevBuf,
+    engine::{Magi2Engine, SeqContext},
+    f32_to_bf16,
+    frame::{read_frame, read_frame_len, FrameSize},
+    ring_a2a::RingAllToAll,
+    sampler::{step_deltas, step_times},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{self, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    os::fd::AsRawFd,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SampleRequest {
+    pub total_rows: usize,
+    pub valid: usize,
+    pub video_rows: usize,       // T * H * W
+    pub frame0_rows: usize,      // H * W (for first-frame pinning!)
+    pub audio_rows: usize,       // A
+    pub text_rows: usize,        // total TEXT rows (including pad)
+    pub keep_tail_block: usize,  // first 64-block of non-video tail
+    pub steps: usize,            // 16 (or 1 for single-step parity mode!)
+    pub single_step_only: bool,  // if true, return raw velocity [total_rows, 64] FP32 from step 0!
+    pub has_first_frame: bool,
+    pub attn_mode: String,       // must match the resident server's selected attention mode
+    pub sol_alpha: f32,
+    pub vt: Vec<f32>,            // length steps + 1
+    pub at: Vec<f32>,            // length steps + 1
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SampleResponse {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub elapsed_s: f64,
+    pub step_times_s: Vec<f64>,
+    pub out_floats: usize,
+}
+
+// Bound each complete ingress/egress exchange, not just idle time between chunks.
+const CLIENT_IO_LIMIT: Duration = Duration::from_secs(60);
+
+struct ClientIo<'a> {
+    stream: &'a mut TcpStream,
+    deadline: Instant,
+}
+
+impl<'a> ClientIo<'a> {
+    fn new(stream: &'a mut TcpStream) -> Self {
+        Self::with_limit(stream, CLIENT_IO_LIMIT)
+    }
+
+    fn with_limit(stream: &'a mut TcpStream, limit: Duration) -> Self {
+        Self { stream, deadline: Instant::now() + limit }
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "client exchange deadline expired"))
+        } else {
+            Ok(remaining)
+        }
+    }
+}
+
+impl Read for ClientIo<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for ClientIo<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn write_msg(stream: &mut impl Write, bytes: &[u8]) -> Result<(), String> {
+    let len = (bytes.len() as u64).to_le_bytes();
+    stream.write_all(&len).map_err(|e| e.to_string())?;
+    stream.write_all(bytes).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn write_client_response(stream: &mut TcpStream, mode: &str, json: &[u8], output: Option<&[u8]>) {
+    let mut client = ClientIo::new(stream);
+    let response = write_msg(&mut client, json).and_then(|()| match output {
+        Some(bytes) => write_msg(&mut client, bytes),
+        None => Ok(()),
+    });
+    if let Err(error) = response {
+        eprintln!("[rank 0 {mode}] Client response not delivered: {error}");
+    }
+}
+
+const REQUEST_BYTES: usize = 64 * 1024;
+const LATENT_CH: usize = 64;
+// Normal denoising uses 16 steps; cap the work admitted for a single job.
+const MAX_JOB_STEPS: usize = 64;
+
+fn read_request(
+    bytes: &[u8],
+    world: usize,
+    max_rows: usize,
+    attn: AttentionTier,
+) -> Result<SampleRequest, String> {
+    let req: SampleRequest = serde_json::from_slice(bytes).map_err(|e| format!("request JSON: {e}"))?;
+    if req.total_rows < world || req.total_rows > max_rows || req.total_rows % world != 0 {
+        return Err(format!("total_rows {} must be in {world}..={max_rows} and divisible by {world}", req.total_rows));
+    }
+    if req.valid == 0 || req.valid > req.total_rows
+        || req.video_rows.checked_add(req.audio_rows).is_none_or(|n| n > req.valid)
+        || req.text_rows > req.total_rows
+        || req.frame0_rows > req.video_rows
+        || req.keep_tail_block > req.total_rows.div_ceil(64)
+    {
+        return Err("invalid request row geometry".into());
+    }
+    if !(1..=MAX_JOB_STEPS).contains(&req.steps) {
+        return Err(format!("steps must be in 1..={MAX_JOB_STEPS}"));
+    }
+    if req.vt.len() != req.steps + 1 || req.at.len() != req.steps + 1 {
+        return Err("expected exactly steps + 1 video and audio times".into());
+    }
+    for (name, times) in [("video", &req.vt), ("audio", &req.at)] {
+        if times.iter().any(|&v| !(v * 1000.0).is_finite())
+            || times.windows(2).any(|p| !(p[0] - p[1]).is_finite())
+        {
+            return Err(format!("{name} times must give finite embeddings and deltas"));
+        }
+    }
+    let matches = match attn {
+        AttentionTier::Exact => req.attn_mode == "exact",
+        AttentionTier::ExactFp8 => matches!(req.attn_mode.as_str(), "fp8" | "exact-fp8"),
+        AttentionTier::SolSparse { alpha } => {
+            req.attn_mode == "sol" && (req.sol_alpha * 1000.0).round() == alpha as f32
+        }
+        AttentionTier::Snap1 | AttentionTier::Snap1Block => false,
+    };
+    if !matches {
+        return Err(format!("request attention mode must match resident {}", attn.label()));
+    }
+    Ok(req)
+}
+
+struct SampleInput {
+    x: Vec<f32>,
+    text: Vec<f32>,
+    positions: Vec<f32>,
+    modality: Vec<u8>,
+}
+
+fn require_finite(name: &str, values: &[f32]) -> Result<(), String> {
+    if let Some(i) = values.iter().position(|v| !v.is_finite()) {
+        return Err(format!("nonfinite {name} at element {i}"));
+    }
+    Ok(())
+}
+
+fn finite_bf16(value: f32) -> bool {
+    value.is_finite() && f32_to_bf16(value) & 0x7f80 != 0x7f80
+}
+
+fn require_bf16_input(name: &str, values: &[f32]) -> Result<(), String> {
+    for (i, &v) in values.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(format!("nonfinite {name} at element {i}"));
+        }
+        if f32_to_bf16(v) & 0x7f80 == 0x7f80 {
+            return Err(format!("{name} rounds to nonfinite BF16 at element {i}"));
+        }
+    }
+    Ok(())
+}
+
+fn read_inputs(
+    stream: &mut impl Read,
+    rows: usize,
+    max_text_rows: usize,
+    (position_name, position_width): (&str, usize),
+) -> Result<SampleInput, String> {
+    let x = read_float_frame(stream, "latents", FrameSize::Exactly(rows * LATENT_CH * 4))?;
+    require_bf16_input("latents", &x)?;
+    let text = read_float_frame(stream, "text", FrameSize::AtMost(max_text_rows * TEXT_IN_CH * 4))?;
+    let positions = read_float_frame(stream, position_name, FrameSize::Exactly(rows * position_width * 4))?;
+    let modality = read_frame(stream, "modality", FrameSize::Exactly(rows))?;
+    if modality.iter().any(|&m| usize::from(m) >= NUM_MODALITY) {
+        return Err("modality must be video, audio or text".into());
+    }
+    let texts = modality.iter().filter(|&&m| m == MOD_TEXT).count();
+    let expected = texts * TEXT_IN_CH * 4;
+    let actual = text.len() * 4;
+    if actual != expected {
+        return Err(format!("text frame length {actual} does not match expected {expected}"));
+    }
+    require_bf16_input("text", &text)?;
+    Ok(SampleInput { x, text, positions, modality })
+}
+
+fn read_client_job(
+    stream: &mut impl Read, world: usize, max_rows: usize, attn: AttentionTier,
+) -> Result<(Vec<u8>, SampleRequest, SampleInput), String> {
+    let bytes = read_frame(stream, "request", FrameSize::AtMost(REQUEST_BYTES))?;
+    let req = read_request(&bytes, world, max_rows, attn)?;
+    let mut input = read_inputs(stream, req.total_rows, req.text_rows, ("coordinates", COORD_CH))?;
+    let audio_end = req.video_rows + req.audio_rows;
+    if input.modality[..req.video_rows].iter().any(|&m| m != MOD_VIDEO)
+        || input.modality[req.video_rows..audio_end].iter().any(|&m| m != MOD_AUDIO)
+        || input.modality[audio_end..].iter().any(|&m| m != MOD_TEXT)
+        || input.text.len() / TEXT_IN_CH != req.text_rows
+    {
+        return Err("modality does not match the request's video, audio, text or padding counts".into());
+    }
+    // Compute once before dispatch so a bad position refuses only this job.
+    input.positions = compute_fourier_rope_4axis(&input.positions, req.valid)?;
+    Ok((bytes, req, input))
+}
+
+fn f32_to_bytes(v: &[f32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), v.len() * 4) }
+}
+
+fn read_float_frame(stream: &mut impl Read, label: &str, size: FrameSize) -> Result<Vec<f32>, String> {
+    let len = read_frame_len(stream, label, size)?;
+    if len % 4 != 0 {
+        return Err(format!("{label} frame length must be a multiple of 4"));
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(len / 4).map_err(|_| format!("{label} cannot reserve frame"))?;
+    out.resize(len / 4, 0.0f32);
+    read_float_body(stream, label, &mut out)?;
+    Ok(out)
+}
+
+fn read_float_body(stream: &mut impl Read, label: &str, out: &mut [f32]) -> Result<(), String> {
+    // All bit patterns are valid f32 and the byte slice borrows the same
+    // initialized, aligned storage for the duration of the read.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len() * 4) };
+    stream.read_exact(bytes).map_err(|e| format!("{label} body: {e}"))
+}
+
+/// Build modality permutation (`perm`, `inv_perm`, `sizes`) for a rank's local rows.
+fn build_modality_ctx(
+    modality_local: &[u8],
+    rope_local: &[f32],
+    total_rows: usize,
+    valid: usize,
+    keep_tail_block: usize,
+) -> Result<SeqContext, String> {
+    let lr = modality_local.len();
+    let mut perm = Vec::with_capacity(lr);
+    let mut sizes = [0usize; 3];
+    for target_m in 0..3u8 {
+        for (r, &m) in modality_local.iter().enumerate() {
+            if m == target_m {
+                perm.push(r as i32);
+                sizes[target_m as usize] += 1;
+            }
+        }
+    }
+    let mut inv_perm = vec![0i32; lr];
+    for (mod_r, &seq_r) in perm.iter().enumerate() {
+        inv_perm[seq_r as usize] = mod_r as i32;
+    }
+
+    let perm_dev = DevBuf::alloc(lr * 4)?;
+    perm_dev.upload(unsafe { std::slice::from_raw_parts(perm.as_ptr().cast(), lr * 4) })?;
+    let inv_perm_dev = DevBuf::alloc(lr * 4)?;
+    inv_perm_dev.upload(unsafe { std::slice::from_raw_parts(inv_perm.as_ptr().cast(), lr * 4) })?;
+    let rope_dev = DevBuf::alloc(rope_local.len() * 4)?;
+    rope_dev.upload(f32_to_bytes(rope_local))?;
+
+    Ok(SeqContext {
+        total_rows,
+        local_rows: lr,
+        valid,
+        keep_tail_block,
+        sizes,
+        perm_dev,
+        inv_perm_dev,
+        rope_dev,
+        rope_dim: ROPE_CH,
+    })
+}
+
+const CONTROL_VERSION: u8 = 3;
+// Rank packs are large; a worker may reach its greeting before other ranks finish loading.
+const CONTROL_HELLO_LIMIT: Duration = Duration::from_secs(180);
+
+pub type RingInstance = [u8; 16];
+
+/// Bind the daemon to its RDMA peers before any rank starts loading weights.
+pub fn exchange_ring_instance(ring: &mut RingAllToAll, rank: usize) -> Result<RingInstance, String> {
+    let mut tag = RingInstance::default();
+    if rank == 0 {
+        // Send the reserved all-zero tag on RNG failure so peers can also fail
+        // startup, rather than leaving them in the first collective.
+        if std::fs::File::open("/dev/urandom").and_then(|mut rng| rng.read_exact(&mut tag)).is_err() {
+            tag.fill(0);
+        }
+    }
+    let mut received = [RingInstance::default(); 4];
+    let [r0, r1, r2, r3] = &mut received;
+    ring.all_to_all(&[tag.as_slice(); 4], &mut [r0, r1, r2, r3]);
+
+    let tag = received[0];
+    if tag == RingInstance::default() {
+        return Err("RDMA ring instance exchange did not receive a rank 0 tag".into());
+    }
+    Ok(tag)
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlHello<'a> {
+    version: u8,
+    rank: usize,
+    world: usize,
+    ring_instance: RingInstance,
+    source: &'a str,
+    attention: &'a str,
+    sol_alpha_millis: Option<u32>,
+    experts: &'a str,
+    max_rows: usize,
+}
+
+impl ControlHello<'_> {
+    fn verify(&self, rank: usize, bytes: &[u8]) -> Result<(), String> {
+        let peer: ControlHello<'_> = serde_json::from_slice(bytes)
+            .map_err(|_| format!("invalid control greeting from expected rank {rank}"))?;
+        let difference = if peer.version != self.version {
+            "protocol version"
+        } else if peer.rank != rank {
+            return Err(format!("expected control rank {rank}, got rank {}", peer.rank));
+        } else if peer.world != self.world {
+            "world size"
+        } else if peer.ring_instance != self.ring_instance {
+            "RDMA ring"
+        } else if peer.source != self.source {
+            "source checksum list"
+        } else if peer.attention != self.attention || peer.sol_alpha_millis != self.sol_alpha_millis {
+            "attention mode"
+        } else if peer.experts != self.experts {
+            "expert mode"
+        } else if peer.max_rows != self.max_rows {
+            "row limit"
+        } else {
+            return Ok(());
+        };
+        Err(format!("control rank {rank}: {difference} mismatch"))
+    }
+}
+
+fn read_control_hello(stream: &mut TcpStream, local: &ControlHello<'_>, rank: usize) -> Result<(), String> {
+    let bytes = read_frame(&mut ClientIo::with_limit(stream, CONTROL_HELLO_LIMIT), "control greeting", FrameSize::AtMost(512))
+        .map_err(|error| format!("control rank {rank}: {error}"))?;
+    local.verify(rank, &bytes)?;
+    stream.set_read_timeout(None).map_err(|error| format!("control rank {rank}: {error}"))
+}
+
+fn write_control_hello(stream: &mut TcpStream, hello: &[u8], rank: usize) -> Result<(), String> {
+    write_msg(&mut ClientIo::with_limit(stream, CONTROL_HELLO_LIMIT), hello)
+        .map_err(|error| format!("control rank {rank}: {error}"))?;
+    stream.set_write_timeout(None).map_err(|error| format!("control rank {rank}: {error}"))
+}
+
+fn verify_workers(workers: &mut [TcpStream], local: &ControlHello<'_>, hello: &[u8]) -> Result<(), String> {
+    // All workers send first; acknowledge none until all match. Closing the
+    // sockets on failure wakes every worker waiting for the coordinator.
+    for (i, worker) in workers.iter_mut().enumerate() {
+        read_control_hello(worker, local, i + 1)?;
+    }
+    for (i, worker) in workers.iter_mut().enumerate() {
+        write_control_hello(worker, hello, i + 1)?;
+    }
+    Ok(())
+}
+
+fn wait_for_control_close(fds: &mut [libc::pollfd]) -> io::Result<usize> {
+    loop {
+        // POLLRDHUP reports peer closure even while unread messages are queued.
+        // Do not request POLLIN: the daemon thread owns all protocol reads.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if rc > 0 {
+            if let Some(i) = fds.iter().position(|fd| fd.revents != 0) {
+                return Ok(i);
+            }
+        } else if rc < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn monitor_control(rank: usize, first_peer: usize, peers: &[TcpStream]) -> Result<(), String> {
+    let peers = peers.iter().map(TcpStream::try_clone).collect::<io::Result<Vec<_>>>()
+        .map_err(|e| format!("clone control channels: {e}"))?;
+    std::thread::Builder::new().name("magi2-peer-monitor".into()).spawn(move || {
+        let mut fds: Vec<_> = peers.iter().map(|peer| libc::pollfd {
+            fd: peer.as_raw_fd(), events: libc::POLLRDHUP, revents: 0,
+        }).collect();
+        match wait_for_control_close(&mut fds) {
+            Ok(i) => eprintln!("[rank {rank}] Control channel to rank {} closed; stopping daemon", first_peer + i),
+            Err(error) => eprintln!("[rank {rank}] Control channel monitor failed: {error}; stopping daemon"),
+        }
+        // A collective may still be blocked on the departed peer. Skip CUDA
+        // teardown and let the OS reclaim the process and close its sockets.
+        unsafe { libc::_exit(1) };
+    }).map_err(|e| format!("start control monitor: {e}"))?;
+    Ok(())
+}
+
+/// Run the persistent daemon on Rank 0 (coordinator) or Ranks 1..W-1 (workers).
+/// The listener accepts jobs on rank 0 and the control connection on workers.
+pub fn run_daemon(
+    engine: &mut Magi2Engine,
+    listener: TcpListener,
+    worker_addrs: &[SocketAddr],
+    max_rows: usize,
+    source: &str,
+    ring_instance: RingInstance,
+) -> Result<(), String> {
+    let rank = engine.weights.plan.rank;
+    let world = engine.weights.plan.world_size;
+    let attention = engine.attn_tier.label();
+    let experts = engine.expert_tier().label();
+    let mode = format!("attn={attention} experts={experts}");
+    let local = ControlHello {
+        version: CONTROL_VERSION, rank, world, ring_instance, source, attention, experts, max_rows,
+        sol_alpha_millis: match engine.attn_tier {
+            AttentionTier::SolSparse { alpha } => Some(alpha),
+            _ => None,
+        },
+    };
+    let hello = serde_json::to_vec(&local).map_err(|error| format!("encode control greeting: {error}"))?;
+
+    if rank == 0 {
+        // Connect persistent TCP control channels to workers 1..world-1
+        let mut workers: Vec<TcpStream> = Vec::new();
+        for (index, addr) in worker_addrs.iter().enumerate() {
+            let worker_rank = index + 1;
+            println!("[rank 0 {mode}] Connecting control channel to rank {worker_rank}");
+            // The workers reserve their listeners before loading model
+            // weights; the kernel can accept one queued connection per worker.
+            let stream = TcpStream::connect_timeout(addr, Duration::from_secs(5))
+                .map_err(|e| format!("connect control channel to rank {worker_rank}: {e}"))?;
+            let _ = stream.set_nodelay(true);
+            workers.push(stream);
+        }
+        verify_workers(&mut workers, &local, &hello)?;
+        monitor_control(rank, 1, &workers)?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        println!("[rank 0 {mode}] All {world} ranks ready; listening for jobs on port {port}");
+        for incoming in listener.incoming() {
+            let mut stream = incoming.map_err(|e| e.to_string())?;
+            let _ = stream.set_nodelay(true);
+            let accepted = read_client_job(&mut ClientIo::new(&mut stream), world, max_rows, engine.attn_tier);
+            let (req_bytes, req, input) = match accepted {
+                Ok(job) => job,
+                Err(error) => {
+                    eprintln!("[rank 0 {mode}] Refused request");
+                    let response = SampleResponse { ok: false, error: Some(error), elapsed_s: 0.0, step_times_s: Vec::new(), out_floats: 0 };
+                    let json = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
+                    write_client_response(&mut stream, &mode, &json, None);
+                    continue;
+                }
+            };
+            let SampleInput { x: x_all, text: mut text_all, positions: rope_all, modality: mod_all } = input;
+            let t_job = Instant::now();
+
+            // Broadcast request & rank-local slices to workers 1..world-1
+            let lr = req.total_rows / world;
+            let mut text_offsets = vec![0usize; world + 1];
+            for r in 0..world {
+                let cnt = mod_all[r * lr..(r + 1) * lr].iter().filter(|&&m| m == MOD_TEXT).count();
+                text_offsets[r + 1] = text_offsets[r] + cnt;
+            }
+
+            for (wi, w_stream) in workers.iter_mut().enumerate() {
+                let r = wi + 1;
+                write_msg(w_stream, &req_bytes)?;
+                write_msg(w_stream, f32_to_bytes(&x_all[r * lr * 64..(r + 1) * lr * 64]))?;
+                write_msg(
+                    w_stream,
+                    f32_to_bytes(&text_all[text_offsets[r] * TEXT_IN_CH..text_offsets[r + 1] * TEXT_IN_CH]),
+                )?;
+                write_msg(w_stream, f32_to_bytes(&rope_all[r * lr * ROPE_CH..(r + 1) * lr * ROPE_CH]))?;
+                write_msg(w_stream, &mod_all[r * lr..(r + 1) * lr])?;
+            }
+
+            // Local Rank 0 slices
+            let mut x_local = x_all;
+            x_local.truncate(lr * LATENT_CH);
+            text_all.truncate(text_offsets[1] * TEXT_IN_CH);
+            text_all.shrink_to_fit();
+            let mod_local = &mod_all[0..lr];
+            let ctx = build_modality_ctx(mod_local, &rope_all[..lr * ROPE_CH], req.total_rows, req.valid, req.keep_tail_block)?;
+            println!("[rank 0 {mode}] rows(video,audio,text)={:?}; {}", ctx.sizes, engine.projection_report(ctx.sizes));
+            drop(rope_all);
+
+            let (output, step_times) = run_local_job(
+                engine, &req, &ctx, 0, x_local, &text_all, mod_local, &mode,
+            )?;
+            let Some(mut full_out) = output else {
+                let response = SampleResponse {
+                    ok: false, error: Some("job produced nonfinite activations".into()),
+                    elapsed_s: t_job.elapsed().as_secs_f64(), step_times_s: step_times, out_floats: 0,
+                };
+                let json = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
+                write_client_response(&mut stream, &mode, &json, None);
+                continue;
+            };
+
+            // All ranks agreed that the last step succeeded. Only now read
+            // worker outputs; on numerical failure workers send no output.
+            full_out.resize(req.total_rows * LATENT_CH, 0.0);
+            for (wi, w_stream) in workers.iter_mut().enumerate() {
+                let r = wi + 1;
+                let output = &mut full_out[r * lr * LATENT_CH..(r + 1) * lr * LATENT_CH];
+                read_frame_len(w_stream, "worker output", FrameSize::Exactly(output.len() * 4))?;
+                read_float_body(w_stream, "worker output", output)?;
+                require_finite("worker output", output)?;
+            }
+
+            let resp = SampleResponse {
+                ok: true,
+                error: None,
+                elapsed_s: t_job.elapsed().as_secs_f64(),
+                step_times_s: step_times,
+                out_floats: full_out.len(),
+            };
+            let resp_json = serde_json::to_vec(&resp).map_err(|e| e.to_string())?;
+            write_client_response(&mut stream, &mode, &resp_json, Some(f32_to_bytes(&full_out)));
+        }
+        Ok(())
+    } else {
+        // Worker ranks 1..world-1
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        println!("[rank {rank} {mode}] Listening for rank 0 control channel on port {port}");
+        let (mut ctrl, _) = listener.accept().map_err(|e| e.to_string())?;
+        let _ = ctrl.set_nodelay(true);
+        write_control_hello(&mut ctrl, &hello, 0)?;
+        read_control_hello(&mut ctrl, &local, 0)?;
+        monitor_control(rank, 0, std::slice::from_ref(&ctrl))?;
+        println!("[rank {rank} {mode}] Control channel connected; ready for jobs");
+
+        loop {
+            let req_bytes = read_frame(&mut ctrl, "worker request", FrameSize::AtMost(REQUEST_BYTES))?;
+            let req = read_request(&req_bytes, world, max_rows, engine.attn_tier)?;
+            let lr = req.total_rows / world;
+            let SampleInput { x: x_local, text: text_local, positions: rope_local, modality: mod_local } =
+                read_inputs(&mut ctrl, lr, req.text_rows.min(lr), ("RoPE", ROPE_CH))?;
+            let row_start = rank * lr;
+            let ctx = build_modality_ctx(&mod_local, &rope_local, req.total_rows, req.valid, req.keep_tail_block)?;
+            println!("[rank {rank} {mode}] rows(video,audio,text)={:?}; {}", ctx.sizes, engine.projection_report(ctx.sizes));
+
+            drop(rope_local);
+            let (output, _) = run_local_job(
+                engine, &req, &ctx, row_start, x_local, &text_local, &mod_local, &mode,
+            )?;
+            if let Some(output) = output {
+                write_msg(&mut ctrl, f32_to_bytes(&output))?;
+            }
+        }
+    }
+}
+
+fn run_steps(
+    req: &SampleRequest,
+    mut step: impl FnMut(usize) -> Result<bool, String>,
+) -> Result<bool, String> {
+    let count = if req.single_step_only { 1 } else { req.steps };
+    for index in 0..count {
+        if step(index)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn update_latents(
+    x: &mut [f32], vel: &[f32], req: &SampleRequest, row_start: usize, lr: usize, step: usize,
+) -> bool {
+    if !vel.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    if req.single_step_only {
+        return true;
+    }
+    apply_euler_local(x, vel, req, row_start, lr, step);
+    if step + 1 == req.steps {
+        x.iter().all(|v| v.is_finite())
+    } else {
+        x.iter().copied().all(finite_bf16)
+    }
+}
+
+type StepWord = [u8; size_of::<u32>()];
+
+fn exchange_step_failure(
+    failed: bool, exchange: impl FnOnce(&StepWord, &mut [StepWord; 4]),
+) -> bool {
+    let word = u32::from(failed).to_le_bytes();
+    let mut received = [StepWord::default(); 4];
+    exchange(&word, &mut received);
+    received.into_iter().any(|status| u32::from_le_bytes(status) != 0)
+}
+
+fn run_local_job(
+    engine: &mut Magi2Engine, req: &SampleRequest, ctx: &SeqContext,
+    row_start: usize, mut x: Vec<f32>, text: &[f32], modality: &[u8], mode: &str,
+) -> Result<(Option<Vec<f32>>, Vec<f64>), String> {
+    let lr = ctx.local_rows;
+    let valid_lim = req.valid.saturating_sub(row_start).min(lr);
+    let mut step_times = Vec::new();
+    let success = run_steps(req, |step| {
+        let start = Instant::now();
+        let tf = compute_time_features(&build_local_raw_t(req, row_start, lr, step), valid_lim);
+        run_pre_adapter(
+            engine.weights.adapters, &x, text, modality, &tf, ctx.perm_dev.ptr.cast(),
+            engine.ws.hidden_b.ptr, engine.ws.hidden_a.ptr,
+        )?;
+        // Even a rank with a bad route executes every collective. Once
+        // the layers are done, it may skip purely local output work.
+        let mut failed = engine.run_job_layers(ctx)?;
+        if !failed {
+            let vel = run_post_adapter(
+                engine.weights.adapters, modality, ctx.inv_perm_dev.ptr.cast(),
+                engine.ws.hidden_a.ptr, engine.ws.hidden_b.ptr, engine.ws.x_wide_slab_f32.ptr.cast(),
+            )?;
+            failed = !update_latents(&mut x, &vel, req, row_start, lr, step);
+            if !failed && req.single_step_only {
+                x = vel;
+            }
+        }
+        let failed = exchange_step_failure(failed, |word, received| {
+            let [r0, r1, r2, r3] = received;
+            engine.ring.all_to_all(&[word.as_slice(); 4], &mut [r0, r1, r2, r3]);
+        });
+        if row_start == 0 {
+            let elapsed = start.elapsed().as_secs_f64();
+            step_times.push(elapsed);
+            println!("[rank 0 {mode}] step {}/{} in {elapsed:.2}s", step + 1,
+                if req.single_step_only { 1 } else { req.steps });
+        }
+        Ok(failed)
+    })?;
+    Ok((success.then_some(x), step_times))
+}
+
+fn build_local_raw_t(req: &SampleRequest, row_start: usize, lr: usize, step: usize) -> Vec<f32> {
+    let mut raw_t = vec![0.0f32; lr];
+    let [vt_i, at_i] = step_times(&req.vt, &req.at, step);
+    for local_r in 0..lr {
+        let gr = row_start + local_r;
+        if gr < req.video_rows {
+            raw_t[local_r] = if req.has_first_frame && gr < req.frame0_rows { 0.0 } else { vt_i };
+        } else if gr < req.video_rows + req.audio_rows {
+            raw_t[local_r] = at_i;
+        }
+    }
+    raw_t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Shutdown};
+
+    fn listener() -> TcpListener {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
+    }
+
+    fn connect(listener: &TcpListener) -> TcpStream {
+        TcpStream::connect(listener.local_addr().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn control_monitor_detects_peer_close_without_consuming_buffered_data() {
+        let listener = listener();
+        let mut peer = connect(&listener);
+        let (mut stream, _) = listener.accept().unwrap();
+        peer.write_all(b"frame").unwrap();
+        let mut fds = [libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLRDHUP, revents: 0 }];
+        assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) }, 0);
+        peer.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 1500) }, 1);
+        assert_eq!(wait_for_control_close(&mut fds).unwrap(), 0);
+        let mut data = [0; 5];
+        stream.read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"frame");
+    }
+
+    fn greeting(rank: usize) -> ControlHello<'static> {
+        ControlHello {
+            version: CONTROL_VERSION, rank, world: 4, ring_instance: [1; 16],
+            source: "71c51730a7e9efc0218868cc5175ffbb61921174c916710a51589836726f42c5",
+            attention: "exact", sol_alpha_millis: None, experts: "exact (W4A16)", max_rows: 65_472,
+        }
+    }
+
+    #[test]
+    fn acknowledges_workers_only_when_every_endpoint_matches() {
+        for (different_ring, swapped_rank, expected_error) in [
+            (false, false, None),
+            (false, true, Some("expected control rank 2, got rank 3")),
+            (true, false, Some("control rank 2: RDMA ring mismatch")),
+        ] {
+            let listener = listener();
+            let mut peers = [connect(&listener), connect(&listener), connect(&listener)];
+            let mut workers: Vec<_> = (0..3).map(|_| listener.accept().unwrap().0).collect();
+            for (i, stream) in peers.iter_mut().enumerate() {
+                let mut worker = greeting(i + 1);
+                if different_ring && i == 1 {
+                    worker.ring_instance = [2; 16];
+                }
+                write_control_hello(stream, &serde_json::to_vec(&worker).unwrap(), 0).unwrap();
+            }
+            if swapped_rank {
+                workers.swap(1, 2);
+            }
+            let coordinator = greeting(0);
+            let hello = serde_json::to_vec(&coordinator).unwrap();
+            let result = verify_workers(&mut workers, &coordinator, &hello);
+            if let Some(expected_error) = expected_error {
+                assert_eq!(result.unwrap_err(), expected_error);
+                drop(workers);
+                for mut peer in peers {
+                    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    match peer.read(&mut [0]) {
+                        Ok(0) => (),
+                        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => (),
+                        other => panic!("worker received data or stayed connected on mismatch: {other:?}"),
+                    }
+                }
+            } else {
+                result.unwrap();
+                for (i, mut peer) in peers.into_iter().enumerate() {
+                    read_control_hello(&mut peer, &greeting(i + 1), 0).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn greeting_from_a_different_ring_is_refused() {
+        let local = greeting(0);
+        let other_ring_worker = ControlHello { ring_instance: [2; 16], ..greeting(1) };
+        let bytes = serde_json::to_vec(&other_ring_worker).unwrap();
+        assert_eq!(local.verify(1, &bytes), Err("control rank 1: RDMA ring mismatch".into()));
+
+        let mut missing_tag = serde_json::to_value(greeting(1)).unwrap();
+        missing_tag.as_object_mut().unwrap().remove("ring_instance");
+        assert_eq!(
+            local.verify(1, &serde_json::to_vec(&missing_tag).unwrap()),
+            Err("invalid control greeting from expected rank 1".into()),
+        );
+    }
+
+    #[test]
+    fn greeting_binds_all_deployment_fields() {
+        let local = greeting(0);
+        let mut received = greeting(1);
+        let verify = |peer| local.verify(1, &serde_json::to_vec(&peer).unwrap());
+        assert_eq!(verify(received), Ok(()));
+        for (field, peer) in [
+            ("protocol version", ControlHello { version: 2, ..received }),
+            ("world size", ControlHello { world: 1, ..received }),
+            ("source checksum list", ControlHello { source: "different", ..received }),
+            ("attention mode", ControlHello { attention: "fp8", ..received }),
+            ("expert mode", ControlHello { experts: "int8", ..received }),
+            ("row limit", ControlHello { max_rows: 4, ..received }),
+        ] {
+            assert_eq!(verify(peer), Err(format!("control rank 1: {field} mismatch")));
+        }
+        received.attention = "sol";
+        received.sol_alpha_millis = Some(900);
+        let expected = ControlHello { sol_alpha_millis: Some(1000), ..received };
+        assert_eq!(expected.verify(1, &serde_json::to_vec(&received).unwrap()), Err("control rank 1: attention mode mismatch".into()));
+    }
+
+    #[test]
+    fn validates_step_count_before_reading_tensors() {
+        for steps in [0, 1, 64, 65] {
+            let req = SampleRequest { steps, at: vec![0.0; steps + 1], vt: vec![0.0; steps + 1], ..sample_request() };
+            let mut frames = Vec::new();
+            write_msg(&mut frames, &serde_json::to_vec(&req).unwrap()).unwrap();
+            let error = read_client_job(&mut frames.as_slice(), 4, 4, AttentionTier::Exact).err().unwrap();
+            if matches!(steps, 0 | 65) {
+                assert_eq!(error, "steps must be in 1..=64");
+            } else {
+                assert!(error.starts_with("latents length: "), "{error}");
+            }
+        }
+    }
+
+    fn sample_request() -> SampleRequest {
+        SampleRequest {
+            total_rows: 4, valid: 3, video_rows: 1, frame0_rows: 1, audio_rows: 1, text_rows: 2,
+            keep_tail_block: 0, steps: 1, single_step_only: false, has_first_frame: true,
+            attn_mode: "exact".into(), sol_alpha: 1.0, vt: vec![1.0, 0.0], at: vec![1.0, 0.0],
+        }
+    }
+
+    #[test]
+    fn padded_large_clip_uses_allocated_rows_for_admission() {
+        let request = SampleRequest {
+            total_rows: 123_864, valid: 123_861, video_rows: 123_360, audio_rows: 218,
+            text_rows: 286, frame0_rows: 3600, ..sample_request()
+        };
+        let request = serde_json::to_vec(&request).unwrap();
+        let admitted = read_request(&request, 4, 131_008, AttentionTier::Exact).unwrap();
+        assert_eq!((admitted.total_rows, admitted.valid), (123_864, 123_861));
+        assert_eq!(read_request(&request, 4, 123_860, AttentionTier::Exact).unwrap_err(),
+                   "total_rows 123864 must be in 4..=123860 and divisible by 4");
+    }
+
+    fn admission(req: &SampleRequest, x: &[f32], text: &[f32], coords: &[f32]) -> Result<SampleInput, String> {
+        let mut frames = Vec::new();
+        write_msg(&mut frames, &serde_json::to_vec(req).unwrap()).unwrap();
+        for tensor in [x, text, coords] {
+            write_msg(&mut frames, f32_to_bytes(tensor)).unwrap();
+        }
+        write_msg(&mut frames, &[MOD_VIDEO, MOD_AUDIO, MOD_TEXT, MOD_TEXT]).unwrap();
+        read_client_job(&mut frames.as_slice(), 4, 4, AttentionTier::Exact).map(|(_, _, input)| input)
+    }
+
+    #[test]
+    fn former_control_word_is_not_a_job_and_next_job_is_admitted() {
+        let mut frames = Vec::new();
+        write_msg(&mut frames, b"SHUTDOWN").unwrap();
+        assert!(matches!(read_client_job(&mut frames.as_slice(), 4, 4, AttentionTier::Exact),
+            Err(error) if error.starts_with("request JSON:")));
+
+        let mut coords = [0.0; 4 * COORD_CH];
+        for row in coords.chunks_exact_mut(COORD_CH).take(3) {
+            row[4..].fill(1.0);
+        }
+        let input = admission(&sample_request(), &[0.0; 4 * LATENT_CH], &[0.0; 2 * TEXT_IN_CH], &coords).unwrap();
+        for row in input.positions.chunks_exact(ROPE_CH) {
+            assert_eq!(row[..48], [0.0; 48]);
+            assert_eq!(row[48..], [1.0; 48]);
+        }
+    }
+
+    #[test]
+    fn invalid_modality_layout_is_rejected_before_next_job_is_admitted() {
+        let latents = [0.0; 4 * LATENT_CH];
+        let text = [0.0; 2 * TEXT_IN_CH];
+        let mut coords = [0.0; 4 * COORD_CH];
+        for row in coords.chunks_exact_mut(COORD_CH).take(3) {
+            row[4..].fill(1.0);
+        }
+        let admit = |modality: [u8; 4], text_rows: usize| {
+            let req = SampleRequest { text_rows, ..sample_request() };
+            let mut frames = Vec::new();
+            write_msg(&mut frames, &serde_json::to_vec(&req).unwrap()).unwrap();
+            for tensor in [&latents[..], &text[..text_rows * TEXT_IN_CH], &coords[..]] {
+                write_msg(&mut frames, f32_to_bytes(tensor)).unwrap();
+            }
+            write_msg(&mut frames, &modality).unwrap();
+            read_client_job(&mut frames.as_slice(), 4, 4, AttentionTier::Exact)
+        };
+
+        // Match the declared text count and frame length to the tags so only the layout is invalid.
+        for modality in [
+            [MOD_VIDEO, MOD_AUDIO, MOD_VIDEO, MOD_TEXT],
+            [MOD_VIDEO, MOD_AUDIO, MOD_AUDIO, MOD_TEXT],
+            [MOD_VIDEO, MOD_AUDIO, MOD_TEXT, MOD_VIDEO],
+        ] {
+            assert_eq!(
+                admit(modality, 1).err().expect("invalid modality layout admitted"),
+                "modality does not match the request's video, audio, text or padding counts",
+            );
+        }
+        assert!(admit([MOD_VIDEO, MOD_AUDIO, MOD_TEXT, MOD_TEXT], 2).is_ok());
+    }
+
+    #[test]
+    fn invalid_numbers_are_refused_before_dispatch() {
+        let mut request = sample_request();
+        let mut x = [0.0; 4 * LATENT_CH];
+        let mut text = [0.0; 2 * TEXT_IN_CH];
+        let mut coords = [0.0; 4 * COORD_CH];
+        for row in coords.chunks_exact_mut(COORD_CH).take(3) {
+            row[4..].fill(1.0);
+        }
+        let rejection = |req: &_, x: &_, text: &_, coords: &_| {
+            admission(req, x, text, coords).err().expect("invalid request admitted")
+        };
+        request.vt[0] = f32::MAX;
+        assert!(rejection(&request, &x[..], &text[..], &coords[..]).starts_with("video times"));
+        request = sample_request();
+        request.at[0] = -f32::MAX;
+        assert!(rejection(&request, &x[..], &text[..], &coords[..]).starts_with("audio times"));
+        request = sample_request();
+        x[0] = f32::NAN;
+        assert_eq!(rejection(&request, &x[..], &text[..], &coords[..]), "nonfinite latents at element 0");
+        x[0] = 0.0;
+        text[0] = f32::INFINITY;
+        assert_eq!(rejection(&request, &x[..], &text[..], &coords[..]), "nonfinite text at element 0");
+        text[0] = 0.0;
+        coords[0] = f32::NAN;
+        assert_eq!(rejection(&request, &x[..], &text[..], &coords[..]), "nonfinite coordinates at row 0");
+        coords[0] = 0.0;
+        coords[7] = 2.0;
+        assert!(rejection(&request, &x[..], &text[..], &coords[..]).starts_with("invalid coordinate dimensions"));
+        coords[4] = 2.0;
+        coords[7] = f32::MAX;
+        coords[1] = 2.0;
+        assert_eq!(rejection(&request, &x[..], &text[..], &coords[..]), "nonfinite scaled position at row 0");
+    }
+
+    #[test]
+    fn admission_requires_finite_bf16_after_rounding() {
+        let request = sample_request();
+        let mut x = [0.0; 4 * LATENT_CH];
+        let mut text = [0.0; 2 * TEXT_IN_CH];
+        let mut coords = [0.0; 4 * COORD_CH];
+        for row in coords.chunks_exact_mut(COORD_CH).take(3) {
+            row[4..].fill(1.0);
+        }
+        // BF16's largest finite value is 0x7f7f. The halfway tie rounds
+        // away from it (odd stored LSB) to infinity, symmetrically by sign.
+        x[0] = f32::from_bits(0x7f7f_7fff);
+        text[0] = f32::from_bits(0xff7f_7fff);
+        assert!(admission(&request, &x, &text, &coords).is_ok());
+        x[0] = f32::from_bits(0x7f7f_8000);
+        assert_eq!(admission(&request, &x, &text, &coords).err().unwrap(),
+                   "latents rounds to nonfinite BF16 at element 0");
+        x[0] = 0.0;
+        text[0] = f32::from_bits(0xff7f_8000);
+        assert_eq!(admission(&request, &x, &text, &coords).err().unwrap(),
+                   "text rounds to nonfinite BF16 at element 0");
+    }
+
+    #[test]
+    fn every_rank_stops_a_bad_job_then_completes_the_next_job() {
+        enum Phase { Router, Output }
+        use std::{sync::mpsc::channel, thread};
+        for (rank_with_failure, failed_step, single, phase) in [
+            (2, 0, false, Phase::Output),
+            (0, 0, false, Phase::Output),
+            (1, 1, false, Phase::Router),
+            (3, 2, false, Phase::Output),
+            (2, 0, true, Phase::Output),
+        ] {
+            let request = SampleRequest {
+                single_step_only: single, steps: 3,
+                vt: vec![3.0, 2.0, 1.0, 0.0], at: vec![3.0, 2.0, 1.0, 0.0],
+                ..sample_request()
+            };
+            let (status_tx, status_rx) = channel();
+            thread::scope(|scope| {
+                let mut reply = Vec::new();
+                for rank in 0..4 {
+                    let (tx, rx) = channel();
+                    reply.push(tx);
+                    let status_tx = status_tx.clone();
+                    let req = &request;
+                    let phase = &phase;
+                    scope.spawn(move || {
+                        for job in 0..2 {
+                            let mut completed = 0;
+                            let success = run_steps(req, |step| {
+                                // Inject only at a stage boundary in this CPU test.
+                                let inject = job == 0 && step == failed_step && rank == rank_with_failure;
+                                let bad_route = inject && matches!(phase, Phase::Router);
+                                let mut x = [0.0; LATENT_CH];
+                                let mut vel = [0.25; LATENT_CH];
+                                if inject && matches!(phase, Phase::Output) {
+                                    vel[0] = f32::NAN;
+                                }
+                                let failed = bad_route || !update_latents(&mut x, &vel, req, rank, 1, step);
+                                completed += 1;
+                                Ok(exchange_step_failure(failed, |word, received| {
+                                    status_tx.send((rank, *word)).unwrap();
+                                    *received = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                }))
+                            }).unwrap();
+                            assert_eq!(success, job == 1, "rank {rank}, job {job}");
+                            assert_eq!(completed, if job == 0 { failed_step + 1 } else if single { 1 } else { 3 });
+                        }
+                    });
+                }
+                for _ in 0..failed_step + 1 + if single { 1 } else { 3 } {
+                    let mut received = [StepWord::default(); 4];
+                    let mut ranks = [false; 4];
+                    for _ in 0..4 {
+                        let (rank, word): (usize, StepWord) = status_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        assert!(!ranks[rank]);
+                        ranks[rank] = true;
+                        received[rank] = word;
+                    }
+                    for tx in &reply {
+                        tx.send(received).unwrap();
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn incomplete_request_expires_while_peer_is_still_connected() {
+        let listener = listener();
+        let mut peer = connect(&listener);
+        peer.write_all(&3u64.to_le_bytes()).unwrap();
+        peer.write_all(b"a").unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut client = ClientIo {
+            stream: &mut stream,
+            deadline: Instant::now() + Duration::from_millis(40),
+        };
+
+        // The socket is still open; the missing body bytes do not block beyond the deadline.
+        let error = read_frame(&mut client, "request", FrameSize::AtMost(REQUEST_BYTES)).unwrap_err();
+        assert!(error.starts_with("request body:"), "{error}");
+        assert!(Instant::now() >= client.deadline);
+        peer.write_all(b"bc").unwrap();
+        assert_eq!(client.remaining().unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn failed_client_response_does_not_prevent_next_response() {
+        let listener = listener();
+        let _first = connect(&listener);
+        let (mut closed, _) = listener.accept().unwrap();
+        closed.shutdown(Shutdown::Write).unwrap();
+        write_client_response(&mut closed, "test", b"first", Some(b"ignored"));
+
+        let mut healthy = connect(&listener);
+        healthy.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        write_client_response(&mut stream, "test", b"second", Some(b"data"));
+        assert_eq!(read_frame(&mut healthy, "json", FrameSize::Exactly(6)).unwrap(), b"second");
+        assert_eq!(read_frame(&mut healthy, "data", FrameSize::Exactly(4)).unwrap(), b"data");
+    }
+}
+
+fn apply_euler_local(
+    x_local: &mut [f32],
+    vel_local: &[f32],
+    req: &SampleRequest,
+    row_start: usize,
+    lr: usize,
+    step: usize,
+) {
+    let [dv, da] = step_deltas(&req.vt, &req.at, step);
+    for local_r in 0..lr {
+        let gr = row_start + local_r;
+        if gr < req.video_rows {
+            if req.has_first_frame && gr < req.frame0_rows {
+                continue;
+            }
+            for c in 0..VIDEO_IN_CH {
+                x_local[local_r * 64 + c] -= vel_local[local_r * 64 + c] * dv;
+            }
+        } else if gr < req.video_rows + req.audio_rows {
+            for c in 0..AUDIO_IN_CH {
+                x_local[local_r * 64 + c] -= vel_local[local_r * 64 + c] * da;
+            }
+        }
+    }
+}

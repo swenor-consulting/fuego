@@ -14,7 +14,7 @@ macro_rules! missing {
 
 // The CUDA runtime and `fuego-kernels`.
 missing! {
-    cudaGetLastError fuego_launch_ds_bf16_linear
+    spark_cuda_init_spin cudaGetLastError fuego_launch_ds_bf16_linear
     spark_cuda_malloc spark_cuda_free spark_cuda_memset spark_cuda_sync spark_cuda_stream_create spark_cuda_stream_sync
     spark_cuda_memcpy_h2d spark_cuda_memcpy_d2h spark_cuda_memcpy_d2d_async
     spark_cuda_graph_begin spark_cuda_graph_end_instantiate spark_cuda_graph_launch spark_cuda_graph_destroy
@@ -27,7 +27,7 @@ missing! {
     fuego_launch_d3_concat fuego_launch_d3_conv fuego_launch_d3_gdn fuego_launch_d3_gated_norm
     fuego_launch_d3_qk_norm_rope fuego_launch_d3_attention
     fuego_launch_d3_experts fuego_launch_d3_expert_sum fuego_launch_d3_experts_row fuego_launch_d3_row
-    fuego_launch_d3_sample
+    fuego_launch_d3_sample fuego_d3_stream_close
 }
 
 // drama3_codec.cu and drama3_encoder.cu

@@ -28,19 +28,21 @@ use axum::middleware::{from_fn, from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use fuego_drama3::codec::{limited_codes, pcm16, wav_header, wav_pcm16, Clip, ClipEncoder, ClipMode, ClipSamples, Codec, StreamState, SAMPLE_RATE};
+use fuego_drama3::codec::{self, limited_codes, pcm16, wav_header, wav_pcm16, Clip, ClipEncoder, ClipMode, ClipSamples, Codec, StreamState, SAMPLE_RATE};
 use fuego_drama3::{build_prompt, SpokenPart, BatchError, Drama3Batch, Drama3Config, Drama3Runner, Frame, JoinedPrompts, LineId, Prompt, SamplerParams, Snapshot, StepOut, MAX_LINES, NUM_CODEBOOKS};
 use fuego_drama3::record::codebooks;
 use clips::Clips;
-use connection::{pieces, whole, Conn, Connections, Piece};
+use connection::{pieces, whole, Conn, Connections, Held, Piece, Place};
 use request::{Context, Cutting, Delivery, Line};
 use serde_json::json;
 use sound::{Codes, Decoder};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::net::SocketAddr;
+use std::time::Duration;
 use tokio::sync::{mpsc as channel, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use worker::{Ask, Engine, Finished, Job, Load, Reply, Waits};
 
 /// For a client that sends nothing of its request, or takes nothing of its answer.
@@ -216,27 +218,29 @@ impl Server {
 async fn read<T: Send + 'static>(
     server: &Server, request: Request, parse: impl FnOnce(&[u8], &Context, &mut Places) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<(T, Places), ApiError> {
-    let (body, room) = connection::read_body(request, &server.bodies, server.idle).await?;
+    let body = connection::read_body(request, &server.bodies, server.idle).await?;
     let mut places = Places::first(server)?;
     let turn = server.parsers.clone().acquire_owned().await.expect("never closed");
     let cx = server.cx.clone();
     tokio::task::spawn_blocking(move || {
-        let _until_read = (room, turn);
-        let parsed = parse(&body, &cx, &mut places);
-        drop(body);
+        let (_turn, mut body) = (turn, body);
+        let parsed = parse(&body.bytes, &cx, &mut places);
+        body.bytes = Vec::new();
         parsed.map(|p| (p, places))
     }).await.map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the request could not be read"))?
 }
 
-/// A complete answer. `held` goes when it is sent.
-fn answer<T: Send + Unpin + 'static>(kind: &str, mut head: Vec<(&'static str, String)>, parts: Vec<Vec<u8>>, held: T) -> Response {
-    let (body, bytes) = whole(parts, held);
+/// A complete answer.
+fn answer(kind: &str, mut head: Vec<(&'static str, String)>, parts: Vec<Vec<u8>>, places: Vec<Place>) -> Response {
+    let (body, bytes) = whole(parts);
     head.push(("content-length", bytes.to_string()));
-    respond(kind, head, body)
+    respond(kind, head, body, places)
 }
 
-fn respond(kind: &str, head: Vec<(&'static str, String)>, body: Body) -> Response {
+/// `places` are free again when the answer is sent.
+fn respond(kind: &str, head: Vec<(&'static str, String)>, body: Body, places: Vec<Place>) -> Response {
     let mut response = Response::new(body);
+    response.extensions_mut().insert(Held(places));
     for (name, value) in head.into_iter().chain([("content-type", kind.to_string())]) {
         response.headers_mut().insert(name, value.parse().expect("header values here are plain ASCII"));
     }
@@ -256,8 +260,8 @@ async fn speech(State(server): State<Server>, request: Request) -> Result<Respon
         let sound = open.all().await?;
         head.push(("x-fuego-waited-ms", open.waited.as_millis().to_string()));
         return Ok(match delivery {
-            Delivery::Wav => answer("audio/wav", head, vec![wav_pcm16(&sound, SAMPLE_RATE)], open.place),
-            _ => answer("audio/pcm", head, vec![pcm16(&sound)], open.place),
+            Delivery::Wav => answer("audio/wav", head, vec![wav_pcm16(&sound, SAMPLE_RATE)], vec![open.place]),
+            _ => answer("audio/pcm", head, vec![pcm16(&sound)], vec![open.place]),
         });
     }
     // Errors before the first sound still get their own status.
@@ -265,8 +269,9 @@ async fn speech(State(server): State<Server>, request: Request) -> Result<Respon
     head.push(("x-fuego-play-after-ms", worker::RESERVE.as_millis().to_string()));
     head.push(("x-fuego-waited-ms", open.waited.as_millis().to_string()));
     let (to, body) = pieces();
+    let places = vec![open.place.clone()];
     tokio::spawn(send_sound(open, first, to));
-    Ok(respond("audio/pcm", head, body))
+    Ok(respond("audio/pcm", head, body, places))
 }
 
 /// Experimental: lines of several characters, spoken together, or one of them again.
@@ -323,7 +328,7 @@ async fn scene(State(server): State<Server>, request: Request) -> Result<Respons
                 parts.push(line.to_string().into_bytes());
             }
             parts.push(b"]}".to_vec());
-            Ok(answer("application/json", Vec::new(), parts, open.into_iter().map(|o| o.place).collect::<Vec<_>>()))
+            Ok(answer("application/json", Vec::new(), parts, open.into_iter().map(|o| o.place).collect()))
         }
     }
 }
@@ -338,7 +343,7 @@ async fn delete_voice(State(server): State<Server>, request: Request) -> Result<
 }
 
 /// Sends a stream piece by piece. Only a complete line gives `End`; without it the connection breaks off.
-/// Returning early drops `open`, which frees the slot.
+/// Returning early drops `open`, which frees the slot. The place stays with the answer (`Held`).
 async fn send_sound(mut open: Open, first: Option<Vec<f32>>, to: channel::Sender<Piece>) {
     let mut sound = first;
     while let Some(piece) = sound {
@@ -367,26 +372,29 @@ async fn known_host(State(server): State<Server>, request: Request, next: Next) 
     next.run(request).await
 }
 
+fn is_local(ip: std::net::IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
+}
+
 fn is_this_machine(host: &str) -> bool {
     let name = match host.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap(),
         None => host.split(':').next().unwrap(),
     };
-    name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok_and(is_local)
 }
 
 async fn health(State(server): State<Server>) -> Response {
     if server.load.stopped.load(Ordering::Relaxed) {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"status": "failed", "message": "the engine has stopped; start the server again"}))).into_response();
     }
-    let count = |n: &std::sync::atomic::AtomicUsize| n.load(Ordering::Relaxed);
-    let (speaking, waiting) = (count(&server.load.speaking), count(&server.load.waiting));
+    let lines = server.load.lines();
     // A step takes well under a second. An engine that hangs shows here.
     let step = server.load.since_around().map(|t| t.as_secs_f64());
     Json(json!({
         "status": "ok", "model": "drama-3", "engine": fuego_drama3::record::engine_with(server.cx.prompt_products), "sample_rate": SAMPLE_RATE,
-        "slots": server.slots, "slots_while_streaming": server.beside_streams, "speaking": speaking, "waiting": waiting, "seconds_in_step": step,
-        "clip_codes": server.cx.clip_codes.unwrap_or(ClipMode::Exact.name()),
+        "slots": server.slots, "slots_while_streaming": server.beside_streams, "speaking": lines.speaking, "waiting": lines.waiting, "left": lines.left,
+        "seconds_in_step": step, "clip_codes": server.cx.clip_codes.unwrap_or(ClipMode::Exact.name()),
     })).into_response()
 }
 
@@ -420,9 +428,12 @@ async fn run<E: Engine, C: Clips, D: Decoder>(
     let (asks, from) = mpsc::channel();
     let (cx, counts) = (Arc::new(cx), Arc::new(Load::default()));
     let (ready, is_ready) = oneshot::channel();
+    // `Instant` is the system's clock, but a test can hold that of its runtime. Its threads have to be in the runtime.
+    let clock = tokio::runtime::Handle::current();
     std::thread::spawn({
         let (cx, alive) = (cx.clone(), Alive(counts.clone()));
         move || {
+            let _clock = clock.enter();
             let (engine, clips, decoder) = match load(&cx) {
                 Ok(parts) => parts,
                 Err(e) => return drop(ready.send(Err(e))),
@@ -435,11 +446,15 @@ async fn run<E: Engine, C: Clips, D: Decoder>(
     });
     is_ready.await.map_err(|_| "loading the engine ended in a panic")??;
     let at = listener.address().map_err(|e| e.to_string())?;
-    println!("fuego-drama3: listening on http://{at}");
+    let (endpoint, warning) = listener_start(at);
+    println!("fuego-drama3: listening on {endpoint}");
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
     let all_places = setup.slots + setup.queue;
     let server = Server {
         asks, cx, load: counts, slots: setup.slots, beside_streams: setup.beside_streams, places: Arc::new(Semaphore::new(all_places)), all_places, bodies: connection::room_for_bodies(),
-        parsers: Arc::new(Semaphore::new(PARSERS)), idle: listener.idle(), is_local: at.ip().is_loopback(),
+        parsers: Arc::new(Semaphore::new(PARSERS)), idle: listener.idle(), is_local: is_local(at.ip()),
     };
     axum::serve(listener, router(server).into_make_service_with_connect_info::<Conn>()).await.map_err(|e| e.to_string())
 }
@@ -550,55 +565,162 @@ pub fn joined_products(value: &str) -> Result<bool, String> {
 }
 
 #[derive(Debug)]
-struct Options { model_dir: String, codec_dir: String, bind: String, slots: usize, beside_streams: usize, queue: usize, max_seq: usize, voice_minutes: usize, bf16_encoder: Option<String>, joined: bool }
+pub struct Options { model_dir: String, codec_dir: String, bind: String, slots: usize, beside_streams: usize, queue: usize, max_seq: usize, voice_minutes: usize, bf16_encoder: Option<String>, joined: bool }
+
+fn check_bind(value: &str) -> Result<(), String> {
+    if value.parse::<SocketAddr>().is_ok() {
+        return Ok(());
+    }
+    if let Some((host, port)) = value.rsplit_once(':') {
+        let host = host.strip_suffix('.').unwrap_or(host);
+        let ipv4_like = host.bytes().filter(|&b| b == b'.').count() == 3
+            && host.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        if !ipv4_like
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+            })
+            && port.parse::<u16>().is_ok()
+        {
+            return Ok(());
+        }
+    }
+    Err("expected an IP address or hostname with a numeric port (bracket IPv6)".into())
+}
+
+const VALUE_OPTIONS: &[&str] = &[
+    "--model-dir", "--codec-dir", "--bf16-encoder", "--prompt-products", "--bind", "--slots",
+    "--slots-while-streaming", "--queue", "--max-seq", "--voice-minutes",
+];
+
+fn is_value_option(option: &str) -> bool {
+    VALUE_OPTIONS.iter().any(|known| *known == option)
+}
+
+fn unknown_option(option: &str, position: usize) -> String {
+    let name = option.split('=').next().unwrap_or_default();
+    if name != option && is_value_option(name) {
+        return format!("{name:?} takes its value as the next argument, without \"=\"");
+    }
+    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        format!("unknown option {name:?}")
+    } else {
+        format!("unknown option at argument {position}")
+    }
+}
 
 impl Options {
-    fn read(args: &[String]) -> Result<Self, String> {
+    pub fn read(args: &[String]) -> Result<Self, String> {
         let (mut model_dir, mut codec_dir, mut bf16_encoder, mut joined) = (None, None, None, false);
         let (mut bind, mut slots, mut beside_streams, mut queue, mut max_seq, mut voice_minutes) = ("127.0.0.1:8080".to_string(), MAX_LINES, BESIDE_STREAMS, 24, 4096, VOICE_MINUTES);
-        for pair in args.chunks(2) {
-            let [option, value] = pair else { return Err(format!("{} needs a value", pair[0])) };
-            let number = || value.parse::<usize>().map_err(|_| format!("{option} needs a number"));
+        let mut i = 0;
+        while i < args.len() {
+            let option = &args[i];
+            if !option.starts_with('-') {
+                return Err(format!("unexpected argument {} in serve", i + 2));
+            }
+            if !is_value_option(option) {
+                return Err(unknown_option(option, i + 2));
+            }
+            let value = args.get(i + 1).filter(|value| !value.starts_with("--"))
+                .ok_or_else(|| format!("missing value for {option:?}"))?;
+            if value.is_empty() {
+                return Err(format!("invalid value for {option:?}: expected a nonempty value"));
+            }
+            let number = || value.parse::<usize>().map_err(|_| format!("invalid value for {option:?}: expected an integer in range"));
             match option.as_str() {
                 "--model-dir" => model_dir = Some(value.clone()),
                 "--codec-dir" => codec_dir = Some(value.clone()),
                 "--bf16-encoder" => bf16_encoder = Some(value.clone()),
                 "--prompt-products" => joined = joined_products(value)?,
-                "--bind" => bind = value.clone(),
+                "--bind" => {
+                    check_bind(value).map_err(|e| format!("invalid value for {option:?}: {e}"))?;
+                    bind = value.clone();
+                }
                 "--slots" => slots = number()?,
                 "--slots-while-streaming" => beside_streams = number()?,
                 "--queue" => queue = number()?,
                 "--max-seq" => max_seq = number()?,
                 "--voice-minutes" => voice_minutes = number()?,
-                _ => return Err(format!("unknown option {option}")),
+                _ => unreachable!(),
             }
+            i += 2;
         }
         let (Some(model_dir), Some(codec_dir)) = (model_dir, codec_dir) else { return Err("needs --model-dir and --codec-dir".into()) };
         if !(1..=MAX_LINES).contains(&slots) || !(1..=MAX_LINES).contains(&beside_streams) || queue > 1024 || voice_minutes > 7 * 24 * 60 {
             return Err(format!("--slots and --slots-while-streaming must be 1 to {MAX_LINES}, --queue at most 1024 and --voice-minutes at most a week"));
         }
+        if max_seq == 0 {
+            return Err("invalid value for \"--max-seq\": expected a positive sequence length".into());
+        }
         Ok(Self { model_dir, codec_dir, bind, slots, beside_streams, queue, max_seq, voice_minutes, bf16_encoder, joined })
     }
 }
 
-/// `serve --model-dir DIR --codec-dir DIR [--bind 127.0.0.1:8080] [--slots 12] [--slots-while-streaming 4] [--queue 24] [--max-seq 4096] [--voice-minutes 15] [--bf16-encoder DIR] [--prompt-products per-piece]`
-pub fn serve(args: &[String]) -> Result<(), String> {
-    let Options { model_dir, codec_dir, bind, slots, beside_streams, queue, max_seq, voice_minutes, bf16_encoder, joined } = Options::read(args)?;
+pub fn help_requested(args: &[String]) -> bool {
+    let mut expects_value = false;
+    for arg in args {
+        if matches!(arg.as_str(), "-h" | "--help") || (arg == "help" && !expects_value) {
+            return true;
+        }
+        expects_value = (!expects_value || arg.starts_with("--")) && is_value_option(arg);
+    }
+    false
+}
+
+/// Help for `fuego-drama3 serve`.
+pub fn usage() -> &'static str {
+    "Usage: fuego-drama3 serve --model-dir DIR --codec-dir DIR [OPTIONS]\nOptions:\n  --model-dir DIR                 Model directory (required)\n  --codec-dir DIR                 Codec directory (required)\n  --bind HOST:PORT                HTTP listener address (default: 127.0.0.1:8080)\n  --slots N                       Lines that speak at once, 1 to 12 (default: 12)\n  --slots-while-streaming N       The same while one line streams, 1 to 12 (default: 4)\n  --queue N                       Requests that may wait, at most 1024 (default: 24)\n  --max-seq N                     Rows of one line, prompt and speech (default: 4096)\n  --voice-minutes N               Saved-voice lifetime, at most one week (default: 15)\n  --bf16-encoder DIR              Clip codes as SGLang-Omni gives them (default: the exact ones)\n  --prompt-products per-piece|joined\n                                  Prompt product mode (default: per-piece)\n  -h, --help, help                Show help\n"
+}
+
+fn listener_start(addr: SocketAddr) -> (String, Option<&'static str>) {
+    let loopback = addr.ip().to_canonical().is_loopback();
+    if loopback {
+        return (format!("http://{addr}"), None);
+    }
+    let port = addr.port();
+    let endpoint = if addr.ip().is_unspecified() {
+        format!("port {port} on all network interfaces")
+    } else {
+        format!("port {port} on one network interface (address not logged)")
+    };
+    (endpoint, Some("Warning: no login, no TLS, reachable from the network."))
+}
+
+/// Like `listener_start`, this names an address only if it is of this machine alone.
+fn not_bound(bind: &str, e: &std::io::Error) -> String {
+    let (host, port) = bind.rsplit_once(':').unwrap_or((bind, ""));
+    if host.eq_ignore_ascii_case("localhost") || bind.parse::<SocketAddr>().is_ok_and(|a| a.ip().to_canonical().is_loopback()) {
+        return format!("--bind {bind}: {e}");
+    }
+    format!("--bind, port {port} (address not logged): {e}")
+}
+
+/// Puts the option before an error in what it names.
+fn of(option: &str) -> impl Fn(String) -> String + '_ {
+    move |e| format!("{option}: {e}")
+}
+
+pub fn serve(options: Options) -> Result<(), String> {
+    let Options { model_dir, codec_dir, bind, slots, beside_streams, queue, max_seq, voice_minutes, bf16_encoder, joined } = options;
     // First, so that a missing part of the mode ends the start at once. Nothing falls back to the exact mode.
-    let mode = ClipMode::open(bf16_encoder.as_deref().map(std::path::Path::new))?;
+    let mode = ClipMode::open(bf16_encoder.as_deref().map(std::path::Path::new)).map_err(of("--bf16-encoder"))?;
     let clip_codes = (!mode.is_exact()).then(|| mode.name());
     let prompt_products = joined.then_some(JoinedPrompts::NAME);
-    let tokenizer = load_tokenizer(&model_dir)?;
+    // The model takes long to load, and the codec comes after it.
+    codec::is_in(&codec_dir).map_err(of("--codec-dir"))?;
+    let tokenizer = load_tokenizer(&model_dir).map_err(of("--model-dir"))?;
     let cx = Context {
-        semantic_begin: Drama3Config::load(&model_dir)?.semantic_begin, max_seq,
+        semantic_begin: Drama3Config::load(&model_dir).map_err(of("--model-dir"))?.semantic_begin, max_seq,
         encode: Box::new(move |s| Ok(tokenizer.encode(s, true).map_err(|e| format!("tokenize: {e}"))?.get_ids().to_vec())),
-        samples: Box::new({ let mode = mode.clone(); move |clip| mode.samples(clip) }), clip_codes, prompt_products,
+        samples: Box::new({ let mode = mode.clone(); move |clip| mode.samples(clip) }),
+        frames: Box::new({ let mode = mode.clone(); move |clip| mode.frames(clip) }), clip_codes, prompt_products,
     };
     println!("fuego-drama3: clip codes: {}", mode.name());
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     runtime.block_on(async {
         // Before the weights are read, so that a taken port fails at once.
-        let listener = Connections::bind(&bind, IDLE).await.map_err(|e| format!("--bind {bind}: {e}"))?;
+        let listener = Connections::bind(&bind, IDLE).await.map_err(|e| not_bound(&bind, &e))?;
         run(listener, Setup { slots, beside_streams, queue, keep_voices: Duration::from_secs(voice_minutes as u64 * 60), waits: worker::WAITS }, cx, move |cx| {
             let joined = joined.then(JoinedPrompts::prepare).transpose()?;
             let mut runner = Drama3Runner::load(&model_dir, max_seq)?;

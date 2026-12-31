@@ -142,6 +142,10 @@ Follow the [H3 Spark proof requirements](.github/spark-proofs/h3.md).
 
 Follow the [Drama 3 Spark proof requirements](.github/spark-proofs/drama3.md).
 
+### MAGI-2 isolated-crate proof
+
+Follow the [MAGI-2 Spark proof requirements](.github/spark-proofs/magi2.md).
+
 ## Repo Rules & Standards
 
 - **Never commit secrets, credentials, personal hostnames, or private LAN/tailnet IPs.** Keep all configs and examples generic (`10.0.0.11`, `/path/to/model`, `http://127.0.0.1:18080`).

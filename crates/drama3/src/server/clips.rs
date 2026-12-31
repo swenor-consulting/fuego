@@ -10,9 +10,10 @@ use fuego_drama3::codec::ClipSamples;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::Instant;
 
 /// Reads clips on a thread of its own, or a stand-in. `done` may be dropped if that thread ends.
 pub trait Clips: Send {

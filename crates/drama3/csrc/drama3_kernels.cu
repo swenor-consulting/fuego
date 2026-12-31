@@ -1676,4 +1676,11 @@ int fuego_launch_d3_lines_sample(
     return 0;
 }
 
+// Waits for what the stream still does, so that the memory it uses can be freed afterwards.
+int fuego_d3_stream_close(cudaStream_t s) {
+    const int rc = cudaStreamSynchronize(s);
+    const int closed = cudaStreamDestroy(s);
+    return rc != 0 ? rc : closed;
+}
+
 } // extern "C"

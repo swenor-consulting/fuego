@@ -1456,7 +1456,45 @@ def _mut_sampled_legacy_digest(f: FixtureEnv):
 
 
 def _mut_sampled_wrong_version(f: FixtureEnv):
-    f.speed_med_art["speed_protocol_version"] = 1
+    f.speed_med_art["speed_protocol_version"] = 2
+    f.speed_med_art["context_sweep"]["speed_protocol_version"] = 2
+    f.sync_all()
+
+
+def _mut_sampled_mixed_version(f: FixtureEnv):
+    f.speed_med_art["context_sweep"]["speed_protocol_version"] = 2
+    f.sync_all()
+
+
+def _mut_sampled_missing_context_receipt(f: FixtureEnv):
+    del f.speed_med_art["context_sweep"]["cache_salt_check"]
+    f.sync_all()
+
+
+def _mut_sampled_full_cache_receipt(f: FixtureEnv):
+    f.speed_med_art["cache_salt_check"]["rounds"][2]["same_salt"] = 256
+    f.sync_all()
+
+
+def _mut_sampled_extra_cache_round(f: FixtureEnv):
+    rounds = f.speed_med_art["cache_salt_check"]["rounds"]
+    rounds.append(copy.deepcopy(rounds[0]))
+    f.sync_all()
+
+
+def _mut_sampled_warm_concurrency(f: FixtureEnv):
+    trial = f.speed_med_art["concurrency"]["4"]["trials"][2]
+    trial.update(prompt_tokens=100, cached_prefix_tokens=70)
+    f.sync_all()
+
+
+def _mut_sampled_warm_workload(f: FixtureEnv):
+    f.speed_med_art["workloads"]["code_rust"]["timings"]["cached_prefix_tokens"] = 70
+    f.sync_all()
+
+
+def _mut_sampled_warm_turn1(f: FixtureEnv):
+    f.speed_med_art["prefix_cache"]["turn1_cached_tokens"] = 70
     f.sync_all()
 
 
@@ -2637,7 +2675,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        "prefill `prompt_tokens` calibration band (`target - 64 .. target + 256`), `cached_prefix_tokens` (`0`, or `0`/`68` Muse), `completion_tokens`/`finish_reason` bounds, `ttft_ms >= prefill_ms`, and `prefill_tps = 1000 * (prompt_tokens - cached_prefix_tokens) / prefill_ms`",
+        "prefill `prompt_tokens` calibration band (`target - 64 .. target + 256`), `cached_prefix_tokens` (`0`, with `68` also allowed on Muse for Thinking Off and version 2), `completion_tokens`/`finish_reason` bounds, `ttft_ms >= prefill_ms`, and `prefill_tps = 1000 * (prompt_tokens - cached_prefix_tokens) / prefill_ms`",
         [
             ("prefill prompt_tokens below target - 64", _mut_pf_pt_below_band, r"prefill\.512\.tokens out of calibrated range"),
             ("prefill prompt_tokens above target + 256", _mut_pf_pt_above_band, r"prefill\.512\.tokens out of calibrated range"),
@@ -2686,7 +2724,7 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         ],
     ),
     (
-        "`context_sweep` fresh `prompt_tokens` (`+/- 32`) and `cached_prefix_tokens` (`0`, or `0`/`68` Muse)",
+        "`context_sweep` fresh `prompt_tokens` (`+/- 32`) and `cached_prefix_tokens` (`0`, with `68` also allowed on Muse for Thinking Off and version 2)",
         [
             ("fresh prompt_tokens outside +/- 32", _mut_cs_fresh_pt_oob, r"fresh prompt_tokens 900 outside 1024\+/-32"),
             ("Muse fresh cached_prefix_tokens not 0/68", _mut_cs_fresh_cached_muse_bad, r"fresh cached_prefix_tokens must be 0 or 68"),
@@ -2719,7 +2757,14 @@ VALIDATE_CLAIM_CASES: list[tuple[str, list[tuple[str, object, str]]]] = [
         "sampled Stage 3 version, manifest decoding, exact per-trial seeds and non-negative `held_seconds` on both artifacts",
         [
             ("old speed digest cannot substitute for sampled evidence", _mut_sampled_legacy_digest, r"missing required keys .*speed_protocol_version"),
-            ("wrong speed protocol version", _mut_sampled_wrong_version, r"speed_protocol_version: must be 2"),
+            ("unpublished speed cannot use v2", _mut_sampled_wrong_version, r"speed_protocol_version: must be 3"),
+            ("context version cannot differ from speed", _mut_sampled_mixed_version, r"context_sweep.speed_protocol_version: must be 3"),
+            ("v3 refuses a warm workload", _mut_sampled_warm_workload, r"workloads\.code_rust: cold timings.cached_prefix_tokens"),
+            ("v3 refuses a warm first turn", _mut_sampled_warm_turn1, r"prefix_cache: cold turn1_cached_tokens"),
+            ("v3 requires the context preflight receipt", _mut_sampled_missing_context_receipt, r"context_sweep\.cache_salt_check: require"),
+            ("v3 requires the same-salt hit below the prompt length in every round", _mut_sampled_full_cache_receipt, r"speed\.cache_salt_check: round 3 requires"),
+            ("v3 requires exactly three preflight rounds", _mut_sampled_extra_cache_round, r"speed\.cache_salt_check: require exactly 3 rounds"),
+            ("v3 refuses a warm concurrency slot", _mut_sampled_warm_concurrency, r"concurrency\.4\.trials\[2\]: cold cached_prefix_tokens"),
             ("wrong temperature", _mut_sampled_wrong_temperature, r"decoding must match the pinned quality manifest"),
             ("wrong context top_p", _mut_sampled_wrong_top_p, r"context_sweep: decoding must match the pinned quality manifest"),
             ("wrong workload seed", _mut_sampled_wrong_seed, r"seed: must be 101"),
@@ -3009,7 +3054,7 @@ def _p_cs_timings_mode(tc: unittest.TestCase, tmp: Path):
     # Same mode_setup with different execution way (tp1-dflash2 then tp1-specsched) is accepted.
     ok_modes = iter(["tp1-dflash2", "tp1-specsched"])
     ok_n = [0]
-    def ok_sse(url, model, msgs, max_tokens=256, reasoning_effort="none", max_reasoning_tokens=None, allow_empty_completion=False):
+    def ok_sse(url, model, msgs, max_tokens=256, reasoning_effort="none", max_reasoning_tokens=None, allow_empty_completion=False, *, cache_salt=None):
         ok_n[0] += 1
         if ok_n[0] == 1 or allow_empty_completion:
             return {"prompt_tokens": 6, "cached_prefix_tokens": 0, "completion_tokens": 2, "reasoning_tokens": 0, "ttft_ms": 1.0, "decode_tps": 10.0, "total_ms": 2.0, "finish_reason": "stop", "mode": "tp1-specsched", "_text": "ok"}
@@ -3028,7 +3073,7 @@ def _p_cs_timings_mode(tc: unittest.TestCase, tmp: Path):
     ):
         call_n = [0]
         modes = iter(trial_modes)
-        def fake_sse(url, model, msgs, max_tokens=256, reasoning_effort="none", max_reasoning_tokens=None, allow_empty_completion=False, _m=modes, _n=call_n):
+        def fake_sse(url, model, msgs, max_tokens=256, reasoning_effort="none", max_reasoning_tokens=None, allow_empty_completion=False, *, cache_salt=None, _m=modes, _n=call_n):
             _n[0] += 1
             if _n[0] == 1 or allow_empty_completion:
                 return {"prompt_tokens": 6, "cached_prefix_tokens": 0, "completion_tokens": 2, "reasoning_tokens": 0, "ttft_ms": 1.0, "decode_tps": 10.0, "total_ms": 2.0, "finish_reason": "stop", "mode": "tp1-dflash2", "_text": "ok"}
@@ -4298,7 +4343,7 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
     ("both Stage 3 programs keep `temperature = 0.0` for Thinking Off and check `--reasoning-effort` against `/v1/models` `supported_reasoning_efforts` (stopping if missing, not a list, or effort not in it) and `--max-reasoning-tokens` (`1..16384`, forbidden for `none`)", _p_stage3_temp_and_effort_args),
     ('`bench/sse_reader.py` (used by both Stage 3 programs and through `muse_context_sweep.py` by Stage 4) accepts only streams matching this rule: stream = any number of TEXT events, then exactly one LAST event, then exactly one "data: [DONE]" event, then nothing. event = one "data:" line (removing at most one leading ASCII space) and one empty line behind it, with ":" comment lines (each followed by one empty line) allowed before and between events. Every JSON object has a closed set of keys (any missing or unknown key stops): TEXT = {id (non-empty str, equal in all events), object ("chat.completion.chunk"), model (requested model), choices ([choice])}. LAST = {id, object, model, choices ([choice]), usage, timings}. choice = {index (0), delta, finish_reason} (finish_reason is null in TEXT and "stop" or "length" in LAST). delta = exactly one of content or reasoning_content (str) in TEXT, and {} in LAST. usage = {prompt_tokens, completion_tokens, total_tokens, prompt_tokens_details ({cached_tokens}), completion_tokens_details ({reasoning_tokens})}. timings = the exact 13 fields of struct Timings (validated types, mode matching [a-z0-9-]{1,40} with setup tp<N> or ds1214-tp<N>-<topo>, non-negative values). If our server gets a new field one day, the reader changes in the same PR. Every line must be strict UTF-8 ending in LF or CRLF only (no unterminated lines, CR-only streams, or bare CR anywhere). Every JSON object must have no repeated keys at any depth and finite numbers only (no NaN, Infinity, or 1e309). Token counts come only as exact ints from usage with no fallback to timings, and LAST requires exact whole-number usage/timings consistency (usage.prompt_tokens == timings.prompt_tokens, usage.prompt_tokens_details.cached_tokens == timings.cached_prefix_tokens <= prompt_tokens, usage.total_tokens == prompt_tokens + completion_tokens + reasoning_tokens, completion_tokens + reasoning_tokens == timings.completion_tokens for ds1214-tp<N>-<topo>-... and <= timings.completion_tokens for tp<N>-... (any other timings.mode stops), with timings.completion_tokens <= max_tokens + max_reasoning_tokens (0 if not sent)). Measured requests require visible content except sampled cuts and short answers (unmeasured warm-up, reset, and calibration may end empty), reasoning_effort "none" forbids reasoning_content in delta and non-zero reasoning_tokens, and refusal errors (including HTTPError and http.client.HTTPException in the shared HTTP wrapper) never echo server text, keys, or values.', _p_sse_reader_contract),
     ("`timings.cached_prefix_tokens` is required in workloads, prefix probe Turn 2, and every context-sweep request", _p_cached_prefix_required),
-    ("`timings.prefill_ms` and cold `timings.cached_prefix_tokens` (`0`, or `0`/`68` for Muse) are required in every prefill request, recording `cached_prefix_tokens` and `prefill_tps = 1000 * (prompt_tokens - cached_prefix_tokens) / prefill_ms`", _p_prefill_ms_required),
+    ("`timings.prefill_ms` and cold `timings.cached_prefix_tokens` (`0`, with `68` also allowed on Muse for Thinking Off and version 2) are required in every prefill request, recording `cached_prefix_tokens` and `prefill_tps = 1000 * (prompt_tokens - cached_prefix_tokens) / prefill_ms`", _p_prefill_ms_required),
     ("Thinking On sends manifest decoding and fixed seeds, preserves cuts and short answers without retry, reports separate counts and excludes both from speed medians, keeps missing visible timing null, and records clock holds only between independent units", probe_sampled_speed),
     ("prefix probe Turn 2 sends the full Turn 1 answer", _p_prefix_full_turn2),
     ("`ds1214_head_to_head.py` enforces the `--conc-tokens` budget per request before summing and records it as `conc_tokens` (diagnostic budgets are allowed, publication requires `128` in `validate.py`)", _p_h2h_conc_tokens_recorded),

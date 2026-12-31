@@ -909,7 +909,7 @@ def read_sse_stream(raw_lines, **options):
         self.write("crates/kernels/old.cu", "one\ntwo\nthree\n")
         self.write("Cargo.lock", "locked\n")
         self.write("Cargo.toml", '[workspace]\nmembers = ["crates/engine", "crates/model", "crates/h3",'
-                   ' "crates/drama3", "crates/kernels", "crates/cuda-build", "crates/rdma"]\n')
+                   ' "crates/drama3", "crates/magi2", "crates/kernels", "crates/cuda-build", "crates/rdma"]\n')
         self.write("crates/engine/Cargo.toml", '[package]\nname = "fuego"\n[dependencies]\n'
                    'model = { path = "../model" }\nkernels = { path = "../kernels" }\nrdma = { path = "../rdma" }\n')
         self.write("crates/rdma/Cargo.toml", '[package]\nname = "rdma"\n')
@@ -920,12 +920,13 @@ def read_sse_stream(raw_lines, **options):
         self.write("crates/h3/Cargo.toml", '[package]\nname = "fuego-h3"\n')
         self.write("crates/h3/block.cu", "block\n")
         self.write("crates/drama3/Cargo.toml", '[package]\nname = "fuego-drama3"\n')
+        self.write("crates/magi2/Cargo.toml", '[package]\nname = "fuego-magi2"\n')
         for path in (
             "crates/model/src/tp.rs", "crates/model/src/muse.rs", "crates/model/src/dflash2.rs",
             "crates/model/src/engram.rs", "crates/engine/src/main.rs", "crates/engine/src/server.rs",
             "crates/engine/src/cli.rs", "crates/engine/src/saguaro.rs", "crates/engine/src/ds_server.rs",
             "crates/kernels/csrc/muse_v3_kv.cu", "crates/kernels/csrc/muse_ops.cu", "crates/kernels/src/lib.rs",
-            ".github/spark-proofs/h3.md", ".github/spark-proofs/drama3.md",
+            ".github/spark-proofs/h3.md", ".github/spark-proofs/drama3.md", ".github/spark-proofs/magi2.md",
         ):
             self.write(path, "fixture\n")
         self.write(".gitignore", "__pycache__/\n")
@@ -1440,6 +1441,11 @@ def read_sse_stream(raw_lines, **options):
         result = self.scope()
         self.assertEqual((result["required_profiles"], result["required_crate_proofs"]),
                          ([], [".github/spark-proofs/h3.md", ".github/spark-proofs/drama3.md"]))
+
+    def test_magi2_only_and_markdown(self):
+        self.change("crates/magi2/cuda/magi2_attention.cu")
+        self.change("docs/magi2.md")
+        self.assert_scope("magi2-only", [], ".github/spark-proofs/magi2.md")
 
     def test_h3_only_and_markdown_with_unrelated_server_build_dep(self):
         self.change("crates/h3/build.rs")

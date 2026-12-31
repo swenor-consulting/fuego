@@ -58,10 +58,9 @@ pub fn codebooks(frames: &[Frame]) -> Vec<Vec<i32>> {
 }
 
 /// A clip or an earlier take that the prompt holds: its transcript, and the codes file with its hash.
-/// Codes that came without a file have no name, and the hash is that of ten lists as compact JSON.
 pub struct Heard {
     pub text: String,
-    pub codes: Option<String>,
+    pub codes: String,
     pub sha256: String,
 }
 
@@ -71,24 +70,12 @@ pub enum Made {
     Alone,
     /// The model heard an earlier take of the same text.
     Redone,
-    /// Another line was speaking during one of its steps.
-    Together,
-    /// The sound was made piece by piece while the line was speaking, whoever spoke beside it.
-    Streamed,
 }
 
 impl Made {
     pub fn alone_or_redone(text: &str, earlier_takes: &[Heard]) -> Self {
         if earlier_takes.iter().any(|h| h.text == text) { Self::Redone } else { Self::Alone }
     }
-}
-
-#[derive(Clone, Copy)]
-pub enum VoiceState {
-    /// The whole prompt ran for this take.
-    Fresh,
-    /// The take continued from a saved reference turn.
-    Restored,
 }
 
 pub struct Take<'a> {
@@ -99,14 +86,7 @@ pub struct Take<'a> {
     pub params: &'a SamplerParams,
     pub frame_limit: usize,
     pub max_seq: usize,
-    /// How the clips became codes, if not by the exact encoder.
-    pub clip_codes: Option<&'static str>,
-    /// How the prompt was multiplied, if not in the usual way.
-    pub prompt_products: Option<&'static str>,
     pub made: Made,
-    pub voice_state: VoiceState,
-    /// The most lines that shared one of its steps, itself included.
-    pub largest_batch: usize,
     pub frames: &'a [Frame],
     /// The model chose the end token; otherwise the frame limit ended the take.
     pub ended: bool,
@@ -122,21 +102,18 @@ impl Take<'_> {
         let heard = |parts: &[Heard]| parts.iter().map(|p| json!({"text": p.text, "codes": p.codes, "sha256": p.sha256})).collect::<Vec<_>>();
         let (p, greedy) = (self.params, self.params.greedy != 0);
         let mut record = json!({
-            "format": "fuego-drama3-take", "format_version": 1, "engine": engine_with(self.prompt_products), "model": MODEL, "model_revision": REVISION,
+            "format": "fuego-drama3-take", "format_version": 1, "engine": engine(), "model": MODEL, "model_revision": REVISION,
             "text": self.text, "references": heard(self.references), "earlier_takes": heard(self.earlier_takes),
-            "made": match self.made { Made::Alone => "alone", Made::Redone => "redone", Made::Together => "together", Made::Streamed => "streamed" },
+            "made": match self.made { Made::Alone => "alone", Made::Redone => "redone" },
             "seed": p.seed, "greedy": greedy, "temperature": p.temperature, "top_p": p.top_p,
             "top_k": (p.top_k != i32::MAX).then_some(p.top_k), "code_top_k": p.top_k.min(CODE_TOP_K),
             "repeat_rule": (!greedy).then(|| json!({"window": RAS_WINDOW, "temperature": RAS_TEMPERATURE, "top_p": RAS_TOP_P, "top_k": RAS_TOP_K})),
             "frame_limit": self.frame_limit, "max_seq": self.max_seq, "sample_rate": crate::codec::SAMPLE_RATE,
-            "voice_state": match self.voice_state { VoiceState::Fresh => "fresh", VoiceState::Restored => "restored" },
-            "largest_batch": self.largest_batch,
+            // `drama3` runs the whole prompt for each take, and no line beside it.
+            "voice_state": "fresh", "largest_batch": 1,
             "finish_reason": if self.ended { "stop" } else { "length" },
             "prompt": self.prompt.rows, "frames": self.frames, "codes": codebooks(self.frames),
         });
-        if let Some(mode) = self.clip_codes {
-            record["clip_codes"] = json!(mode);
-        }
         let limited = limited_codes(self.frames);
         if limited > 0 {
             record["limited_codes"] = json!(limited);
@@ -154,7 +131,7 @@ mod tests {
     }
 
     fn heard(text: &str, codes: &str) -> Heard {
-        Heard { text: text.into(), codes: Some(codes.into()), sha256: sha256(codes.as_bytes()) }
+        Heard { text: text.into(), codes: codes.into(), sha256: sha256(codes.as_bytes()) }
     }
 
     #[test]
@@ -162,17 +139,15 @@ mod tests {
         let prompt = Prompt { reference_rows: 1, rows: vec![row(0), row(100)] };
         let (clip, params, frames) = ([heard("Clip.", "a.json")], SamplerParams::with_seed(u64::MAX), [row(200), row(300)]);
         let take = Take {
-            text: "[calm] Hi.", references: &clip, earlier_takes: &[], prompt: &prompt, params: &params, frame_limit: 50, max_seq: 150, clip_codes: None, prompt_products: None,
-            made: Made::Alone, voice_state: VoiceState::Fresh, largest_batch: 1, frames: &frames, ended: true,
+            text: "[calm] Hi.", references: &clip, earlier_takes: &[], prompt: &prompt, params: &params, frame_limit: 50, max_seq: 150,
+            made: Made::Alone, frames: &frames, ended: true,
         };
         let d = take.record();
-        assert!(d.get("clip_codes").is_none(), "the exact mode's record stays as it was");
-        assert!(d["engine"].get("prompt_products").is_none(), "and that of the usual products");
         for (key, want) in [
             ("model", json!("fishaudio/drama-3")), ("model_revision", json!(REVISION)), ("text", json!("[calm] Hi.")), ("made", json!("alone")), ("seed", json!(u64::MAX)), ("greedy", json!(false)),
             ("temperature", json!(1.0)), ("top_p", json!(0.9)), ("top_k", Value::Null), ("code_top_k", json!(30)),
             ("repeat_rule", json!({"window": 16, "temperature": 1.0, "top_p": 0.95, "top_k": 30})),
-            ("frame_limit", json!(50)), ("max_seq", json!(150)), ("sample_rate", json!(44100)), ("voice_state", json!("fresh")),
+            ("frame_limit", json!(50)), ("max_seq", json!(150)), ("sample_rate", json!(44100)), ("voice_state", json!("fresh")), ("largest_batch", json!(1)),
             ("finish_reason", json!("stop")), ("references", json!([{"text": "Clip.", "codes": "a.json", "sha256": sha256(b"a.json")}])),
             ("prompt", json!([row(0), row(100)])), ("frames", json!([row(200), row(300)])),
         ] {
@@ -189,10 +164,9 @@ mod tests {
 
         let greedy = SamplerParams { top_k: 5, ..SamplerParams::greedy() };
         let again = [heard("Another line.", "b.json"), heard("[calm] Hi.", "line01.json")];
-        let d = Take { params: &greedy, earlier_takes: &again, made: Made::Redone, ended: false, clip_codes: Some("other"), prompt_products: Some("joined"), ..take }.record();
-        assert_eq!(d["engine"]["prompt_products"], "joined");
+        let d = Take { params: &greedy, earlier_takes: &again, made: Made::Redone, ended: false, ..take }.record();
         for (key, want) in [
-            ("made", json!("redone")), ("clip_codes", json!("other")), ("finish_reason", json!("length")),
+            ("made", json!("redone")), ("finish_reason", json!("length")),
             ("top_k", json!(5)), ("code_top_k", json!(5)), ("repeat_rule", Value::Null),
         ] {
             assert_eq!(d[key], want, "{key}");

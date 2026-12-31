@@ -49,17 +49,19 @@ v1.6 pins the exact bytes of all four existing JSONL files under each suite's `q
 
 ## Local Stage 3 speed, protocol v1.1
 
-Thinking Off retains the greedy format and existing checks. This includes the historical `deep4-ring` artifact, which has no effort field. No local Thinking On speed artifact was committed under the previous protocol, so there is no grandfathered Thinking On digest. Cloud and Stage 4 artifacts do not use this version.
+Thinking Off retains the greedy format and existing checks. This includes the historical `deep4-ring` artifact, which has no effort field. Cloud and Stage 4 artifacts do not use this version.
 
-A local sampled `speed.json` and its embedded `context_sweep` each carry integer `speed_protocol_version: 2` and `decoding: {"temperature": 1.0, "top_p": 0.95}` (validated against the pinned quality manifest for the effort). Each stage also records its own `avoid` (comma-separated recurring UTC `MM:SS-MM:SS` dashboard windows, including windows that wrap), integer `longest_unit_s`, and finite non-negative `held_seconds` (clock waiting outside measured units, zero if there was none). Thinking Off has none of these clock fields. Keep all existing fields and add:
+A new local sampled `speed.json` and its embedded `context_sweep` each carry integer `speed_protocol_version: 3` and `decoding: {"temperature": 1.0, "top_p": 0.95}` (validated against the pinned quality manifest for the effort). The three published version 2 speed files remain valid at their pinned digests. Version 3 requires cold workloads, prefill, first prefix turn (`prefix_cache.turn1_cached_tokens`), fresh context and concurrency slots to report exactly zero cached tokens on either model. Each stage also records its own `avoid` (comma-separated recurring UTC `MM:SS-MM:SS` dashboard windows, including windows that wrap), integer `longest_unit_s`, and finite non-negative `held_seconds` (clock waiting outside measured units, zero if there was none). Thinking Off has none of these clock fields. Keep all existing fields and add:
 
 | Object | Sampled evidence |
 | --- | --- |
 | `workloads.<name>` | `seed`, `generated_tokens`, `cut` |
 | `prefill.<size>` | `seed`, `generated_tokens`, `cut`, `reasoning_tokens`, `total_ms`, `decode_tps` |
 | `prefix_cache` | `turn1_` and `turn2_` versions of `seed`, `generated_tokens`, `cut`, `total_ms`, `decode_tps` |
-| `concurrency.<users>.trials[]` | Ordered by zero-based slot. Each row has `seed`, `generated_tokens`, `cut`, `prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `finish_reason`, `ttft_ms`, `total_ms`, `decode_tps`. |
+| `concurrency.<users>.trials[]` | Ordered by zero-based slot. Each row has `seed`, `generated_tokens`, `cut`, `prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `finish_reason`, `ttft_ms`, `total_ms`, `decode_tps`, and in v3, `cached_prefix_tokens` (zero). |
 | `context_sweep.sizes.<size>.{fresh,followup}[]` | `seed`, `generated_tokens`, `cut` on each existing trial record. Each arm has three trials in repeat order. |
+
+Only v3 requires a `cache_salt_check` on both `speed.json` and its embedded `context_sweep`: each reports exactly three `rounds` of integer `prompt_tokens`, `first`, `same_salt` and `different_salt`, with `first` and `different_salt` zero and `68 < same_salt < prompt_tokens`. The receipt records the early check for a server that ignores salts; it does not prove exclusive access or replace the recorded cache count required for every cold workload, prefill, first prefix turn, fresh context or concurrency request.
 
 Every sampled trial has integer Unix UTC millisecond `start_utc_ms` and `end_utc_ms` (prefix adds the corresponding `turn1_` or `turn2_` prefix). The validator requires an ordered interval at most `longest_unit_s` long, with no contact, including at the boundary, between the interval expanded by five seconds at each end and any window in that stage's `avoid`. A producer that detects a violation preserves a partial diagnostic with a `void` object (reason, offending seed and UTC stamps, and all attempted counted intervals keyed by seed) and exits 3; that file is never accepted as public evidence.
 

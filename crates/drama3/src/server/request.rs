@@ -3,11 +3,12 @@
 use super::ApiError;
 use axum::http::StatusCode;
 use crate::commands::frame_limit;
-use fuego_drama3::codec::{self, frame_codes, ClipSamples, read_wav, FRAME_SAMPLES, MAX_FRAMES, SAMPLE_RATE};
+use fuego_drama3::codec::{self, frame_codes, ClipSamples, read_wav, MAX_FRAMES};
 use fuego_drama3::{build_prompt, SamplerParams, SpokenPart, NUM_CODEBOOKS};
 use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
+use std::fmt::{self, Display, Write};
 use std::sync::Arc;
 
 /// Clips of one voice.
@@ -29,12 +30,16 @@ pub type Encode = Box<dyn Fn(&str) -> Result<Vec<u32>, String> + Send + Sync>;
 /// Makes the samples of a clip, in the way of the encoder that will read them. An error is the client's.
 pub type Samples = Box<dyn Fn(&codec::Clip) -> Result<ClipSamples, String> + Send + Sync>;
 
+/// The number of frames that such samples have, without making them.
+pub type Frames = Box<dyn Fn(&codec::Clip) -> usize + Send + Sync>;
+
 /// What is needed to build a prompt and to know whether it fits.
 pub struct Context {
     pub semantic_begin: i32,
     pub encode: Encode,
     pub max_seq: usize,
     pub samples: Samples,
+    pub frames: Frames,
     /// Name of the way in which clips become codes, unless it is the exact one.
     pub clip_codes: Option<&'static str>,
     /// Name of the products that read the prompts, unless they are the usual ones.
@@ -165,14 +170,29 @@ struct Reference {
     audio: Option<serde::de::IgnoredAny>,
 }
 
-fn bad(message: impl Into<String>) -> ApiError {
-    // It may quote the request.
-    let mut message = message.into();
-    if let Some((end, _)) = message.char_indices().nth(400) {
-        message.truncate(end);
-        message.push_str(" ...");
+/// Keeps the first characters of a text and takes no memory for the rest.
+struct Begin { text: String, left: usize }
+
+impl Write for Begin {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if let Some((end, _)) = s.char_indices().nth(self.left) {
+            self.text.push_str(&s[..end]);
+            self.left = 0;
+            return Err(fmt::Error);
+        }
+        self.text.push_str(s);
+        self.left -= s.chars().count();
+        Ok(())
     }
-    ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", message)
+}
+
+fn bad(message: impl Display) -> ApiError {
+    // It may quote the request.
+    let mut begin = Begin { text: String::new(), left: 400 };
+    if write!(begin, "{message}").is_err() {
+        begin.text.push_str(" ...");
+    }
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", begin.text)
 }
 
 /// `Ok` if the field is missing or has one of `values`.
@@ -244,8 +264,8 @@ impl Texts {
         Ok(prompt.rows.len() - self.spoken.len())
     }
 
-    /// Reads the clips. `fits` gets the number of their frames before the work of resampling them.
-    fn read(self, at: &str, cx: &Context, fits: impl FnOnce(usize) -> Result<(), ApiError>) -> Result<Voice, ApiError> {
+    /// Reads the clips.
+    fn read(self, at: &str, cx: &Context) -> Result<RawVoice, ApiError> {
         let mut hash = cx.voice_hash();
         let mut clips = Vec::new();
         for (i, (r, part)) in self.references.into_iter().zip(self.spoken).enumerate() {
@@ -258,17 +278,21 @@ impl Texts {
             }
             clips.push((clip, part.transcript));
         }
-        let frames = clips.iter().map(|(c, _)| {
-            let samples = (c.samples.len() / c.channels * SAMPLE_RATE as usize).div_ceil(c.rate as usize);
-            // SGLang's way may make one sample more.
-            (samples + cx.clip_codes.is_some() as usize).div_ceil(FRAME_SAMPLES)
-        }).sum();
-        fits(frames)?;
-        let clips = clips.into_iter().enumerate().map(|(i, (c, transcript))| {
+        Ok(RawVoice { frames: clips.iter().map(|(c, _)| (cx.frames)(c)).sum(), clips, key: hash.finalize().into() })
+    }
+}
+
+/// A voice whose clips were read, with the number of their frames. The work of resampling them comes after the
+/// check that the lines fit.
+struct RawVoice { clips: Vec<(codec::Clip, String)>, frames: usize, key: VoiceKey }
+
+impl RawVoice {
+    fn resample(self, at: &str, cx: &Context) -> Result<Voice, ApiError> {
+        let clips = self.clips.into_iter().enumerate().map(|(i, (c, transcript))| {
             let samples = (cx.samples)(&c).map_err(|e| bad(format!("{at}references.{i}: {e}")))?;
             Ok(Clip { samples, transcript })
         }).collect::<Result<_, ApiError>>()?;
-        Ok(Voice { clips: Arc::new(clips), key: hash.finalize().into() })
+        Ok(Voice { clips: Arc::new(clips), key: self.key })
     }
 }
 
@@ -300,8 +324,9 @@ fn sampler(seed: Option<u64>, temperature: Option<f64>, top_p: Option<f64>, top_
     Ok(params)
 }
 
-/// Reads the JSON of a request. Only a clip may be a long string: an error quotes a value that does not belong
-/// where it is, which could take many times the memory of the request.
+/// Reads the JSON of a request. Only the value of a field `data` may be a long string, and no error quotes that one.
+/// An error quotes any other value that does not belong where it is, and the name of an unknown field, which could
+/// take many times the memory of the request.
 fn json<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, ApiError> {
     let (mut at, mut last) = (0, &body[..0]);
     while let Some(start) = body[at..].iter().position(|&b| b == b'"').map(|n| at + n + 1) {
@@ -310,13 +335,16 @@ fn json<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, ApiError> {
             end += if body[end] == b'\\' { 2 } else { 1 };
         }
         let end = end.min(body.len());
+        let is_data = last == b"data" && body[at..start - 1].trim_ascii() == b":";
         // An escape has up to six bytes for one.
-        if end - start > 6 * MAX_TEXT_BYTES && last != b"data" {
+        if end - start > 6 * MAX_TEXT_BYTES && !is_data {
             return Err(bad(format!("a text may have at most {MAX_TEXT_BYTES} bytes")));
         }
         (at, last) = ((end + 1).min(body.len()), &body[start..end]);
     }
-    serde_json::from_slice(body).map_err(|e| bad(e.to_string()))
+    // serde_json still writes its own text before `bad` cuts it: below 4.8 MB for one error, for at most 4 requests at a
+    // time (`PARSERS`).
+    serde_json::from_slice(body).map_err(bad)
 }
 
 pub fn parse(body: &[u8], cx: &Context) -> Result<(Line, Delivery), ApiError> {
@@ -338,11 +366,10 @@ pub fn parse(body: &[u8], cx: &Context) -> Result<(Line, Delivery), ApiError> {
     // All texts first: they cost nothing, clips do.
     let texts = Texts::check(b.references.map_or_else(Vec::new, |r| r.0), "")?;
     let rows = texts.rows(&b.input.0, &[], cx)?;
-    let mut limit = frame_limit(b.max_new_tokens, rows, cx.max_seq).map_err(bad)?;
-    let voice = texts.read("", cx, |frames| {
-        limit = frame_limit(b.max_new_tokens, rows + frames, cx.max_seq).map_err(bad)?;
-        Ok(())
-    })?;
+    frame_limit(b.max_new_tokens, rows, cx.max_seq).map_err(bad)?;
+    let raw = texts.read("", cx)?;
+    let limit = frame_limit(b.max_new_tokens, rows + raw.frames, cx.max_seq).map_err(bad)?;
+    let voice = raw.resample("", cx)?;
     Ok((Line { text: b.input.0, clips: voice.clips, voice: voice.key, earlier: Vec::new(), params, limit }, delivery))
 }
 
@@ -389,6 +416,8 @@ pub enum Cutting {
 }
 
 /// Every line is a request of its own to the engine, so that no line takes the voice of another character.
+/// The lines are checked twice: all without the clips of their characters, and then, in order again, with them.
+/// So a line that is too long without its clips is named even if one before it does not fit with them.
 /// `places` is asked for the number of lines before any clip is read: clips are what a line needs memory for.
 pub fn parse_scene(body: &[u8], cx: &Context, places: impl FnOnce(usize) -> Result<(), ApiError>) -> Result<(Vec<Line>, Cutting), ApiError> {
     let b: SceneBody = json(body)?;
@@ -437,18 +466,19 @@ pub fn parse_scene(body: &[u8], cx: &Context, places: impl FnOnce(usize) -> Resu
         lines.push((who, l.input.0, earlier, sampler(l.seed, b.temperature, b.top_p, b.top_k)?, rows));
     }
     places(lines.len())?;
-    let mut limits = vec![0; lines.len()];
-    let voices = texts.into_iter().enumerate().map(|(who, t)| {
+    let raw = texts.into_iter().enumerate().map(|(who, t)| {
         // The clips of a character without a line are not looked at.
         if lines.iter().all(|l| l.0 != who) {
             return Ok(None);
         }
-        t.read(&format!("characters.{who}."), cx, |frames| {
-            for (i, l) in lines.iter().enumerate().filter(|(_, l)| l.0 == who) {
-                limits[i] = frame_limit(b.max_new_tokens, l.4 + frames, cx.max_seq).map_err(|e| bad(format!("lines.{i}: {e}")))?;
-            }
-            Ok(())
-        }).map(Some)
+        t.read(&format!("characters.{who}."), cx).map(Some)
+    }).collect::<Result<Vec<_>, ApiError>>()?;
+    let limits = lines.iter().enumerate().map(|(i, l)| {
+        let frames = raw[l.0].as_ref().expect("this character has a line").frames;
+        frame_limit(b.max_new_tokens, l.4 + frames, cx.max_seq).map_err(|e| bad(format!("lines.{i}: {e}")))
+    }).collect::<Result<Vec<_>, ApiError>>()?;
+    let voices = raw.into_iter().enumerate().map(|(who, r)| {
+        r.map(|r| r.resample(&format!("characters.{who}."), cx)).transpose()
     }).collect::<Result<Vec<_>, ApiError>>()?;
     let lines = lines.into_iter().zip(limits).map(|((who, text, earlier, params, _), limit)| {
         let voice = voices[who].clone().expect("this character has a line");

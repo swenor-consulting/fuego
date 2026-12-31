@@ -1,0 +1,26 @@
+[
+  {
+    "server_ip": "EDGE_0_1_SERVER_IPV4",
+    "port": 19201,
+    "even": [{"device": "RANK_0_1_FIRST_RAIL", "gid": 3}, {"device": "RANK_0_1_SECOND_RAIL", "gid": 3}],
+    "odd": [{"device": "RANK_1_0_FIRST_RAIL", "gid": 3}, {"device": "RANK_1_0_SECOND_RAIL", "gid": 3}]
+  },
+  {
+    "server_ip": "EDGE_1_2_SERVER_IPV4",
+    "port": 19202,
+    "even": [{"device": "RANK_2_1_FIRST_RAIL", "gid": 3}, {"device": "RANK_2_1_SECOND_RAIL", "gid": 3}],
+    "odd": [{"device": "RANK_1_2_FIRST_RAIL", "gid": 3}, {"device": "RANK_1_2_SECOND_RAIL", "gid": 3}]
+  },
+  {
+    "server_ip": "EDGE_2_3_SERVER_IPV4",
+    "port": 19203,
+    "even": [{"device": "RANK_2_3_FIRST_RAIL", "gid": 3}, {"device": "RANK_2_3_SECOND_RAIL", "gid": 3}],
+    "odd": [{"device": "RANK_3_2_FIRST_RAIL", "gid": 3}, {"device": "RANK_3_2_SECOND_RAIL", "gid": 3}]
+  },
+  {
+    "server_ip": "EDGE_3_0_SERVER_IPV4",
+    "port": 19204,
+    "even": [{"device": "RANK_0_3_FIRST_RAIL", "gid": 3}, {"device": "RANK_0_3_SECOND_RAIL", "gid": 3}],
+    "odd": [{"device": "RANK_3_0_FIRST_RAIL", "gid": 3}, {"device": "RANK_3_0_SECOND_RAIL", "gid": 3}]
+  }
+]
