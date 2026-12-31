@@ -148,7 +148,8 @@ pub struct Load {
 pub struct Lines {
     pub speaking: usize,
     pub waiting: usize,
-    /// All that were dropped while they spoke, before the step that ends them, because nobody waited for them any more.
+    /// All that were dropped after they had got a place to speak, also while their prompt was still read, and before the
+    /// step that ends them, because nobody waited for them any more.
     pub left: u32,
 }
 

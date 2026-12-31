@@ -810,6 +810,15 @@ fn every_line_of_a_scene_that_speaks_when_its_request_ends_is_counted() {
     // The first error ends the other lines, and the client has its answer.
     assert_eq!(post_scene(&h, &scene(&["A long one", "fault"])).status, 500);
     assert_eq!(left_when_idle(&h), 3, "the one that failed ended by itself");
+    // The same if a line is cut. All lines of a scene have the same limit, but a long text leaves less room for frames.
+    let room = |text: &str| request::parse_scene(scene(&[text]).to_string().as_bytes(), &context(&Arc::default()), |_| Ok(())).unwrap().0[0].limit;
+    let text = format!("A long one{}", "x".repeat(2000));
+    let text = format!("{text}{}", "x".repeat(room(&text) - 5));
+    assert_eq!(room(&text), 5);
+    let cut = post_scene(&h, &scene(&["A long one", &text]));
+    assert_eq!((cut.status, cut.code().as_str()), (422, "cut"));
+    assert!(cut.message().starts_with("lines.1: "), "{}", cut.message());
+    assert_eq!(left_when_idle(&h), 4, "the one that was cut ended by itself");
 }
 
 #[test]

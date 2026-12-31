@@ -1,6 +1,6 @@
 //! Voice clips to codes on a thread and CUDA stream of their own, beside the engine and the decoder.
 
-use super::{bf16::{Bf16Encoder, SglangSamples}, encoder::Encoder, Clip, open, ops, FRAME_SAMPLES, MAX_CLIP_SECONDS, SAMPLE_RATE};
+use super::{bf16::{Bf16Encoder, SglangSamples}, encoder::Encoder, Clip, CodecFile, ops, FRAME_SAMPLES, MAX_CLIP_SECONDS, SAMPLE_RATE};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -90,12 +90,16 @@ impl ClipEncoder {
     /// `MAX_CLIP_SECONDS`. A longer one takes more memory once, for which the engine may have to wait.
     /// If anything the mode needs is missing or of another version, this fails; it never takes the other mode.
     pub fn start(path: &str, mode: &ClipMode) -> Result<Self, String> {
+        Self::start_with(&CodecFile::open(path)?, mode)
+    }
+
+    pub fn start_with(file: &CodecFile, mode: &ClipMode) -> Result<Self, String> {
         let gpu = ops::Gpu::new()?;
         if let ClipMode::Sglang(samples) = mode {
-            let mut encoder = Bf16Encoder::load(&open(path)?, samples.dir(), gpu)?;
+            let mut encoder = Bf16Encoder::load(&file.0, samples.dir(), gpu)?;
             return Self::run(true, move |samples| encoder.encode(samples));
         }
-        let mut encoder = Encoder::load(&open(path)?)?;
+        let mut encoder = Encoder::load(&file.0)?;
         encoder.reserve(&gpu, (MAX_CLIP_SECONDS * SAMPLE_RATE as usize).div_ceil(FRAME_SAMPLES))?;
         gpu.wait()?;
         Self::run(false, move |samples| encoder.encode(&gpu, samples, &mut None))

@@ -15,9 +15,10 @@ pub use decoder::WINDOW as DECODER_WINDOW;
 pub use ops::MAX_STREAMS;
 pub use stream::StreamState;
 
-use crate::files::{check, check_size, Listed};
+use crate::files::{check, Listed};
 use fuego_model::safetensors::SafetensorsStore;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub const SAMPLE_RATE: u32 = 44_100;
 pub const FRAME_SAMPLES: usize = 2048;
@@ -37,19 +38,26 @@ fn or_convert(e: String) -> String {
     format!("{e}; write it from codec.pth with {CONVERTER}")
 }
 
-/// Whether the codec's file is in a directory, with its size. Loading also checks its content, which takes longer.
-pub fn is_in(path: &str) -> Result<(), String> {
-    check_size(&std::path::Path::new(path).join(FILE.name), &FILE).map_err(or_convert)
-}
+/// The codec's file, open and with its content checked. The check reads all of it, so a program that needs more than one
+/// part of the codec does it once, and one that also needs the model does it before it reads those weights, which takes longer.
+#[derive(Clone)]
+pub struct CodecFile(Arc<SafetensorsStore>);
 
-fn open(path: &str) -> Result<SafetensorsStore, String> {
-    check(std::path::Path::new(path), &[FILE]).map_err(or_convert)?;
-    SafetensorsStore::open(path)
+impl CodecFile {
+    /// `path` is the directory written by `crates/drama3/scripts/drama3_codec_to_safetensors.py`.
+    pub fn open(path: &str) -> Result<Self, String> {
+        Self::open_as(path, FILE)
+    }
+
+    fn open_as(path: &str, file: Listed) -> Result<Self, String> {
+        check(std::path::Path::new(path), &[file]).map_err(or_convert)?;
+        SafetensorsStore::open(path).map(|store| Self(Arc::new(store)))
+    }
 }
 
 pub struct Codec {
     gpu: ops::Gpu,
-    store: SafetensorsStore,
+    file: CodecFile,
     decoder: decoder::Decoder,
     /// Loaded by the first `encode`: it takes about as much memory as the decoder.
     encoder: Option<encoder::Encoder>,
@@ -61,19 +69,22 @@ pub struct Codec {
 impl Codec {
     /// `path` is the directory written by `crates/drama3/scripts/drama3_codec_to_safetensors.py`.
     pub fn load(path: &str) -> Result<Self, String> {
-        Self::load_as(path, ops::Precision::F16)
+        Self::of(CodecFile::open(path)?)
+    }
+
+    pub fn of(file: CodecFile) -> Result<Self, String> {
+        Self::load_as(file, ops::Precision::F16)
     }
 
     /// With the decoder's convolution stack in float32 instead of FP16: slower, for comparison runs.
     pub fn load_float32(path: &str) -> Result<Self, String> {
-        Self::load_as(path, ops::Precision::F32)
+        Self::load_as(CodecFile::open(path)?, ops::Precision::F32)
     }
 
-    fn load_as(path: &str, precision: ops::Precision) -> Result<Self, String> {
-        let store = open(path)?;
+    fn load_as(file: CodecFile, precision: ops::Precision) -> Result<Self, String> {
         let gpu = ops::Gpu::new()?;
-        let decoder = decoder::Decoder::load(&gpu, &store, precision)?;
-        Ok(Self { gpu, decoder, encoder: None, store, trace: None })
+        let decoder = decoder::Decoder::load(&gpu, &file.0, precision)?;
+        Ok(Self { gpu, decoder, encoder: None, file, trace: None })
     }
 
     /// `frames.len() * FRAME_SAMPLES` samples in [-1, 1]. Every call starts from silence. As in the
@@ -124,7 +135,7 @@ impl Codec {
     /// Codes of mono samples at `SAMPLE_RATE`, one row per started frame.
     pub fn encode(&mut self, samples: &[f32]) -> Result<Vec<[u16; 10]>, String> {
         if self.encoder.is_none() {
-            self.encoder = Some(encoder::Encoder::load(&self.store)?);
+            self.encoder = Some(encoder::Encoder::load(&self.file.0)?);
         }
         self.encoder.as_mut().unwrap().encode(&self.gpu, samples, &mut self.trace)
     }
@@ -187,12 +198,14 @@ mod tests {
     fn a_missing_or_other_file_is_refused_with_the_converter_named() {
         let dir = std::env::temp_dir().join(format!("fuego-codec-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let refused = || open(dir.to_str().unwrap()).err().unwrap();
+        let refused = || CodecFile::open(dir.to_str().unwrap()).err().unwrap();
         let missing = refused();
         std::fs::write(dir.join("model.safetensors"), "something else").unwrap();
         let other = refused();
+        let content = CodecFile::open_as(dir.to_str().unwrap(), Listed { size: 14, ..FILE }).err().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(other.contains("found 14 bytes"), "{other}");
+        assert!(content.contains("found SHA-256 ") && content.contains(CONVERTER), "{content}");
         for error in [missing, other] {
             for want in ["model.safetensors: ", "expected 1568793652 bytes", SHA256, crate::files::REVISION, CONVERTER] {
                 assert!(error.contains(want), "{want} is not in {error}");
