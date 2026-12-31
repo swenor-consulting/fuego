@@ -95,10 +95,7 @@ impl ProjectionDispatch {
     }
 
     fn report(self, layers: &[LayerWeights], sizes: [usize; NUM_MODALITY]) -> String {
-        if !self.fp8 {
-            return "grouped projections: FP8 disabled".into();
-        }
-        let mut counts = BTreeMap::<(&str, &str), (usize, usize)>::new();
+        let mut counts = BTreeMap::<(&str, &str), [usize; 3]>::new();
         let all = [("all", sizes.into_iter().sum())];
         let by_mod = [("video", sizes[0]), ("audio", sizes[1]), ("text", sizes[2])];
         let mut add = |name: &'static str, w: W4Tensor, num_mod| {
@@ -107,9 +104,12 @@ impl ProjectionDispatch {
                 if rows == 0 {
                     continue;
                 }
-                let (fp8, total) = counts.entry((name, modality)).or_default();
-                *fp8 += usize::from(self.kernel(rows, w.n / num_mod, w.k) == ProjectionKernel::Fp8);
-                *total += 1;
+                let [fp8, fused, bf16] = counts.entry((name, modality)).or_default();
+                match self.kernel(rows, w.n / num_mod, w.k) {
+                    ProjectionKernel::Fp8 => *fp8 += 1,
+                    ProjectionKernel::FusedW4A16 => *fused += 1,
+                    ProjectionKernel::UnpackedBf16 => *bf16 += 1,
+                }
             }
         };
         for layer in layers {
@@ -135,9 +135,9 @@ impl ProjectionDispatch {
                 }
             }
         }
-        let mut report = String::from("grouped projections selected FP8 (fp8/total layers by slice):");
-        for ((name, modality), (fp8, total)) in counts {
-            let _ = write!(report, " {name}[{modality}]={fp8}/{total}");
+        let mut report = String::from("grouped projection kernels (fp8/fused_w4a16/unpacked_bf16 by slice):");
+        for ((name, modality), [fp8, fused, bf16]) in counts {
+            let _ = write!(report, " {name}[{modality}]={fp8}/{fused}/{bf16}");
         }
         report
     }
@@ -160,6 +160,27 @@ mod projection_tests {
         assert_eq!(dispatch.kernel(13_470, 32_768, 6144), UnpackedBf16);
         assert_eq!(dispatch.kernel(28_260, 6144, 8192), Fp8);
         assert_eq!(dispatch.kernel(283, 10_240, 6144), FusedW4A16);
+    }
+
+    #[test]
+    fn projection_report_distinguishes_all_three_kernels() {
+        let w = W4Tensor { weight: ptr::null(), scale: ptr::null(), n: 10_240 * 3, k: 6144 };
+        let mhc = MhcWeights { proj: ptr::null(), bias: ptr::null() };
+        let layer = LayerWeights {
+            layer_idx: 0, num_mod: 3, mhc_attn: mhc, mhc_mlp: mhc,
+            attn: crate::weights::AttentionWeights {
+                linear_qkv: w, linear_proj: w, pre_norm: ptr::null(), linear_g: ptr::null(),
+                q_norm: ptr::null(), k_norm: ptr::null(), sinks_dev: ptr::null(), sinks_host: [0.0; 64],
+            },
+            mlp: LayerMlpWeights::Dense(crate::weights::DenseMlpWeights {
+                pre_norm: ptr::null(), gate_up: w, down: w,
+            }),
+        };
+        let modes = ExecutionModes { projections: ProjectionTier::Fp8, ..ExecutionModes::default() };
+        let report = modes.projection_dispatch(402_653_184, 402_653_184).report(&[layer], [21_000, 6_000, 32]);
+        for qkv in ["dense.attn.qkv[audio]=1/0/0", "dense.attn.qkv[text]=0/1/0", "dense.attn.qkv[video]=0/0/1"] {
+            assert!(report.split_whitespace().any(|entry| entry == qkv), "{report}");
+        }
     }
 
     #[test]

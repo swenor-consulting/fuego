@@ -818,6 +818,12 @@ mod tests {
     }
 
     #[test]
+    fn refuses_legacy_control_greeting_without_projections() {
+        let old_worker = br#"{"version":3,"rank":1,"world":4,"ring_instance":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"source":"71c51730a7e9efc0218868cc5175ffbb61921174c916710a51589836726f42c5","attention":"exact","sol_alpha_millis":null,"experts":"exact (W4A16)","max_rows":65472}"#;
+        assert_eq!(greeting(0).verify(1, old_worker), Err("invalid control greeting from expected rank 1".into()));
+    }
+
+    #[test]
     fn greeting_binds_all_deployment_fields() {
         let local = greeting(0);
         let mut received = greeting(1);
@@ -840,8 +846,7 @@ mod tests {
     }
 
     #[test]
-    fn client_receives_resident_modes_and_keeps_tensor_framing() {
-        let listener = listener();
+    fn response_json_names_resident_modes() {
         for (projections, experts, expected) in [
             (ProjectionTier::Exact, ExpertTier::Int8, serde_json::json!({
                 "attention": "exact", "projections": "exact", "experts": "int8",
@@ -853,29 +858,26 @@ mod tests {
             })),
         ] {
             let modes = ExecutionModes { attention: AttentionTier::Exact, projections, experts };
-            let mut peer = connect(&listener);
-            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let (mut stream, _) = listener.accept().unwrap();
-            let output = 1.0_f32.to_le_bytes();
             let response = SampleResponse {
                 ok: true, error: None, elapsed_s: 1.0, step_times_s: vec![1.0],
                 out_floats: 1, modes: Some(modes.into()),
             };
-            write_client_response(&mut stream, &modes.to_string(), &response, Some(&output)).unwrap();
-            let frame = read_frame(&mut peer, "response", FrameSize::AtMost(1024)).unwrap();
-            let json: serde_json::Value = serde_json::from_slice(&frame).unwrap();
-            assert_eq!(json["modes"], expected);
-            assert_eq!(read_frame(&mut peer, "output", FrameSize::Exactly(4)).unwrap(), output);
+            assert_eq!(serde_json::to_value(&response).unwrap()["modes"], expected);
         }
     }
 
     #[test]
-    fn refuses_different_client_attention_before_reading_tensors() {
-        let mut frames = Vec::new();
-        let request = SampleRequest { attn_mode: "fp8".into(), ..sample_request() };
-        write_msg(&mut frames, &serde_json::to_vec(&request).unwrap()).unwrap();
-        let result = read_client_job(&mut frames.as_slice(), 4, 4, AttentionTier::Exact);
-        assert_eq!(result.err().unwrap(), "request attention mode must match resident exact");
+    fn refuses_different_or_retired_client_attention_before_reading_tensors() {
+        for (request_mode, resident, expected) in [
+            ("fp8", AttentionTier::Exact, "request attention mode must match resident exact"),
+            ("exact-fp8", AttentionTier::ExactFp8, "request attention mode must match resident fp8 (approximate, quality not proven)"),
+        ] {
+            let mut frames = Vec::new();
+            let request = SampleRequest { attn_mode: request_mode.into(), ..sample_request() };
+            write_msg(&mut frames, &serde_json::to_vec(&request).unwrap()).unwrap();
+            let result = read_client_job(&mut frames.as_slice(), 4, 4, resident);
+            assert_eq!(result.err().unwrap(), expected);
+        }
     }
 
     #[test]
@@ -1135,9 +1137,8 @@ mod tests {
         healthy.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
         write_client_response(&mut stream, "test", &response, Some(b"data")).unwrap();
-        let frame = read_frame(&mut healthy, "json", FrameSize::AtMost(1024)).unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&frame).unwrap();
-        assert_eq!(json["out_floats"], 1);
+        let expected = serde_json::to_vec(&response).unwrap();
+        assert_eq!(read_frame(&mut healthy, "json", FrameSize::Exactly(expected.len())).unwrap(), expected);
         assert_eq!(read_frame(&mut healthy, "data", FrameSize::Exactly(4)).unwrap(), b"data");
     }
 }

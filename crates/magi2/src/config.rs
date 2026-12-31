@@ -227,6 +227,9 @@ impl ExecutionModes {
         if let [name] = flags.remainder() {
             return Err(format!("missing value for {name}"));
         }
+        if modes.attention == AttentionTier::Snap1Block && modes.projections == ProjectionTier::Fp8 {
+            return Err("--attn snap1-block requires --projections exact".into());
+        }
         Ok(modes)
     }
 

@@ -630,6 +630,7 @@ mod tests {
             (&["--projections"][..], "missing value for --projections"),
             (&["--projections", "int8"], "invalid option: --projections int8"),
             (&["--attn", "exact-fp8"], "invalid option: --attn exact-fp8"),
+            (&["--attn", "snap1-block", "--projections", "fp8"], "--attn snap1-block requires --projections exact"),
         ] {
             let flags: Vec<_> = flags.iter().map(|&s| s.to_owned()).collect();
             assert_eq!(ExecutionModes::parse(&flags), Err(error.into()));
