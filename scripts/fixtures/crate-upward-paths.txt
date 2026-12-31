@@ -24,6 +24,11 @@ crates/h3/Cargo.toml:fuego-kernels = { path = "../kernels", features = ["bundle"
 crates/h3/README.md:- `BUNDLE` follows the [local bundle contract](../../DESIGN.md#local-bundle-format-and-admission):
 crates/kernels/Cargo.toml:fuego-bundle = { path = "../bundle", optional = true }
 crates/kernels/Cargo.toml:fuego-cuda-build = { path = "../cuda-build" }
+crates/magi2/Cargo.toml:fuego-bundle = { path = "../bundle" }
+crates/magi2/Cargo.toml:fuego-kernels = { path = "../kernels", features = ["bundle"], optional = true }
+crates/magi2/Cargo.toml:fuego-rdma = { path = "../rdma", optional = true }
+crates/magi2/README.md:The CPU tests exercise capture comparison, packer inputs, INT4 order and scale, rotation, routing, the sampler grid, and a model of ring-slot reuse. They do not execute CUDA or establish four-rank versus one-rank block parity. See the MAGI-2 proof in [CONTRIBUTING.md](../../CONTRIBUTING.md) for the block comparison. Performance work and encoders are outside this takeover.
+crates/magi2/tests/check_capture.rs:    fixture.manifest["pack"]["path"] = json!("../outside.fpack");
 crates/model/Cargo.toml:fuego-kernels = { path = "../kernels" }
 crates/model/Cargo.toml:fuego-rdma = { path = "../rdma" }
 crates/model/Cargo.toml:fuego-spec = { path = "../spec" }
