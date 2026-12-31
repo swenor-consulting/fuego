@@ -1,8 +1,9 @@
 //! Checks and times of several lines at once, on the real weights.
 
-use crate::commands::{base_of, clear_output, generate, inputs_of, load_tokenizer, read_json, write, Request};
+use crate::commands::{base_of, by_way_of, clear_output, generate, inputs_of, last_line, load_tokenizer, read_json, write, Request};
 use fuego_drama3::{BatchError, Drama3Batch, Drama3Config, Drama3Runner, Frame, JoinedPrompts, LineId, Prompt, SamplerParams, Snapshot, StepOut, MAX_LINES, PROMPT_TIME};
 use fuego_drama3::codec::{wav_pcm16, ClipEncoder, ClipMode, ClipSamples, Codec, FRAME_SAMPLES, SAMPLE_RATE};
+use fuego_drama3::record::engine_with;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,13 @@ use std::time::{Duration, Instant};
 const STATE_AT: usize = 24;
 /// Longest line of the checks, so that a run stays short.
 const LIMIT: usize = 200;
+/// Prompt rows of the first lines together: more than two passes beside others take, and no more than one pass takes
+/// when nobody speaks.
+const FIRST_ROWS: std::ops::RangeInclusive<usize> = 2049..=2560;
+/// Rows of the prompt whose voice is longer than one pass takes. It is line 0 with more of its clip.
+const LONG_ROWS: usize = 1200;
+/// Rows of a voice that leaves no room for its text in a pass beside others. It is made of line 0 too.
+const FULL_ROWS: usize = 1024;
 
 /// A line as the runner makes it alone; what every batch has to repeat.
 struct Alone {
@@ -70,8 +78,16 @@ impl Lines {
     }
 
     fn agrees(&self, i: usize, made: &Made) -> bool {
-        made.frames == self.lines[i].frames && made.last == Some(self.lines[i].last)
+        same_as_alone(&self.lines[i].frames, self.lines[i].last, &[], made, &[])
     }
+}
+
+/// Whether a batch made a line as it was made alone: the frames, the end, and all states that could be compared.
+/// `states` says after how many frames the line alone has one, `equal` what each comparison gave.
+fn same_as_alone(frames: &[Frame], last: StepOut, states: &[usize], made: &Made, equal: &[bool]) -> bool {
+    // A line that is cut leaves with its last frame, so a state then is not seen.
+    let seen = states.iter().filter(|&&n| n < frames.len() || last == StepOut::End).count();
+    made.frames == frames && made.last == Some(last) && equal.iter().filter(|&&same| same).count() == seen
 }
 
 /// Prompts of a list of requests, and the state after each distinct reference turn.
@@ -97,15 +113,25 @@ fn after(state: &Snapshot, rows: &[Frame]) -> Prompt {
     Prompt { rows: [state.rows(), rows].concat(), reference_rows: state.rows().len() }
 }
 
-/// The prompt with a longer or other clip: `change` gets the speech rows of its reference turn.
-fn with_clip(prompt: &Prompt, first_code: i32, change: impl FnOnce(&[Frame]) -> Vec<Frame>) -> Prompt {
+/// The speech rows of the first clip in the reference turn; empty without one.
+fn first_clip(prompt: &Prompt, first_code: i32) -> std::ops::Range<usize> {
     let voice = &prompt.rows[..prompt.reference_rows];
     let speech = |f: &Frame| (first_code..first_code + 4096).contains(&f[0]);
     let first = voice.iter().position(speech).unwrap_or(0);
-    let n = voice[first..].iter().take_while(|f| speech(f)).count();
-    let clip = change(&voice[first..first + n]);
-    let reference_rows = prompt.reference_rows - n + clip.len();
-    Prompt { rows: [&prompt.rows[..first], &clip, &prompt.rows[first + n..]].concat(), reference_rows }
+    first..first + voice[first..].iter().take_while(|f| speech(f)).count()
+}
+
+/// The prompt with a longer or other clip: `change` gets the rows of `first_clip`.
+fn with_clip(prompt: &Prompt, first_code: i32, change: impl FnOnce(&[Frame]) -> Vec<Frame>) -> Prompt {
+    let old = first_clip(prompt, first_code);
+    let clip = change(&prompt.rows[old.clone()]);
+    let reference_rows = prompt.reference_rows - old.len() + clip.len();
+    Prompt { rows: [&prompt.rows[..old.start], &clip, &prompt.rows[old.end..]].concat(), reference_rows }
+}
+
+/// Where the clip of line `i` begins to be another voice.
+fn begins_at(i: usize) -> usize {
+    5 * i + 3
 }
 
 /// One step, sorted by line.
@@ -146,6 +172,20 @@ fn step_keeping(
     Ok(())
 }
 
+/// Makes steps until `state` gives the state of a line, as it does not while the line's prompt is being read. Every other
+/// error ends that, and so does a step after which the line has spoken or left: its state would never come.
+fn until_state<T>(on: &mut T, state: impl Fn(&mut T) -> Result<(), BatchError>, step: impl Fn(&mut T) -> Result<bool, String>) -> Result<(), String> {
+    while let Err(why) = state(on) {
+        if !matches!(why, BatchError::Caller(_)) {
+            return Err(why.into());
+        }
+        if step(on)? {
+            return Err(format!("a line spoke or left before its state could be saved: {why}"));
+        }
+    }
+    Ok(())
+}
+
 /// The runner, with joined prompt products if asked for: then every check and every time is one of them.
 fn load(model_dir: &str, max_seq: usize, joined: bool) -> Result<Drama3Runner, String> {
     let joined = joined.then(JoinedPrompts::prepare).transpose()?;
@@ -157,17 +197,76 @@ fn load(model_dir: &str, max_seq: usize, joined: bool) -> Result<Drama3Runner, S
     Ok(runner)
 }
 
+/// The checks fill every slot with a line of its own.
+pub(crate) fn enough_lines(n: usize) -> Result<(), String> {
+    if n < MAX_LINES { Err(format!("needs {MAX_LINES} lines; got {n}")) } else { Ok(()) }
+}
+
+/// What `lines_fit` looks at in a line: its voice, the rows of its prompt and of the reference turn, and the frames of
+/// its first clip.
+#[derive(Clone, Copy)]
+struct Size { voice: usize, rows: usize, reference_rows: usize, clip: usize }
+
+/// What the checks need of the voices and prompts. What they need of the speech shows only when the lines are made; see
+/// the README.
+fn lines_fit(lines: &[Size]) -> Result<(), String> {
+    enough_lines(lines.len())?;
+    let first = &lines[..MAX_LINES];
+    let voices = first.iter().map(|l| l.voice).collect::<BTreeSet<_>>().len();
+    if voices != 2 {
+        return Err(format!("needs two voices in the first {MAX_LINES} lines; got {voices}"));
+    }
+    // Line 3 is cut after its first frame.
+    let family = first.iter().enumerate().filter(|(i, l)| *i != 3 && l.voice == first[2].voice).count();
+    if family < 4 {
+        return Err(format!("needs four of the first {MAX_LINES} lines with the voice of line 2, without line 3; got {family}"));
+    }
+    let rows: usize = first.iter().map(|l| l.rows).sum();
+    if !FIRST_ROWS.contains(&rows) {
+        return Err(format!("needs {} to {} prompt rows in the first {MAX_LINES} lines; got {rows}", FIRST_ROWS.start(), FIRST_ROWS.end()));
+    }
+    // Then every place where a clip begins is within it, and two lines get the same voice only if a clip repeats itself.
+    let frames = begins_at(MAX_LINES - 1) + 1;
+    if let Some((i, l)) = first.iter().enumerate().find(|(_, l)| l.clip < frames) {
+        return Err(format!("needs a clip of at least {frames} frames in each of the first {MAX_LINES} lines; line {i} has {}", l.clip));
+    }
+    let Size { rows, reference_rows, .. } = first[0];
+    if rows >= LONG_ROWS {
+        return Err(format!("needs at most {} prompt rows in line 0; got {rows}", LONG_ROWS - 1));
+    }
+    if reference_rows > FULL_ROWS {
+        return Err(format!("needs at most {FULL_ROWS} reference rows in line 0; got {reference_rows}"));
+    }
+    Ok(())
+}
+
+/// Batches of twelve that compare every line after the first twelve once: the lines to compare, and all that speak.
+fn later_batches(given: usize) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let later: Vec<usize> = (MAX_LINES..given).collect();
+    // The first lines fill the slots that are left.
+    later.chunks(MAX_LINES).map(|lines| (lines.to_vec(), lines.iter().copied().chain(0..MAX_LINES - lines.len()).collect())).collect()
+}
+
+/// What a check left out if these lines were over before their state could be compared.
+pub(crate) fn without_state(lines: &[usize], frames: usize) -> Option<String> {
+    (!lines.is_empty()).then(|| format!("the state after {frames} frames of lines {lines:?}, which have fewer"))
+}
+
 /// `drama3-batch-check --model-dir DIR --request LINES.json --out REPORT.json`: LINES.json is a list of at
-/// least 12 `drama3` requests with two or more voices. Every line is made alone by the one-line engine, then in
-/// batches; frames, ends and states have to be the same bytes.
+/// least 12 `drama3` requests that `lines_fit` takes; others are refused. Every line is made alone by the one-line
+/// engine, then in batches; frames, ends and states have to be the same bytes. Most checks use the first 12 lines;
+/// each later one is compared once, in a batch of 12.
 pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, joined: bool) -> Result<(), String> {
-    clear_output(Path::new(out), &inputs_of(model_dir, request, &read_json::<Vec<Request>>(Path::new(request))?))?;
+    let requests = read_json::<Vec<Request>>(Path::new(request))?;
+    clear_output(Path::new(out), &inputs_of(model_dir, request, &requests))?;
+    enough_lines(requests.len())?;
     let mut runner = load(model_dir, max_seq, joined)?;
     let (voices, requests) = read_lines(&mut runner, model_dir, request)?;
-    if requests.len() < MAX_LINES || voices.len() < 2 {
-        return Err(format!("needs {MAX_LINES} lines and two voices; got {} and {}", requests.len(), voices.len()));
-    }
+    let given = requests.len();
     let (first_code, eos) = (runner.cfg().semantic_begin, runner.cfg().eos);
+    lines_fit(&requests.iter().map(|(voice, prompt, _)| {
+        Size { voice: *voice, rows: prompt.rows.len(), reference_rows: prompt.reference_rows, clip: first_clip(prompt, first_code).len() }
+    }).collect::<Vec<_>>())?;
     let mut all = Lines { voices, lines: Vec::new() };
     for (i, (voice, prompt, base)) in requests.into_iter().enumerate() {
         // Own settings and, for two of them, a limit that cuts the line.
@@ -180,13 +279,13 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
     // Twelve voices: each line's own clip, begun at another place.
     let mut twelve = Vec::new();
     for i in 0..MAX_LINES {
-        let prompt = with_clip(&all.lines[i].prompt, first_code, |clip| { let mut c = clip.to_vec(); c.rotate_left((5 * i + 3) % clip.len()); c });
+        let prompt = with_clip(&all.lines[i].prompt, first_code, |clip| { let mut c = clip.to_vec(); c.rotate_left(begins_at(i)); c });
         all.voices.push(runner.voice(&prompt)?);
         twelve.push(all.add(&mut runner, all.voices.len() - 1, prompt, SamplerParams::with_seed(50 + i as u64), 30)?);
     }
     // A voice of more rows than one pass takes, and one that leaves room for exactly ten frames.
     let mut long = Vec::new();
-    for (i, rows, limit) in [(0, 1200, 30), (1, max_seq - 10, 10)] {
+    for (i, rows, limit) in [(0, LONG_ROWS, 30), (1, max_seq - 10, 10)] {
         let own = &all.lines[i].prompt;
         let more = rows - own.rows.len();
         let prompt = with_clip(own, first_code, |clip| clip.iter().chain(clip.iter().cycle().take(more)).copied().collect());
@@ -240,7 +339,7 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
 
     // 1. All together: frames of the whole line, and the state in the middle.
     let mut table = Vec::new();
-    let mut run = |batch: &mut Drama3Batch, order: &[usize], report: bool| -> Result<Vec<usize>, String> {
+    let mut run = |batch: &mut Drama3Batch, order: &[usize], report: &[usize]| -> Result<Vec<usize>, String> {
         let (mut ids, mut made) = (Vec::new(), BTreeMap::new());
         for &i in order { ids.push((all.admit(batch, i)?, i)) }
         let mut states: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
@@ -257,26 +356,29 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
         for &i in order {
             let (l, m) = (&all.lines[i], &made[&i]);
             let same: usize = l.frames.iter().zip(&m.frames).map(|(a, b)| a[1..].iter().zip(&b[1..]).filter(|(a, b)| a == b).count()).sum();
-            if report {
+            if report.contains(&i) {
                 println!("  line {i}: {same} of {} choices equal, {:?}, states equal: {:?}", l.frames.len() * 10, m.last, states.get(&i));
                 table.push(json!({"line": i, "choices": l.frames.len() * 10, "equal": same, "end": format!("{:?}", m.last), "states_equal": states.get(&i)}));
             }
-            // A line that is cut leaves with its last frame, so a state then is not seen.
-            let seen = l.states.iter().filter(|s| s.0 < l.frames.len() || l.last == StepOut::End).count();
-            if !all.agrees(i, m) || states.get(&i).map_or(0, |s| s.iter().filter(|&&same| same).count()) != seen {
+            let at: Vec<usize> = l.states.iter().map(|s| s.0).collect();
+            if !same_as_alone(&l.frames, l.last, &at, m, states.get(&i).map_or(&[], |s| s)) {
                 wrong.push(i);
             }
         }
         Ok(wrong)
     };
     let first: Vec<usize> = (0..MAX_LINES).collect();
-    let wrong = run(&mut batch, &first, true)?;
+    let wrong = run(&mut batch, &first, &first)?;
     verdict(&format!("1. twelve lines together give the bytes of each alone; wrong: {wrong:?}"), wrong.is_empty());
+    for (lines, order) in later_batches(given) {
+        let wrong = run(&mut batch, &order, &lines)?;
+        verdict(&format!("1. lines {lines:?}, twelve together, give the bytes of each alone; wrong: {wrong:?}"), wrong.is_empty());
+    }
 
     // 2. The same number of lines, other neighbours in other slots.
     for order in [[11, 0, 9, 2, 7, 4, 5, 6, 3, 8, 1, 10], [6, 6, 6, 6, 6, 6, 0, 6, 6, 6, 6, 6]] {
         // The second order puts one line among eleven copies of another.
-        let wrong = if order[0] == 11 { run(&mut batch, &order, false)? } else {
+        let wrong = if order[0] == 11 { run(&mut batch, &order, &[])? } else {
             let mut ids = Vec::new();
             let mut made = BTreeMap::new();
             for (k, &i) in order.iter().enumerate() { ids.push((all.admit(&mut batch, i)?, k)) }
@@ -286,7 +388,7 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
         verdict(&format!("2. other neighbours {order:?} change no byte; wrong: {wrong:?}"), wrong.is_empty());
     }
 
-    let wrong = run(&mut batch, &twelve, false)?;
+    let wrong = run(&mut batch, &twelve, &[])?;
     verdict(&format!("1. twelve lines with twelve voices give the bytes of each alone; wrong: {wrong:?}"), wrong.is_empty());
 
     // Whole prompts of more than 1024 rows in all, so that lines wait for a second pass.
@@ -299,7 +401,7 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
     let at_once = made.len();
     while !ids.is_empty() { step(&mut batch, &mut made, &mut ids)? }
     let wrong: Vec<_> = (0..MAX_LINES).filter(|i| !all.agrees(*i, &made[i])).collect();
-    verdict(&format!("1. twelve whole prompts of {rows} rows in all give the bytes of each alone, {at_once} of them after one step; wrong: {wrong:?}"), rows > 2048 && at_once == MAX_LINES && wrong.is_empty());
+    verdict(&format!("1. twelve whole prompts of {rows} rows in all give the bytes of each alone, {at_once} of them after one step; wrong: {wrong:?}"), at_once == MAX_LINES && wrong.is_empty());
 
     // One prompt longer than a pass and one that ends the context, beside short ones.
     let (mut ids, mut made) = (Vec::new(), BTreeMap::new());
@@ -683,11 +785,11 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
         verdict(&format!("4. a new line whose {what} is not finite ends without the voice, and the lines that share it have it; wrong: {wrong:?}"), good && wrong.is_empty());
     }
 
-    // Beside a line that speaks, a voice of 1024 rows leaves no room for its text, which is then read in a later pass,
+    // Beside a line that speaks, a voice of `FULL_ROWS` rows leaves no room for its text, which is then read in a later pass,
     // as it is when the memory for the voice is missing. The voice waits for the first draw all the same.
     let full = {
         let own = &all.lines[0].prompt;
-        with_clip(own, first_code, |clip| clip.iter().cycle().take(clip.len() + 1024 - own.reference_rows).copied().collect())
+        with_clip(own, first_code, |clip| clip.iter().cycle().take(clip.len() + FULL_ROWS - own.reference_rows).copied().collect())
     };
     let alone = batch.voice_alone(&full)?;
     let mut good = true;
@@ -698,7 +800,10 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
         ids.push((new, 1000));
         step_keeping(&mut batch, &mut made, &mut ids, Duration::ZERO, &mut kept)?;
         // There is no state to give until the pass is over.
-        while batch.snapshot(new).is_err() { step_keeping(&mut batch, &mut made, &mut ids, Duration::ZERO, &mut kept)? }
+        until_state(&mut (&mut batch, &mut made, &mut ids, &mut kept), |c| c.0.snapshot(new).map(drop), |c| {
+            step_keeping(c.0, c.1, c.2, Duration::ZERO, c.3)?;
+            Ok(c.1.contains_key(&1000))
+        })?;
         good &= !made.contains_key(&1000) && kept.is_empty();
         if bad { batch.spoil_tower(new, 0) }
         while !ids.is_empty() { step_keeping(&mut batch, &mut made, &mut ids, PROMPT_TIME, &mut kept)? }
@@ -766,15 +871,29 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
 
     verdict("4. a new batch gives no name of the old one again, and does not know it", names.len() == queue.len() + 1 && !small.drop_line(old));
 
-    write(Path::new(out), json!({"lines": table, "failed": failed}).to_string().as_bytes())?;
-    if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+    write(Path::new(out), json!({"engine": engine_with(joined.then_some(JoinedPrompts::NAME)), "lines": table, "failed": failed}).to_string().as_bytes())?;
+    if !failed.is_empty() {
+        return Err(failed.join("; "));
+    }
+    // Line 3 is always one of them: the check cuts it after its first frame.
+    let absent: Vec<usize> = (0..given).filter(|&i| all.lines[i].states.is_empty()).collect();
+    let left_out: Vec<String> = without_state(&absent, STATE_AT).into_iter().collect();
+    println!("{}", last_line(&by_way_of(format!("{given} lines alone and together"), joined.then_some("joined prompt products")), &left_out));
+    Ok(())
 }
 
 /// `drama3-batch-bench --model-dir DIR --request LINES.json --out FILE [--codec-dir DIR]`: time of a step with
 /// 1, 2, 4, 8 and 12 lines, 64 steps each, and of a frame of the one-line engine beside them. With a codec
-/// also the whole list of lines, from text to WAV bytes. Hold the GPU alone.
+/// also the whole list of lines, from text to WAV bytes. Every line needs a clip. Hold the GPU alone.
 pub fn run_bench(model_dir: &str, request: &str, out: &str, max_seq: usize, codec_dir: Option<&str>, joined: bool) -> Result<(), String> {
-    clear_output(Path::new(out), &[inputs_of(model_dir, request, &read_json::<Vec<Request>>(Path::new(request))?), codec_dir.iter().map(PathBuf::from).collect()].concat())?;
+    let requests = read_json::<Vec<Request>>(Path::new(request))?;
+    clear_output(Path::new(out), &[inputs_of(model_dir, request, &requests), codec_dir.iter().map(PathBuf::from).collect()].concat())?;
+    if requests.is_empty() {
+        return Err(format!("{request}: no requests"));
+    }
+    if let Some(i) = requests.iter().position(|r| !r.has_clip()) {
+        return Err(format!("line {i} has no clip; every line needs one"));
+    }
     const STEPS: usize = 64;
     let mut runner = load(model_dir, max_seq, joined)?;
     let mut codec = codec_dir.map(Codec::load).transpose()?;
@@ -807,8 +926,12 @@ pub fn run_bench(model_dir: &str, request: &str, out: &str, max_seq: usize, code
     }
     let mut by_lines = serde_json::Map::new();
     for n in [1, 2, 4, 8, 12] {
-        let (mut seed, mut admits, mut steps) = (0, Vec::new(), Vec::new());
+        let (mut seed, mut admits, mut steps, mut made_steps) = (0, Vec::new(), Vec::new(), 0);
         while steps.len() < STEPS {
+            if made_steps == 100 * STEPS {
+                return Err(format!("{n} lines: only {} of {made_steps} steps gave a frame of every line", steps.len()));
+            }
+            made_steps += 1;
             // A line that ends is replaced, so that every timed step has n lines.
             while batch.speaking().len() < n {
                 let t = Instant::now();
@@ -1078,4 +1201,98 @@ fn run_beside(
     let sound = (made * FRAME_SAMPLES) as f64 / SAMPLE_RATE as f64;
     println!("scene ReadAgain, codec beside the steps, from {group} lines on: {:.4} s per second of speech; {wall:.2} s for {sound:.2} s, {made} frames in {steps} steps, {bytes} bytes", wall / sound);
     Ok((json!({"way": format!("Beside({group})"), "wall_s": wall, "sound_s": sound, "steps": steps}), sounds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fuego_drama3::NUM_CODEBOOKS;
+
+    #[test]
+    fn every_line_after_the_twelfth_is_compared_once_in_a_full_batch() {
+        assert!(later_batches(12).is_empty());
+        for given in 13..=40 {
+            let batches = later_batches(given);
+            let compared: Vec<usize> = batches.iter().flat_map(|b| b.0.clone()).collect();
+            assert_eq!(compared, (12..given).collect::<Vec<_>>(), "{given} lines");
+            for (lines, order) in batches {
+                assert_eq!(order.iter().collect::<BTreeSet<_>>().len(), MAX_LINES, "{order:?}");
+                assert!(order.len() == MAX_LINES && lines.iter().all(|i| order.contains(i)), "{lines:?} in {order:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_state_that_never_comes_is_not_waited_for() {
+        let reading = || BatchError::Caller("the line's prompt is being read".into());
+        // Steps until the state is there, what is said until then, the step in which the line leaves, and what comes of it.
+        for (there, why, leaves, want, steps) in [
+            (0, reading(), 9, None, 0), (3, reading(), 9, None, 3), (99, reading(), 2, Some("being read"), 2),
+            (99, BatchError::Capacity("no memory".into()), 9, Some("no memory"), 0), (99, BatchError::Engine("lost".into()), 9, Some("lost"), 0),
+        ] {
+            let mut made = 0;
+            let state = |made: &mut usize| if *made >= there { Ok(()) } else { Err(why.clone()) };
+            let result = until_state(&mut made, state, |made| {
+                *made += 1;
+                assert!(*made < 50, "it goes on for ever");
+                Ok(*made == leaves)
+            });
+            match want {
+                None => assert_eq!(result, Ok(())),
+                Some(want) => assert!(result.as_ref().is_err_and(|e| e.contains(want)), "{result:?}"),
+            }
+            assert_eq!(made, steps, "{want:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_that_the_checks_cannot_take_is_refused_with_the_limit() {
+        let size = |voice, rows| Size { voice, rows, reference_rows: 90, clip: 80 };
+        // Two voices by turns, 2,400 rows.
+        let good: Vec<Size> = (0..12).map(|i| size(i % 2, 200)).collect();
+        // Later lines may have any voice and length, and no clip.
+        let later = [&good[..], &[size(2, 900), Size { reference_rows: 0, clip: 0, ..size(0, 1) }]].concat();
+        let rows = |all: usize| (0..12).map(|i| size(i % 2, if i == 0 { all - 11 * 180 } else { 180 })).collect::<Vec<_>>();
+        // Line 0 is as long as the others together, with so many reference rows.
+        let long = |rows, reference_rows| (0..12).map(|i| if i == 0 { Size { reference_rows, ..size(0, rows) } } else { size(i % 2, 100) }).collect::<Vec<_>>();
+        let clip = |line: usize, clip| { let mut l = good.clone(); l[line].clip = clip; l };
+        for lines in [good.clone(), later, rows(2049), rows(2560), clip(0, 59), clip(11, 59), long(1199, 90), long(1199, 1024)] {
+            assert_eq!(lines_fit(&lines), Ok(()));
+        }
+        let voices = |of: fn(usize) -> usize| (0..12).map(|i| size(of(i), 200)).collect::<Vec<_>>();
+        for (lines, why) in [
+            (good[..11].to_vec(), "needs 12 lines; got 11"), (rows(2561), "2049 to 2560 prompt rows in the first 12 lines; got 2561"),
+            (rows(2048), "got 2048"), (voices(|_| 0), "two voices in the first 12 lines; got 1"), (voices(|i| i % 3), "got 3"),
+            (voices(|i| usize::from((2..6).contains(&i))), "four of the first 12 lines with the voice of line 2, without line 3; got 3"),
+            (clip(0, 58), "at least 59 frames in each of the first 12 lines; line 0 has 58"), (clip(11, 0), "line 11 has 0"),
+            (long(1200, 90), "at most 1199 prompt rows in line 0; got 1200"), (long(1199, 1025), "at most 1024 reference rows in line 0; got 1025"),
+        ] {
+            let e = lines_fit(&lines).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+    }
+
+    #[test]
+    fn frames_ends_and_states_must_all_be_those_of_the_line_alone() {
+        let frames = |n: i32| (0..n).map(|i| [i; NUM_CODEBOOKS + 1]).collect::<Vec<Frame>>();
+        let made = |n: i32, last| Made { frames: frames(n), last };
+        let (end, cut) = (StepOut::End, StepOut::Cut);
+        // A line that ends by itself is still there after its last frame, one that is cut is not.
+        for (n, last, states, seen) in [(40, end, &[24, 39][..], 2), (40, cut, &[24, 39], 2), (24, end, &[24], 1), (24, cut, &[24], 0), (1, cut, &[], 0), (9, end, &[], 0)] {
+            let same = |m: &Made, equal: &[bool]| same_as_alone(&frames(n), last, states, m, equal);
+            let (good, all) = (made(n, Some(last)), vec![true; seen]);
+            assert!(same(&good, &all), "{n} {last:?}");
+            for other in [None, Some(StepOut::Fault), Some(if last == end { cut } else { end })] {
+                assert!(!same(&made(n, other), &all), "{n} {last:?} ended with {other:?}");
+            }
+            assert!(!same(&made(n - 1, Some(last)), &all) && !same(&made(n + 1, Some(last)), &all), "{n} {last:?}: a frame less or more");
+            let mut code = made(n, Some(last));
+            code.frames[n as usize - 1][10] += 1;
+            assert!(!same(&code, &all), "{n} {last:?}: another code");
+            if seen > 0 {
+                assert!(!same(&good, &all[1..]), "{n} {last:?}: a state was not compared");
+                assert!(!same(&good, &[&all[1..], &[false]].concat()), "{n} {last:?}: a state was different");
+            }
+        }
+    }
 }

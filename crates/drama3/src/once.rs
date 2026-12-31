@@ -23,8 +23,8 @@ pub(crate) struct Products {
 }
 
 impl Products {
-    pub fn new(stream: CudaStream) -> Self {
-        Self { wide: DeviceBuf::alloc(ROWS * OUTPUTS * 4), stream, joined: false }
+    pub fn new(stream: CudaStream) -> Result<Self, String> {
+        Ok(Self { wide: try_alloc(ROWS * OUTPUTS * 4)?, stream, joined: false })
     }
 
     /// y [t, m] = x [t, k] w [m, k]^T
@@ -120,7 +120,7 @@ mod tests {
         let mut made_up = |n: usize| -> Vec<u8> {
             (0..n).flat_map(|_| { state ^= state << 13; state ^= state >> 7; state ^= state << 17; (0x3C00 | (state & 0x80FF) as u16).to_ne_bytes() }).collect()
         };
-        let (products, known) = (Products::new(std::ptr::null_mut()), unsafe { cublasLtGetVersion() } == KNOWN);
+        let (products, known) = (Products::new(std::ptr::null_mut()).unwrap(), unsafe { cublasLtGetVersion() } == KNOWN);
         for (m, k, t, between) in [
             (4096, 2048, 17, true), (4096, 2048, 30, true), (4096, 2048, 32, true), (2048, 4096, 48, true), (2048, 4096, 80, true),
             (2048, 6144, 48, true), (2048, 6144, 80, true), (512, 2048, 16, true),

@@ -226,7 +226,7 @@ mod tests {
         let new = StreamState::default;
         let (mut good, mut full, mut broken) = (new(), StreamState { frames: MAX_FRAMES, ..new() }, StreamState { broken: true, ..new() });
         let frames = [[0; 10]; 2];
-        let mut refused = |lines: &mut [(&mut StreamState, &[[u16; 10]])]| advance(lines, 16, |_| panic!("nothing is to be cleared"), |_, _| panic!("nothing is to be decoded")).unwrap_err();
+        let refused = |lines: &mut [(&mut StreamState, &[[u16; 10]])]| advance(lines, 16, |_| panic!("nothing is to be cleared"), |_, _| panic!("nothing is to be decoded")).unwrap_err();
         assert!(refused(&mut [(&mut good, &frames), (&mut full, &frames)]).contains("at most 4096"));
         assert!(refused(&mut [(&mut good, &frames), (&mut broken, &frames)]).contains("failed in an earlier call"));
         assert!(refused(&mut [(&mut good, &frames), (&mut new(), &frames[..1])]).contains("got 2 and 1"));

@@ -53,6 +53,7 @@ extern "C" {
         logits: *const f32, params: *const c_void, d_step: *const i32, window: *const i32, mass: *mut c_void, frame: *mut i32, top2: *mut f32, fault: *mut i32,
         col: i32, eos: i32, sem_begin: i32, stream: CudaStream,
     ) -> i32;
+    pub fn fuego_d3_stream_close(stream: CudaStream) -> i32;
     // Products that are rounded once (drama3_once.cu).
     #[cfg(test)]
     pub fn cublasLtGetVersion() -> usize;
@@ -165,6 +166,8 @@ pub struct CodecConvArgs {
 
 /// Like `DeviceBuf::alloc`, but running out of memory is an error the caller can handle.
 pub fn try_alloc(bytes: usize) -> Result<DeviceBuf, String> {
+    #[cfg(test)]
+    failing::next(bytes)?;
     let mut ptr: *mut c_void = std::ptr::null_mut();
     let rc = unsafe { spark_cuda_malloc(&mut ptr, bytes.max(16)) };
     if rc != 0 {
@@ -172,4 +175,24 @@ pub fn try_alloc(bytes: usize) -> Result<DeviceBuf, String> {
         return Err(format!("no GPU memory for {bytes} bytes (CUDA error {rc})"));
     }
     Ok(DeviceBuf { ptr, bytes })
+}
+
+/// Lets an allocation of this thread fail, for tests of what is left behind then.
+#[cfg(test)]
+pub mod failing {
+    use std::cell::Cell;
+
+    thread_local! { static LEFT: Cell<Option<usize>> = const { Cell::new(None) }; }
+
+    /// Of the next allocations, `good` succeed and one fails; None: all succeed.
+    pub fn after(good: Option<usize>) {
+        LEFT.set(good);
+    }
+
+    pub fn next(bytes: usize) -> Result<(), String> {
+        match LEFT.get() {
+            Some(0) => { LEFT.set(None); Err(format!("no GPU memory for {bytes} bytes (a test)")) }
+            left => { LEFT.set(left.map(|n| n - 1)); Ok(()) }
+        }
+    }
 }

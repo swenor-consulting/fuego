@@ -11,10 +11,11 @@ mod stream;
 pub use audio_in::{read_wav, Clip, MAX_CLIP_BYTES, MAX_CLIP_SECONDS};
 pub use bf16::SglangSamples;
 pub use clips::{ClipCodes, ClipEncoder, ClipMode, ClipSamples};
+pub use decoder::WINDOW as DECODER_WINDOW;
 pub use ops::MAX_STREAMS;
 pub use stream::StreamState;
 
-use crate::files::{check, Listed};
+use crate::files::{check, check_size, Listed};
 use fuego_model::safetensors::SafetensorsStore;
 use std::collections::BTreeMap;
 
@@ -30,9 +31,19 @@ pub const SHA256: &str = "a443a1eb578c936574aa64c4e123757256e82f49b04093494ab4c6
 
 const CONVERTER: &str = "crates/drama3/scripts/drama3_codec_to_safetensors.py";
 
+const FILE: Listed = Listed { name: "model.safetensors", size: SIZE, sha256: SHA256 };
+
+fn or_convert(e: String) -> String {
+    format!("{e}; write it from codec.pth with {CONVERTER}")
+}
+
+/// Whether the codec's file is in a directory, with its size. Loading also checks its content, which takes longer.
+pub fn is_in(path: &str) -> Result<(), String> {
+    check_size(&std::path::Path::new(path).join(FILE.name), &FILE).map_err(or_convert)
+}
+
 fn open(path: &str) -> Result<SafetensorsStore, String> {
-    let listed = Listed { name: "model.safetensors", size: SIZE, sha256: SHA256 };
-    check(std::path::Path::new(path), &[listed]).map_err(|e| format!("{e}; write it from codec.pth with {CONVERTER}"))?;
+    check(std::path::Path::new(path), &[FILE]).map_err(or_convert)?;
     SafetensorsStore::open(path)
 }
 

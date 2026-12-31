@@ -127,15 +127,45 @@ fn distance(a: &[f32], b: &[f32]) -> f64 {
     (d / b.iter().map(|y| (*y as f64).powi(2)).sum::<f64>().max(1e-30)).sqrt()
 }
 
-fn device(host: &[u8]) -> DeviceBuf {
-    let b = DeviceBuf::alloc(host.len());
+fn device(host: &[u8]) -> Result<DeviceBuf, String> {
+    let b = try_alloc(host.len())?;
     b.copy_from_slice(host);
-    b
+    Ok(b)
+}
+
+fn zeroed(bytes: usize) -> Result<DeviceBuf, String> {
+    let b = try_alloc(bytes)?;
+    batch::clear(b.ptr, bytes);
+    Ok(b)
+}
+
+/// The runner's stream. It is closed when this is dropped, after what it still does.
+struct Stream(CudaStream);
+
+impl Stream {
+    fn open() -> Result<Self, String> {
+        let mut stream: CudaStream = std::ptr::null_mut();
+        let rc = unsafe { spark_cuda_stream_create(&mut stream) };
+        if rc != 0 {
+            return Err(format!("cudaStreamCreate failed: {rc}"));
+        }
+        #[cfg(test)]
+        tests::OPEN.set(tests::OPEN.get() + 1);
+        Ok(Self(stream))
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let _rc = unsafe { fuego_d3_stream_close(self.0) };
+        #[cfg(test)]
+        if _rc == 0 { tests::OPEN.set(tests::OPEN.get() - 1) }
+    }
 }
 
 /// Checks the tensor's header, then uploads it.
 fn load(store: &SafetensorsStore, name: &str, shape: &[usize]) -> Result<DeviceBuf, String> {
-    Ok(device(&read(store, name, "BF16", shape)?))
+    device(&read(store, name, "BF16", shape)?)
 }
 
 /// The kernels index by shape, so a tensor with fewer bytes than its shape needs must not load.
@@ -164,18 +194,18 @@ fn read(store: &SafetensorsStore, name: &str, dtype: &str, shape: &[usize]) -> R
 struct Row { w: DeviceBuf, base: DeviceBuf, first: DeviceBuf, escapes: DeviceBuf, m: usize, k: usize }
 
 impl Row {
-    fn new(bf16: &[u8], k: usize) -> Self {
+    fn new(bf16: &[u8], k: usize) -> Result<Self, String> {
         let p = pack(bf16, k);
-        Self {
-            w: device(&p.weights), base: device(&p.base), first: device(&bytes_of(&p.first)),
-            escapes: device(&p.escapes.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<_>>()), m: p.rows, k,
-        }
+        Ok(Self {
+            w: device(&p.weights)?, base: device(&p.base)?, first: device(&bytes_of(&p.first))?,
+            escapes: device(&p.escapes.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<_>>())?, m: p.rows, k,
+        })
     }
 
     /// The BF16 tensor on the device, and its packed form.
     fn load(store: &SafetensorsStore, name: &str, m: usize, k: usize) -> Result<(DeviceBuf, Self), String> {
         let host = read(store, name, "BF16", &[m, k])?;
-        Ok((device(&host), Self::new(&host, k)))
+        Ok((device(&host)?, Self::new(&host, k)?))
     }
 }
 
@@ -200,11 +230,11 @@ impl SwiGlu {
     /// Also returns the host bytes of [gate | up], which the owner packs with what it reads beside them.
     fn load(store: &SafetensorsStore, names: [String; 3], width: usize) -> Result<(Self, Vec<u8>), String> {
         let mut gate_up = read(store, &names[0], "BF16", &[width, H])?;
-        let gate = device(&gate_up);
+        let gate = device(&gate_up)?;
         let up = read(store, &names[1], "BF16", &[width, H])?;
         gate_up.extend(&up);
         let (down, row_down) = Row::load(store, &names[2], H, width)?;
-        Ok((Self { gate, up: device(&up), down, width, row_down }, gate_up))
+        Ok((Self { gate, up: device(&up)?, down, width, row_down }, gate_up))
     }
 }
 
@@ -236,13 +266,13 @@ impl Experts {
         let names = ["gate_proj", "up_proj", "down_proj"].map(|n| format!("{prefix}.shared_expert.{n}.weight"));
         let (shared, gate_up) = SwiGlu::load(store, names, EXPERT_I)?;
         let mut rows = read(store, &format!("{prefix}.gate.weight"), "BF16", &[EXPERTS, H])?;
-        let router = device(&rows);
+        let router = device(&rows)?;
         let gate = read(store, &format!("{prefix}.shared_expert_gate.weight"), "BF16", &[1, H])?;
         rows.extend(gate_up);
         rows.extend(&gate);
         Ok(Self {
-            router, w13: device(&w13), s13: device(&s13), w2: device(&w2), s2: device(&s2),
-            shared, shared_gate: device(&gate), row_in: Row::new(&rows, H),
+            router, w13: device(&w13)?, s13: device(&s13)?, w2: device(&w2)?, s2: device(&s2)?,
+            shared, shared_gate: device(&gate)?, row_in: Row::new(&rows, H)?,
         })
     }
 }
@@ -258,13 +288,13 @@ impl Layer {
             let mut part = |n: &str, m: usize| {
                 let host = read(store, &format!("{p}.linear_attn.{n}"), "BF16", &[m, H])?;
                 rows.extend(&host);
-                Ok::<_, String>(device(&host))
+                device(&host)
             };
             let (qkv, z) = (part("in_proj_qkv.weight", LINEAR_QKV)?, part("in_proj_z.weight", LINEAR_V)?);
             let (a, b) = (part("in_proj_a.weight", LINEAR_HEADS)?, part("in_proj_b.weight", LINEAR_HEADS)?);
             let (o, row_o) = Row::load(store, &format!("{p}.linear_attn.out_proj.weight"), H, LINEAR_V)?;
             Attention::Linear(LinearAttention {
-                qkv, z, a, b, o, row_o, row_in: Row::new(&rows, H),
+                qkv, z, a, b, o, row_o, row_in: Row::new(&rows, H)?,
                 conv: get("conv1d.weight", &[LINEAR_QKV, 1, 4])?,
                 a_log: get("A_log", &[LINEAR_HEADS])?,
                 dt_bias: get("dt_bias", &[LINEAR_HEADS])?,
@@ -277,7 +307,7 @@ impl Layer {
             proj.extend(read(store, &format!("{p}.v_proj.weight"), "BF16", &[512, H])?);
             let (o, row_o) = Row::load(store, &format!("{p}.o_proj.weight"), H, ATTN)?;
             Attention::Full(FullAttention {
-                proj: device(&proj), row_proj: Row::new(&proj, H), o, row_o,
+                proj: device(&proj)?, row_proj: Row::new(&proj, H)?, o, row_o,
                 q_norm: load(store, &format!("{p}.q_norm.weight"), &[256])?,
                 k_norm: load(store, &format!("{p}.k_norm.weight"), &[256])?,
             })
@@ -313,11 +343,11 @@ impl TowerLayer {
         let (proj, row_proj) = Row::load(store, &format!("{p}.transformer_layer.attention.wqkv.weight"), PROJ, H)?;
         let (o, row_o) = Row::load(store, &format!("{p}.transformer_layer.attention.wo.weight"), H, ATTN)?;
         let row_head = match i.checked_sub(SHARED_LAYERS) {
-            Some(r) => Some(Row::new(&read(store, &format!("audio_decoder_mtp.heads.{r}.weight"), "BF16", &[CODEBOOK_SIZE, H])?, H)),
+            Some(r) => Some(Row::new(&read(store, &format!("audio_decoder_mtp.heads.{r}.weight"), "BF16", &[CODEBOOK_SIZE, H])?, H)?),
             None => None,
         };
         Ok(Self {
-            row_mix, row_mlp: Row::new(&gate_up, H), row_head, mix, mlp,
+            row_mix, row_mlp: Row::new(&gate_up, H)?, row_head, mix, mlp,
             codes: get(table, &[CODEBOOK_SIZE, H])?,
             code_norm: get("enorm", &[H])?,
             hidden_norm: get("hnorm", &[H])?,
@@ -334,7 +364,7 @@ impl TowerLayer {
 }
 
 /// cos and sin of the 32 rotary frequencies for every position.
-fn rope_table(theta: f64, max_seq: usize) -> DeviceBuf {
+fn rope_table(theta: f64, max_seq: usize) -> Result<DeviceBuf, String> {
     let mut t = Vec::with_capacity(max_seq * 64 * 4);
     for pos in 0..max_seq {
         let angle = |i: usize| pos as f64 * theta.powf(-(2.0 * i as f64) / 64.0);
@@ -354,20 +384,20 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn new() -> Self {
-        let all = |bytes: usize| DeviceBuf::alloc(PASS_ROWS * bytes);
-        Self {
-            normed: all(H * 2), out: all(H * 2),
+    fn new() -> Result<Self, String> {
+        let all = |bytes: usize| try_alloc(PASS_ROWS * bytes);
+        Ok(Self {
+            normed: all(H * 2)?, out: all(H * 2)?,
             // wide_c holds values of the linear attention, or the output of the shared expert.
-            wide_a: all(PROJ * 2), wide_b: all(LINEAR_QKV * 2), wide_c: all(LINEAR_V * 2),
-            small_a: all(LINEAR_HEADS * 2), small_b: all(LINEAR_HEADS * 2),
-            router: all(EXPERTS * 4), ids: all(TOP_K * 4), route: all(TOP_K * 4), perm: all(TOP_K * 4),
-            items: all(TOP_K * 3 * 4), xq: all(TOP_K * EXPERT_I), xs: all(TOP_K * 4 * 4),
-            act: all(TOP_K * EXPERT_I * 2), pair_out: all(TOP_K * H * 2),
-            tower_x: all(H * 2), tower_e: all(H * 2), tower_extra: all(H * 2),
-            logits: DeviceBuf::alloc(CANDIDATES * 4),
-            mass: DeviceBuf::alloc(66 * 8),
-        }
+            wide_a: all(PROJ * 2)?, wide_b: all(LINEAR_QKV * 2)?, wide_c: all(LINEAR_V * 2)?,
+            small_a: all(LINEAR_HEADS * 2)?, small_b: all(LINEAR_HEADS * 2)?,
+            router: all(EXPERTS * 4)?, ids: all(TOP_K * 4)?, route: all(TOP_K * 4)?, perm: all(TOP_K * 4)?,
+            items: all(TOP_K * 3 * 4)?, xq: all(TOP_K * EXPERT_I)?, xs: all(TOP_K * 4 * 4)?,
+            act: all(TOP_K * EXPERT_I * 2)?, pair_out: all(TOP_K * H * 2)?,
+            tower_x: all(H * 2)?, tower_e: all(H * 2)?, tower_extra: all(H * 2)?,
+            logits: try_alloc(CANDIDATES * 4)?,
+            mass: try_alloc(66 * 8)?,
+        })
     }
 }
 
@@ -544,12 +574,36 @@ pub struct Drama3Runner {
     d_top2: DeviceBuf,
     /// Set by the kernels when router or head logits are not finite; cleared with the state.
     d_fault: DeviceBuf,
+    /// `open`'s, for the calls.
     stream: CudaStream,
     products: Products,
     /// `draw_frame` and `append_one`.
     graphs: [CudaGraphExec; 2],
     /// Runs single rows like longer passes, without the packed products; set only by `check_row_products`.
     plain: bool,
+    /// The last field, so that it is dropped after all memory that it works on.
+    _open: Stream,
+}
+
+/// What `Drama3Runner` has beside the weights: its stream, and the memory for one sequence.
+struct Room {
+    s: Scratch, text_rope: DeviceBuf, tower_rope: DeviceBuf, linear_state: DeviceBuf, conv_state: DeviceBuf, kv: DeviceBuf, hidden: DeviceBuf,
+    d_frames: DeviceBuf, d_pos: DeviceBuf, d_tower_pos: DeviceBuf, d_control: DeviceBuf, d_sampled: DeviceBuf, d_forced: DeviceBuf,
+    d_top2: DeviceBuf, d_fault: DeviceBuf, products: Products, open: Stream,
+}
+
+impl Room {
+    fn new(max_seq: usize, (text_theta, tower_theta): (f64, f64), n_linear: usize, n_full: usize) -> Result<Self, String> {
+        let open = Stream::open()?; // the first, so that an error below drops it last
+        Ok(Self {
+            text_rope: rope_table(text_theta, max_seq)?, tower_rope: rope_table(tower_theta, max_seq)?, s: Scratch::new()?,
+            linear_state: zeroed(n_linear * GDN_STATE)?, conv_state: zeroed(n_linear * CONV_STATE)?,
+            kv: try_alloc(2 * n_full * max_seq * KV_ROW)?, hidden: try_alloc((CHUNK + 1) * H * 2)?,
+            d_frames: try_alloc((CHUNK + 1) * COLS * 4)?, d_pos: try_alloc(4)?, d_tower_pos: try_alloc(4)?,
+            d_control: try_alloc(WINDOW_AT + RAS_WINDOW * 4)?, d_sampled: try_alloc(COLS * 4)?, d_forced: try_alloc(COLS * 4)?,
+            d_top2: try_alloc(NUM_CODEBOOKS * 8)?, d_fault: zeroed(4)?, products: Products::new(open.0)?, open,
+        })
+    }
 }
 
 const DRAW: usize = 0;
@@ -568,11 +622,6 @@ impl Drama3Runner {
         crate::files::check_model(model_dir)?;
         let cfg = Drama3Config::load(model_dir)?;
         cfg.check_context(max_seq)?;
-        let mut stream: CudaStream = std::ptr::null_mut();
-        let rc = unsafe { spark_cuda_stream_create(&mut stream) };
-        if rc != 0 {
-            return Err(format!("cudaStreamCreate failed: {rc}"));
-        }
         let store = SafetensorsStore::open(model_dir)?;
         let layers = cfg.linear_layers.iter().enumerate()
             .map(|(i, &is_linear)| Layer::load(&store, i, is_linear))
@@ -584,32 +633,25 @@ impl Drama3Runner {
         store.read_rows_into("lm_head.weight", H * 2, cfg.semantic_begin as usize, CODEBOOK_SIZE, &mut lm_head[H * 2..])?;
         let n_linear = cfg.linear_layers.iter().filter(|&&l| l).count();
         let n_full = layers.len() - n_linear + TOWER_LAYERS;
+        let (embed, books) = (
+            load(&store, "model.language_model.embed_tokens.weight", &[cfg.vocab, H])?,
+            load(&store, "audio_decoder.codebook_embeddings.weight", &[NUM_CODEBOOKS * CODEBOOK_SIZE, H])?,
+        );
+        let (norm, lm_head) = (load(&store, "model.language_model.norm.weight", &[H])?, Row::new(&lm_head, H)?);
+        let Room {
+            s, text_rope, tower_rope, linear_state, conv_state, kv, hidden, d_frames, d_pos, d_tower_pos, d_control, d_sampled, d_forced,
+            d_top2, d_fault, products, open,
+        } = Room::new(max_seq, (cfg.text_rope_theta, cfg.tower_rope_theta), n_linear, n_full)?;
         let mut runner = Self {
-            embed: load(&store, "model.language_model.embed_tokens.weight", &[cfg.vocab, H])?,
-            books: load(&store, "audio_decoder.codebook_embeddings.weight", &[NUM_CODEBOOKS * CODEBOOK_SIZE, H])?,
-            norm: load(&store, "model.language_model.norm.weight", &[H])?,
-            lm_head: Row::new(&lm_head, H),
-            text_rope: rope_table(cfg.text_rope_theta, max_seq),
-            tower_rope: rope_table(cfg.tower_rope_theta, max_seq),
-            layers, tower, s: Scratch::new(), cfg, max_seq, trace: None,
+            embed, books, norm, lm_head, text_rope, tower_rope, layers, tower, s, cfg, max_seq, trace: None,
             rows: Vec::with_capacity(max_seq),
             sampled: None,
-            linear_state: DeviceBuf::alloc_zeroed(n_linear * GDN_STATE),
-            conv_state: DeviceBuf::alloc_zeroed(n_linear * CONV_STATE),
-            kv: DeviceBuf::alloc(2 * n_full * max_seq * KV_ROW),
-            hidden: DeviceBuf::alloc((CHUNK + 1) * H * 2),
-            d_frames: DeviceBuf::alloc((CHUNK + 1) * COLS * 4),
-            d_pos: DeviceBuf::alloc(4),
-            d_tower_pos: DeviceBuf::alloc(4),
-            d_control: DeviceBuf::alloc(WINDOW_AT + RAS_WINDOW * 4),
-            d_sampled: DeviceBuf::alloc(COLS * 4),
-            d_forced: DeviceBuf::alloc(COLS * 4),
-            d_top2: DeviceBuf::alloc(NUM_CODEBOOKS * 8),
-            d_fault: DeviceBuf::alloc_zeroed(4),
-            stream,
-            products: Products::new(stream),
+            linear_state, conv_state, kv, hidden, d_frames, d_pos, d_tower_pos, d_control, d_sampled, d_forced, d_top2, d_fault,
+            stream: open.0,
+            products,
             graphs: [std::ptr::null_mut(); 2],
             plain: false,
+            _open: open,
         };
         runner.graphs[DRAW] = capture(runner.stream, || runner.draw_frame())?;
         runner.graphs[APPEND] = capture(runner.stream, || runner.append_one())?;
@@ -933,7 +975,7 @@ impl Drama3Runner {
         let mut main_head = vec![0u8; CANDIDATES * H * 2];
         store.read_rows_into("lm_head.weight", H * 2, self.cfg.eos as usize, 1, &mut main_head[..H * 2])?;
         store.read_rows_into("lm_head.weight", H * 2, self.cfg.semantic_begin as usize, CODEBOOK_SIZE, &mut main_head[H * 2..])?;
-        out.products.push(head(self, "main head".into(), &self.lm_head, device(&main_head), self.hidden.ptr));
+        out.products.push(head(self, "main head".into(), &self.lm_head, device(&main_head)?, self.hidden.ptr));
         self.tower_begin(0, 1);
         let labels = self.d_forced.ptr as *const i32;
         for i in 0..TOWER_LAYERS {
@@ -1351,6 +1393,39 @@ impl Drama3Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Streams of this thread that are open.
+        pub static OPEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn memory_that_is_missing_is_an_error_and_leaves_no_stream_open() {
+        let room = || Room::new(64, (1e6, 1e4), 1, 1);
+        let mut good = 0;
+        loop {
+            failing::after(Some(good));
+            match room() {
+                Err(e) => assert!(e.starts_with("no GPU memory for "), "{e}"),
+                Ok(_) => break,
+            }
+            assert_eq!(OPEN.get(), 0, "after {good} allocations");
+            good += 1;
+        }
+        failing::after(None);
+        assert!(good > 30, "only {good} allocations beside the weights");
+        let made = room().unwrap();
+        assert_eq!(OPEN.get(), 1);
+        drop(made);
+        assert_eq!(OPEN.get(), 0);
+        // Weights: a packed matrix has four parts.
+        for good in 0..4 {
+            failing::after(Some(good));
+            assert!(Row::new(&[0; 2 * 256], 256).is_err_and(|e| e.starts_with("no GPU memory for ")), "{good}");
+        }
+        failing::after(None);
+    }
 
     #[test]
     fn a_tensor_must_hold_the_bytes_of_its_shape() {

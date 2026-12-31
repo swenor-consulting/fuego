@@ -1,7 +1,8 @@
 //! Lets lines whose clips are ready wait for the clips of others that came with them, so that the engine reads all their
 //! voices in one pass. A pass reads nearly all weights, whether it has one voice or twelve.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// The longest wait, from the first finished clip on. Twelve clips of 4 to 7 s take about 0.46 s one after another while
 /// the engine rests (calculated for the clip codes of SGLang-Omni), and the first of them is over by then. A clip that

@@ -1,7 +1,7 @@
 //! Engine, codec and the encoder of clips at the same time against each alone, on the real weights.
 
-use crate::batch_check::{codes_of, read_lines};
-use crate::commands::{clear_output, inputs_of, read_json, write, Request};
+use crate::batch_check::{codes_of, enough_lines, read_lines, without_state};
+use crate::commands::{by_way_of, clear_output, inputs_of, last_line, read_json, write, Request};
 use fuego_drama3::record::{engine, sha256_file};
 use fuego_drama3::codec::{self, ClipEncoder, ClipMode, SAMPLE_RATE};
 use fuego_drama3::{Codec, Drama3Batch, Drama3Runner, Frame, LineId, Prompt, SamplerParams, Snapshot, StepOut, MAX_LINES, PROMPT_TIME};
@@ -139,10 +139,12 @@ fn check_drop(codec_dir: &str, codec: &mut Codec, sound: &[f32]) -> Result<(), S
 /// `drama3-overlap-check --model-dir DIR --codec-dir DIR --request LINES.json --out FILE`: a codec works through
 /// its jobs in random order with random pauses, and a `ClipEncoder` through clip after clip, while the engine reads
 /// and speaks, for a minute or for OVERLAP_SECONDS. All results must be those of each alone. The first job is the first `encode` of its codec, which
-/// loads the encoder. Clips of the request need at least 17 frames. That kernels of both really ran at the same time
-/// is for a trace to show. With `--bf16-encoder DIR` the `ClipEncoder` is the one that rounds as SGLang-Omni does.
+/// loads the encoder. The request needs 12 lines, and its clips at least 17 frames. That kernels of both really ran at the
+/// same time is for a trace to show: equal results alone are no evidence of it, and the last line says so. With `--bf16-encoder DIR` the `ClipEncoder` is the one that rounds as SGLang-Omni does.
 pub fn run(model_dir: &str, request: &str, out: &str, max_seq: usize, codec_dir: Option<&str>, bf16_encoder: Option<&str>) -> Result<(), String> {
-    clear_output(Path::new(out), &[inputs_of(model_dir, request, &read_json::<Vec<Request>>(Path::new(request))?), codec_dir.iter().chain(&bf16_encoder).map(PathBuf::from).collect()].concat())?;
+    let requests = read_json::<Vec<Request>>(Path::new(request))?;
+    clear_output(Path::new(out), &[inputs_of(model_dir, request, &requests), codec_dir.iter().chain(&bf16_encoder).map(PathBuf::from).collect()].concat())?;
+    enough_lines(requests.len())?;
     let seconds = std::env::var("OVERLAP_SECONDS").map_or(Ok(60), |s| s.parse()).map_err(|e| format!("OVERLAP_SECONDS: {e}"))?;
     let codec_dir = codec_dir.ok_or("needs --codec-dir")?;
     let program = sha256_file(&std::env::current_exe().map_err(|e| e.to_string())?)?;
@@ -246,23 +248,25 @@ pub fn run(model_dir: &str, request: &str, out: &str, max_seq: usize, codec_dir:
             Ok((done, wrong))
         });
         let mut speak = || -> Result<_, String> {
-            let (mut rounds, mut wrong) = (0usize, 0usize);
+            let (mut rounds, mut wrong, mut states) = (0usize, 0usize, 0usize);
             while start.elapsed() < Duration::from_secs(seconds) {
                 let r = script.round(&mut batch, |i| i % STATES == rounds % STATES)?;
                 rounds += 1;
                 wrong += !same(&r) as usize;
+                states += r.states.iter().flatten().count();
             }
-            Ok((rounds, wrong, ms(start) / rounds as f64))
+            Ok((rounds, wrong, states, ms(start) / rounds as f64))
         };
         let made = speak();
         stop.store(true, Ordering::Relaxed); // also after an error, or the codec would go on for ever
         let codec_side = side.join().unwrap_or_else(|_| Err("the codec thread panicked".into()));
         (made, codec_side, side_clips.join().unwrap_or_else(|_| Err("the thread for clips panicked".into())))
     });
-    let ((rounds, rounds_wrong, engine_together), (done, wrong, time), (clips_done, clips_wrong)) = (engine_side?, codec_side?, clip_side?);
+    let ((rounds, rounds_wrong, states, engine_together), (done, wrong, time), (clips_done, clips_wrong)) = (engine_side?, codec_side?, clip_side?);
     let codec_together: Vec<f64> = (0..JOBS).map(|k| time[k] / done[k].max(1) as f64).collect();
+    let absent: Vec<usize> = (0..alone.states.len()).filter(|&i| alone.states[i].is_none()).collect();
     let report = json!({
-        "program": program, "engine": engine(),
+        "program": program, "engine": engine(), "states": { "compared": states, "lines_without": absent },
         "rounds": { "done": rounds, "wrong": rounds_wrong, "alone_ms": engine_alone, "together_ms": engine_together },
         "codec": { "jobs": done, "wrong": wrong, "alone_ms": codec_alone, "together_ms": codec_together },
         "clips": { "done": clips_done, "wrong": clips_wrong },
@@ -277,6 +281,9 @@ pub fn run(model_dir: &str, request: &str, out: &str, max_seq: usize, codec_dir:
     if rounds < STATES || done.contains(&0) || clips_done < 4 {
         return Err(format!("too short: {rounds} rounds, jobs {done:?}, {clips_done} clips"));
     }
-    println!("PASS");
+    let mut left_out = vec!["whether kernels of both ran at the same time, which only a trace shows".to_string()];
+    left_out.extend(without_state(&absent, STATE_AT));
+    let compared = format!("equal to each alone: {rounds} rounds with {states} states, {jobs} jobs, {clips_done} clips");
+    println!("{}", last_line(&by_way_of(compared, bf16_encoder.map(|_| "clips read as SGLang-Omni does")), &left_out));
     Ok(())
 }

@@ -9,11 +9,12 @@ use super::ApiError;
 use fuego_drama3::codec::{frame_codes, FRAME_SAMPLES, SAMPLE_RATE};
 use fuego_drama3::{build_prompt, BatchError, Frame, Prompt, SamplerParams, SpokenPart, StepOut, NUM_CODEBOOKS};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{oneshot, OwnedSemaphorePermit};
+use tokio::time::Instant;
 
 /// Voices whose state is kept.
 const MAX_VOICES: usize = 16;
@@ -35,11 +36,19 @@ const OVERTAKEN: Duration = Duration::from_secs(3);
 /// next step runs beside it. It takes about 8 ms.
 const FIRST_SOUND: Duration = Duration::from_millis(15);
 
-/// The longest waits of the engine for other work. Tests set them, so that no result depends on the clock.
+/// The longest waits of the engine for other work, and how it waits for a request for some time. Tests set them, so
+/// that no result depends on the system's clock.
 #[derive(Clone, Copy)]
-pub struct Waits { pub gather: Duration, pub overtaken: Duration, pub first_sound: Duration }
+pub struct Waits { pub gather: Duration, pub overtaken: Duration, pub first_sound: Duration, pub ask: AskUntil }
 
-pub const WAITS: Waits = Waits { gather: LONGEST, overtaken: OVERTAKEN, first_sound: FIRST_SOUND };
+/// Waits until an end, not for a remaining time: that would count from a later reading of the clock.
+pub type AskUntil = fn(&mpsc::Receiver<Ask>, Instant) -> Result<Ask, mpsc::RecvTimeoutError>;
+
+fn ask_until(asks: &mpsc::Receiver<Ask>, end: Instant) -> Result<Ask, mpsc::RecvTimeoutError> {
+    asks.recv_timeout(end.saturating_duration_since(Instant::now()))
+}
+
+pub const WAITS: Waits = Waits { gather: LONGEST, overtaken: OVERTAKEN, first_sound: FIRST_SOUND, ask: ask_until };
 
 /// The engine, or a stand-in for tests without a GPU.
 pub trait Engine {
@@ -123,8 +132,8 @@ pub struct Times {
 pub struct Load {
     /// The engine's thread has ended.
     pub stopped: AtomicBool,
-    pub speaking: AtomicUsize,
-    pub waiting: AtomicUsize,
+    /// `Lines` as one number, so that a line that goes from one count to another is never seen in both, or in none.
+    lines: AtomicU64,
     /// When the engine's thread last came around, in milliseconds after `born`.
     around: AtomicU64,
     /// When the thread that makes sound began what it does now, in the same way; `IDLE` if nothing.
@@ -132,6 +141,15 @@ pub struct Load {
     /// The same for the thread that reads clips.
     clips: AtomicU64,
     born: Instant,
+}
+
+/// The lines of the server at one moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Lines {
+    pub speaking: usize,
+    pub waiting: usize,
+    /// All that were dropped while they spoke, before the step that ends them, because nobody waited for them any more.
+    pub left: u32,
 }
 
 const IDLE: u64 = u64::MAX;
@@ -150,15 +168,20 @@ impl Drop for Busy<'_> {
 
 impl Default for Load {
     fn default() -> Self {
-        Self { stopped: false.into(), speaking: 0.into(), waiting: 0.into(), around: 0.into(), sounding: IDLE.into(), clips: IDLE.into(), born: Instant::now() }
+        Self { stopped: false.into(), lines: 0.into(), around: 0.into(), sounding: IDLE.into(), clips: IDLE.into(), born: Instant::now() }
     }
 }
 
 impl Load {
-    fn now(&self, speaking: usize, waiting: usize) {
-        self.speaking.store(speaking, Ordering::Relaxed);
-        self.waiting.store(waiting, Ordering::Relaxed);
+    fn now(&self, speaking: usize, waiting: usize, left: u32) {
+        // At most 12 lines speak and 1036 wait.
+        self.lines.store((left as u64) << 32 | (speaking as u64) << 16 | waiting as u64, Ordering::Relaxed);
         self.around.store(self.born.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub fn lines(&self) -> Lines {
+        let all = self.lines.load(Ordering::Relaxed);
+        Lines { speaking: (all >> 16) as u16 as usize, waiting: all as u16 as usize, left: (all >> 32) as u32 }
     }
 
     fn busy<'a>(&'a self, since: &'a AtomicU64) -> Busy<'a> {
@@ -178,7 +201,8 @@ impl Load {
     /// if there is nothing to do.
     pub fn since_around(&self) -> Option<Duration> {
         let since = |at: &AtomicU64| self.born.elapsed().saturating_sub(Duration::from_millis(at.load(Ordering::Relaxed)));
-        let engine = (self.speaking.load(Ordering::Relaxed) + self.waiting.load(Ordering::Relaxed) > 0).then(|| since(&self.around));
+        let lines = self.lines();
+        let engine = (lines.speaking + lines.waiting > 0).then(|| since(&self.around));
         let beside = |at: &AtomicU64| (at.load(Ordering::Relaxed) != IDLE).then(|| since(at));
         engine.max(beside(&self.sounding)).max(beside(&self.clips))
     }
@@ -191,11 +215,11 @@ struct Voices<V>(VecDeque<Voice<V>>);
 
 impl<V> Voices<V> {
     /// Drops what was not used for `keep`, and says when to look again.
-    fn expire(&mut self, keep: Duration) -> Option<Duration> {
+    fn expire(&mut self, keep: Duration) -> Option<Instant> {
         while self.0.back().is_some_and(|v| v.used.elapsed() >= keep) {
             self.0.pop_back();
         }
-        self.0.back().map(|v| keep.saturating_sub(v.used.elapsed()))
+        self.0.back().map(|v| v.used + keep)
     }
 
     fn delete(&mut self, key: &VoiceKey) {
@@ -355,13 +379,20 @@ fn take<E: Engine>(
 pub fn run<E: Engine, C: Clips>(
     engine: E, encoder: C, decoder: impl Decoder, cx: &Context, asks: mpsc::Receiver<Ask>, load: &Load, keep: Duration, beside_streams: usize, waits: Waits,
 ) -> Result<(), String> {
+    let clock = &tokio::runtime::Handle::current();
     std::thread::scope(|s| {
         let (work, to_do) = mpsc::channel();
-        let sounds = s.spawn(move || sound::run(decoder, to_do, load));
+        let sounds = s.spawn(move || {
+            let _clock = clock.enter();
+            sound::run(decoder, to_do, load)
+        });
         let queue = &ClipQueue::default();
         let ended = std::thread::scope(|s| {
             let _close = Close(queue);
-            s.spawn(|| queue.run(encoder, load));
+            s.spawn(|| {
+                let _clock = clock.enter();
+                queue.run(encoder, load)
+            });
             speak(engine, queue, cx, asks, load, keep, beside_streams, waits, work)
         });
         // Sound of complete lines is still made.
@@ -378,16 +409,16 @@ fn speak<E: Engine>(
     let mut speaking: Vec<Speaking<E>> = Vec::new();
     let mut voices = Voices(VecDeque::new());
     let mut reader = ClipReader { queue, took: Duration::from_millis(100), samples: 4 * SAMPLE_RATE as usize };
-    let mut lines = 0;
+    let (mut lines, mut left) = (0, 0u32);
     let mut idle = true;
     let mut gather = Gather::new(waits.gather);
     loop {
-        load.now(speaking.len(), waiting.len());
+        load.now(speaking.len(), waiting.len(), left);
         let expires = voices.expire(keep);
         if idle {
             let look = gather.is_waiting().then_some(LOOK);
-            let ask = match expires.into_iter().chain(look).min() {
-                Some(time) => asks.recv_timeout(time),
+            let ask = match expires.into_iter().chain(look.map(|time| Instant::now() + time)).min() {
+                Some(end) => (waits.ask)(&asks, end),
                 None => asks.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
             };
             match ask {
@@ -400,16 +431,18 @@ fn speak<E: Engine>(
         asks.try_iter().for_each(|ask| take(ask, &mut waiting, &mut speaking, &mut voices, &mut reader, &mut lines));
         drop_left(&mut engine, queue, &mut waiting);
         speaking.retain(|s| {
-            let left = s.to.is_over();
-            if left {
+            let over = s.to.is_over();
+            if over {
+                // A line whose end is known is not here any more: it went in the same round, through `finish`.
+                left = left.wrapping_add(s.to.has_left().into());
                 engine.drop_line(s.id);
                 // If that thread has ended, the next work for it says so.
                 let _ = work.send(Work::End { line: s.line, to: s.to.clone(), how: Ending::Left });
             }
-            !left
+            !over
         });
         // If the engine hangs in what follows, `/health` shows for how long.
-        load.now(speaking.len(), waiting.len());
+        load.now(speaking.len(), waiting.len(), left);
         let started = start(&mut engine, cx, &mut waiting, &mut speaking, &mut voices, &mut reader, &mut gather, beside_streams, waits.overtaken);
         let nothing_to_step = speaking.is_empty() && waiting.iter().all(|w| w.reading.is_none());
         // Then only a new request or the codes of a clip can change anything.
@@ -429,7 +462,7 @@ fn speak<E: Engine>(
             }
             Ok(())
         });
-        load.now(speaking.len(), waiting.len());
+        load.now(speaking.len(), waiting.len(), left);
         if let Err(e) = stepped {
             for s in speaking {
                 // After the sound that it has.
@@ -740,6 +773,23 @@ fn finish<E: Engine>(engine: &mut E, s: Speaking<E>, work: &mpsc::Sender<Work>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_that_goes_from_one_number_to_another_is_never_seen_in_both_or_in_none() {
+        let (load, over) = (Load::default(), AtomicBool::new(false));
+        // Two of twelve waiting lines begin to speak, the last one does, and its client leaves.
+        let written = [(0, 12, 0), (2, 10, 0), (0, 1, 0), (1, 0, 0), (0, 0, 1)].map(|(speaking, waiting, left)| Lines { speaking, waiting, left });
+        load.now(0, 12, 0);
+        let seen = std::thread::scope(|s| {
+            s.spawn(|| while !over.load(Ordering::Relaxed) {
+                written.iter().for_each(|l| load.now(l.speaking, l.waiting, l.left));
+            });
+            let wrong = (0..2_000_000).map(|_| load.lines()).find(|lines| !written.contains(lines));
+            over.store(true, Ordering::Relaxed);
+            wrong
+        });
+        assert_eq!(seen, None, "nobody wrote these numbers");
+    }
 
     #[test]
     fn a_use_keeps_a_voice_from_expiring() {

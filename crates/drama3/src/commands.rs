@@ -3,9 +3,9 @@
 use fuego_drama3::{
     build_prompt, Drama3Config, Drama3Runner, Frame, Prompt, SamplerParams, Sampled, SpokenPart, CODEBOOK_SIZE, NUM_CODEBOOKS,
 };
-use fuego_drama3::codec::{read_wav, wav_pcm16, Clip, ClipEncoder, ClipMode, ClipSamples, Codec, StreamState, FRAME_SAMPLES, MAX_CLIP_BYTES, MAX_FRAMES, SAMPLE_RATE};
+use fuego_drama3::codec::{read_wav, wav_pcm16, Clip, ClipEncoder, ClipMode, ClipSamples, Codec, StreamState, DECODER_WINDOW, FRAME_SAMPLES, MAX_CLIP_BYTES, MAX_FRAMES, SAMPLE_RATE};
 use fuego_drama3::files::read_model_file;
-use fuego_drama3::record::{sha256, sound_record, Heard, Made, Take, VoiceState};
+use fuego_drama3::record::{sha256, sound_record, Heard, Made, Take};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -15,7 +15,7 @@ use tokenizers::Tokenizer;
 
 pub const MAX_NEW_FRAMES: usize = 2048;
 /// Largest JSON file read, and the most that all codes files of one request may have together. The longest
-/// request there can be is far smaller.
+/// request there can be is far smaller. It limits the bytes read, not the memory of the values parsed from them.
 const MAX_JSON_BYTES: usize = 32 << 20;
 /// Both sides add the same exact products in FP32, in a different order.
 const MAX_PRODUCT_DIFFERENCE: f64 = 1e-5;
@@ -62,6 +62,10 @@ impl Request {
         }
     }
 
+    pub(crate) fn has_clip(&self) -> bool {
+        !self.references.is_empty()
+    }
+
     /// The prompt, and what its references and its earlier takes were read from.
     pub(crate) fn prompt(&self, base: &Path, cfg: &Drama3Config, tokenizer: &Tokenizer) -> Result<(Prompt, Vec<Heard>, Vec<Heard>), String> {
         let [(references, clips), (earlier_takes, takes)] = self.spoken(base)?;
@@ -93,7 +97,7 @@ fn read_spoken(base: &Path, parts: &[SpokenFile], left: &mut usize) -> Result<(V
         }
         let codes = serde_json::from_value(value).map_err(|e| fail(format!("no lists of codes: {e}")))?;
         spoken.push(SpokenPart { transcript: p.text.clone(), codes });
-        heard.push(Heard { text: p.text.clone(), codes: Some(p.codes.clone()), sha256: sha256(&bytes) });
+        heard.push(Heard { text: p.text.clone(), codes: p.codes.clone(), sha256: sha256(&bytes) });
     }
     Ok((spoken, heard))
 }
@@ -251,11 +255,32 @@ fn dumped_prompt(dir: &Path, eos: i32) -> Result<Prompt, String> {
     Ok(Prompt { reference_rows: (end + 2).min(rows.len()), rows })
 }
 
+/// The last line of a check that found nothing wrong. Every check leaves something out and names it here, so that nobody takes
+/// it for checked.
+pub(crate) fn last_line(compared: &str, left_out: &[String]) -> String {
+    format!("PASS  {compared}; left out: {}", left_out.join("; "))
+}
+
+/// `compared`, and the optional path that was used for it: it says nothing about the usual one.
+pub(crate) fn by_way_of(compared: String, optional: Option<&str>) -> String {
+    match optional {
+        Some(path) => format!("{compared}, with {path}, which is optional: this does not check the usual way"),
+        None => compared,
+    }
+}
+
+const FLOAT32: &str = "the decoder's convolutions in float32";
+
 /// Draws and appends frames until end of speech or `limit`.
 pub(crate) fn generate(runner: &mut Drama3Runner, params: &SamplerParams, limit: usize) -> Result<(Vec<Frame>, bool), String> {
-    let mut frames = Vec::with_capacity(limit);
-    while frames.len() < limit {
-        let frame = runner.sample(params, frames.len() as u32, None)?.frame;
+    go_on(runner, params, 0, limit)
+}
+
+/// `generate` for a line that has `made` frames already.
+fn go_on(runner: &mut Drama3Runner, params: &SamplerParams, made: usize, limit: usize) -> Result<(Vec<Frame>, bool), String> {
+    let mut frames = Vec::with_capacity(limit - made);
+    for i in made..limit {
+        let frame = runner.sample(params, i as u32, None)?.frame;
         if frame[0] == runner.cfg().eos {
             return Ok((frames, true));
         }
@@ -285,8 +310,8 @@ pub fn run(model_dir: &str, request: &str, out: &str, max_seq: usize) -> Result<
     let decode_s = t.elapsed().as_secs_f64();
     let finish = if ended { "stop" } else { "length" };
     let take = Take {
-        text: &r.text, references: &references, earlier_takes: &earlier_takes, prompt: &prompt, params: &params, frame_limit: limit, max_seq, clip_codes: None, prompt_products: None,
-        made: Made::alone_or_redone(&r.text, &earlier_takes), voice_state: VoiceState::Fresh, largest_batch: 1, frames: &frames, ended,
+        text: &r.text, references: &references, earlier_takes: &earlier_takes, prompt: &prompt, params: &params, frame_limit: limit, max_seq,
+        made: Made::alone_or_redone(&r.text, &earlier_takes), frames: &frames, ended,
     };
     write(Path::new(out), take.record().to_string().as_bytes())?;
     println!(
@@ -300,6 +325,9 @@ pub fn run(model_dir: &str, request: &str, out: &str, max_seq: usize) -> Result<
 /// without a GPU, for comparison with the reference's prompt builder.
 pub fn run_prompt(model_dir: &str, request: &str, out: &str) -> Result<(), String> {
     let cases: Vec<Request> = read_json(Path::new(request))?;
+    if cases.is_empty() {
+        return Err(format!("{request}: no requests"));
+    }
     clear_output(Path::new(out), &inputs_of(model_dir, request, &cases))?;
     let (cfg, tokenizer) = (Drama3Config::load(model_dir)?, load_tokenizer(model_dir)?);
     let rows: Vec<_> = cases.iter().map(|c| match c.prompt(base_of(request), &cfg, &tokenizer) {
@@ -309,13 +337,31 @@ pub fn run_prompt(model_dir: &str, request: &str, out: &str) -> Result<(), Strin
     write(Path::new(out), json!(rows).to_string().as_bytes())
 }
 
-/// `drama3-parity` appends every reference frame to the prompt, and at least one row for the check of the row products.
+/// `drama3-parity` appends every reference frame to the prompt. It needs two of them: lines have as many frames at most, and
+/// stop in the middle to save their state.
 fn parity_room(prompt_rows: usize, frames: usize, max_seq: usize) -> Result<(), String> {
-    let rows = prompt_rows + frames.max(1);
+    if frames < 2 {
+        return Err(format!("frames.json has {frames} frames; with fewer than 2 nothing is compared"));
+    }
+    let rows = prompt_rows + frames;
     if rows > max_seq {
         return Err(format!("{prompt_rows} prompt rows and {frames} reference frames need a context of {rows}; --max-seq is {max_seq}"));
     }
     Ok(())
+}
+
+/// The last line of `drama3-parity`. For each seed: the frames of its line, and whether the line still spoke when its state was
+/// to be saved in the middle.
+fn parity_result(seeds: &[(usize, bool)]) -> Result<String, String> {
+    let ended: Vec<usize> = seeds.iter().enumerate().filter(|(_, s)| !s.1).map(|(i, _)| i + 1).collect();
+    if ended.len() == seeds.len() {
+        return Err("no line spoke long enough to save its state in mid-speech; use more reference frames or another prompt".into());
+    }
+    let mut left_out = vec!["the reference's frames and logits, which are only written for a comparison outside".to_string()];
+    if !ended.is_empty() {
+        left_out.push(format!("a state in mid-speech for seeds {ended:?}, whose lines ended before it"));
+    }
+    Ok(last_line(&format!("{} frames of {} seeds after restored states", seeds.iter().map(|s| s.0).sum::<usize>(), seeds.len()), &left_out))
 }
 
 /// `drama3-parity --request DIR --out DIR`: reads prompt.json (rows) and frames.json (the
@@ -377,8 +423,13 @@ pub fn run_parity(model_dir: &str, input: &str, out: &str, max_seq: usize) -> Re
         runner.trace = trace;
         let mut drawn = Vec::new();
         for i in 0..frames.len().min(16) {
-            drawn.push(runner.sample(&greedy, i as u32, None)?);
-            runner.advance(&[drawn[i].frame])?;
+            let sampled = runner.sample(&greedy, i as u32, None)?;
+            let frame = sampled.frame;
+            drawn.push(sampled);
+            if frame[0] == runner.cfg().eos {
+                break;
+            }
+            runner.advance(&[frame])?;
         }
         runner.trace = None;
         runs.push(drawn);
@@ -386,12 +437,16 @@ pub fn run_parity(model_dir: &str, input: &str, out: &str, max_seq: usize) -> Re
     if runs[0] != runs[1] {
         return Err("captured graphs gave other codes or logits than direct launches".into());
     }
+    if runs[0].len() < 2 {
+        return Err("the greedy line ends with its first draw, so no frame after an appended one was compared; use another prompt".into());
+    }
     println!("captured graphs equal direct launches: {} frames with their top logits", runs[0].len());
 
     // Sampled, because greedy output could hide a state that is slightly off.
     let limit = frames.len();
+    let half = limit / 2;
     let same = |a: &[Frame], b: &[Frame]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    let mut saved = None;
+    let (mut saved, mut seeds) = (None, Vec::new());
     for seed in 1..=3 {
         let params = SamplerParams::with_seed(seed);
         runner.prefill(&prompt)?;
@@ -405,26 +460,26 @@ pub fn run_parity(model_dir: &str, input: &str, out: &str, max_seq: usize) -> Re
         runner.resume(voice, &prompt)?;
         let (a, _) = generate(&mut runner, &params, limit)?;
         runner.restore(after_prompt)?;
-        let half = limit / 2;
-        let (mut b, _) = generate(&mut runner, &params, half)?;
-        let in_speech = runner.snapshot()?;
-        runner.reset();
-        runner.restore(&in_speech)?;
-        for i in half..limit {
-            let f = runner.sample(&params, i as u32, None)?.frame;
-            if f[0] == runner.cfg().eos { break; }
-            b.push(f);
-            runner.advance(&[f])?;
+        let (mut b, ended) = generate(&mut runner, &params, half)?;
+        // Nothing follows the end of a line.
+        if !ended {
+            let in_speech = runner.snapshot()?;
+            runner.reset();
+            runner.restore(&in_speech)?;
+            b.extend(go_on(&mut runner, &params, half, limit)?.0);
         }
+        seeds.push((fresh.len(), !ended));
         println!(
-            "seed {seed}: {} fresh frames; equal after restoring at row {} ({} MB): {}, at row {} and again in mid-speech: {}",
-            fresh.len(), prompt.reference_rows, voice.device_bytes() >> 20, same(&fresh, &a), prompt.rows.len(), same(&fresh, &b)
+            "seed {seed}: {} fresh frames; equal after restoring at row {} ({} MB): {}, at row {}{}: {}",
+            fresh.len(), prompt.reference_rows, voice.device_bytes() >> 20, same(&fresh, &a), prompt.rows.len(),
+            if ended { ", not in mid-speech" } else { " and again in mid-speech" }, same(&fresh, &b)
         );
         if a != fresh || b != fresh {
             return Err("a restored state did not continue like a fresh run".into());
         }
     }
     drop(saved);
+    println!("{}", parity_result(&seeds)?);
     Ok(())
 }
 
@@ -516,14 +571,23 @@ pub fn run_wav(codec_dir: &str, request: &str, out: &str) -> Result<(), String> 
 
 type Codes = Vec<[u16; NUM_CODEBOOKS]>;
 
-/// Name and codes of every NAME.json in a directory, shortest first.
+/// Every NAME.`extension` in a directory, by name. Fewer than `least` are an error: a check of nothing would pass.
+fn files_in(input: &str, extension: &str, least: usize) -> Result<Vec<PathBuf>, String> {
+    let fail = |e: std::io::Error| format!("read {input}: {e}");
+    let mut paths = std::fs::read_dir(input).map_err(fail)?.map(|e| e.map(|e| e.path())).collect::<Result<Vec<_>, _>>().map_err(fail)?;
+    paths.retain(|p| p.extension().is_some_and(|e| e == extension));
+    if paths.len() < least {
+        return Err(format!("{input}: {} files NAME.{extension}; needs at least {least}", paths.len()));
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+/// Name and codes of every NAME.json in a directory, shortest first. At least two, so that one can follow another.
 fn read_cases(input: &str) -> Result<Vec<(String, Codes)>, String> {
     let mut cases = Vec::new();
-    for entry in std::fs::read_dir(input).map_err(|e| format!("read {input}: {e}"))? {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if path.extension().is_some_and(|e| e == "json") {
-            cases.push((path.file_stem().unwrap().to_string_lossy().into_owned(), read_codes(&path)?));
-        }
+    for path in files_in(input, "json", 2)? {
+        cases.push((path.file_stem().unwrap().to_string_lossy().into_owned(), read_codes(&path)?));
     }
     cases.sort_by_key(|(_, f)| f.len());
     Ok(cases)
@@ -550,23 +614,57 @@ fn joined(codec: &mut Codec, frames: &[[u16; NUM_CODEBOOKS]], sizes: &[usize]) -
 /// Relative difference between a stream decoded with others and alone; both round, in FP16.
 const MAX_TOGETHER_DIFFERENCE: f64 = 2e-3;
 
+/// Whether all these differences are within `MAX_TOGETHER_DIFFERENCE`. Two silent sounds and one with NaN give NaN, which is not.
+fn all_near(differences: &[f64]) -> bool {
+    !differences.is_empty() && differences.iter().all(|&d| d < MAX_TOGETHER_DIFFERENCE)
+}
+
+/// The last block that is float32 in both programs, and the most that pieces may differ from the whole there. The
+/// rounding grows with the length of a line.
+const LAST_FLOAT32_BLOCK: (&str, f64) = ("upsample.1", 1e-5);
+/// The same for the sound, whose convolutions round in FP16: twice the largest of 540 measured sounds.
+const MAX_SOUND_DIFFERENCE: f64 = 0.0068;
+/// -50 dB. A sound with a lower RMS counts as this loud, so that rounding in near silence is not a large difference.
+const LEAST_SOUND_RMS: f64 = 0.0031622776601683794;
+
+/// RMS of the difference over the RMS of the whole. NaN if the sounds are empty or not equally long.
+fn sound_difference(whole: &[f32], pieces: &[f32]) -> f64 {
+    if whole.len() != pieces.len() {
+        return f64::NAN;
+    }
+    let rms = |squares: f64| (squares / whole.len() as f64).sqrt();
+    let error = rms(whole.iter().zip(pieces).map(|(&w, &p)| (w as f64 - p as f64).powi(2)).sum());
+    error / rms(whole.iter().map(|&w| (w as f64).powi(2)).sum()).max(LEAST_SOUND_RMS)
+}
+
+/// What of a line in pieces is not within its limit. `blocks` has the difference of each block; a missing one, or one
+/// that is not a number, is not within.
+fn over_limits(line: &str, blocks: &serde_json::Map<String, Value>, sound: f64) -> Vec<String> {
+    let (block, most) = LAST_FLOAT32_BLOCK;
+    [(block, blocks.get(block).and_then(Value::as_f64), most), ("the sound", Some(sound), MAX_SOUND_DIFFERENCE)].into_iter()
+        .filter(|&(_, difference, most)| !difference.is_some_and(|d| d <= most))
+        .map(|(what, difference, most)| format!("{line}: {what} differs from the whole by {:.1e}, limit {most:e}", difference.unwrap_or(f64::NAN)))
+        .collect()
+}
+
 /// `drama3-stream-check[-f32] --model-dir CODEC_DIR --request DIR --out DIR`: decodes every NAME.json with
 /// codes in DIR as a whole and in pieces. Writes the samples (NAME.whole.bin and NAME.PIECES.bin,
-/// float32) and per block the relative RMS of the joined pieces against the whole (blocks.json). Then
-/// checks that streams do not touch each other, and measures. Hold the GPU alone for the times; with
-/// STREAM_ALONE set, the longest part of a whole line has to be shorter than a frame.
+/// float32) and per block the relative RMS of the joined pieces against the whole (blocks.json). Checks that
+/// `upsample.1` and the sound are within their limits for every line and all PIECES, and that streams do not touch
+/// each other, and measures. Hold the GPU alone for the times; with STREAM_ALONE set, the longest part of a whole
+/// line has to be shorter than a frame.
 pub fn run_stream_check(codec_dir: &str, input: &str, out: &str, float32: bool) -> Result<(), String> {
     clear_output(&Path::new(out).join("blocks.json"), &[Path::new(input).join("blocks.json")])?;
     const PIECES: [(&str, &[usize]); 5] = [("1", &[1]), ("4", &[4]), ("5", &[5]), ("17", &[17]), ("mixed", &[3, 1, 130, 17, 2, 64, 5])];
     let cases = read_cases(input)?;
     let raw = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
     let mut codec = if float32 { Codec::load_float32(codec_dir)? } else { Codec::load(codec_dir)? };
-    let mut blocks = serde_json::Map::new();
+    let (mut blocks, mut over, mut largest) = (serde_json::Map::new(), Vec::new(), 0.0f64);
     for (name, frames) in &cases {
         codec.trace = Some(Default::default());
-        let samples = codec.decode(frames)?;
+        let sound = codec.decode(frames)?;
         let whole = codec.trace.take().unwrap();
-        write(&Path::new(out).join(format!("{name}.whole.bin")), &raw(&samples))?;
+        write(&Path::new(out).join(format!("{name}.whole.bin")), &raw(&sound))?;
         for (label, sizes) in PIECES {
             codec.trace = Some(Default::default());
             let samples = joined(&mut codec, frames, sizes)?;
@@ -579,12 +677,16 @@ pub fn run_stream_check(codec_dir: &str, input: &str, out: &str, float32: bool) 
                 let (error, size) = v.iter().zip(w).fold((0.0, 0.0), |(e, s), (&v, &w)| (e + square(v - w), s + square(w)));
                 errors.insert(block.clone(), json!((error / size).sqrt()));
             }
-            blocks.insert(format!("{name}.{label}"), errors.into());
+            let (line, difference) = (format!("{name}.{label}"), sound_difference(&sound, &samples));
+            over.extend(over_limits(&line, &errors, difference));
+            largest = largest.max(difference);
+            blocks.insert(line, errors.into());
         }
     }
     write(&Path::new(out).join("blocks.json"), json!(blocks).to_string().as_bytes())?;
 
-    let [.., (_, second), (_, first)] = &cases[..] else { return Err("at least two cases are needed".into()) };
+    let [.., (_, second), (_, first)] = &cases[..] else { unreachable!("read_cases gives two at least") };
+    let (timed, compared) = (std::env::var_os("STREAM_ALONE").is_some(), format!("{} lines in pieces and whole, streams of the two longest", cases.len()));
     let (mixed, fives): (&[usize], &[usize]) = (PIECES[4].1, PIECES[2].1);
     let alone = [joined(&mut codec, first, mixed)?, joined(&mut codec, second, fives)?];
     let mut failed = Vec::new();
@@ -594,6 +696,11 @@ pub fn run_stream_check(codec_dir: &str, input: &str, out: &str, float32: bool) 
             failed.push(what.to_string());
         }
     };
+    println!("largest difference of the sound in pieces from the whole: {largest:.1e}");
+    for what in &over {
+        verdict(what, false);
+    }
+    verdict(&format!("every line in pieces of {} is within the limits of the whole", PIECES.map(|p| p.0).join(", ")), over.is_empty());
     let (mut a, mut b) = (pieces(first, mixed), pieces(second, fives));
     let (mut streams, mut samples) = ([codec.stream(), codec.stream()], [Vec::new(), Vec::new()]);
     loop {
@@ -650,7 +757,7 @@ pub fn run_stream_check(codec_dir: &str, input: &str, out: &str, float32: bool) 
         })?;
         longest_part = longest_part.max(since.elapsed().as_secs_f64() * 1e3);
         println!("{what} of {} frames: {pauses} pauses, longest part {longest_part:.1} ms", line.len());
-        if std::env::var_os("STREAM_ALONE").is_some() {
+        if timed {
             let frame = FRAME_SAMPLES as f64 / SAMPLE_RATE as f64 * 1e3;
             verdict(&format!("{what}: a stream waits {longest_part:.1} ms at most, less than a frame of {frame:.1}"), longest_part < frame);
         }
@@ -695,14 +802,14 @@ pub fn run_stream_check(codec_dir: &str, input: &str, out: &str, float32: bool) 
         let same = (1..lines).step_by(3).all(|i| raw(&a[i]) == raw(&b[i]));
         let differ = raw(&a[0]) != raw(&b[0]);
         let power = |v: &mut dyn Iterator<Item = f64>| v.map(|x| x * x).sum::<f64>();
-        let far = (1..lines).step_by(3).map(|i| {
+        let far: Vec<f64> = (1..lines).step_by(3).map(|i| {
             assert_eq!(a[i].len(), whole.len());
             (power(&mut a[i].iter().zip(&whole).map(|(x, y)| (x - y) as f64)) / power(&mut whole.iter().map(|&x| x as f64))).sqrt()
-        }).fold(0.0, f64::max);
+        }).collect();
         let what = format!("{lines} streams of {size}{}", if changing { format!(", after {before} frames, one stream in every other call") } else { String::new() });
-        println!("{what}: largest difference from the stream alone {far:.1e} of its sound");
+        println!("{what}: largest difference from the stream alone {:.1e} of its sound", far.iter().copied().fold(0.0, f64::max));
         verdict(&format!("{what}: other neighbors change no byte"), same && differ);
-        verdict(&format!("{what}: the sound of the stream alone"), far < MAX_TOGETHER_DIFFERENCE);
+        verdict(&format!("{what}: the sound of the stream alone"), all_near(&far));
     }
     let mut full = codec.stream();
     let last = vec![first[0]; MAX_FRAMES];
@@ -738,12 +845,23 @@ pub fn run_stream_check(codec_dir: &str, input: &str, out: &str, float32: bool) 
             mid / seconds, median(&mut starts).0
         );
     }
-    if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+    if !failed.is_empty() {
+        return Err(failed.join("; "));
+    }
+    let mut left_out = vec!["the blocks other than upsample.1, which are only written to blocks.json".to_string()];
+    if first.len() < DECODER_WINDOW {
+        left_out.push(format!("the end of the attention window, which needs a line of {DECODER_WINDOW} frames"));
+    }
+    if !timed {
+        left_out.push("whether a stream waits less than a frame for a whole line, which needs STREAM_ALONE and the GPU alone".into());
+    }
+    println!("{}", last_line(&by_way_of(compared, float32.then_some(FLOAT32)), &left_out));
+    Ok(())
 }
 
 /// `drama3-codec-check[-f32] --model-dir CODEC_DIR --request DIR --out DIR`: for every NAME.json with
-/// codes in DIR writes NAME.BLOCK.bin (float32) after each block, checks that the samples do not
-/// depend on earlier calls, and measures decoding. Hold the GPU alone for the times.
+/// codes in DIR, two at least, writes NAME.BLOCK.bin (float32) after each block, which has no verdict, checks that the
+/// samples do not depend on earlier calls, and measures decoding. Hold the GPU alone for the times.
 pub fn run_codec_check(codec_dir: &str, input: &str, out: &str, float32: bool) -> Result<(), String> {
     let cases = read_cases(input)?;
     let raw = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
@@ -778,6 +896,8 @@ pub fn run_codec_check(codec_dir: &str, input: &str, out: &str, float32: bool) -
             frames.len(), ms[2], ms[0], ms[4], ms[2] / seconds
         );
     }
+    let left_out = "whether the output of each block and the samples are right, as they are only written for a comparison outside".to_string();
+    println!("{}", last_line(&by_way_of(format!("the samples of {} lines do not depend on earlier calls", cases.len()), float32.then_some(FLOAT32)), &[left_out]));
     Ok(())
 }
 
@@ -810,6 +930,7 @@ pub fn run_encode(codec_dir: &str, request: &str, out: &str) -> Result<(), Strin
 /// SGLang-Omni gives, as NAME.json in the output directory, with the samples as NAME.f32, each clip twice and with the time of the second.
 pub fn run_encode_as_sglang(codec_dir: &str, library: Option<&str>, input: &str, out: &str) -> Result<(), String> {
     let library = library.ok_or("needs --bf16-encoder")?;
+    let paths = files_in(input, "wav", 1)?;
     let mode = ClipMode::open(Some(Path::new(library)))?;
     let encoder = ClipEncoder::start(codec_dir, &mode)?;
     let encode = |samples: &ClipSamples| {
@@ -817,9 +938,6 @@ pub fn run_encode_as_sglang(codec_dir: &str, library: Option<&str>, input: &str,
         encoder.encode(samples.clone(), move |c| { let _ = sent.send(c); })?;
         codes.recv().map_err(|_| "a clip was not encoded".to_string())?
     };
-    let mut paths: Vec<_> = std::fs::read_dir(input).map_err(|e| format!("read {input}: {e}"))?.filter_map(|e| Some(e.ok()?.path())).collect();
-    paths.retain(|p| p.extension().is_some_and(|e| e == "wav"));
-    paths.sort();
     for path in &paths {
         let (name, samples) = (path.file_stem().unwrap_or_default().to_string_lossy(), mode.samples(&read_clip(path)?)?);
         let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
@@ -846,9 +964,7 @@ pub fn run_encode_cost(codec_dir: &str, library: Option<&str>, input: &str, out:
         Ok(line.trim().trim_end_matches(" kB").parse::<f64>().map_err(|e| e.to_string())? / 1024.0)
     };
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
-    let mut paths: Vec<_> = std::fs::read_dir(input).map_err(|e| format!("read {input}: {e}"))?.filter_map(|e| Some(e.ok()?.path())).collect();
-    paths.retain(|p| p.extension().is_some_and(|e| e == "wav"));
-    paths.sort();
+    let paths = files_in(input, "wav", 1)?;
     clear_output(Path::new(out), &[&paths[..], &[codec_dir, library].map(PathBuf::from)].concat())?;
     let clips = paths.iter().take(12).map(|p| read_clip(p)).collect::<Result<Vec<_>, _>>()?;
     if clips.len() != 12 {
@@ -891,26 +1007,24 @@ pub fn run_encode_cost(codec_dir: &str, library: Option<&str>, input: &str, out:
     write(Path::new(out), report.to_string().as_bytes())
 }
 
-/// `drama3-encode-check --model-dir CODEC_DIR --request DIR --out DIR`: for every NAME.wav in DIR
+/// `drama3-encode-check --model-dir CODEC_DIR --request DIR --out DIR`: for every NAME.wav in DIR, two at least,
 /// writes the 44.1 kHz samples (NAME.samples.bin, float32) and NAME.json, checks that the codes do not
 /// depend on earlier calls, and measures `Codec::encode` alone, from samples in memory to codes: reading
 /// and resampling the file are not in the times. If the output directory has a directory `blocks`,
 /// NAME.BLOCK.bin (float32) goes there after each block. Hold the GPU alone for the times.
 pub fn run_encode_check(codec_dir: &str, input: &str, out: &str) -> Result<(), String> {
     let mut cases = Vec::new();
-    for entry in std::fs::read_dir(input).map_err(|e| format!("read {input}: {e}"))? {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if path.extension().is_some_and(|e| e == "wav") {
-            cases.push((path.file_stem().unwrap().to_string_lossy().into_owned(), read_clip(&path)?.to_mono_44k()));
-        }
+    for path in files_in(input, "wav", 2)? {
+        cases.push((path.file_stem().unwrap().to_string_lossy().into_owned(), read_clip(&path)?.to_mono_44k()));
     }
     cases.sort_by_key(|(_, s)| s.len());
     let raw = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
     let blocks = Path::new(out).join("blocks");
+    let traced = blocks.is_dir();
     let mut codec = Codec::load(codec_dir)?;
     let mut first = Vec::new();
     for (name, samples) in &cases {
-        codec.trace = blocks.is_dir().then(Default::default);
+        codec.trace = traced.then(Default::default);
         let frames = codec.encode(samples)?;
         for (block, values) in codec.trace.take().unwrap_or_default() {
             write(&blocks.join(format!("{name}.{block}.bin")), &raw(&values))?;
@@ -936,12 +1050,23 @@ pub fn run_encode_check(codec_dir: &str, input: &str, out: &str) -> Result<(), S
             samples.len() as f64 / SAMPLE_RATE as f64, frames.len(), ms[1], ms[0], ms[2]
         );
     }
+    let left_out = [
+        "the codes and the samples, which are only written for a comparison outside",
+        if traced { "the output of each block, which is only written too" } else { "the output of each block, which is written only if the output directory has a directory blocks" },
+    ].map(String::from);
+    println!("{}", last_line(&format!("the codes of {} clips do not depend on earlier calls", cases.len()), &left_out));
     Ok(())
 }
 
 #[cfg(test)]
 mod codec_tests {
-    use super::{code_lists, codec_frames};
+    use super::{by_way_of, code_lists, codec_frames};
+
+    #[test]
+    fn the_last_line_names_an_optional_path() {
+        assert_eq!(by_way_of("12 lines".into(), None), "12 lines");
+        assert_eq!(by_way_of("12 lines".into(), Some("x")), "12 lines, with x, which is optional: this does not check the usual way");
+    }
 
     #[test]
     fn code_lists_become_frames() {
@@ -1073,11 +1198,89 @@ mod tests {
     }
 
     #[test]
-    fn parity_needs_a_row_after_the_prompt() {
+    fn parity_needs_frames_and_room_for_them() {
         assert_eq!(parity_room(100, 28, 128), Ok(()));
-        assert_eq!(parity_room(100, 0, 101), Ok(()));
-        for (rows, frames, max_seq) in [(128, 0, 128), (128, 1, 128), (100, 29, 128)] {
+        for (rows, frames, max_seq) in [(127, 2, 128), (100, 29, 128)] {
             assert!(parity_room(rows, frames, max_seq).unwrap_err().contains("--max-seq"), "{rows} {frames}");
+        }
+        for frames in [0, 1] {
+            assert!(parity_room(100, frames, 128).unwrap_err().contains("nothing is compared"), "{frames}");
+        }
+    }
+
+    #[test]
+    fn a_state_in_mid_speech_is_compared_or_named() {
+        let all = parity_result(&[(40, true), (40, true)]).unwrap();
+        assert!(all.starts_with("PASS  80 frames") && all.contains("left out: the reference's frames") && !all.contains("mid-speech"), "{all}");
+        let some = parity_result(&[(40, true), (3, false)]).unwrap();
+        assert!(some.contains("left out: the reference's frames") && some.contains("mid-speech for seeds [2]"), "{some}");
+        assert!(parity_result(&[(3, false), (0, false)]).is_err());
+    }
+
+    #[test]
+    fn a_difference_that_is_not_a_number_is_not_near() {
+        assert!(all_near(&[0.0, 1e-3]));
+        let not_near: [&[f64]; 4] = [&[], &[f64::NAN], &[1e-3, f64::NAN], &[1e-3, 1e-2]];
+        for differences in not_near {
+            assert!(!all_near(differences), "{differences:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_in_pieces_has_a_limit_for_the_block_and_one_for_the_sound() {
+        let blocks = |d: f64| json!({"upsample.1": d, "decoder.4": 1.0}).as_object().unwrap().clone();
+        let over = |block: f64, whole: &[f32], pieces: &[f32]| over_limits("a.4", &blocks(block), sound_difference(whole, pieces));
+        let loud = [0.5f32, -0.5, 0.5, -0.5];
+        assert!(over(9e-6, &loud, &loud.map(|x| x * 1.0066)).is_empty());
+        for (over, what) in [(over(1.1e-5, &loud, &loud), "a.4: upsample.1 "), (over(9e-6, &loud, &loud.map(|x| x * 1.007)), "a.4: the sound ")] {
+            assert!(over.len() == 1 && over[0].starts_with(what), "{over:?}");
+        }
+        assert_eq!(over(1.1e-5, &loud, &loud.map(|x| x * 1.007)).len(), 2);
+        // Below -50 dB (3.2e-3) the difference counts against that level.
+        let quiet = [1e-3f32, -1e-3];
+        assert!(over(0.0, &quiet, &quiet.map(|x| x * 1.02)).is_empty() && over(0.0, &[0.0; 2], &[2.1e-5; 2]).is_empty());
+        assert_eq!(over(0.0, &quiet, &quiet.map(|x| x * 1.022)).len(), 1);
+    }
+
+    #[test]
+    fn pieces_without_a_number_are_not_within_the_limits() {
+        let sound = [0.5f32, -0.5];
+        for blocks in [json!({}), json!({"upsample.1": f64::NAN}), json!({"upsample.1": f64::INFINITY})] {
+            let over = over_limits("a.4", blocks.as_object().unwrap(), 0.0);
+            assert!(over.len() == 1 && over[0].starts_with("a.4: upsample.1 "), "{blocks}: {over:?}");
+        }
+        let bad: [(&[f32], &[f32]); 7] = [
+            (&sound, &[0.5, f32::NAN]), (&[0.5, f32::NAN], &sound), (&sound, &[0.5, f32::INFINITY]), (&[0.5, f32::INFINITY], &sound), (&sound, &sound[..1]), (&sound[..1], &sound), (&[], &[]),
+        ];
+        let blocks = json!({"upsample.1": 0.0});
+        for (whole, pieces) in bad {
+            let over = over_limits("a.4", blocks.as_object().unwrap(), sound_difference(whole, pieces));
+            assert!(over.len() == 1 && over[0].starts_with("a.4: the sound "), "{whole:?} {pieces:?}: {over:?}");
+        }
+    }
+
+    #[test]
+    fn a_check_of_too_little_is_refused_before_anything_is_loaded() {
+        let dir = Dir::new("little");
+        let (no_line, one_line, out) = (dir.file("none.list", "[]"), dir.file("one.list", r#"[{"text":"Hi."}]"#), dir.0.join("out"));
+        let (input, out) = (dir.0.to_str().unwrap(), out.to_str().unwrap());
+        let refused = |name: &str, result: Result<(), String>, why: &str| {
+            let e = result.unwrap_err();
+            assert!(e.contains(why), "{name}: {e}");
+        };
+        refused("drama3-prompt", run_prompt("none", &no_line, out), "no requests");
+        refused("drama3-batch-check", crate::batch_check::run_check("none", &one_line, out, 4096, false), "needs 12 lines");
+        let bench = |request: &str| crate::batch_check::run_bench("none", request, out, 4096, None, false);
+        refused("drama3-batch-bench", bench(&no_line), "no requests");
+        refused("drama3-batch-bench", bench(&dir.file("clip.list", r#"[{"text":"Hi.","references":[{"text":"Hi.","codes":"a.json"}]},{"text":"Hi."}]"#)), "line 1 has no clip");
+        refused("drama3-overlap-check", crate::overlap_check::run("none", &one_line, out, 4096, Some("none"), None), "needs 12 lines");
+        refused("drama3-encode-as-sglang", run_encode_as_sglang("none", Some("none"), input, out), "0 files NAME.wav");
+        for files in ["0 files", "1 files"] {
+            refused("drama3-codec-check", run_codec_check("none", input, out, false), files);
+            refused("drama3-stream-check", run_stream_check("none", input, out, false), files);
+            refused("drama3-encode-check", run_encode_check("none", input, out), files);
+            dir.file("a.json", &json!({"codes": vec![vec![1]; 10]}).to_string());
+            dir.file("a.wav", "");
         }
     }
 
@@ -1264,7 +1467,7 @@ mod tests {
         let (spoken, heard) = read_spoken(&dir.0, &[part("clip.json"), part("line01.json")], &mut MAX_JSON_BYTES.clone()).unwrap();
         assert_eq!(spoken[0], spoken[1]);
         assert_eq!(spoken[1].codes, vec![vec![1, 2]; 10]);
-        assert_eq!((heard[1].codes.as_deref(), &heard[1].sha256), (Some("line01.json"), &sha256(take.as_bytes())));
+        assert_eq!((heard[1].codes.as_str(), &heard[1].sha256), ("line01.json", &sha256(take.as_bytes())));
         assert!(read_spoken(&dir.0, &[part("other.json")], &mut MAX_JSON_BYTES.clone()).is_err());
     }
 

@@ -42,7 +42,7 @@ fn refuse(path: &Path, found: &str, f: &Listed) -> String {
     format!("{}: {found}; expected {} bytes with SHA-256 {} for {MODEL} at revision {REVISION}", path.display(), f.size, f.sha256)
 }
 
-fn check_size(path: &Path, f: &Listed) -> Result<(), String> {
+pub(crate) fn check_size(path: &Path, f: &Listed) -> Result<(), String> {
     match std::fs::metadata(path) {
         Err(e) => Err(refuse(path, &e.to_string(), f)),
         Ok(m) if !m.is_file() => Err(refuse(path, "not a file", f)),

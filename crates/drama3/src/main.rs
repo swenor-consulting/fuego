@@ -4,14 +4,32 @@ mod overlap_check;
 mod server;
 
 fn main() {
-    // Before any CUDA context exists, as in the `fuego` binary.
-    unsafe { let _ = fuego_kernels::spark_cuda_init_spin(); }
     let args: Vec<String> = std::env::args().collect();
-    let Some(mode) = args.get(1).map(String::as_str) else { fail("fuego-drama3", "needs a command; see crates/drama3/README.md") };
-    if mode == "serve" {
-        server::serve(&args[2..]).unwrap_or_else(|e| fail(mode, &e));
+    let Some(mode) = args.get(1).map(String::as_str) else {
+        fail("fuego-drama3", "needs a command; see crates/drama3/README.md")
+    };
+    if matches!(mode, "-h" | "--help" | "help") && args.get(2).map(String::as_str) == Some("serve") {
+        print!("{}", server::usage());
         return;
     }
+    if mode == "serve" {
+        if server::help_requested(&args[2..]) {
+            print!("{}", server::usage());
+            return;
+        }
+        let options = match server::Options::read(&args[2..]) {
+            Ok(options) => options,
+            Err(e) => usage(mode, &e),
+        };
+        // Before any CUDA context exists, as in the `fuego` binary.
+        unsafe { let _ = fuego_kernels::spark_cuda_init_spin(); }
+        if let Err(e) = server::serve(options) {
+            fail(mode, &e);
+        }
+        return;
+    }
+    // Before any CUDA context exists, as in the `fuego` binary.
+    unsafe { let _ = fuego_kernels::spark_cuda_init_spin(); }
     let mut model_dir = std::env::var("FUEGO_MODEL_DIR").unwrap_or_default();
     let mut joined = false;
     let (mut request, mut out, mut codec_dir, mut bf16_encoder, mut max_seq) = (None, None, None, None, fuego_drama3::DEFAULT_MAX_SEQ);
@@ -54,6 +72,11 @@ fn main() {
     if let Err(e) = result {
         fail(mode, &e);
     }
+}
+
+fn usage(mode: &str, message: &str) -> ! {
+    eprintln!("{mode}: {message}");
+    std::process::exit(2);
 }
 
 fn fail(mode: &str, message: &str) -> ! {

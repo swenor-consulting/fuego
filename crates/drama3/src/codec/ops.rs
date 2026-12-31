@@ -895,8 +895,10 @@ pub(super) mod tests {
     #[ignore = "needs a GPU"]
     fn every_kernel_reports_a_failed_launch() {
         let gpu = Gpu::new().unwrap();
-        // Zeros for all arguments; the kernels start in the middle, so there is room before each.
-        let b = DeviceBuf::alloc_zeroed(64 << 20);
+        // Zeros for all arguments; the kernels start in the middle, so there is room before each. Cleared on the codec's
+        // stream, which does not wait for the default one, where `alloc_zeroed` clears.
+        let b = DeviceBuf::alloc(64 << 20);
+        gpu.clear(&b).unwrap();
         let p = unsafe { (b.ptr as *mut u8).add(32 << 20) } as *mut f32;
         let (v, s, c) = (p as *mut c_void, gpu.stream, DIM as i32);
         let conv = |half, out| CodecConvArgs {
@@ -973,7 +975,8 @@ pub(super) mod tests {
     fn few_new_rows_push_the_kept_ones_up() {
         let gpu = Gpu::new().unwrap();
         let (kept, c, most) = (LEAD, 5, 60);
-        let memory = DeviceBuf::alloc_zeroed(kept * c * 4);
+        let memory = DeviceBuf::alloc(kept * c * 4);
+        gpu.clear(&memory).unwrap();
         // All rows so far, after the silence before the first.
         let mut all = vec![0.0; kept * c];
         for (i, t) in [1, 4, kept - 1, 1, kept, most, 3].into_iter().enumerate() {
@@ -1012,7 +1015,8 @@ pub(super) mod tests {
         for r in [0, 1, 2, window - 2, window - 1, window, window + 1, rows - 1] {
             attention_is_right(&whole[r * DIM..][..DIM], &qkv, r, window, "whole");
         }
-        let memory = DeviceBuf::alloc_zeroed((window - 1) * 2 * DIM * 4);
+        let memory = DeviceBuf::alloc((window - 1) * 2 * DIM * 4);
+        gpu.clear(&memory).unwrap();
         let mut start = 0;
         for t in [1, 4, 150, 1, 17, 127] {
             // NaN before the new rows and in the queries before them: only what is carried may be read.

@@ -38,6 +38,11 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
     wait_ms = 0
     holds_after = []
     overrun_seed = None
+    warm_seed = None
+    cache_behavior = "honor"
+    previous_probe = None
+    eviction_after = None
+    probes_seen = 0
     avoid = "30:00-30:10"
     hour = 3_600_000
 
@@ -69,7 +74,7 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
                                               "supported_reasoning_efforts": ["none", effort]}]}).encode())
 
         def do_POST(self):
-            nonlocal wall
+            nonlocal wall, previous_probe, probes_seen
             assert self.path == "/v1/chat/completions"
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(body)
@@ -81,10 +86,11 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
             prompt = body["messages"][0]["content"]
             line_end = prompt.find("\n")
             tag = prompt if line_end == -1 else prompt[:line_end]
+            fresh_prefix = "[FRESH_TRIAL_" if seed is not None else f"[FRESH_TRIAL_{profile}_"
             if tag.startswith("[CAL_"):
-                pt = int(tag.split("_", 2)[1])
-            elif tag.startswith("[FRESH_TRIAL_"):
-                pt = int(tag.rsplit("_", 4)[1])
+                pt = int(tag.removeprefix("[CAL_").split("_", 1)[0].removesuffix("]"))
+            elif tag.startswith(fresh_prefix):
+                pt = int(tag.removeprefix(fresh_prefix).split("_", 1)[0])
             elif " [COLD_RUN_" in tag:
                 pt = int(tag.partition(" ")[0])
             else:
@@ -92,6 +98,20 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
             if len(body["messages"]) == 3:
                 pt += 140
             cached = 0
+            if body.get("ignore_eos") and "cache_salt" in body:
+                pt = 256
+                key = (prompt, body["cache_salt"] if cache_behavior in ("honor", "full_hit") else None)
+                if cache_behavior != "disabled" and previous_probe == key:
+                    cached = pt if cache_behavior == "full_hit" else 120
+                # A foreign request evicts the salt-ignoring server's snapshot after the A hit.
+                previous_probe = None if cache_behavior == "interrupted" and cached else key
+                probes_seen += 1
+                if eviction_after == probes_seen:
+                    previous_probe = None
+            elif cache_behavior == "interrupted" and seed in (101, 1001):
+                cached = 70
+            elif use_wait and seed is not None and seed == warm_seed:
+                cached = 68
             budget = body["max_tokens"] + body.get("max_reasoning_tokens", 0)
             ct = body["max_tokens"] if seed is None else 100 + seed % 10
             rt = 0 if seed is None else 25
@@ -152,14 +172,163 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
             with patch.object(sys, "argv", [*args, *clock_args, "--out", str(out)]):
                 main()
 
+        def assert_repeatable():
+            nonlocal wall
+            at = len(requests)
+            # Shift both clocks by one hour without changing the dashboard schedule.
+            wall = initial_wall + hour
+            with patch.object(time, "time", lambda: wall / 1000):
+                invoke(head.main, head_args, tmp / "repeat-speed.json")
+                invoke(context.main, context_args, tmp / "repeat-context.json")
+            original, repeated = requests[:at], requests[at:]
+            del requests[at:]
+            first = {row["seed"]: row for row in original if "seed" in row}
+            second = {row["seed"]: row for row in repeated if "seed" in row}
+            test.assertEqual(first.keys(), second.keys())
+            changed = sorted(seed for seed in first if first[seed]["messages"] != second[seed]["messages"])
+            test.assertEqual(changed, [], "same seeds carried different message bytes across clocks")
+            test.assertEqual(
+                [{k: v for k, v in first[seed].items() if k != "cache_salt"} for seed in sorted(first)],
+                [{k: v for k, v in second[seed].items() if k != "cache_salt"} for seed in sorted(second)],
+            )
+            pairs = [(301, 302), *((seed, seed + 10) for seed in
+                                   (1001, 1002, 1003, 1101, 1102, 1103, 1201, 1202, 1203))]
+            maintenance_salts = []
+            for rows, by_seed in ((original, first), (repeated, second)):
+                unmeasured = [row for row in rows if "seed" not in row]
+                probes = [row for row in unmeasured if row.get("ignore_eos")]
+                maintenance = [row for row in unmeasured if not row.get("ignore_eos")]
+                test.assertEqual(len(probes), 18)
+                test.assertEqual(len(maintenance), 14)  # Two warmups, three calibrations, nine resets.
+                for i, row in enumerate(unmeasured):
+                    if row["messages"][0]["content"].startswith(("Say hello", "Say ready")):
+                        test.assertTrue(all(preflight.get("ignore_eos") for preflight in unmeasured[i - 9:i]))
+                        test.assertGreaterEqual(i, 9)
+                test.assertTrue(all("cache_salt" in row for row in maintenance), "unsalted maintenance")
+                extra_salts = {row["cache_salt"] for row in maintenance}
+                test.assertEqual(len(extra_salts), len(maintenance))
+                maintenance_salts.append(extra_salts)
+                probe_salts = [row["cache_salt"] for row in probes]
+                test.assertEqual(len(set(probe_salts)), 12)
+                for start in range(0, len(probes), 9):
+                    trial_prompts = set()
+                    for i in range(start, start + 9, 3):
+                        a, again, b = probe_salts[i:i + 3]
+                        test.assertEqual(a, again)
+                        test.assertNotEqual(a, b)
+                        prompt, repeat, other = (row["messages"][0]["content"] for row in probes[i:i + 3])
+                        test.assertEqual(prompt, repeat)
+                        test.assertEqual(prompt, other)
+                        trial_prompts.add(prompt)
+                    test.assertEqual(len(trial_prompts), 3)
+                salts = {row["cache_salt"] for row in by_seed.values()}
+                test.assertTrue(salts.isdisjoint(probe_salts))
+                test.assertTrue(extra_salts.isdisjoint(salts.union(probe_salts)))
+                test.assertEqual(len(salts), len(by_seed) - len(pairs))
+                for fresh, follow in pairs:
+                    test.assertEqual(by_seed[fresh]["cache_salt"], by_seed[follow]["cache_salt"])
+            test.assertTrue({row["cache_salt"] for row in first.values()}.isdisjoint(
+                row["cache_salt"] for row in second.values()))
+
+            test.assertTrue(maintenance_salts[0].isdisjoint(maintenance_salts[1]))
+
+            def calibration(rows):
+                return [r["messages"] for r in rows if r["messages"][0]["content"].startswith("[CAL_")]
+
+            test.assertEqual(calibration(original), calibration(repeated))
+
         with (redirect_stdout(log), patch.object(stage3, "sleep", advance_clock),
               patch.object(stage3, "monotonic", lambda: wait_ms / 1000),
               patch.object(stage3, "utc_ms", lambda: wall),
               patch.object(stage3.StageClock, "before", place_pair_at_last_start)):
-            invoke(head.main, head_args, h2h)
-            invoke(context.main, context_args, sweep)
+            initial_wall = wall
+            with patch.object(time, "time", lambda: wall / 1000):
+                invoke(head.main, head_args, h2h)
+                invoke(context.main, context_args, sweep)
             if use_wait:
                 test.assertEqual(holds_after, [None, 302, 1011])
+            with test.subTest(case="salt isolation for unmeasured requests"):
+                assert_repeatable()
+            if use_wait:
+                with test.subTest(case="distinct concurrency salts despite equal seeds"):
+                    at = len(requests)
+                    args = [*head_args[:-1], "1001,1002"]
+                    with patch.object(head.concurrent.futures, "ThreadPoolExecutor") as executor:
+                        executor.return_value.__enter__.return_value.map.side_effect = (
+                            lambda run_one, slots: [run_one(1000 if len(slots) == 1001 else 0)]
+                        )
+                        invoke(head.main, args, tmp / "collision-speed.json")
+                    rows = [row for row in requests[at:] if row.get("seed") == 1012000]
+                    del requests[at:]
+                    test.assertEqual(len(rows), 2)
+                    test.assertNotEqual(rows[0]["cache_salt"], rows[1]["cache_salt"])
+            for cache_behavior in ("ignore", "disabled", "full_hit"):
+                for main, args in ((head.main, head_args), (context.main, context_args)):
+                    previous_probe = None
+                    at = len(requests)
+                    out = tmp / f"refused-{main.__module__}.json"
+                    counts = (r"first=0, same-salt=256, different-salt=0" if cache_behavior == "full_hit"
+                              else r"same-salt.*different-salt")
+                    with test.assertRaisesRegex(RuntimeError, rf"cache_salt.*{counts}"):
+                        invoke(main, args, out)
+                    test.assertFalse(out.exists())
+                    test.assertFalse(any("seed" in row for row in requests[at:]))
+                    del requests[at:]
+            cache_behavior = "ignore"
+            for position in range(10):
+                for main, args in ((head.main, head_args), (context.main, context_args)):
+                    with test.subTest(case="one foreign eviction", after=position, runner=main.__module__):
+                        eviction_after, probes_seen, previous_probe = position, 0, None
+                        at = len(requests)
+                        out = tmp / f"one-eviction-{main.__module__}.json"
+                        try:
+                            with test.assertRaisesRegex(RuntimeError, r"cache_salt preflight failed"):
+                                invoke(main, args, out)
+                            test.assertFalse(out.exists())
+                            test.assertFalse(any("seed" in row for row in requests[at:]))
+                        finally:
+                            del requests[at:]
+                            out.unlink(missing_ok=True)
+            eviction_after = None
+            cache_behavior = "interrupted"
+            for main, args, seed in ((head.main, head_args, 101), (context.main, context_args, 1001)):
+                with test.subTest(case="false-positive preflight", seed=seed):
+                    previous_probe = None
+                    at = len(requests)
+                    out = tmp / f"interrupted-{seed}.json"
+                    with test.assertRaisesRegex(RuntimeError, rf"cold trial seed={seed}: .*cached_prefix_tokens=70"):
+                        invoke(main, args, out)
+                    test.assertFalse(out.exists())
+                    test.assertEqual([body["seed"] for body in requests[at:] if "seed" in body], [seed])
+                    del requests[at:]
+            cache_behavior = "honor"
+            if use_wait:
+                for main, args, seed in (
+                    (head.main, head_args, 102), (head.main, head_args, 202), (head.main, head_args, 301),
+                    (context.main, context_args, 1002), (head.main, head_args, 14000),
+                ):
+                    with test.subTest(case="68 warm runner tokens", seed=seed):
+                        at = len(requests)
+                        out = tmp / f"warm-{seed}.json"
+                        warm_seed = seed
+                        try:
+                            with test.assertRaisesRegex(RuntimeError, rf"cold trial seed={seed}: .*cached_prefix_tokens=68"):
+                                invoke(main, args, out)
+                            test.assertFalse(out.exists())
+                        finally:
+                            warm_seed = None
+                            del requests[at:]
+            with test.subTest(case="duplicate concurrency levels"):
+                at = len(requests)
+                out = tmp / "duplicate-concurrency.json"
+                try:
+                    with test.assertRaisesRegex(ValueError, "distinct --concurrency levels"):
+                        invoke(head.main, [*head_args, "--concurrency", "1,01,4"], out)
+                    test.assertEqual(len(requests), at)
+                    test.assertFalse(out.exists())
+                finally:
+                    del requests[at:]
+            if use_wait:
                 for main, args, seed in ((head.main, head_args, 302), (context.main, context_args, 1011)):
                     at = len(requests)
                     out = tmp / f"void-{seed}.json"
@@ -218,11 +387,17 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
     combined = json.dumps(speed)
     test.assertNotIn("synthetic visible", combined)
     test.assertNotIn("synthetic private thought", combined)
+    test.assertNotIn('"cache_salt":', combined)
+    for artifact in (speed, speed["context_sweep"]):
+        test.assertEqual(artifact["cache_salt_check"],
+                         {"rounds": [{"prompt_tokens": 256, "first": 0, "same_salt": 120, "different_salt": 0}] * 3})
+    test.assertEqual(speed["concurrency"]["4"]["trials"][0]["cached_prefix_tokens"], 0)
     h2h.write_text(combined)
     test.assertEqual(speed["short_answer_count"], 1)
     test.assertIsNone(speed["avg_decode_tps"])
     test.assertIn("1/5 short answers", log.getvalue())
     test.assertIsNone(speed["prefix_cache"]["speedup_x"])
+    test.assertEqual(speed["prefix_cache"]["turn1_cached_tokens"], 0)
     test.assertIsNone(speed["prefill"]["512"]["decode_tps"])
     test.assertGreater(speed["prefill"]["512"]["ttft_ms"], 0)
     test.assertEqual(speed["concurrency"]["4"]["agg_tps"], 0)
@@ -269,6 +444,28 @@ def _probe_profile(test, tmp, profile, model, mode, topology, effort):
             validate.check_speed_run(summary, speed, profile, effort, REVISION, "loopback")
 
         validate_run()
+        if use_wait:
+            prefill = speed["prefill"]["1024"]
+            # Keep the prefill rate internally consistent so only the cold requirement can fail.
+            original_rate = prefill["prefill_tps"]
+            for row, key, location in (
+                (speed["workloads"]["chat_tech"]["timings"], "cached_prefix_tokens", r"workloads\.chat_tech"),
+                (prefill, "cached_prefix_tokens", r"prefill\.1024"),
+                (speed["prefix_cache"], "turn1_cached_tokens", r"prefix_cache"),
+                (sizes["1024"]["fresh"][0], "cached_prefix_tokens", r"fresh\[0\]"),
+                (speed["concurrency"]["4"]["trials"][0], "cached_prefix_tokens", r"concurrency\.4\.trials\[0\]"),
+            ):
+                with test.subTest(case="68 warm registry tokens", location=location):
+                    row[key] = 68
+                    if row is prefill:
+                        prefill["prefill_tps"] = (prefill["prompt_tokens"] - 68) * 1000 / prefill["prefill_ms"]
+                    try:
+                        with test.assertRaisesRegex(ValueError, location + r".*cached.*0"):
+                            validate_run()
+                    finally:
+                        row[key] = 0
+                        if row is prefill:
+                            prefill["prefill_tps"] = original_rate
         for artifact, required in ((speed, 1), (speed["context_sweep"], 4)):
             with test.subTest(stage_count=required):
                 artifact.pop("short_answer_count")

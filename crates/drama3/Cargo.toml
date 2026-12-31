@@ -16,5 +16,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 tokio-stream = "0.1"
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [build-dependencies]
 fuego-cuda-build = { path = "../cuda-build" }

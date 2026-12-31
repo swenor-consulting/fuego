@@ -16,7 +16,7 @@ const LAYERS: usize = 8;
 /// Parts of a whole line before the chunks of its convolution stack: the layers and the upsampling blocks.
 pub(super) const BEFORE_CHUNKS: usize = LAYERS + 2;
 /// Rows an attention query sees, itself included.
-const WINDOW: usize = 128;
+pub const WINDOW: usize = 128;
 /// Entries of the main codebook, then of each of the nine residual ones.
 pub(super) const BOOK_SIZES: [usize; 10] = [4096, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024];
 const UPSAMPLE: usize = 2;
