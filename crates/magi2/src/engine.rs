@@ -1658,11 +1658,12 @@ impl Magi2Engine {
     }
 
     /// A daemon step always completes all shape-driven layer collectives.
-    pub(crate) fn run_job_layers(&mut self, ctx: &SeqContext) -> Result<bool, String> {
+    pub(crate) fn run_job_layers(&mut self, ctx: &SeqContext, mut layer_complete: impl FnMut()) -> Result<bool, String> {
         let mut invalid_route = false;
         for index in 0..self.weights.layers.len() {
             let layer = self.weights.layers[index];
             self.run_layer_impl(layer, ctx, None, None, Some(&mut invalid_route))?;
+            layer_complete();
         }
         check(unsafe { cudaDeviceSynchronize() }, "sync all layers")?;
         Ok(invalid_route)

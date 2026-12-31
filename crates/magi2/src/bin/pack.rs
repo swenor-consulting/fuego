@@ -14,7 +14,7 @@ fn verify(pack_path: &str, manifest_path: &str) -> Result<(), String> {
     manifest
         .verify_pack(&mut pack)
         .map_err(|e| format!("{pack_path}: {e}"))?;
-    println!("Verified {pack_path}: SHA-256 {}", manifest.pack_sha256);
+    println!("Verified pack: SHA-256 {}", manifest.pack_sha256);
     Ok(())
 }
 
@@ -56,10 +56,9 @@ fn main() {
             std::process::exit(1);
         });
     println!(
-        "Packed rank {}/{} -> {} ({:.2} GB, {} tensors) in {:.1}s",
+        "Packed rank {}/{} ({:.2} GB, {} tensors) in {:.1}s",
         rank,
         world_size,
-        data_path.display(),
         manifest.total_bytes as f64 / 1e9,
         manifest.tensors.len(),
         t0.elapsed().as_secs_f64()

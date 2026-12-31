@@ -510,12 +510,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     );
 
     let mut engine = Magi2Engine::new(weights, max_rows, ring, modes)?;
-    if let Err(error) = run_daemon(&mut engine, listener, &workers, max_rows, &source, ring_instance) {
-        eprintln!("[rank {rank} {}] Stopping resident daemon: {error}", engine.modes());
-        // A different rank can still be in a collective. Close the control
-        // sockets before any possibly blocking GPU or RDMA teardown.
-        unsafe { libc::_exit(1) };
-    }
+    run_daemon(&mut engine, listener, &workers, max_rows, &source, ring_instance);
     Ok(())
 }
 

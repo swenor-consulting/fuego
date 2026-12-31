@@ -14,6 +14,8 @@ pub mod adapters;
 #[cfg(feature = "cuda")]
 pub mod cuda_ffi;
 #[cfg(feature = "cuda")]
+mod daemon_watch;
+#[cfg(feature = "cuda")]
 pub mod engine;
 #[cfg(feature = "cuda")]
 pub mod ring_a2a;
