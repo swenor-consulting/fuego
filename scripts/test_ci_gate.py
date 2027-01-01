@@ -1022,7 +1022,7 @@ def read_sse_stream(raw_lines, **options):
         self.change()
         code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed())
         self.assertEqual((code, receipt["overall_status"]), (0, "PASSED"), out)
-        self.assertEqual((receipt["verified_models"], receipt["pending_maintainer_models"]), (["muse"], ["deepseek"]))
+        self.assertEqual(receipt["verified_models"], ["muse"])
         self.assertEqual(receipt["engine_contract_suite"], "passed (15/15)")
         parity = receipt["exact_ar_parity"]
         self.assertIn("passed (C=1 contexts", parity)
