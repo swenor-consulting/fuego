@@ -127,14 +127,13 @@ class TestTierDocs(unittest.TestCase):
                 self.assertCountEqual(rows, expected)
 
     def test_model_exceptions_do_not_name_another_models_module(self):
-        exceptions = tomllib.loads((ROOT / "spark-tiers.toml").read_text(
-            encoding="utf-8"))["shared_crate_exceptions"]
+        exceptions = ci_gate.SHARED_CRATE_EXCEPTIONS
         # A guard for explicit and grouped paths, not Rust name resolution:
         # aliases, re-exports and indirect calls still need source review.
-        for path, models in exceptions.items():
+        for path, model in exceptions.items():
             source = (ROOT / path).read_text(encoding="utf-8")
-            for other, other_models in exceptions.items():
-                if set(models).isdisjoint(other_models):
+            for other, other_model in exceptions.items():
+                if model != other_model:
                     with self.subTest(path=path, other=other):
                         stem = re.escape(Path(other).stem)
                         self.assertNotRegex(source, rf"\b{stem}(?:\s*(?:::|[,}}])|\s+as\b)",
@@ -175,9 +174,10 @@ class TestVerdict(unittest.TestCase):
         self.assertEqual(self.verdict(["deepseek"], gates, ""), ("PASSED", [], [], ["deepseek"]))
         self.assertEqual(self.verdict(["deepseek"], {"registry": ("passed", "")}, "")[1], ["cargo: not run"])
 
-    def test_wrong_model_does_not_prove_muse(self):
-        status, missing, _, pending = self.verdict(["muse"], served="deepseek")
-        self.assertEqual((status, missing, pending), ("INCOMPLETE", ["contract/parity/speed: not run against muse"], []))
+    def test_incomplete_optional_model_does_not_prove_muse(self):
+        gates = {name: result for name, result in PASSED.items() if name != "parity"}
+        self.assertEqual(self.verdict(["muse"], gates, "deepseek"),
+                         ("INCOMPLETE", ["contract/parity/speed: not run against muse"], [], []))
 
     def test_dirty_tree(self):
         self.assertEqual(self.verdict(dirty=2), ("INCOMPLETE", ["clean commit: 2 uncommitted files"], [], ["deepseek"]))
@@ -1668,7 +1668,8 @@ def read_sse_stream(raw_lines, **options):
         trusted = self.tmp / "base_gate.py"
         trusted.write_text(self.git("show", "main:scripts/ci_gate.py") + "\n", encoding="utf-8")
         tier_file = self.repo / "spark-tiers.toml"
-        self.change("spark-tiers.toml", tier_file.read_text(encoding="utf-8").replace("crates/h3", "crates/new_crate"))
+        self.change("spark-tiers.toml", tier_file.read_text(encoding="utf-8")
+                    + '\n[crate_proofs.new_crate]\ncrate = "crates/new_crate"\nproof = ".github/spark-proofs/h3.md"\n')
         self.change("crates/new_crate/src/lib.rs")
         self.assert_scope("shared", BOTH, gate=trusted)
         self.assert_scope("shared", BOTH)
@@ -1800,52 +1801,74 @@ def read_sse_stream(raw_lines, **options):
     def test_invalid_installed_policy_cannot_grant_relief(self):
         path = "spark-tiers.toml"
         policy = (self.repo / path).read_text(encoding="utf-8")
-        for invalid, expected in (
-            (policy.replace('"crates/model/src/engram.rs" = ["deepseek"]',
-                            '"crates/model/src/engram.rs" = ["deep4-switch"]'), "invalid shared crate exception"),
-            (policy.replace('"crates/model/src/engram.rs" = ["deepseek"]',
-                            '"crates/model/src/engram.rs" = []'), "invalid shared crate exception"),
-            (policy.replace('"crates/model/src/engram.rs"', '"crates/model/src/unknown.rs"'), "invalid tier path"),
-            (policy + "\n[unknown]\n", "unknown or missing key"),
-        ):
-            with self.subTest(expected=expected):
+        for label, injection in (("exception owners", 'exception_models = ["muse"]\n' + policy),
+                                 ("source exceptions", policy + '\n[shared_crate_exceptions]\n"crates/model/src/tp.rs" = ["muse"]\n'),
+                                 ("unknown table", policy + "\n[unknown]\n")):
+            with self.subTest(label=label):
                 self.git("reset", "-q", "--hard", "main")
-                self.main_change(path, invalid)
+                self.main_change(path, injection)
                 self.git("merge", "-q", "--no-edit", "main")
                 self.change("crates/model/src/engram.rs")
-                self.assert_refused(f"require all models: {expected}")
+                self.assert_refused("require all models: unknown or missing key")
                 self.main_change(path, policy)
 
-    def test_exceptions_refuse_build_inputs_and_nonmembers(self):
+    def test_crate_proof_binding_cannot_be_removed_or_narrowed(self):
         path = "spark-tiers.toml"
         policy = (self.repo / path).read_text(encoding="utf-8")
-        base = self.git("rev-parse", "main")
-        for target in ("crates/engine/Cargo.toml", "crates/engine/build.rs", "crates/engine/src/build.rs",
-                       "crates/engine/src/.gitattributes", "crates/engine/src/engine.c",
-                       "crates/engine/src/engine.cu", "crates/engine/src/engine.h", "crates/other/src/lib.rs"):
-            with self.subTest(target=target):
-                self.git("reset", "-q", "--hard", base)
-                self.git("branch", "-f", "main", base)
-                if not (self.repo / target).exists():
-                    self.change(target, "fixture\n")
-                invalid = policy.replace("[shared_crate_exceptions]\n",
-                                         f'[shared_crate_exceptions]\n"{target}" = ["muse"]\n')
-                self.main_change(path, invalid)
-                self.git("merge", "-q", "--no-edit", "main")
-                self.change("crates/model/src/muse.rs")
-                self.assert_refused(f"invalid shared crate exception: {target}")
+        proof = ".github/spark-proofs/drama3.md"
+        self.change("crates/drama3/build-commit/Cargo.toml", '[package]\nname = "build-commit"\n')
+        self.git("branch", "-f", "main", "HEAD")
+        for label, edited in (("nested crate", policy.replace('crate = "crates/drama3"', 'crate = "crates/drama3/build-commit"')),
+                              ("removed", policy.replace(f'[crate_proofs.drama3]\ncrate = "crates/drama3"\nproof = "{proof}"\n\n', "")),
+                              ("different proof", policy.replace(proof, ".github/spark-proofs/magi2.md"))):
+            with self.subTest(label=label):
+                self.git("reset", "-q", "--hard", "main")
+                self.change(path, edited)
+                self.assert_refused("cannot change or remove crate proof 'drama3'; changing registered proofs requires a gate change")
+                self.git("reset", "-q", "--hard", "main")
+                self.change("crates/drama3/src/codec/bf16.rs")
+                self.assert_scope("drama3-only", [], proof)
 
-    def test_weight_tools_do_not_require_a_new_engine_binary(self):
+    def test_new_crate_binding_applies_to_following_changes(self):
+        manifest = (self.repo / "Cargo.toml").read_text(encoding="utf-8").replace(
+            '"crates/magi2",', '"crates/magi2", "crates/audio-fixture",')
+        self.write("Cargo.toml", manifest)
+        self.write("crates/audio-fixture/Cargo.toml", '[package]\nname = "audio-fixture"\n')
+        proof = ".github/spark-proofs/audio-fixture.md"
+        self.change(proof, "# Audio fixture proof\n")
+        self.git("branch", "-f", "main", "HEAD")
+        path = "spark-tiers.toml"
+        policy = (self.repo / path).read_text(encoding="utf-8")
+        self.change(path, policy + f'\n[crate_proofs.audio-fixture]\ncrate = "crates/audio-fixture"\nproof = "{proof}"\n')
+        self.assertEqual(self.scope()["required_profiles"], ["muse1", "muse2", "deep4-switch"])
+        self.git("branch", "-f", "main", "HEAD")
+        self.change("crates/audio-fixture/src/lib.rs")
+        self.assert_scope("audio-fixture-only", [], proof)
+
+    def test_weight_tools_require_deepseek_without_a_new_engine_binary(self):
         for path in ("scripts/shard_ds1214_tp4.py", "scripts/export_engram_token_map.py"):
             with self.subTest(path=path):
                 self.git("reset", "-q", "--hard", "main")
                 self.change(path, "# weight pack fixture\n")
-                code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed(same_binary=True))
+                code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-switch",
+                                                    *self.speed(deep=True, same_binary=True))
                 scope = json.loads(next(line.removeprefix("Scope: ") for line in out.splitlines()
                                         if line.startswith("Scope: ")))
                 self.assertEqual((code, receipt["required_profiles"], receipt["verified_profiles"], scope["same_binary_ok"]),
-                                 (0, [], [], True), out)
+                                 (0, ["deep4-switch"], ["deep4-switch"], True), out)
                 self.assertTrue(receipt["decode_speed_check"].startswith("passed"), out)
+
+    def test_complete_optional_deepseek_run_credits_only_deepseek(self):
+        for path, required in (("docs/explanation.md", []), ("crates/model/src/muse.rs", ["muse1", "muse2"])):
+            with self.subTest(path=path):
+                self.git("reset", "-q", "--hard", "main")
+                self.change(path)
+                code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-switch", *self.speed(deep=True))
+                self.assertEqual((code, receipt["verified_profiles"], receipt["verified_models"],
+                                  receipt["required_profiles"], receipt["pending_maintainer_profiles"]),
+                                 (0, ["deep4-switch"], ["deepseek"], required, required), out)
+                self.assertEqual(receipt["profile_sources"]["deep4-switch"], "trusted base")
+                self.assertIn("- Verified profiles: `deep4-switch`", out)
 
     def test_new_profile_cannot_drop_checkpoint_attestation(self):
         path = "spark-tiers.toml"
@@ -1866,7 +1889,7 @@ def read_sse_stream(raw_lines, **options):
         path = "spark-tiers.toml"
         policy = (self.repo / path).read_text(encoding="utf-8")
         original = policy.split('[tiers."4"]\n', 1)[1].split('[tiers."8"]', 1)[0]
-        aux = policy.split("[auxiliary_profiles.deep4-ring]\n", 1)[1].split("# Temporary", 1)[0]
+        aux = policy.split("[auxiliary_profiles.deep4-ring]\n", 1)[1].split("[crate_proofs.h3]", 1)[0]
         ring = (original.replace('(switch)', '(ring)').replace('"deep4-switch"', '"deep4-ring"')
                 .replace('topology = "switch"', 'topology = "ring"')
                 .replace("ds1214-tp4-switch-dspark", "ds1214-tp4-ring-dspark"))
@@ -1911,7 +1934,7 @@ def read_sse_stream(raw_lines, **options):
         policy = (self.repo / path).read_text(encoding="utf-8")
         auxiliary = "[auxiliary_profiles.deep4-ring]\n"
         before, tail = policy.split(auxiliary, 1)
-        self.main_change(path, before + tail[tail.index("# Temporary"):])
+        self.main_change(path, before + tail[tail.index("[crate_proofs.h3]"):])
         self.git("reset", "-q", "--hard", "main")
         for section, error in ((auxiliary, "invalid auxiliary profile deep4-ring"), ('[tiers."4"]\n', "invalid Spark tier 4")):
             for field in ('crate = "crates/h3"\n', 'package = "fuego-h3"\n'):

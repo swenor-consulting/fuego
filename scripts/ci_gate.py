@@ -16,6 +16,20 @@ RESULTS = "bench/results/v1.json"
 FIRST_INSTALL = "first installation: maintainers must confirm the fixed profiles and their definitions"
 INSTALL_PROFILES = ("muse1", "muse2", "deep4-switch")
 SHIPPED_CRATE, SHIPPED_PACKAGE = "crates/engine", "fuego"
+EXCEPTION_MODELS = ("deepseek", "muse")
+# Temporary until the model crates are split. List a file only if no other
+# model's code calls into it; changing this list changes the gate.
+SHARED_CRATE_EXCEPTIONS = {
+    "crates/model/src/muse.rs": "muse",
+    "crates/model/src/dflash2.rs": "muse",
+    "crates/engine/src/saguaro.rs": "muse",
+    "crates/model/src/engram.rs": "deepseek",
+    "crates/engine/src/ds_server.rs": "deepseek",
+}
+PACKER_MODELS = {
+    "scripts/shard_ds1214_tp4.py": "deepseek",
+    "scripts/export_engram_token_map.py": "deepseek",
+}
 SCOPE_GATE = "scripts/ci_gate.py"
 POLICY_FILES = {SCOPE_GATE, "scripts/ci_spark.sh", "scripts/spark_speed.py", "scripts/spark_parity.py",
                 "scripts/test_ci_gate.py", "CONTRIBUTING.md", "bench/sse_reader.py",
@@ -182,10 +196,8 @@ def strings(values):
 
 
 def tier_policy(policy, commits=()):
-    if policy.keys() != {"exception_models", "tiers", "shared_crate_exceptions", "crate_proofs", "auxiliary_profiles"}:
+    if policy.keys() != {"tiers", "crate_proofs", "auxiliary_profiles"}:
         raise ValueError(f"unknown or missing key in {TIERS}")
-    if not strings(policy["exception_models"]):
-        raise ValueError("invalid exception model names")
     tiers, profiles, paths = {}, set(), set()
     auxiliary_fields = {"setup", "health", "decode_mode"}
     fields = auxiliary_fields | {"status", "profile"}
@@ -202,21 +214,7 @@ def tier_policy(policy, commits=()):
         tiers[key] = {**tier, "model": model_family(tier["health"]["model"])}
     if not tiers:
         raise ValueError("at least one Spark tier must be ready")
-    exceptions, proofs = policy["shared_crate_exceptions"], policy["crate_proofs"]
-    members = set()
-    for commit in commits:
-        try:
-            members.update(committed_manifest(commit, ".")["workspace"]["members"])
-        except SCOPE_ERRORS:
-            continue  # Scope checks the unreadable tree separately and cannot narrow on it.
-    for path, refs in exceptions.items():
-        parts = PurePosixPath(path).parts
-        if (len(parts) < 4 or parts[0] != "crates" or parts[2] != "src"
-                or not path.endswith(".rs") or parts[-1] == "build.rs"
-                or (commits and "/".join(parts[:2]) not in members)
-                or not strings(refs) or any(model not in policy["exception_models"] for model in refs)):
-            raise ValueError(f"invalid shared crate exception: {path}")
-        paths.add(path)
+    proofs = policy["crate_proofs"]
     for name, entry in proofs.items():
         if (entry.keys() != {"crate", "proof"} or not strings([entry["crate"], entry["proof"]])
                 or not entry["crate"].startswith("crates/") or not entry["proof"].startswith(".github/spark-proofs/")):
@@ -233,8 +231,7 @@ def tier_policy(policy, commits=()):
                     ("040000 tree ",) if path.endswith("/") else ("100644 blob ", "100755 blob "))
                 for commit in commits)):
             raise ValueError(f"invalid tier path: {path}")
-    active = {tier["model"] for tier in tiers.values()}
-    return tiers, {path: refs for path, refs in exceptions.items() if not active.isdisjoint(refs)}, proofs
+    return tiers, proofs
 
 
 def validate_health(health):
@@ -263,7 +260,7 @@ def changed_paths(base, head):
 
 
 def classify_commits(base, head, files, policy, *, fallback=None):
-    tiers, exceptions, proofs = policy
+    tiers, proofs = policy
     primary = next(iter(tiers.values()))["profile"]
     hits = {name: entry["proof"] for name, entry in proofs.items()
             if any(under(path, entry["crate"]) for path in files)}
@@ -310,10 +307,16 @@ def classify_commits(base, head, files, policy, *, fallback=None):
             # Path reach alone cannot rule out changes to build features of reached packages.
             required, reason = all_profiles, f"shared build input: {shared}"
         else:
+            active = {tier["model"] for tier in tiers.values()}
+            packer_models = {PACKER_MODELS[path] for path in files if path in PACKER_MODELS}
+            if packer_models:
+                reason = "weight packer changed"
             for tier in tiers.values():
-                if any(path.startswith(".github/spark-proofs/") or
-                       (path in reached and (path not in exceptions or tier["model"] in exceptions[path]))
-                       for path in files):
+                model = tier["model"]
+                if model in packer_models or any(
+                        path.startswith(".github/spark-proofs/") or
+                        (path in reached and ((owner := SHARED_CRATE_EXCEPTIONS.get(path)) not in active or owner == model))
+                        for path in files):
                     required.add(tier["profile"])
         if TIERS in files or any(path in POLICY_FILES or path.startswith("scripts/fixtures/") for path in files):
             required, reason = all_profiles, "tier policy changed" if TIERS in files else "gate policy changed"
@@ -331,7 +334,7 @@ def classify_commits(base, head, files, policy, *, fallback=None):
     scope = (f"{proof[0]}-only" if proof else "non-engine" if not models else
              "gate-scripts" if reason == "gate harness changed" and required == {primary} else
              f"{models[0]}-only" if len(models) == 1 else "shared")
-    return dict(scope=scope, required_models=models, required_profiles=list(selected), profile_models=selected,
+    return dict(scope=scope, required_models=models, required_profiles=list(selected),
                 primary_profile=primary, changed_files=len(files), reason=reason,
                 same_binary_ok=same_binary, required_crate_proofs=list(hits.values()),
                 **({"required_crate_proof": proof[1]} if proof else {}))
@@ -378,8 +381,7 @@ def attach_profiles(decision, baseline, active, proposed, legacy_speed=None):
             if name in promoted and name not in active:
                 required.append(name)
         staged = sorted(candidate.keys() - baseline.keys())
-    models = {name: baseline[name]["model"] for name in required}
-    decision.update(required_models=list(dict.fromkeys(models.values())), profile_models=models, staged_profiles=staged,
+    decision.update(required_models=list(dict.fromkeys(baseline[name]["model"] for name in required)), staged_profiles=staged,
                     profile_definitions=baseline,
                     profile_sources=dict.fromkeys(baseline, FIRST_INSTALL if legacy_speed is not None else "trusted base"))
 
@@ -414,7 +416,10 @@ def diff_scope(base, *, head=None):
         proposed = None
         if not first_install and TIERS in files:
             raw = tomllib.loads(committed_file(head, TIERS))
-            candidate_tiers = tier_policy(raw, (base_commit, head))[0]
+            candidate_tiers, candidate_proofs = tier_policy(raw, (base_commit, head))
+            for name, binding in policy[1].items():
+                if candidate_proofs.get(name) != binding:
+                    raise ValueError(f"cannot change or remove crate proof {name!r}; changing registered proofs requires a gate change")
             for slot, tier in policy[0].items():
                 if slot not in candidate_tiers or candidate_tiers[slot]["health"]["model"] != tier["health"]["model"]:
                     raise ValueError(f"cannot retire ready Spark tier {slot} ({tier['profile']}); retiring a setup requires a gate change")
@@ -484,7 +489,7 @@ def crate_proof(proven, base):
             check_proof_modes(h, head_tree, ())
         if git("merge-base", b, h).strip() != b:
             raise ValueError("head is not up to date with base")
-        _, _, proofs = tier_policy(tomllib.loads(committed_file(b, TIERS)))
+        _, proofs = tier_policy(tomllib.loads(committed_file(b, TIERS)))
         files = changed_paths(b, h)
         eligible = [(name, entry) for name, entry in proofs.items()
                     if any(under(path, entry["crate"]) for path in files)]
@@ -514,7 +519,7 @@ def crate_proof(proven, base):
             raise ValueError(f"empty proof file {proof!r}")
         if prior != current:
             raise ValueError(f"proof file changed: {proof}")
-        _, _, proven_proofs = tier_policy(tomllib.loads(committed_file(p, TIERS)))
+        _, proven_proofs = tier_policy(tomllib.loads(committed_file(p, TIERS)))
         if proven_proofs.get(name) != entry:
             raise ValueError(f"{crate} entry changed in {TIERS}")
     except SCOPE_ERRORS as e:
@@ -524,7 +529,7 @@ def crate_proof(proven, base):
 
 # Benchmark protocol dispatch; this does not select required Spark tiers.
 def model_family(model_id):
-    return next((fam for fam in ("deepseek", "muse") if fam in model_id.lower()), "")
+    return next((fam for fam in EXCEPTION_MODELS if fam in model_id.lower()), "")
 
 
 def check_profile(profile, profiles):
@@ -634,12 +639,13 @@ def verdict(required, gates, served, dirty, *, primary):
     needed.extend(g for g, (status, _) in gates.items()
                   if (g, status) != ("needles", "measured") and status != "passed" and g not in needed)
     missing = [p for p in map(problem, needed) if p]
-    if target and target != served:
-        missing.append(f"{'/'.join(LIVE_GATES)}: not run against {target}")
     if dirty:
         missing.append(f"clean commit: {dirty} uncommitted files")
-
-    proven = served in required and not missing
+    proven = served and not missing and not any(map(problem, HOST_GATES + LIVE_GATES))
+    if proven:
+        target = served  # Optional proof never discharges a different required profile.
+    elif target and target != served:
+        missing.append(f"{'/'.join(LIVE_GATES)}: not run against {target}")
     return dict(overall_status="INCOMPLETE" if missing else "PASSED", missing_gates=missing,
                 verified_profiles=[served] if proven else [],
                 pending_maintainer_profiles=[profile for profile in required if profile != target])
@@ -657,7 +663,7 @@ def report(a):
     v = verdict(scope["required_profiles"], gates, profile, a.dirty, primary=scope["primary_profile"])
 
     def models(profiles):
-        return list(dict.fromkeys(scope["profile_models"][profile] for profile in profiles))
+        return list(dict.fromkeys(scope["profile_definitions"][profile]["model"] for profile in profiles))
 
     fields = dict(registry="registry_and_validator", cargo="cargo_test", contract="engine_contract_suite",
                   parity="exact_ar_parity", speed="decode_speed_check", sparkmodelbench="sparkmodelbench",
@@ -671,8 +677,8 @@ def report(a):
         status, detail = gates.get(gate, ("skipped", ""))
         receipt[field] = f"{status} ({detail})" if detail else status
     receipt.update({k: scope[k] for k in ("base_commit", "required_models", "required_profiles", "required_crate_proofs")})
-    receipt.update({k: {name: scope[k][name] for name in scope["required_profiles"]}
-                    for k in ("profile_definitions", "profile_sources")})
+    named = dict.fromkeys(scope["required_profiles"] + v["verified_profiles"])
+    receipt.update({k: {name: scope[k][name] for name in named} for k in ("profile_definitions", "profile_sources")})
     if identical:
         receipt["identical_programs"] = json.loads(identical[1])
     if a.max_drop_pct != DEFAULT_MAX_DROP_PCT:
