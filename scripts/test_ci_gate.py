@@ -1824,7 +1824,7 @@ def read_sse_stream(raw_lines, **options):
             with self.subTest(label=label):
                 self.git("reset", "-q", "--hard", "main")
                 self.change(path, edited)
-                self.assert_refused("cannot change or remove crate proof 'drama3'; changing registered proofs requires a gate change")
+                self.assert_refused("cannot change or remove crate proof 'drama3'; land the gate change in an earlier pull request")
                 self.git("reset", "-q", "--hard", "main")
                 self.change("crates/drama3/src/codec/bf16.rs")
                 self.assert_scope("drama3-only", [], proof)
@@ -1958,7 +1958,7 @@ def read_sse_stream(raw_lines, **options):
             with self.subTest(label=label):
                 self.git("reset", "-q", "--hard", "main")
                 self.change(path, candidate)
-                self.assert_refused("cannot retire ready Spark tier 4 (deep4-switch); retiring a setup requires a gate change")
+                self.assert_refused("cannot retire ready Spark tier 4 (deep4-switch); land the gate change in an earlier pull request")
 
     def test_damaged_base_is_not_a_first_installation(self):
         path = "spark-tiers.toml"

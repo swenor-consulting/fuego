@@ -419,10 +419,11 @@ def diff_scope(base, *, head=None):
             candidate_tiers, candidate_proofs = tier_policy(raw, (base_commit, head))
             for name, binding in policy[1].items():
                 if candidate_proofs.get(name) != binding:
-                    raise ValueError(f"cannot change or remove crate proof {name!r}; changing registered proofs requires a gate change")
+                    raise ValueError(f"cannot change or remove crate proof {name!r}; land the gate change in an earlier pull request")
             for slot, tier in policy[0].items():
                 if slot not in candidate_tiers or candidate_tiers[slot]["health"]["model"] != tier["health"]["model"]:
-                    raise ValueError(f"cannot retire ready Spark tier {slot} ({tier['profile']}); retiring a setup requires a gate change")
+                    raise ValueError(f"cannot retire ready Spark tier {slot} ({tier['profile']}); "
+                                     "land the gate change in an earlier pull request")
             candidate, _, unattested = profile_definitions(raw, candidate_tiers)
             if checkpointed & unattested:
                 raise ValueError(f"cannot drop weights_checkpoint for {', '.join(sorted(checkpointed & unattested))}")
