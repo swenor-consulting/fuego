@@ -311,9 +311,10 @@ def classify_commits(base, head, files, policy, *, fallback=None):
                 tracked = scripts[crate, name] = set()
                 reach[crate, name] = (local_crates(base, crate, package_name=name, build_scripts=tracked)
                                       | local_crates(head, crate, package_name=name, build_scripts=tracked))
-            shared = next((p for p in files if p.endswith("/Cargo.toml")), "")
+            shared = next((p for p in files if p.endswith("/Cargo.toml")
+                           and any(p.removesuffix("/Cargo.toml") in crates for crates in reach.values())), "")
         if shared:
-            # Path reach alone cannot rule out feature or lock changes in a workspace build.
+            # Path reach alone cannot rule out changes to build features of reached packages.
             required, reason = all_profiles, f"shared build input: {shared}"
         else:
             for tier in tiers.values():

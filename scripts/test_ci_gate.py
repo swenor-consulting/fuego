@@ -2186,6 +2186,34 @@ def read_sse_stream(raw_lines, **options):
                 self.assertEqual((result["required_profiles"], result["same_binary_ok"]),
                                  (["muse1", "muse2", "deep4-switch"], False))
 
+    def test_isolated_crate_manifest_keeps_only_its_proof_unless_lock_changes(self):
+        path = "crates/h3/Cargo.toml"
+        self.change(path, (self.repo / path).read_text(encoding="utf-8") + '\n[[bin]]\nname = "aux"\n')
+        scope = self.scope()
+        self.assertEqual((scope["required_profiles"], scope["required_crate_proofs"]),
+                         ([], [".github/spark-proofs/h3.md"]))
+        self.change("Cargo.lock", "updated lock\n")
+        scope = self.scope()
+        self.assertEqual((scope["required_profiles"], scope["required_crate_proofs"]),
+                         (["muse1", "muse2", "deep4-switch"], [".github/spark-proofs/h3.md"]))
+
+    def test_manifest_crossing_shipped_reach_is_a_shared_input(self):
+        h3, model = "crates/h3/Cargo.toml", "crates/model/Cargo.toml"
+        original = (self.repo / model).read_text(encoding="utf-8")
+        with_edge = original + '\n[dependencies]\nfuego-h3 = { path = "../h3" }\n'
+        for entering in (True, False):
+            with self.subTest(entering=entering):
+                if not entering:
+                    self.git("reset", "-q", "--hard", "main")
+                    self.main_change(model, with_edge)
+                    self.git("merge", "-q", "--ff-only", "main")
+                self.write(model, with_edge if entering else original)
+                self.change(h3, (self.repo / h3).read_text(encoding="utf-8") + '\n[[bin]]\nname = "aux"\n')
+                scope = self.scope()
+                self.assertEqual((scope["required_profiles"], scope["required_crate_proofs"], scope["reason"]),
+                                 (["muse1", "muse2", "deep4-switch"], [".github/spark-proofs/h3.md"],
+                                  "shared build input: crates/h3/Cargo.toml"))
+
     def test_tp1_receipt_leaves_tp2_pending_for_the_same_model(self):
         self.change("crates/model/src/tp.rs")
         code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed())
