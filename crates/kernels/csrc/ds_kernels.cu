@@ -8474,13 +8474,14 @@ __global__ void __launch_bounds__(256) ds_indexer_cand_and_topk_u16_kernel(
     // Step 1 (Layer 20): Compute top-cand_topk_blocks blocks of 8 positions -> write 1-bit-per-block cand_mask_u32
     if (cand_mode == 1 && my_mask) {
         int n_blks = (clen + 7) >> 3;
-        for (int w = tid; w < cand_words; w += 256) my_mask[w] = 0u;
         if (n_blks <= cand_topk_blocks) {
-            for (int b = tid; b < n_blks; b += 256) {
-                atomicOr(&my_mask[b >> 5], 1u << (b & 31));
+            // One writer per word, including words beyond this query's causal limit.
+            for (int w = tid; w < cand_words; w += 256) {
+                int bits = min(32, n_blks - w * 32);
+                my_mask[w] = bits > 0 ? 0xFFFFFFFFu >> (32 - bits) : 0u;
             }
-            __syncthreads();
         } else {
+            for (int w = tid; w < cand_words; w += 256) my_mask[w] = 0u;
             for (int b = tid; b < n_blks; b += 256) {
                 int s0 = b << 3;
                 int s1 = s0 + 8;
@@ -8621,9 +8622,12 @@ __global__ void __launch_bounds__(256) ds_indexer_cand_and_topk_u16_kernel(
             sm.c2.woff[w] = off;
             off += __popc(sm.c2.keep[w]);
         }
+        s_meta[0] = off;
     }
     __syncthreads();
 
+    // A sparse mask may leave fewer candidates than the output stride.
+    for (int k = (int)s_meta[0] + tid; k < cmp_topk_len; k += 256) dst[k] = 0xFFFFu;
     for (int w = tid; w < n_words; w += 256) {
         uint32_t mask = sm.c2.keep[w];
         int base_out = sm.c2.woff[w];
