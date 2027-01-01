@@ -8,11 +8,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-// A healthy layer takes only a few seconds even at the largest served shape.
-// A whole denoise step can take considerably longer: completed layers renew it.
+// A whole step can take longer than this silence limit: progress renews it.
 const ACTIVE_PHASE_LIMIT: Duration = Duration::from_secs(120);
 const WATCH_TICK: Duration = Duration::from_millis(100);
 const DAEMON_FAILURE: i32 = 75;
+const FATAL_LOG_GRACE: Duration = Duration::from_millis(50);
 
 macro_rules! phases {
     ($($name:ident => $label:literal),+ $(,)?) => {
@@ -41,12 +41,19 @@ phases! {
     Status => "step status exchange",
     WorkerOutput => "worker output",
     Gather => "gather",
+    Cleanup => "job cleanup",
     Response => "client response",
 }
 
 // One atomic snapshot: low bytes are layer, step, phase; the upper bits are
 // a generation so even a return to the same phase is observed as progress.
-// There is only one writer. No clock reads, locks or CUDA calls on that path.
+// The daemon publishes progress; only the monitor can claim expiration.
+const EXPIRED: u64 = u64::MAX;
+
+fn claim_expiry(published: &AtomicU64, stamp: u64) -> bool {
+    published.compare_exchange(stamp, EXPIRED, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
 #[derive(Clone, Copy, Default)]
 struct Progress(u64);
 
@@ -65,21 +72,42 @@ impl Progress {
     }
 }
 
+#[derive(Clone, Copy)]
+struct JobProgress {
+    last: Instant,
+    longest: Duration,
+    phase: Progress,
+}
+
 pub(crate) struct ControlWatch {
     current: Cell<Progress>,
     published: Arc<AtomicU64>,
+    job: Cell<Option<JobProgress>>,
 }
 
 impl ControlWatch {
     pub(crate) fn new() -> Self {
-        Self { current: Cell::new(Progress::default()), published: Arc::new(AtomicU64::new(0)) }
+        Self { current: Cell::new(Progress::default()), published: Arc::new(AtomicU64::new(0)), job: Cell::new(None) }
     }
 
     pub(crate) fn start(&self, rank: usize, first_peer: usize, peers: &[TcpStream]) -> Result<(), String> {
-        self.start_with_limit(rank, first_peer, peers, ACTIVE_PHASE_LIMIT)
+        self.start_monitor(rank, first_peer, peers, ACTIVE_PHASE_LIMIT, FATAL_LOG_GRACE, #[cfg(test)] None)
     }
 
-    pub(crate) fn start_with_limit(&self, rank: usize, first_peer: usize, peers: &[TcpStream], limit: Duration) -> Result<(), String> {
+    #[cfg(test)]
+    pub(crate) fn start_observed(
+        &self, rank: usize, peers: &[TcpStream], limit: Duration,
+        diagnostic_grace: Option<Duration>,
+    ) -> Result<mpsc::Receiver<Duration>, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.start_monitor(rank, 0, peers, limit, diagnostic_grace.unwrap_or(FATAL_LOG_GRACE), Some(tx))?;
+        Ok(rx)
+    }
+
+    fn start_monitor(
+        &self, rank: usize, first_peer: usize, peers: &[TcpStream], limit: Duration, log_grace: Duration,
+        #[cfg(test)] observation: Option<mpsc::SyncSender<Duration>>,
+    ) -> Result<(), String> {
         let peers = peers.iter().map(TcpStream::try_clone).collect::<io::Result<Vec<_>>>()
             .map_err(|e| format!("clone control channels: {e}"))?;
         let observed = Arc::clone(&self.published);
@@ -93,18 +121,24 @@ impl ControlWatch {
             loop {
                 match poll_control_close(&mut fds, tick) {
                     Ok(Some(i)) => stop_daemon(format!("[rank {rank}] Control channel to rank {} closed in {}; stopping daemon",
-                        first_peer + i, Progress(observed.load(Ordering::Relaxed)).describe())),
+                        first_peer + i, Progress(observed.load(Ordering::Relaxed)).describe()), log_grace),
                     Err(error) => stop_daemon(format!("[rank {rank}] Control monitor failed in {}: {error}; stopping daemon",
-                        Progress(observed.load(Ordering::Relaxed)).describe())),
+                        Progress(observed.load(Ordering::Relaxed)).describe()), log_grace),
                     Ok(None) => {}
                 }
                 let stamp = observed.load(Ordering::Relaxed);
                 if stamp != last {
                     last = stamp;
                     changed_at = Instant::now();
-                } else if Progress(stamp).phase() != Phase::Idle as u8 && changed_at.elapsed() >= limit {
+                } else if Progress(stamp).phase() != Phase::Idle as u8 && changed_at.elapsed() >= limit
+                    && claim_expiry(&observed, stamp)
+                {
                     stop_daemon(format!("[rank {rank}] No progress in {} for {}s; stopping daemon",
-                        Progress(stamp).describe(), limit.as_secs_f64()));
+                        Progress(stamp).describe(), limit.as_secs_f64()), log_grace);
+                }
+                #[cfg(test)]
+                if let Some(tx) = &observation {
+                    let _ = tx.try_send(changed_at.elapsed());
                 }
             }
         }).map_err(|e| format!("start control monitor: {e}"))?;
@@ -112,10 +146,47 @@ impl ControlWatch {
     }
 
     fn record(&self, phase: u8, step: u8, layer: u8) {
-        let generation = (self.current.get().0 & !0xff_ffff).wrapping_add(1 << 24);
+        let previous = self.current.get();
+        let generation = (previous.0 & !0xff_ffff).wrapping_add(1 << 24);
         let stamp = generation | u64::from(phase) << 16 | u64::from(step) << 8 | u64::from(layer);
+        if self.published.compare_exchange(previous.0, stamp, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            // The monitor won expiry. Do not start another phase before it exits.
+            loop { thread::park(); }
+        }
         self.current.set(Progress(stamp));
-        self.published.store(stamp, Ordering::Relaxed);
+        self.measure_gap(previous);
+    }
+
+    fn measure_gap(&self, phase: Progress) {
+        if let Some(mut job) = self.job.get() {
+            let now = Instant::now();
+            let gap = now.duration_since(job.last);
+            if gap > job.longest {
+                job.longest = gap;
+                job.phase = phase;
+            }
+            job.last = now;
+            self.job.set(Some(job));
+        }
+    }
+
+    pub(crate) fn begin_job(&self, phase: Phase) {
+        self.enter(phase, 0);
+        self.job.set(Some(JobProgress { last: Instant::now(), longest: Duration::ZERO, phase: self.current.get() }));
+    }
+
+    pub(crate) fn finish_job(&self, rank: usize, mode: &str) {
+        self.measure_gap(self.current.get());
+        let job = self.job.take().expect("active job");
+        let phase = phase_label(job.phase.phase());
+        println!("[rank {rank} {mode}] longest wait between signs of progress: {:.3} s in {phase}, step {}",
+            job.longest.as_secs_f64(), job.phase.step());
+        self.enter(Phase::Idle, 0);
+    }
+
+    pub(crate) fn transfer_progress(&self) {
+        let p = self.current.get();
+        self.record(p.phase(), p.step(), p.layer());
     }
 
     pub(crate) fn enter(&self, phase: Phase, step: usize) {
@@ -133,7 +204,7 @@ impl ControlWatch {
     }
 
     pub(crate) fn fail(&self, rank: usize, error: String) -> ! {
-        stop_daemon(format!("[rank {rank}] Failed in {}: {error}; stopping daemon", self.current.get().describe()))
+        stop_daemon(format!("[rank {rank}] Failed in {}: {error}; stopping daemon", self.current.get().describe()), FATAL_LOG_GRACE)
     }
 }
 
@@ -151,7 +222,7 @@ pub(crate) fn poll_control_close(fds: &mut [libc::pollfd], timeout_ms: libc::c_i
     }
 }
 
-fn stop_daemon(message: String) -> ! {
+fn stop_daemon(message: String, log_grace: Duration) -> ! {
     static STOPPING: AtomicBool = AtomicBool::new(false);
     if STOPPING.swap(true, Ordering::Relaxed) {
         loop { thread::park(); }
@@ -163,8 +234,31 @@ fn stop_daemon(message: String) -> ! {
         eprintln!("{message}");
         let _ = done.send(());
     }).is_ok() {
-        let _ = logged.recv_timeout(Duration::from_millis(50));
+        let _ = logged.recv_timeout(log_grace);
     }
     // Skip CUDA/verbs teardown even if another thread is inside a collective.
     unsafe { libc::_exit(DAEMON_FAILURE) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expiration_loses_to_progress_or_job_completion() {
+        let watch = ControlWatch::new();
+        watch.enter(Phase::Layers, 3);
+        let expired_snapshot = watch.published.load(Ordering::Relaxed);
+        watch.layer_complete();
+        assert!(!claim_expiry(&watch.published, expired_snapshot));
+
+        let expired_snapshot = watch.published.load(Ordering::Relaxed);
+        watch.enter(Phase::Idle, 0);
+        assert!(!claim_expiry(&watch.published, expired_snapshot));
+
+        watch.enter(Phase::Cleanup, 3);
+        let current_snapshot = watch.published.load(Ordering::Relaxed);
+        assert!(claim_expiry(&watch.published, current_snapshot));
+        assert_eq!(watch.published.load(Ordering::Relaxed), EXPIRED);
+    }
 }

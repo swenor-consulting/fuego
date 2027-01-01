@@ -431,11 +431,13 @@ fn f32_to_bytes(v: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), v.len() * 4) }
 }
 
+fn f32_to_bytes_mut(v: &mut [f32]) -> &mut [u8] {
+    // All bit patterns are valid f32. Borrow the existing aligned storage.
+    unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast(), v.len() * 4) }
+}
+
 fn read_float_body(stream: &mut impl Read, label: &str, out: &mut [f32]) -> Result<(), String> {
-    // All bit patterns are valid f32 and the byte slice borrows the same
-    // initialized, aligned storage for the duration of the read.
-    let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len() * 4) };
-    stream.read_exact(bytes).map_err(|e| format!("{label} body: {e}"))
+    stream.read_exact(f32_to_bytes_mut(out)).map_err(|e| format!("{label} body: {e}"))
 }
 
 /// Build modality permutation (`perm`, `inv_perm`, `sizes`) for a rank's local rows.
@@ -587,12 +589,113 @@ fn verify_workers(workers: &mut [TcpStream], local: &ControlHello<'_>, hello: &[
     Ok(())
 }
 
+struct WatchedControl<'a>(&'a mut TcpStream, &'a ControlWatch);
+
+impl Read for WatchedControl<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        if n != 0 {
+            self.1.transfer_progress();
+        }
+        Ok(n)
+    }
+}
+
+impl Write for WatchedControl<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // A blocking send can wait for socket buffer space before returning
+        // its byte count. Bound one send independently of the rotation size.
+        let n = self.0.write(&buf[..buf.len().min(16 * 1024)])?;
+        if n != 0 {
+            self.1.transfer_progress();
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+// One turn per rank per stripe. Use the same fraction of each wire length:
+// otherwise short text slices finish early and their ranks can sit in the
+// first collective while other ranks are still receiving bulk data.
+const CONTROL_CHUNK: usize = 256 * 1024;
+
+fn control_stripes(
+    streams: &mut [TcpStream], watch: &ControlWatch, largest: usize,
+    mut piece: impl FnMut(usize, &mut WatchedControl<'_>, usize, usize) -> Result<(), String>,
+) -> Result<(), String> {
+    let stripes = largest.div_ceil(CONTROL_CHUNK);
+    for stripe in 0..stripes {
+        for (i, stream) in streams.iter_mut().enumerate() {
+            piece(i, &mut WatchedControl(stream, watch), stripe, stripes)
+                .map_err(|e| format!("control rank {}: {e}", i + 1))?;
+        }
+    }
+    Ok(())
+}
+
+fn stripe_range(len: usize, stripe: usize, stripes: usize) -> std::ops::Range<usize> {
+    len * stripe / stripes .. len * (stripe + 1) / stripes
+}
+
+struct DispatchFrames<'a>([&'a [u8]; 5]);
+
+impl DispatchFrames<'_> {
+    fn wire_len(&self) -> usize {
+        self.0.iter().map(|b| 8 + b.len()).sum()
+    }
+
+    fn write_piece(&self, stream: &mut impl Write, range: std::ops::Range<usize>) -> io::Result<()> {
+        let mut offset = 0;
+        for body in self.0 {
+            let prefix = (body.len() as u64).to_le_bytes();
+            for bytes in [prefix.as_slice(), body] {
+                let start = range.start.saturating_sub(offset);
+                let end = range.end.saturating_sub(offset).min(bytes.len());
+                if start < end {
+                    stream.write_all(&bytes[start..end])?;
+                }
+                offset += bytes.len();
+                if offset >= range.end {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn dispatch_job(workers: &mut [TcpStream], watch: &ControlWatch, frames: &[DispatchFrames<'_>]) -> Result<(), String> {
+    let largest = frames.iter().map(DispatchFrames::wire_len).max().unwrap_or(0);
+    control_stripes(workers, watch, largest, |i, stream, stripe, stripes| {
+        let frames = &frames[i];
+        frames.write_piece(stream, stripe_range(frames.wire_len(), stripe, stripes)).map_err(|e| e.to_string())
+    })
+}
+
+fn gather_job(workers: &mut [TcpStream], watch: &ControlWatch, local_floats: usize, out: &mut [f32]) -> Result<(), String> {
+    let size = local_floats * size_of::<f32>();
+    for (i, stream) in workers.iter_mut().enumerate() {
+        read_frame_len(&mut WatchedControl(stream, watch), "worker output", FrameSize::Exactly(size))
+            .map_err(|e| format!("control rank {}: {e}", i + 1))?;
+    }
+    let bytes = f32_to_bytes_mut(out);
+    control_stripes(workers, watch, size, |i, stream, stripe, stripes| {
+        let rank_bytes = &mut bytes[i * size..(i + 1) * size];
+        stream.read_exact(&mut rank_bytes[stripe_range(size, stripe, stripes)])
+            .map_err(|e| format!("worker output body: {e}"))
+    })?;
+    require_finite("worker output", out)
+}
+
 fn read_worker_request(ctrl: &mut TcpStream, watch: &ControlWatch) -> Result<Vec<u8>, String> {
     let mut first = [0];
     // Only the wait for the first byte is idle; a partial prefix is active.
     ctrl.read_exact(&mut first).map_err(|e| format!("worker request length: {e}"))?;
-    watch.enter(Phase::Receive, 0);
-    read_frame(&mut first.as_slice().chain(ctrl), "worker request", FrameSize::AtMost(REQUEST_BYTES))
+    watch.begin_job(Phase::Receive);
+    read_frame(&mut first.as_slice().chain(WatchedControl(ctrl, watch)), "worker request", FrameSize::AtMost(REQUEST_BYTES))
 }
 
 /// Run the persistent daemon on Rank 0 (coordinator) or Ranks 1..W-1 (workers).
@@ -664,7 +767,7 @@ fn run_daemon_inner(
             else {
                 continue;
             };
-            watch.enter(Phase::Dispatch, 0);
+            watch.begin_job(Phase::Dispatch);
             let SampleInput { x: x_all, text: mut text_all, positions: rope_all, modality: mod_all } = input;
             let t_job = Instant::now();
 
@@ -676,17 +779,15 @@ fn run_daemon_inner(
                 text_offsets[r + 1] = text_offsets[r] + cnt;
             }
 
-            for (wi, w_stream) in workers.iter_mut().enumerate() {
-                let r = wi + 1;
-                write_msg(w_stream, &req_bytes)?;
-                write_msg(w_stream, f32_to_bytes(&x_all[r * lr * 64..(r + 1) * lr * 64]))?;
-                write_msg(
-                    w_stream,
-                    f32_to_bytes(&text_all[text_offsets[r] * TEXT_IN_CH..text_offsets[r + 1] * TEXT_IN_CH]),
-                )?;
-                write_msg(w_stream, f32_to_bytes(&rope_all[r * lr * ROPE_CH..(r + 1) * lr * ROPE_CH]))?;
-                write_msg(w_stream, &mod_all[r * lr..(r + 1) * lr])?;
-            }
+            let frames: Vec<_> = (1..world).map(|r| DispatchFrames([
+                &req_bytes,
+                f32_to_bytes(&x_all[r * lr * LATENT_CH..(r + 1) * lr * LATENT_CH]),
+                f32_to_bytes(&text_all[text_offsets[r] * TEXT_IN_CH..text_offsets[r + 1] * TEXT_IN_CH]),
+                f32_to_bytes(&rope_all[r * lr * ROPE_CH..(r + 1) * lr * ROPE_CH]),
+                &mod_all[r * lr..(r + 1) * lr],
+            ])).collect();
+            dispatch_job(&mut workers, watch, &frames)?;
+            drop(frames);
 
             watch.enter(Phase::Context, 0);
             // Local Rank 0 slices
@@ -699,14 +800,21 @@ fn run_daemon_inner(
             println!("[rank 0 {mode}] rows(video,audio,text)={:?}; {}", ctx.sizes, engine.projection_report(ctx.sizes));
             drop(rope_all);
 
-            let (output, step_times) = run_local_job(
+            let output = run_local_job(
                 engine, &req, &ctx, 0, x_local, &text_all, mod_local, &mode, watch,
-            )?;
+            );
+            watch.within_step(Phase::Cleanup);
+            drop(ctx);
+            drop(text_all);
+            drop(mod_all);
+            drop(req_bytes);
+            let (output, step_times) = output?;
             let Some(mut full_out) = output else {
                 watch.enter(Phase::Response, 0);
                 let response = SampleResponse::for_job(req, modes, t_job.elapsed().as_secs_f64(), step_times, None);
                 write_client_response(&mut stream, &mode, &response, None)?;
-                watch.enter(Phase::Idle, 0);
+                drop(stream);
+                watch.finish_job(rank, &mode);
                 continue;
             };
 
@@ -714,18 +822,14 @@ fn run_daemon_inner(
             // All ranks agreed that the last step succeeded. Only now read
             // worker outputs; on numerical failure workers send no output.
             full_out.resize(req.total_rows * LATENT_CH, 0.0);
-            for (wi, w_stream) in workers.iter_mut().enumerate() {
-                let r = wi + 1;
-                let output = &mut full_out[r * lr * LATENT_CH..(r + 1) * lr * LATENT_CH];
-                read_frame_len(w_stream, "worker output", FrameSize::Exactly(output.len() * 4))?;
-                read_float_body(w_stream, "worker output", output)?;
-                require_finite("worker output", output)?;
-            }
+            gather_job(&mut workers, watch, lr * LATENT_CH, &mut full_out[lr * LATENT_CH..])?;
 
             watch.enter(Phase::Response, 0);
             let resp = SampleResponse::for_job(req, modes, t_job.elapsed().as_secs_f64(), step_times, Some(full_out.len()));
             write_client_response(&mut stream, &mode, &resp, Some(f32_to_bytes(&full_out)))?;
-            watch.enter(Phase::Idle, 0);
+            drop(stream);
+            drop(full_out);
+            watch.finish_job(rank, &mode);
         }
         Ok(())
     } else {
@@ -745,21 +849,26 @@ fn run_daemon_inner(
             let lr = req.total_rows / world;
             let text_size = FrameSize::AtMost(req.text_rows.min(lr) * TEXT_IN_CH * 4);
             let SampleInput { x: x_local, text: text_local, positions: rope_local, modality: mod_local } =
-                read_inputs(&mut JobFrames::new(&mut ctrl, tensor_limits(lr, ROPE_CH)), lr, text_size, ("RoPE", ROPE_CH))?;
+                read_inputs(&mut JobFrames::new(WatchedControl(&mut ctrl, watch), tensor_limits(lr, ROPE_CH)), lr, text_size, ("RoPE", ROPE_CH))?;
             watch.enter(Phase::Context, 0);
             let row_start = rank * lr;
             let ctx = build_modality_ctx(&mod_local, &rope_local, req.total_rows, req.valid, req.keep_tail_block)?;
             println!("[rank {rank} {mode}] rows(video,audio,text)={:?}; {}", ctx.sizes, engine.projection_report(ctx.sizes));
 
             drop(rope_local);
-            let (output, _) = run_local_job(
+            let output = run_local_job(
                 engine, &req, &ctx, row_start, x_local, &text_local, &mod_local, &mode, watch,
-            )?;
-            if let Some(output) = output {
+            );
+            watch.within_step(Phase::Cleanup);
+            drop(ctx);
+            drop(text_local);
+            drop(mod_local);
+            drop(req_bytes);
+            if let (Some(output), _) = output? {
                 watch.enter(Phase::WorkerOutput, 0);
-                write_msg(&mut ctrl, f32_to_bytes(&output))?;
+                write_msg(&mut WatchedControl(&mut ctrl, watch), f32_to_bytes(&output))?;
             }
-            watch.enter(Phase::Idle, 0);
+            watch.finish_job(rank, &mode);
         }
     }
 }
@@ -1182,7 +1291,28 @@ mod tests {
         );
     }
 
-    const TEST_LIMIT: Duration = Duration::from_millis(160);
+    const TEST_LIMIT: Duration = Duration::from_millis(600);
+    const TEST_DEADLINE: Duration = Duration::from_secs(12);
+
+    fn watchdog_child(test: &str, variable: &str, case: &str) -> std::process::Output {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(variable, case)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn().unwrap();
+        let deadline = Instant::now() + TEST_DEADLINE;
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                let output = child.wait_with_output().unwrap();
+                panic!("{case} exceeded test deadline: {}", String::from_utf8_lossy(&output.stderr));
+            }
+            std::thread::park_timeout(Duration::from_millis(20));
+        }
+        child.wait_with_output().unwrap()
+    }
 
     // Subprocess: the real monitor uses _exit, including with another thread blocked.
     #[test]
@@ -1191,10 +1321,12 @@ mod tests {
         let listener = listener();
         let mut peer = connect(&listener);
         let (mut ctrl, _) = listener.accept().unwrap();
-        ctrl.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        ctrl.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
         let watch = ControlWatch::new();
-        watch.start_with_limit(2, 0, std::slice::from_ref(&ctrl), TEST_LIMIT).unwrap();
+        // Assert diagnostic content separately from the production fallback
+        // bound, which the blocked-sink case exercises unchanged.
+        let wants_diagnostic = case != "blocked log";
+        let observations = watch.start_observed(2, std::slice::from_ref(&ctrl), TEST_LIMIT,
+            wants_diagnostic.then_some(TEST_DEADLINE / 2)).unwrap();
         let stderr = io::stderr();
         let _held_log = (case == "blocked log").then(|| stderr.lock());
         match case.as_str() {
@@ -1204,14 +1336,9 @@ mod tests {
                 drop(peer);
             }
             "idle" => {
-                let sender = std::thread::spawn(move || {
-                    std::thread::sleep(TEST_LIMIT * 2);
-                    write_msg(&mut peer, b"job").unwrap();
-                    peer
-                });
-                let job = read_worker_request(&mut ctrl, &watch).unwrap();
-                assert_eq!(job, b"job");
-                let _peer = sender.join().unwrap();
+                while observations.recv_timeout(TEST_DEADLINE).unwrap() < TEST_LIMIT {}
+                write_msg(&mut peer, b"job").unwrap();
+                assert_eq!(read_worker_request(&mut ctrl, &watch).unwrap(), b"job");
                 std::process::exit(0);
             }
             "receive" => {
@@ -1221,8 +1348,9 @@ mod tests {
             }
             "layer progress" => {
                 watch.enter(Phase::Layers, 3);
-                for _ in 0..10 {
-                    std::thread::sleep(TEST_LIMIT / 4);
+                let start = Instant::now();
+                while start.elapsed() <= TEST_LIMIT {
+                    observations.recv_timeout(TEST_DEADLINE).unwrap();
                     watch.layer_complete();
                 }
                 std::process::exit(0);
@@ -1238,6 +1366,7 @@ mod tests {
                     "step status exchange" => Phase::Status,
                     "worker output" => Phase::WorkerOutput,
                     "gather" => Phase::Gather,
+                    "job cleanup" => Phase::Cleanup,
                     "client response" => Phase::Response,
                     _ => unreachable!(),
                 };
@@ -1252,10 +1381,8 @@ mod tests {
             }
         }
         // An open socket stays silent in place of a blocked CUDA/verbs call.
-        let _ = ctrl.read_exact(&mut [0]);
-        // Death wakes the inference thread too; keep it alive as the monitor exits.
-        std::thread::park_timeout(Duration::from_secs(1));
-        panic!("control fault did not stop rank");
+        // Keep both sockets alive; the parent bounds how long the monitor may take.
+        loop { std::thread::park(); }
     }
 
     #[test]
@@ -1263,12 +1390,9 @@ mod tests {
         std::thread::scope(|scope| {
             for case in ["dispatch", "receive", "context setup", "pre-adapter", "layer exchange",
                          "post-adapter", "step update", "step status exchange", "worker output", "gather",
-                         "client response", "dead", "blocked log", "idle", "layer progress"] {
+                         "job cleanup", "client response", "dead", "blocked log", "idle", "layer progress"] {
                 scope.spawn(move || {
-                    let output = std::process::Command::new(std::env::current_exe().unwrap())
-                        .args(["--exact", "serve::tests::control_watchdog_child", "--nocapture"])
-                        .env("FUEGO_TEST_WATCHDOG_CASE", case)
-                        .output().unwrap();
+                    let output = watchdog_child("serve::tests::control_watchdog_child", "FUEGO_TEST_WATCHDOG_CASE", case);
                     let stderr = String::from_utf8_lossy(&output.stderr);
                     if matches!(case, "idle" | "layer progress") {
                         assert!(output.status.success(), "{case}: {stderr}");
@@ -1282,6 +1406,190 @@ mod tests {
                             _ => case,
                         };
                         assert!(stderr.contains("[rank 2]") && stderr.contains(description), "{case}: {stderr}");
+                    }
+                });
+            }
+        });
+    }
+
+    fn small_tcp_buffer(stream: &impl AsRawFd, option: libc::c_int) {
+        let size: libc::c_int = 16 * 1024;
+        assert_eq!(unsafe {
+            libc::setsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, option,
+                (&size as *const libc::c_int).cast(), size_of::<libc::c_int>() as _)
+        }, 0, "{}", io::Error::last_os_error());
+    }
+
+    fn control_rotation(direction: &str) -> ! {
+        let listener = listener();
+        small_tcp_buffer(&listener, libc::SO_RCVBUF);
+        let mut peers = [connect(&listener), connect(&listener)];
+        let mut ctrl = [listener.accept().unwrap().0, listener.accept().unwrap().0];
+        for stream in peers.iter().chain(&ctrl) {
+            small_tcp_buffer(stream, libc::SO_SNDBUF);
+            small_tcp_buffer(stream, libc::SO_RCVBUF);
+        }
+
+        let watch = ControlWatch::new();
+        watch.start_observed(2, &ctrl, TEST_LIMIT, None).unwrap();
+        let [first, second] = &mut peers;
+        let (second_served, permit_first) = std::sync::mpsc::channel();
+        if direction == "dispatch" {
+            let a = vec![0x21; 3 * CONTROL_CHUNK];
+            let b = vec![0x62; 2 * CONTROL_CHUNK];
+            let frames = [DispatchFrames([b"a", &a, &[], b"c", b"d"]), DispatchFrames([b"ab", &b, b"x", &[], b"zz"])];
+            let stripes = frames[0].wire_len().div_ceil(CONTROL_CHUNK);
+            let check_wire = |stream: &mut TcpStream, frames: &DispatchFrames<'_>, served: &dyn Fn()| {
+                let mut wire = vec![0; frames.wire_len()];
+                let turn = stripe_range(wire.len(), 0, stripes).end;
+                stream.read_exact(&mut wire[..turn]).unwrap();
+                served();
+                stream.read_exact(&mut wire[turn..]).unwrap();
+                let mut expected = Vec::new();
+                for body in frames.0 {
+                    write_msg(&mut expected, body).unwrap();
+                }
+                assert_eq!(wire, expected);
+            };
+            watch.begin_job(Phase::Dispatch);
+            std::thread::scope(|scope| {
+                let [a, b] = &frames;
+                let check_wire = &check_wire;
+                scope.spawn(move || check_wire(first, a, &|| permit_first.recv_timeout(TEST_DEADLINE).unwrap()));
+                scope.spawn(move || check_wire(second, b, &|| second_served.send(()).unwrap()));
+                dispatch_job(&mut ctrl, &watch, &frames).unwrap();
+            });
+        } else {
+            let floats = 2 * CONTROL_CHUNK / size_of::<f32>();
+            let a = vec![1.0; floats];
+            let b = vec![2.0; floats];
+            watch.begin_job(Phase::Gather);
+            std::thread::scope(|scope| {
+                let write = |stream: &mut TcpStream, output: &[f32], served: &dyn Fn()| {
+                    let bytes = f32_to_bytes(output);
+                    stream.write_all(&(bytes.len() as u64).to_le_bytes()).unwrap();
+                    stream.write_all(&bytes[..CONTROL_CHUNK]).unwrap();
+                    served();
+                    stream.write_all(&bytes[CONTROL_CHUNK..]).unwrap();
+                };
+                let (a, b) = (&a, &b);
+                scope.spawn(move || write(first, a, &|| permit_first.recv_timeout(TEST_DEADLINE).unwrap()));
+                scope.spawn(move || write(second, b, &|| second_served.send(()).unwrap()));
+                let mut out = vec![0.0; 2 * floats];
+                gather_job(&mut ctrl, &watch, floats, &mut out).unwrap();
+                assert_eq!(&out[..floats], a);
+                assert_eq!(&out[floats..], b);
+            });
+        }
+        watch.finish_job(2, "loopback");
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn control_transfer_child() {
+        let Ok(case) = std::env::var("FUEGO_TEST_CONTROL_TRANSFER") else { return };
+        let (direction, behavior) = case.split_once(' ').unwrap();
+        if behavior == "rotation" {
+            control_rotation(direction);
+        }
+        let moving = behavior == "moving";
+        let listener = listener();
+        small_tcp_buffer(&listener, libc::SO_RCVBUF);
+        let mut peer = connect(&listener);
+        let (mut ctrl, _) = listener.accept().unwrap();
+        small_tcp_buffer(&ctrl, libc::SO_SNDBUF);
+        peer.set_nodelay(true).unwrap();
+        ctrl.set_nodelay(true).unwrap();
+
+        let watch = ControlWatch::new();
+        let observations = watch.start_observed(2, std::slice::from_ref(&ctrl), TEST_LIMIT, None).unwrap();
+        // Start after the monitor is polling. Pacing sets the network load, not
+        // the assertion: every turn must actually deliver its bytes.
+        observations.recv_timeout(TEST_DEADLINE).unwrap();
+        let pause = Duration::from_millis(65);
+        let start = Instant::now();
+        match direction {
+            "dispatch" => {
+                let payload = vec![0x4a; 640 * 1024];
+                watch.begin_job(Phase::Dispatch);
+                std::thread::scope(|scope| {
+                    let reader = moving.then(|| scope.spawn(|| {
+                        let mut chunk = [0; 32 * 1024];
+                        read_frame_len(&mut peer, "request", FrameSize::Exactly(payload.len())).unwrap();
+                        for _ in payload.chunks(chunk.len()) {
+                            std::thread::sleep(pause);
+                            peer.read_exact(&mut chunk).unwrap();
+                            assert!(chunk.iter().all(|&b| b == 0x4a));
+                        }
+                        for _ in 0..4 {
+                            assert_eq!(read_frame_len(&mut peer, "body", FrameSize::Exactly(0)).unwrap(), 0);
+                        }
+                    }));
+                    dispatch_job(std::slice::from_mut(&mut ctrl), &watch,
+                        &[DispatchFrames([&payload, &[], &[], &[], &[]])]).unwrap();
+                    if let Some(reader) = reader {
+                        reader.join().unwrap();
+                    }
+                });
+            }
+            "receive" => {
+                let payload = [0x51; 40 * 1024];
+                // Deliver only the first prefix byte before the receiver starts.
+                let prefix = (payload.len() as u64).to_le_bytes();
+                peer.write_all(&prefix[..1]).unwrap();
+                std::thread::scope(|scope| {
+                    let writer = moving.then(|| scope.spawn(|| {
+                        peer.write_all(&prefix[1..]).unwrap();
+                        for chunk in payload.chunks(2048) {
+                            std::thread::sleep(pause);
+                            peer.write_all(chunk).unwrap();
+                        }
+                    }));
+                    assert_eq!(read_worker_request(&mut ctrl, &watch).unwrap(), payload);
+                    if let Some(writer) = writer {
+                        writer.join().unwrap();
+                    }
+                });
+            }
+            "gather" => {
+                let payload = vec![1.25f32; 80 * 1024];
+                peer.write_all(&(f32_to_bytes(&payload).len() as u64).to_le_bytes()).unwrap();
+                watch.begin_job(Phase::Gather);
+                std::thread::scope(|scope| {
+                    let writer = moving.then(|| scope.spawn(|| {
+                        for chunk in f32_to_bytes(&payload).chunks(16 * 1024) {
+                            std::thread::sleep(pause);
+                            peer.write_all(chunk).unwrap();
+                        }
+                    }));
+                    let mut out = vec![0.0; payload.len()];
+                    gather_job(std::slice::from_mut(&mut ctrl), &watch, payload.len(), &mut out).unwrap();
+                    assert_eq!(out, payload);
+                    if let Some(writer) = writer {
+                        writer.join().unwrap();
+                    }
+                });
+            }
+            _ => unreachable!(),
+        }
+        assert!(moving && start.elapsed() > TEST_LIMIT);
+        watch.finish_job(2, "loopback");
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn control_transfers_renew_on_partial_io_but_expire_when_stalled() {
+        std::thread::scope(|scope| {
+            for case in ["dispatch moving", "dispatch stalled", "dispatch rotation", "receive moving", "receive stalled",
+                         "gather moving", "gather stalled", "gather rotation"] {
+                scope.spawn(move || {
+                    let output = watchdog_child("serve::tests::control_transfer_child", "FUEGO_TEST_CONTROL_TRANSFER", case);
+                    if !case.ends_with("stalled") {
+                        assert!(output.status.success(), "{case}: {}", String::from_utf8_lossy(&output.stderr));
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        assert_eq!(stdout.matches("longest wait between signs of progress:").count(), 1, "{case}");
+                    } else {
+                        assert_eq!(output.status.code(), Some(75), "{case}: {}", String::from_utf8_lossy(&output.stderr));
                     }
                 });
             }
@@ -1716,10 +2024,13 @@ mod tests {
         peer.write_all(&1024u64.to_le_bytes()).unwrap();
         peer.write_all(&[0]).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
-        let deadline = Instant::now() + Duration::from_millis(40);
-        let mut frames = client_frames(ClientIo { stream: &mut stream, deadline }, 4);
+        let mut frames = client_frames(ClientIo::with_limit(&mut stream, TEST_DEADLINE), 4);
         let reason = read_client_job(&mut frames, 4, 4, AttentionTier::Exact).err().unwrap();
         assert!(reason.starts_with("request JSON:"));
+        // Witness a partial frame before expiring its original ingress budget.
+        frames.header("latents", FrameSize::Exactly(1024)).unwrap();
+        frames.read_exact(&mut [0]).unwrap();
+        frames.stream.deadline = Instant::now();
         frames.drain();
         assert_eq!(frames.remaining, Some(1023));
         assert_eq!(frames.stream.remaining().unwrap_err().kind(), io::ErrorKind::TimedOut);
@@ -1732,14 +2043,13 @@ mod tests {
         peer.write_all(&3u64.to_le_bytes()).unwrap();
         peer.write_all(b"a").unwrap();
         let (mut stream, _) = listener.accept().unwrap();
-        let mut client = ClientIo {
-            stream: &mut stream,
-            deadline: Instant::now() + Duration::from_millis(40),
-        };
+        let mut client = ClientIo::with_limit(&mut stream, TEST_DEADLINE);
+        assert_eq!(read_frame_len(&mut client, "request", FrameSize::AtMost(REQUEST_BYTES)).unwrap(), 3);
+        client.read_exact(&mut [0]).unwrap();
 
-        // The socket is still open; the missing body bytes do not block beyond the deadline.
-        let error = read_frame(&mut client, "request", FrameSize::AtMost(REQUEST_BYTES)).unwrap_err();
-        assert!(error.starts_with("request body:"), "{error}");
+        // Start the socket deadline only after witnessing the incomplete body.
+        client.deadline = Instant::now() + Duration::from_millis(500);
+        client.read_exact(&mut [0; 2]).unwrap_err();
         assert!(Instant::now() >= client.deadline);
         peer.write_all(b"bc").unwrap();
         assert_eq!(client.remaining().unwrap_err().kind(), io::ErrorKind::TimedOut);
