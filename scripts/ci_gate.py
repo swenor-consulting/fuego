@@ -15,9 +15,13 @@ TIERS = "spark-tiers.toml"
 RESULTS = "bench/results/v1.json"
 FIRST_INSTALL = "first installation: maintainers must confirm the fixed profiles and their definitions"
 INSTALL_PROFILES = ("muse1", "muse2", "deep4-switch")
+SHIPPED_CRATE, SHIPPED_PACKAGE = "crates/engine", "fuego"
 SCOPE_GATE = "scripts/ci_gate.py"
 POLICY_FILES = {SCOPE_GATE, "scripts/ci_spark.sh", "scripts/spark_speed.py", "scripts/spark_parity.py",
-                "scripts/test_ci_gate.py", "CONTRIBUTING.md"}
+                "scripts/test_ci_gate.py", "scripts/eval_fuego.py", "CONTRIBUTING.md",
+                "bench/sse_reader.py", "bench/ds1214_head_to_head.py", "bench/test_engine_contract.py",
+                "bench/results/validate.py", "bench/results/test_validate.py", "bench/results/stage3_test_fixture.py",
+                "bench/stage3.py", "bench/muse_context_sweep.py", "bench/muse_concurrency_sweep.py"}
 SHARED_FILES = {"Cargo.toml", "Cargo.lock", ".cargo"}
 SHARED_PREFIXES = (".cargo/", "rust-toolchain", "crates/cuda-build/")
 DEPENDENCY_TABLES = ("dependencies", "build-dependencies", "dev-dependencies", "build_dependencies", "dev_dependencies")
@@ -185,21 +189,19 @@ def tier_policy(policy, commits=()):
     if not strings(policy["exception_models"]):
         raise ValueError("invalid exception model names")
     tiers, profiles, paths = {}, set(), set()
-    fields = {"status", "model", "setup", "crate", "package", "profile", "health", "decode_mode"}
+    auxiliary_fields = {"setup", "health", "decode_mode"}
+    fields = auxiliary_fields | {"status", "profile"}
     for key, tier in sorted(policy["tiers"].items(), key=lambda item: int(item[0])):
         if int(key) < 1 or str(int(key)) != key:
             raise ValueError(f"invalid Spark count {key!r}")
         if tier == {"status": "open"}:
             continue
-        if (tier.keys() - (fields | {"unreported"}) or not fields <= tier.keys()
-                or tier["status"] != "ready" or not strings([tier[k] for k in fields - {"health"}])
-                or tier["health"]["tp_size"] != int(key) or tier["profile"] in profiles
-                or not tier["crate"].startswith("crates/")):
+        if (tier.keys() != fields or tier["status"] != "ready" or not strings([tier[k] for k in fields - {"health"}])
+                or tier["health"]["tp_size"] != int(key) or tier["profile"] in profiles):
             raise ValueError(f"invalid Spark tier {key}")
-        validate_health(tier["health"], tier.get("unreported", []))
+        validate_health(tier["health"])
         profiles.add(tier["profile"])
-        paths.add(tier["crate"] + "/")
-        tiers[key] = tier
+        tiers[key] = {**tier, "model": model_family(tier["health"]["model"])}
     if not tiers:
         raise ValueError("at least one Spark tier must be ready")
     exceptions, proofs = policy["shared_crate_exceptions"], policy["crate_proofs"]
@@ -222,13 +224,10 @@ def tier_policy(policy, commits=()):
                 or not entry["crate"].startswith("crates/") or not entry["proof"].startswith(".github/spark-proofs/")):
             raise ValueError(f"invalid crate proof {name}")
         paths.update((entry["crate"] + "/", entry["proof"]))
-    auxiliary_fields = fields - {"status", "model", "profile"}
     for name, rule in policy["auxiliary_profiles"].items():
-        if (name in profiles or rule.keys() - (auxiliary_fields | {"unreported"}) or not auxiliary_fields <= rule.keys()
-                or not strings([rule[k] for k in auxiliary_fields - {"health"}]) or not rule["crate"].startswith("crates/")):
+        if name in profiles or rule.keys() != auxiliary_fields or not strings([rule["decode_mode"], rule["setup"]]):
             raise ValueError(f"invalid auxiliary profile {name}")
-        validate_health(rule["health"], rule.get("unreported", []))
-        paths.add(rule["crate"] + "/")
+        validate_health(rule["health"])
     for path in sorted(paths):
         file = path[:-1] if path.endswith("/") else path
         if local_dependency(".", file) != file or (commits and not any(
@@ -240,11 +239,11 @@ def tier_policy(policy, commits=()):
     return tiers, {path: refs for path, refs in exceptions.items() if not active.isdisjoint(refs)}, proofs
 
 
-def validate_health(health, unreported):
+def validate_health(health):
     keys = dict(model=str, tp_size=int, topology=str, saguaro=bool, engram=bool, weights_checkpoint=dict)
     if (not {"model", "tp_size"} <= health.keys() or health.keys() - keys.keys()
             or any(type(v) is not keys[k] or v == "" for k, v in health.items())
-            or type(unreported) is not list or set(unreported) - keys.keys() or health.keys() & set(unreported)):
+            or health["tp_size"] < 1 or not model_family(health["model"])):
         raise ValueError("invalid profile health expectations")
     if (checkpoint := health.get("weights_checkpoint")) is not None and (
             checkpoint.keys() != {"release", "index_sha256", "attested_commit"} or not strings(list(checkpoint.values()))):
@@ -302,19 +301,17 @@ def classify_commits(base, head, files, policy, *, fallback=None):
             if path.endswith("/Cargo.toml") and (folder := path.removesuffix("/Cargo.toml")) in members[1]:
                 committed_manifest(head, folder)
         if not shared:
-            reach = {(crate, name): local_crates(base, crate, package_name=name) | local_crates(head, crate, package_name=name)
-                     for crate, name in {(t["crate"], t["package"]) for t in tiers.values()}}
-            shared = next((p for p in files if p.endswith("/Cargo.toml")
-                           and any(p.removesuffix("/Cargo.toml") in crates for crates in reach.values())), "")
+            reach = (local_crates(base, SHIPPED_CRATE, package_name=SHIPPED_PACKAGE)
+                     | local_crates(head, SHIPPED_CRATE, package_name=SHIPPED_PACKAGE))
+            shared = next((p for p in files if p.endswith("/Cargo.toml") and p.removesuffix("/Cargo.toml") in reach), "")
         if shared:
             # Path reach alone cannot rule out changes to build features of reached packages.
             required, reason = all_profiles, f"shared build input: {shared}"
         else:
             for tier in tiers.values():
-                key = tier["crate"], tier["package"]
                 if any(path.startswith(".github/spark-proofs/") or (
                         not non_build(path) and (path not in exceptions or tier["model"] in exceptions[path])
-                        and any(under(path, crate) for crate in reach[key])) for path in files):
+                        and any(under(path, crate) for crate in reach)) for path in files):
                     required.add(tier["profile"])
         if TIERS in files or any(path in POLICY_FILES or path.startswith("scripts/fixtures/") for path in files):
             required, reason = all_profiles, "tier policy changed" if TIERS in files else "gate policy changed"
@@ -341,14 +338,12 @@ def classify_commits(base, head, files, policy, *, fallback=None):
 SCOPE_ERRORS = (GateError, ValueError, TypeError, KeyError, AttributeError, OSError)
 
 
-def profile_definitions(policy, tiers, speed):
-    keys = ("model", "crate", "package", "setup", "health", "decode_mode")
-    profiles = {t["profile"]: dict(((k, t[k]) for k in keys), sparks=int(key), unreported=t.get("unreported", []))
-                for key, t in tiers.items()}
+def profile_definitions(policy, tiers):
+    keys = ("model", "setup", "health", "decode_mode")
+    profiles = {t["profile"]: dict(((k, t[k]) for k in keys), sparks=int(key)) for key, t in tiers.items()}
     for name, rule in policy["auxiliary_profiles"].items():
-        result = speed[name]
-        profiles[name] = {"unreported": [], **rule, "model": {"deep": "deepseek"}.get(result["model"], result["model"]),
-                          "sparks": result["sparks"]}
+        health = rule["health"]
+        profiles[name] = {**rule, "model": model_family(health["model"]), "sparks": health["tp_size"]}
     with_checkpoint, without = set(), set()
     for rule in profiles.values():
         health = rule["health"]
@@ -408,8 +403,8 @@ def diff_scope(base, *, head=None):
             raise ValueError(f"{TIERS} missing on the trusted base after installation, or its history is incomplete")
         raw_policy = tomllib.loads(committed_file(head if first_install else base_commit, TIERS))
         policy = tier_policy(raw_policy, (base_commit, head))
-        speed = json.loads(committed_file(base_commit, RESULTS))["speed"]
-        baseline, checkpointed, _ = profile_definitions(raw_policy, policy[0], speed)
+        legacy_speed = json.loads(committed_file(base_commit, RESULTS))["speed"] if first_install else None
+        baseline, checkpointed, _ = profile_definitions(raw_policy, policy[0])
         fallback = FIRST_INSTALL if first_install else None
         if not first_install and (merge_base != base_commit or committed_file(base_commit, SCOPE_GATE) != Path(__file__).read_text(encoding="utf-8")):
             fallback = "trusted current base policy unavailable"
@@ -417,14 +412,13 @@ def diff_scope(base, *, head=None):
         proposed = None
         if not first_install and TIERS in files:
             raw = tomllib.loads(committed_file(head, TIERS))
-            candidate_speed = json.loads(committed_file(head, RESULTS))["speed"]
             candidate_tiers = tier_policy(raw, (base_commit, head))[0]
-            candidate, _, unattested = profile_definitions(raw, candidate_tiers, candidate_speed)
+            candidate, _, unattested = profile_definitions(raw, candidate_tiers)
             if checkpointed & unattested:
                 raise ValueError(f"cannot drop weights_checkpoint for {', '.join(sorted(checkpointed & unattested))}")
             proposed = candidate, {t["profile"] for t in candidate_tiers.values()}
         attach_profiles(decision, baseline, {t["profile"] for t in policy[0].values()}, proposed,
-                        speed if first_install else None)
+                        legacy_speed)
     except SCOPE_ERRORS as e:
         raise GateError(f"cannot read the scope policy; require all models: {e}") from None
     return {**decision, "base": base, "base_commit": base_commit, "merge_base": merge_base}

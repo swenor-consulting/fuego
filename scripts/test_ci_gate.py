@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tests for scripts/ci_gate.py and the ci_spark.sh run around it. No GPU, no cargo, no network."""
+import ast
 import hashlib
 import http.client
 import io
@@ -47,6 +48,44 @@ def sse_events(*events):
     return b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events) + b"data: [DONE]\n\n"
 
 
+class TestPolicyInputs(unittest.TestCase):
+    def test_gate_programs_and_imports_require_all_profiles(self):
+        shell = (ROOT / "scripts/ci_spark.sh").read_text(encoding="utf-8")
+        pending = set()
+        for target in re.findall(r'\bpython3[ \t]+(?:-I[ \t]+)?(?:-m[ \t]+unittest[ \t]+)?("[^"]+"|[^\s;|&)]+)', shell):
+            if target == '"$SCOPE_GATE"':
+                pending.add(Path(ci_gate.SCOPE_GATE))
+            elif target not in ('-c', '"$SMB_DIR/run.py"'):
+                self.assertRegex(target, r'^(?:[\w.-]+/)*[\w.-]+\.py$')
+                pending.add(Path(target))
+        visited = set()
+        while pending:
+            path = pending.pop()
+            visited.add(path)
+            imports = ast.walk(ast.parse((ROOT / path).read_text(encoding="utf-8")))
+            for node in imports:
+                directories = (path.parent, Path("."), Path("bench"), Path("scripts"))
+                if isinstance(node, ast.Import):
+                    names = [entry.name for entry in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    prefix = f"{node.module}." if node.module else ""
+                    names = [node.module, *(prefix + entry.name for entry in node.names)]
+                    if node.level:
+                        directories = (path.parents[node.level - 1],)
+                else:
+                    continue
+                for directory in directories:
+                    for name in filter(None, names):
+                        parts = tuple(name.split("."))
+                        for i in range(1, len(parts) + 1):
+                            module = directory.joinpath(*parts[:i])
+                            for imported in (module.with_suffix(".py"), module / "__init__.py"):
+                                if imported not in visited and (ROOT / imported).is_file():
+                                    pending.add(imported)
+        self.assertEqual(sorted(p.as_posix() for p in visited if p.as_posix() not in ci_gate.POLICY_FILES), [],
+                         "gate-loaded Python files need all ready profiles")
+
+
 class TestTierDocs(unittest.TestCase):
     def test_both_published_tier_tables_match_policy(self):
         policy = tomllib.loads((ROOT / "spark-tiers.toml").read_text(encoding="utf-8"))
@@ -54,7 +93,8 @@ class TestTierDocs(unittest.TestCase):
         ci_gate.tier_policy(policy, (head,))
         tiers = policy["tiers"]
         expected = {
-            (key, entry.get("setup", "—"), entry.get("crate", "—"), entry.get("profile", "—"), entry["status"])
+            (key, entry.get("setup", "—"), ci_gate.SHIPPED_CRATE if entry["status"] == "ready" else "—",
+             entry.get("profile", "—"), entry["status"])
             for key, entry in tiers.items()
         }
         heading = "| Sparks | Recommended setup | Crate | Profile | Status |"
@@ -139,8 +179,7 @@ class TestVerdict(unittest.TestCase):
 class TestProfile(unittest.TestCase):
     def test_profile_must_match_server(self):
         policy = tomllib.loads((ROOT / "spark-tiers.toml").read_text(encoding="utf-8"))
-        speed = json.loads((ROOT / "bench/results/v1.json").read_text(encoding="utf-8"))["speed"]
-        profiles, _, _ = ci_gate.profile_definitions(policy, ci_gate.tier_policy(policy)[0], speed)
+        profiles, _, _ = ci_gate.profile_definitions(policy, ci_gate.tier_policy(policy)[0])
         settings = {"max_model_len": 36864, "default_reasoning_effort": "none",
                     "supported_reasoning_efforts": ["none"]}
         muse = {**settings, "model": "muse-glimmer-1.5-30b-nvfp4", "tp_size": 1, "saguaro": False}
@@ -1578,7 +1617,7 @@ def read_sse_stream(raw_lines, **options):
             self.change(path, invalid)
             self.assert_refused("first installation requires exactly muse1, muse2, deep4-switch", base=base)
         self.git("reset", "-q", "--hard", base)
-        self.change(path, policy.replace('model = "deepseek"', 'model = "muse"'))
+        self.change(path, policy.replace('model = "deepseek-v4.1-flash"', 'model = "muse-other"'))
         self.assert_refused("first installation must retain every legacy text model", base=base)
         self.git("reset", "-q", "--hard", base)
         self.change(path, policy)
@@ -1659,12 +1698,10 @@ def read_sse_stream(raw_lines, **options):
     def test_new_profile_cannot_drop_checkpoint_attestation(self):
         path = "spark-tiers.toml"
         policy = (self.repo / path).read_text(encoding="utf-8").replace('profile = "deep4-switch"', 'profile = "deep4-candidate"')
-        for count, label, error in ((1, "deepseek", "inconsistent"), (0, "deepseek", "cannot drop"),
-                                    (1, "deep", "inconsistent")):
-            with self.subTest(count=count, label=label):
+        for count, error in ((1, "inconsistent"), (0, "cannot drop")):
+            with self.subTest(count=count):
                 self.git("reset", "-q", "--hard", "main")
-                edited = re.sub(r", weights_checkpoint = \{[^}]+\}", "", policy, count=count)
-                self.change(path, edited.replace('model = "deepseek"', f'model = "{label}"'))
+                self.change(path, re.sub(r", weights_checkpoint = \{[^}]+\}", "", policy, count=count))
                 self.assert_refused(f"{error} weights_checkpoint for deepseek-v4.1-flash", "--profile", "deep4-candidate")
 
     def test_existing_profile_name_cannot_change_topology(self):
@@ -1699,17 +1736,7 @@ def read_sse_stream(raw_lines, **options):
         self.change("crates/model/src/new_model.rs")
         self.change(path, swap)
         self.assert_refused("tier swap cannot change build inputs")
-        for entry in ('crate = "crates/engine"\n', 'package = "fuego"\n'):
-            with self.subTest(missing=entry):
-                self.git("reset", "-q", "--hard", "main")
-                self.change(path, policy.replace(aux, aux.replace(entry, "")))
-                self.assert_refused("invalid auxiliary profile deep4-ring")
-        for text, definition in ((swap, ring), (policy, aux)):
-            with self.subTest(promote=text == swap):
-                self.git("reset", "-q", "--hard", "main")
-                self.change(path, text.replace(definition, definition.replace('"crates/engine"', '"crates/h3"')
-                                                                       .replace('"fuego"', '"fuego-h3"')))
-                self.assert_refused("profile 'deep4-ring' changed definition")
+        self.git("reset", "-q", "--hard", "main")
         self.change(path, swap)
         scope = self.scope()
         self.assertEqual(scope["required_profiles"], ["muse1", "muse2", "deep4-switch", "deep4-ring"])
@@ -1726,6 +1753,20 @@ def read_sse_stream(raw_lines, **options):
         self.git("branch", "-f", "main", "HEAD")
         self.change("crates/model/src/deepseek_v41.rs")
         self.assertEqual(self.scope()["required_profiles"], ["muse1", "muse2", "deep4-ring"])
+
+    def test_tier_file_cannot_select_another_shipped_package(self):
+        path = "spark-tiers.toml"
+        policy = (self.repo / path).read_text(encoding="utf-8")
+        auxiliary = "[auxiliary_profiles.deep4-ring]\n"
+        before, tail = policy.split(auxiliary, 1)
+        self.main_change(path, before + tail[tail.index("# Temporary"):])
+        self.git("reset", "-q", "--hard", "main")
+        for section, error in ((auxiliary, "invalid auxiliary profile deep4-ring"), ('[tiers."4"]\n', "invalid Spark tier 4")):
+            for field in ('crate = "crates/h3"\n', 'package = "fuego-h3"\n'):
+                with self.subTest(section=section, field=field):
+                    self.git("reset", "-q", "--hard", "main")
+                    self.change(path, policy.replace(section, section + field))
+                    self.assert_refused(error)
 
     def test_reopening_tier_does_not_remove_base_profile(self):
         path = "spark-tiers.toml"
@@ -1757,7 +1798,6 @@ def read_sse_stream(raw_lines, **options):
             ("crates/kernels/csrc/nvfp4_gemm.cu", ["muse1", "muse2", "deep4-switch"]),
             ("crates/engine/src/cli/tests.rs", ["muse1", "muse2", "deep4-switch"]),
             ("DESIGN.md", []),
-            ("bench/test_engine_contract.py", ["muse1"]),
         )
         for path, profiles in cases:
             with self.subTest(path=path):
@@ -2147,7 +2187,8 @@ def read_sse_stream(raw_lines, **options):
         trusted.write_text(self.git("show", "main:scripts/ci_gate.py") + "\n", encoding="utf-8")
         for path in ("scripts/ci_gate.py", "scripts/ci_spark.sh", "scripts/spark_speed.py",
                      "scripts/spark_parity.py", "scripts/test_ci_gate.py", "scripts/fixtures/muse_raw.sse",
-                     "CONTRIBUTING.md"):
+                     "CONTRIBUTING.md", "bench/sse_reader.py", "bench/test_engine_contract.py",
+                     "bench/results/test_validate.py"):
             with self.subTest(path=path):
                 self.git("reset", "-q", "--hard", "main")
                 self.change(path)

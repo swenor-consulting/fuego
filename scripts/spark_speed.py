@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "bench"), str(ROOT / "scripts")]
 from ci_gate import (DEFAULT_MAX_DROP_PCT, GateError, check_generation, check_reply, check_server,  # noqa: E402
-                     git, model_family, OPTIONAL_SERVER_FIELDS, server_observation)
+                     git, model_family, OPTIONAL_SERVER_FIELDS, server_observation, SHIPPED_PACKAGE)
 from ds1214_head_to_head import WORKLOADS, sse_chat  # noqa: E402
 from sse_reader import detect_model_info, http_open, loads_strict_json, read_sse_stream, strict_json_error_kind  # noqa: E402
 
@@ -382,8 +382,8 @@ def build_at(commit, directory):
         git("-C", str(directory), "checkout", "-q", "--detach", commit)
     else:
         git("worktree", "add", "-q", "--detach", str(directory), commit)
-    subprocess.run(["cargo", "build", "--locked", "--release", "-p", "fuego"], cwd=directory, check=True)
-    return directory / "target/release/fuego"
+    subprocess.run(["cargo", "build", "--locked", "--release", "-p", SHIPPED_PACKAGE], cwd=directory, check=True)
+    return directory / "target/release" / SHIPPED_PACKAGE
 
 
 def run(base, port, out, serve_args):
