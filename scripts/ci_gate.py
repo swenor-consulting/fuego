@@ -18,10 +18,8 @@ INSTALL_PROFILES = ("muse1", "muse2", "deep4-switch")
 SHIPPED_CRATE, SHIPPED_PACKAGE = "crates/engine", "fuego"
 SCOPE_GATE = "scripts/ci_gate.py"
 POLICY_FILES = {SCOPE_GATE, "scripts/ci_spark.sh", "scripts/spark_speed.py", "scripts/spark_parity.py",
-                "scripts/test_ci_gate.py", "scripts/eval_fuego.py", "CONTRIBUTING.md",
-                "bench/sse_reader.py", "bench/ds1214_head_to_head.py", "bench/test_engine_contract.py",
-                "bench/results/validate.py", "bench/results/test_validate.py", "bench/results/stage3_test_fixture.py",
-                "bench/stage3.py", "bench/muse_context_sweep.py", "bench/muse_concurrency_sweep.py"}
+                "scripts/test_ci_gate.py", "CONTRIBUTING.md", "bench/sse_reader.py",
+                "bench/ds1214_head_to_head.py", "bench/test_engine_contract.py", "bench/stage3.py"}
 SHARED_FILES = {"Cargo.toml", "Cargo.lock", ".cargo"}
 SHARED_PREFIXES = (".cargo/", "rust-toolchain", "crates/cuda-build/")
 DEPENDENCY_TABLES = ("dependencies", "build-dependencies", "dev-dependencies", "build_dependencies", "dev_dependencies")
@@ -315,7 +313,7 @@ def classify_commits(base, head, files, policy, *, fallback=None):
                     required.add(tier["profile"])
         if TIERS in files or any(path in POLICY_FILES or path.startswith("scripts/fixtures/") for path in files):
             required, reason = all_profiles, "tier policy changed" if TIERS in files else "gate policy changed"
-        elif any(path == "scripts/eval_broad.py" or path.startswith("bench/") for path in files):
+        elif any(path in ("scripts/eval_broad.py", "scripts/eval_fuego.py") or path.startswith("bench/") for path in files):
             required.add(primary)
             if reason == "committed crate paths":
                 reason = "gate harness changed"

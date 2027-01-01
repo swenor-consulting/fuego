@@ -49,8 +49,24 @@ def sse_events(*events):
 
 
 class TestPolicyInputs(unittest.TestCase):
-    def test_gate_programs_and_imports_require_all_profiles(self):
-        shell = (ROOT / "scripts/ci_spark.sh").read_text(encoding="utf-8")
+    def setUp(self):
+        self.shell = (ROOT / "scripts/ci_spark.sh").read_text(encoding="utf-8")
+        registry = re.search(r"^if ([^\n]+(?:\n +&& [^\n]+)*); then\n    record registry passed ", self.shell, re.M)
+        self.assertIsNotNone(registry, "can't find the registry check in ci_spark.sh")
+        self.registry = registry
+
+    def test_registry_commands_also_run_in_host_ci(self):
+        commands = re.split(r" \\\n +&& ", self.registry[1])
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        ci = re.search(r"^      - name: Validate registries and test the Spark gate\n"
+                       r"        run: \|\n((?: {10}\S[^\n]*\n)+)", workflow, re.M)
+        self.assertIsNotNone(ci, "can't find the registry check in the CI workflow")
+        # The CUDA workspace test is hardware-only; its inputs are classified by Cargo reach.
+        self.assertEqual([line.removeprefix(" " * 10) for line in ci[1].splitlines()][:len(commands)], commands)
+
+    def test_live_programs_and_imports_require_all_profiles(self):
+        start, end = self.registry.span(1)
+        shell = self.shell[:start] + self.shell[end:]
         pending = set()
         for target in re.findall(r'\bpython3[ \t]+(?:-I[ \t]+)?(?:-m[ \t]+unittest[ \t]+)?("[^"]+"|[^\s;|&)]+)', shell):
             if target == '"$SCOPE_GATE"':
@@ -83,7 +99,7 @@ class TestPolicyInputs(unittest.TestCase):
                                 if imported not in visited and (ROOT / imported).is_file():
                                     pending.add(imported)
         self.assertEqual(sorted(p.as_posix() for p in visited if p.as_posix() not in ci_gate.POLICY_FILES), [],
-                         "gate-loaded Python files need all ready profiles")
+                         "live or decision Python files need all ready profiles")
 
 
 class TestTierDocs(unittest.TestCase):
@@ -2188,13 +2204,23 @@ def read_sse_stream(raw_lines, **options):
         for path in ("scripts/ci_gate.py", "scripts/ci_spark.sh", "scripts/spark_speed.py",
                      "scripts/spark_parity.py", "scripts/test_ci_gate.py", "scripts/fixtures/muse_raw.sse",
                      "CONTRIBUTING.md", "bench/sse_reader.py", "bench/test_engine_contract.py",
-                     "bench/results/test_validate.py"):
+                     "bench/ds1214_head_to_head.py", "bench/stage3.py"):
             with self.subTest(path=path):
                 self.git("reset", "-q", "--hard", "main")
                 self.change(path)
                 result = self.scope(trusted)
                 self.assertEqual((result["required_profiles"], result["reason"], result["same_binary_ok"]),
                                  (["muse1", "muse2", "deep4-switch"], "gate policy changed", True))
+
+    def test_host_only_registry_inputs_require_primary_profile(self):
+        for path in ("bench/results/validate.py", "bench/results/test_validate.py", "bench/results/stage3_test_fixture.py",
+                     "bench/muse_context_sweep.py", "bench/muse_concurrency_sweep.py", "scripts/eval_fuego.py"):
+            with self.subTest(path=path):
+                self.git("reset", "-q", "--hard", "main")
+                self.change(path)
+                result = self.scope()
+                self.assertEqual((result["required_profiles"], result["reason"], result["same_binary_ok"]),
+                                 (["muse1"], "gate harness changed", True))
 
     def test_lock_workspace_and_feature_changes_require_all_ready_profiles(self):
         manifest = (self.repo / "Cargo.toml").read_text(encoding="utf-8")
