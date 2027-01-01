@@ -165,7 +165,10 @@ impl CheckedRankPack {
             if rc != 0 {
                 return Err(format!(
                     "{} (loaded so far {:.2} GB)",
-                    cuda_alloc_error(nbytes, rc),
+                    cuda_alloc_error(
+                        format_args!("cudaMalloc({nbytes}) for tensor {}", entry.name),
+                        rc,
+                    ),
                     total_bytes as f64 / 1e9
                 ));
             }

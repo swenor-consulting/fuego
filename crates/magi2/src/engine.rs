@@ -499,11 +499,11 @@ impl Magi2Engine {
                         ptr::null_mut(),
                     )
                 };
-                // The native wrapper returns negated cuBLAS status codes, including
-                // CUBLAS_STATUS_ALLOC_FAILED for its cudaMalloc workspace.
-                const CUBLAS_ALLOC_FAILED: i32 = -3;
-                if rc == CUBLAS_ALLOC_FAILED {
-                    return Err(format!("cublasLt fp8 w4 gemm failed rc={rc}; {}", gpu_memory_hint()));
+                if rc > 0 {
+                    return Err(cuda_alloc_error(
+                        format_args!("cudaMalloc(cuBLASLt FP8 workspace)"),
+                        rc,
+                    ));
                 }
                 return check(rc, "cublasLt fp8 w4 gemm");
             }

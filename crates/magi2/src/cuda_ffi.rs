@@ -509,7 +509,7 @@ pub const CUDA_MEMCPY_D2H: i32 = 2;
 pub const CUDA_MEMCPY_D2D: i32 = 3;
 const CUDA_ERROR_MEMORY_ALLOCATION: i32 = 2;
 
-pub(crate) fn gpu_memory_hint() -> String {
+fn gpu_memory_hint() -> String {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
     memory_hint(meminfo.as_deref())
 }
@@ -536,8 +536,8 @@ fn memory_hint(meminfo: Option<&str>) -> String {
     format!("MemFree={free} Cached={cached} (KiB). If large files were just read, release the file cache for those files or wait before retrying.")
 }
 
-pub(crate) fn cuda_alloc_error(bytes: usize, rc: i32) -> String {
-    let mut error = format!("cudaMalloc({bytes}) failed rc={rc}");
+pub(crate) fn cuda_alloc_error(operation: std::fmt::Arguments<'_>, rc: i32) -> String {
+    let mut error = format!("{operation} failed rc={rc}");
     if rc == CUDA_ERROR_MEMORY_ALLOCATION {
         error.push_str("; ");
         error.push_str(&gpu_memory_hint());
@@ -555,7 +555,7 @@ impl DevBuf {
         let mut ptr = std::ptr::null_mut();
         let rc = unsafe { cudaMalloc(&mut ptr, bytes.max(16)) };
         if rc != 0 {
-            return Err(cuda_alloc_error(bytes, rc));
+            return Err(cuda_alloc_error(format_args!("cudaMalloc({bytes})"), rc));
         }
         Ok(Self { ptr, bytes })
     }
@@ -627,6 +627,12 @@ impl Drop for DevBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cuda_allocation_error_does_not_blame_memory_for_another_status() {
+        let error = super::cuda_alloc_error(format_args!("cudaMalloc(cuBLASLt FP8 workspace)"), 700);
+        assert_eq!(error, "cudaMalloc(cuBLASLt FP8 workspace) failed rc=700");
+    }
+
     use super::memory_hint;
 
     #[test]
