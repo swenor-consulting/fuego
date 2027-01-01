@@ -7180,12 +7180,13 @@ void fuego_launch_ds_dspark_markov_fp8_scores(
     );
 }
 
-// GPU-UMA 4-way BF16 in-place sum (for zero-copy Engram KV AllReduce on TP4 at T < 64!)
+// GPU-UMA 4-way BF16 sum. dst aliases the source for this rank.
 __global__ void __launch_bounds__(256) ds_bf16_add4_inplace_kernel(
-    __nv_bfloat16* __restrict__ d0,
-    const __nv_bfloat16* __restrict__ d1,
-    const __nv_bfloat16* __restrict__ d2,
-    const __nv_bfloat16* __restrict__ d3,
+    __nv_bfloat16* dst,
+    const __nv_bfloat16* d0,
+    const __nv_bfloat16* d1,
+    const __nv_bfloat16* d2,
+    const __nv_bfloat16* d3,
     int n_elems
 ) {
     int i = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
@@ -7194,21 +7195,22 @@ __global__ void __launch_bounds__(256) ds_bf16_add4_inplace_kernel(
         float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(d1 + i));
         float2 c = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(d2 + i));
         float2 d = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(d3 + i));
-        *reinterpret_cast<__nv_bfloat162*>(d0 + i) = __floats2bfloat162_rn(a.x + b.x + c.x + d.x, a.y + b.y + c.y + d.y);
+        *reinterpret_cast<__nv_bfloat162*>(dst + i) = __floats2bfloat162_rn(a.x + b.x + c.x + d.x, a.y + b.y + c.y + d.y);
     } else if (i < n_elems) {
-        d0[i] = __float2bfloat16(__bfloat162float(d0[i]) + __bfloat162float(d1[i]) + __bfloat162float(d2[i]) + __bfloat162float(d3[i]));
+        dst[i] = __float2bfloat16(__bfloat162float(d0[i]) + __bfloat162float(d1[i]) + __bfloat162float(d2[i]) + __bfloat162float(d3[i]));
     }
 }
 
 void fuego_launch_ds_bf16_add4_inplace(
-    void* dst, const void* r1, const void* r2, const void* r3, int n_elems, cudaStream_t stream
+    void* dst, const void* const* rank_sources, int n_elems, cudaStream_t stream
 ) {
     int pairs = (n_elems + 1) >> 1;
     ds_bf16_add4_inplace_kernel<<<(pairs + 255) / 256, 256, 0, stream>>>(
         reinterpret_cast<__nv_bfloat16*>(dst),
-        reinterpret_cast<const __nv_bfloat16*>(r1),
-        reinterpret_cast<const __nv_bfloat16*>(r2),
-        reinterpret_cast<const __nv_bfloat16*>(r3),
+        reinterpret_cast<const __nv_bfloat16*>(rank_sources[0]),
+        reinterpret_cast<const __nv_bfloat16*>(rank_sources[1]),
+        reinterpret_cast<const __nv_bfloat16*>(rank_sources[2]),
+        reinterpret_cast<const __nv_bfloat16*>(rank_sources[3]),
         n_elems
     );
 }
