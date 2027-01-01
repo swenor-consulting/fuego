@@ -305,6 +305,8 @@ def classify_commits(base, head, files, policy, *, fallback=None):
                 shared = shared or path
             elif not (non_build(path) or any(under(path, crate) for crate in known)):
                 raise ValueError(f"unknown input: {path}")
+            if path.endswith("/Cargo.toml") and (folder := path.removesuffix("/Cargo.toml")) in members[1]:
+                committed_manifest(head, folder)
         if not shared:
             reach, scripts = {}, {}
             for crate, name in {(t["crate"], t["package"]) for t in tiers.values()}:
