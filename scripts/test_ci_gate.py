@@ -1530,7 +1530,7 @@ def read_sse_stream(raw_lines, **options):
             ["git", "--no-replace-objects", "show", f"{base}:{path}"], cwd=self.repo, env=GIT_ENV))
         for name, candidate in (
             ("comment", gate + "\n# comment-only change\n"),
-            ("asks for nothing", gate.replace("            print(json.dumps(diff_scope(a.base)))",
+            ("asks for nothing", gate.replace("            print(json.dumps(decision))",
                                               '            print(json.dumps({"required_profiles": [], "same_binary_ok": True}))')),
         ):
             with self.subTest(candidate=name):
