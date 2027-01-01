@@ -68,10 +68,10 @@ class TestPolicyInputs(unittest.TestCase):
         start, end = self.registry.span(1)
         shell = self.shell[:start] + self.shell[end:]
         pending = set()
-        for target in re.findall(r'\bpython3[ \t]+(?:-I[ \t]+)?(?:-m[ \t]+unittest[ \t]+)?("[^"]+"|[^\s;|&)]+)', shell):
+        for target in re.findall(r'\bpython3[ \t]+(?:-[IEB][ \t]+)*(?:-m[ \t]+unittest[ \t]+)?("[^"]+"|[^\s;|&)]+)', shell):
             if target == '"$SCOPE_GATE"':
                 pending.add(Path(ci_gate.SCOPE_GATE))
-            elif target not in ('-', '-c', '"$SMB_DIR/run.py"'):
+            elif target not in ('-', '-c', '"$SMB_CLONE/run.py"'):
                 self.assertRegex(target, r'^(?:[\w.-]+/)*[\w.-]+\.py$')
                 pending.add(Path(target))
         visited = set()
@@ -1550,14 +1550,6 @@ def read_sse_stream(raw_lines, **options):
         self.assertIn("--smb-out must not overwrite either checkout or the metadata", out)
         self.assertNotIn("CI Gate", out)
 
-        dirty = smb / "uncommitted.py"
-        dirty.write_text("fixture\n", encoding="utf-8")
-        code, out, receipt = self.run_gate("--url", "http://127.0.0.1:1", *options)
-        self.assertEqual((code, receipt), (2, None), out)
-        self.assertIn("--smb-dir must be clean with its pinned submodules initialized", out)
-        self.assertNotIn("CI Gate", out)
-        dirty.unlink()
-
         code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed(), *options,
                                            "--smb-out", str(self.tmp / "smb-out"), "--smb-lanes", "needles")
         self.assertEqual(code, 0, out)
@@ -1567,6 +1559,79 @@ def read_sse_stream(raw_lines, **options):
         self.assertIn("Needles: 6/12", out)
         self.assertEqual(receipt["sparkmodelbench"], f"passed (runner completed: needles; commit {approved})")
         self.assertEqual(receipt["needles"], "measured (no base comparison or quality threshold)")
+
+    def test_smb_runs_only_committed_runner_inputs(self):
+        self.change()
+        for hidden in ("assume-unchanged", "ignored module"):
+            with self.subTest(hidden=hidden):
+                self.receipt.unlink(missing_ok=True)
+                smb = self.tmp / ("smb-" + hidden.replace(" ", "-"))
+                smb.mkdir()
+                runner = smb / "run.py"
+                runner.write_text(
+                    "from pathlib import Path\n"
+                    "try:\n    import local_override\nexcept ModuleNotFoundError:\n    pass\n"
+                    "print('Runner path:', Path(__file__).parent)\n"
+                    "print('committed runner completed')\n", encoding="utf-8")
+                self.git("-C", str(smb), "init", "-q", "-b", "main")
+                self.git("-C", str(smb), "add", "run.py")
+                self.git("-C", str(smb), "commit", "-qm", "approved runner")
+                if hidden == "assume-unchanged":
+                    self.git("-C", str(smb), "update-index", "--assume-unchanged", "run.py")
+                    runner.write_text("print('unapproved runner completed')\n", encoding="utf-8")
+                else:
+                    (smb / ".git/info/exclude").write_text("local_override.py\n", encoding="utf-8")
+                    (smb / "local_override.py").write_text("print('unapproved import completed')\n", encoding="utf-8")
+                self.assertEqual(self.git("-C", str(smb), "status", "--porcelain"), "")
+
+                code, out, receipt = self.run_gate(
+                    *self.serve(), "--profile", "muse1", *self.speed(), "--sparkmodelbench", "--smb-dir", str(smb),
+                    "--smb-metadata", str(self.smb_metadata()), "--smb-out", str(self.tmp / "smb-out"),
+                )
+                self.assertEqual((code, receipt["overall_status"]), (0, "PASSED"), out)
+                self.assertIn("\ncommitted runner completed\n", out)
+                self.assertNotIn("unapproved", out)
+                staged = Path(re.search(r"^Runner path: (.+)$", out, re.M)[1])
+                self.assertNotEqual(staged, smb)
+                self.assertFalse(staged.exists(), out)
+
+    def test_smb_refuses_missing_gitlink_before_live_gates(self):
+        smb = self.tmp / "smb"
+        smb.mkdir()
+        (smb / "run.py").write_text("raise SystemExit('must not start')\n", encoding="utf-8")
+        self.git("-C", str(smb), "init", "-q", "-b", "main")
+        self.git("-C", str(smb), "add", "run.py")
+        self.git("-C", str(smb), "commit", "-qm", "runner")
+        self.git("-C", str(smb), "update-index", "--add", "--cacheinfo",
+                 "160000,aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,upstream/missing")
+        self.git("-C", str(smb), "commit", "-qm", "pin dependency")
+        (smb / "upstream/missing").mkdir(parents=True)
+        code, out, receipt = self.run_gate("--url", "http://127.0.0.1:1", "--profile", "muse1", "--sparkmodelbench",
+                                           "--smb-dir", str(smb), "--smb-metadata", str(self.smb_metadata()),
+                                           "--smb-out", str(self.tmp / "smb-out"))
+        self.assertEqual((code, receipt), (2, None), out)
+        self.assertIn("upstream/missing at aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", out)
+        self.assertNotIn("CI Gate", out)
+
+    def test_smb_preserves_existing_output(self):
+        output = self.tmp / "smb-out"
+        output.mkdir()
+        (output / "evidence").write_text("previous receipt", encoding="utf-8")
+        smb = self.tmp / "smb"
+        smb.mkdir()
+        (smb / "run.py").write_text("print('runner ran')\n", encoding="utf-8")
+        self.git("-C", str(smb), "init", "-q", "-b", "main")
+        self.git("-C", str(smb), "add", "run.py")
+        self.git("-C", str(smb), "commit", "-qm", "approved runner")
+        self.change()
+        code, out, receipt = self.run_gate(
+            *self.serve(), "--profile", "muse1", *self.speed(), "--sparkmodelbench", "--smb-dir", str(smb),
+            "--smb-metadata", str(self.smb_metadata()), "--smb-out", str(output),
+        )
+        self.assertEqual((code, receipt), (2, None), out)
+        self.assertIn("--smb-out must be a new path (does not exist)", out)
+        self.assertNotIn("CI Gate", out)
+        self.assertEqual((output / "evidence").read_text(encoding="utf-8"), "previous receipt")
 
     def test_speed_needs_a_measurement_of_these_builds(self):
         self.change()

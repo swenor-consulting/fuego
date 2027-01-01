@@ -58,6 +58,23 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+WORK="$(mktemp -d)"
+trap 'rm -rf -- "$WORK"' EXIT
+
+smb_git() {
+    GIT_ALLOW_PROTOCOL=file GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git --no-replace-objects "$@"
+}
+
+smb_clone() {
+    local source="$1" dest="$2" commit="$3"
+    if [[ "$(smb_git -C "$source" rev-parse --show-toplevel 2>/dev/null)" != "$source" ]] \
+        || ! smb_git clone --quiet --no-checkout --no-local --no-recurse-submodules --template= -- "$source" "$dest" \
+        || ! smb_git -C "$dest" -c core.hooksPath=/dev/null checkout --quiet --detach "$commit"; then
+        echo "ERROR: can't stage SparkModelBench checkout $source at $commit; prepare the pinned checkout locally" >&2
+        exit 2
+    fi
+}
+
 if [[ "$RUN_SMB" -eq 1 ]]; then
     python3 -I - "$SMB_METADATA" <<'PY' || exit 2
 import json
@@ -89,20 +106,13 @@ PY
         exit 2
     fi
     SMB_METADATA="$(realpath -e -- "$SMB_METADATA")" || exit 2
-    if ! SMB_ROOT="$(git -C "$SMB_DIR" rev-parse --show-toplevel 2>/dev/null)" \
-        || [[ "$SMB_ROOT" != "$(realpath -e -- "$SMB_DIR")" || ! -f "$SMB_ROOT/run.py" ]] \
-        || ! SMB_COMMIT="$(git -C "$SMB_ROOT" rev-parse --verify 'HEAD^{commit}')"; then
+    if ! SMB_ROOT="$(realpath -e -- "$SMB_DIR")" \
+        || [[ "$(smb_git -C "$SMB_ROOT" rev-parse --show-toplevel 2>/dev/null)" != "$SMB_ROOT" ]] \
+        || ! SMB_COMMIT="$(smb_git -C "$SMB_ROOT" rev-parse --verify 'HEAD^{commit}')"; then
         echo "ERROR: --smb-dir must be an existing SparkModelBench checkout with run.py" >&2
         exit 2
     fi
     SMB_DIR="$SMB_ROOT"
-    if ! SMB_DIRTY="$(GIT_OPTIONAL_LOCKS=0 git -C "$SMB_DIR" status --porcelain --ignore-submodules=none)" \
-        || [[ -n "$SMB_DIRTY" ]] \
-        || ! SMB_SUBMODULES="$(git -C "$SMB_DIR" submodule status --recursive)" \
-        || grep -q '^[-+U]' <<< "$SMB_SUBMODULES"; then
-        echo "ERROR: --smb-dir must be clean with its pinned submodules initialized" >&2
-        exit 2
-    fi
     SMB_DEST="$(realpath -m -- "$SMB_OUT")" || exit 2
     if [[ -z "$SMB_OUT" || "$SMB_DIR/" == "${SMB_DEST%/}/"* || "$SMB_DEST/" == "$SMB_DIR/"* ||
           "$REPO/" == "${SMB_DEST%/}/"* ||
@@ -110,8 +120,30 @@ PY
         echo "ERROR: --smb-out must not overwrite either checkout or the metadata" >&2
         exit 2
     fi
-    # Keep the caller's path rather than deleting the target of an output symlink.
-    [[ "$SMB_OUT" = /* ]] || SMB_OUT="$PWD/$SMB_OUT"
+    if [[ -e "$SMB_OUT" || -L "$SMB_OUT" ]]; then
+        echo "ERROR: --smb-out must be a new path (does not exist)" >&2
+        exit 2
+    fi
+    SMB_OUT="$SMB_DEST"
+    SMB_WORK="$(realpath -e -- "$WORK")"
+    if [[ "$SMB_WORK/" == "$SMB_DIR/"* || "$SMB_WORK/" == "$REPO/"* ]]; then
+        echo "ERROR: TMPDIR must be outside both checkouts" >&2
+        exit 2
+    fi
+    SMB_CLONE="$SMB_WORK/sparkmodelbench"
+    smb_clone "$SMB_DIR" "$SMB_CLONE" "$SMB_COMMIT"
+    if [[ ! -f "$SMB_CLONE/run.py" || -L "$SMB_CLONE/run.py" ]]; then
+        echo "ERROR: committed SparkModelBench run.py is missing or not a regular file" >&2
+        exit 2
+    fi
+    smb_git -C "$SMB_CLONE" ls-tree -rz HEAD > "$WORK/smb-tree" || exit 2
+    while IFS= read -r -d '' entry; do
+        [[ "$entry" == "160000 commit "* ]] || continue
+        path="${entry#*$'\t'}"
+        pin="${entry%%$'\t'*}"
+        smb_clone "$SMB_DIR/$path" "$SMB_CLONE/$path" "${pin##* }"
+    done < "$WORK/smb-tree"
+    SMB_COMMIT="$(smb_git -C "$SMB_CLONE" rev-parse --verify HEAD)" || exit 2
     echo "SparkModelBench checkout: $SMB_COMMIT"
 fi
 
@@ -139,8 +171,6 @@ if [[ "$GIT_DIRTY" -ne 0 && "$ALLOW_DIRTY" -eq 0 ]]; then
     exit 2
 fi
 
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
 GATES="$WORK/gates.tsv"
 : > "$GATES"
 # record GATE passed|failed DETAIL: a gate without a record counts as not run.
@@ -234,15 +264,14 @@ fi
 
 if [[ "$RUN_SMB" -eq 1 ]]; then
     echo "=== [CI Gate 4: SparkModelBench Protocol 4 ($SMB_LANES)] ==="
-    rm -rf -- "$SMB_OUT"
     # shellcheck disable=SC2086
-    if python3 "$SMB_DIR/run.py" \
+    if (cd "$SMB_CLONE" && python3 -E -B "$SMB_CLONE/run.py" \
         --base-url "$URL" \
         --model "$MODEL_ID" \
         --metadata "$SMB_METADATA" \
         --lanes $SMB_LANES \
         --effort "$SMB_EFFORT" \
-        --out "$SMB_OUT"; then
+        --out "$SMB_OUT"); then
         record sparkmodelbench passed "runner completed: $SMB_LANES; commit $SMB_COMMIT"
         if [[ " $SMB_LANES " == *" needles "* ]]; then
             record needles measured "no base comparison or quality threshold"
