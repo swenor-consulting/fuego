@@ -1124,7 +1124,8 @@ fn a_scene_as_a_stream_begins_while_its_lines_speak_and_holds_back_what_comes_ea
 
 #[test]
 fn a_line_of_a_streamed_scene_that_is_cut_or_fails_says_so_in_its_place() {
-    let h = host_with(4, 8);
+    // One slot: if the sound of two lines is made in one call, a line that is deaf ends the other too.
+    let h = host_with(1, 8);
     let texts = ["One", "A long one", "fault", "wrong", "deaf", "Six"];
     let made = told(&post_scene(&h, &scene_stream(&texts, json!({"max_new_tokens": 7}))), 6);
     let ends: Vec<_> = made.iter().map(|(sound, end)| (sound.len() / 2 / FRAME, end["error"]["code"].as_str(), end["take"].is_object())).collect();
