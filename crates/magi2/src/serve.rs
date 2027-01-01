@@ -709,7 +709,7 @@ fn read_worker_request(ctrl: &mut TcpStream, watch: &ControlWatch) -> Result<Vec
     let mut first = [0];
     // Only the wait for the first byte is idle; a partial prefix is active.
     ctrl.read_exact(&mut first).map_err(|e| format!("worker request length: {e}"))?;
-    watch.begin_job(Phase::Receive);
+    watch.enter(Phase::Receive, 0);
     read_frame(&mut first.as_slice().chain(WatchedControl(ctrl, watch)), "worker request", FrameSize::AtMost(REQUEST_BYTES))
 }
 
@@ -782,7 +782,7 @@ fn run_daemon_inner(
             else {
                 continue;
             };
-            watch.begin_job(Phase::Dispatch);
+            watch.enter(Phase::Dispatch, 0);
             let SampleInput { x: x_all, text: mut text_all, positions: rope_all, modality: mod_all } = input;
             let t_job = Instant::now();
 
@@ -828,7 +828,7 @@ fn run_daemon_inner(
                 watch.enter(Phase::Response, 0);
                 write_client_response(&mut stream, &mode, &response, None)?;
                 drop(stream);
-                watch.finish_job(rank, &mode);
+                watch.enter(Phase::Idle, 0);
                 continue;
             };
 
@@ -843,7 +843,7 @@ fn run_daemon_inner(
             write_client_response(&mut stream, &mode, &resp, Some(f32_to_bytes(&full_out)))?;
             drop(stream);
             drop(full_out);
-            watch.finish_job(rank, &mode);
+            watch.enter(Phase::Idle, 0);
         }
         Ok(())
     } else {
@@ -882,7 +882,7 @@ fn run_daemon_inner(
                 watch.enter(Phase::WorkerOutput, 0);
                 write_msg(&mut WatchedControl(&mut ctrl, watch), f32_to_bytes(&output))?;
             }
-            watch.finish_job(rank, &mode);
+            watch.enter(Phase::Idle, 0);
         }
     }
 }
@@ -1341,7 +1341,7 @@ mod tests {
         // bound, which the blocked-sink case exercises unchanged.
         let wants_diagnostic = case != "blocked log";
         let limit = match case.as_str() {
-            "idle" | "layer progress" | "blocked timing log" => HEALTHY_LIMIT,
+            "idle" | "layer progress" => HEALTHY_LIMIT,
             _ => STALLED_LIMIT,
         };
         let observations = watch.start_observed(2, std::slice::from_ref(&ctrl), limit,
@@ -1355,7 +1355,8 @@ mod tests {
                 drop(peer);
             }
             "idle" => {
-                while observations.recv_timeout(TEST_DEADLINE).unwrap() < limit {}
+                let (_, start) = observations.recv_timeout(TEST_DEADLINE).unwrap();
+                while observations.recv_timeout(TEST_DEADLINE).unwrap().1.duration_since(start) < limit {}
                 write_msg(&mut peer, b"job").unwrap();
                 assert_eq!(read_worker_request(&mut ctrl, &watch).unwrap(), b"job");
                 std::process::exit(0);
@@ -1365,28 +1366,20 @@ mod tests {
                 let _ = read_worker_request(&mut ctrl, &watch);
                 panic!("partial control prefix did not time out through the watchdog");
             }
-            "blocked timing log" => {
-                watch.begin_job(Phase::Response);
-                let (locked, witness) = std::sync::mpsc::channel();
-                std::thread::scope(|scope| {
-                    scope.spawn(move || {
-                        let _guard = io::stdout().lock();
-                        locked.send(()).unwrap();
-                        // The completed job must survive a blocked diagnostic
-                        // for at least one full active silence interval.
-                        while observations.recv_timeout(TEST_DEADLINE).unwrap() < limit {}
-                    });
-                    witness.recv_timeout(TEST_DEADLINE).unwrap();
-                    watch.finish_job(2, "loopback");
-                });
-                std::process::exit(0);
-            }
             "layer progress" => {
                 watch.enter(Phase::Layers, 3);
-                let start = Instant::now();
-                while start.elapsed() <= limit {
-                    observations.recv_timeout(TEST_DEADLINE).unwrap();
+                let start = loop {
+                    let (phase, at) = observations.recv_timeout(TEST_DEADLINE).unwrap();
+                    if phase == Phase::Layers as u8 {
+                        break at;
+                    }
+                };
+                loop {
                     watch.layer_complete();
+                    let (_, at) = observations.recv_timeout(TEST_DEADLINE).unwrap();
+                    if at.duration_since(start) >= limit {
+                        break;
+                    }
                 }
                 std::process::exit(0);
             }
@@ -1425,11 +1418,11 @@ mod tests {
         std::thread::scope(|scope| {
             for case in ["dispatch", "receive", "context setup", "pre-adapter", "layer exchange",
                          "post-adapter", "step update", "step status exchange", "worker output", "gather",
-                         "job cleanup", "client response", "dead", "blocked log", "idle", "layer progress", "blocked timing log"] {
+                         "job cleanup", "client response", "dead", "blocked log", "idle", "layer progress"] {
                 scope.spawn(move || {
                     let output = watchdog_child("serve::tests::control_watchdog_child", "FUEGO_TEST_WATCHDOG_CASE", case);
                     let stderr = String::from_utf8_lossy(&output.stderr);
-                    if matches!(case, "idle" | "layer progress" | "blocked timing log") {
+                    if matches!(case, "idle" | "layer progress") {
                         assert!(output.status.success(), "{case}: {stderr}");
                         return;
                     }
@@ -1500,7 +1493,7 @@ mod tests {
                 }
                 assert_eq!(wire, expected);
             };
-            watch.begin_job(Phase::Dispatch);
+            watch.enter(Phase::Dispatch, 0);
             let start = Instant::now();
             std::thread::scope(|scope| {
                 let [a, b] = &frames;
@@ -1514,7 +1507,7 @@ mod tests {
             let floats = 2 * TURN / size_of::<f32>();
             let a = vec![1.0; floats];
             let b = vec![2.0; floats];
-            watch.begin_job(Phase::Gather);
+            watch.enter(Phase::Gather, 0);
             std::thread::scope(|scope| {
                 let write = |stream: &mut TcpStream, output: &[f32], served: &dyn Fn()| {
                     let bytes = f32_to_bytes(output);
@@ -1532,7 +1525,6 @@ mod tests {
                 assert_eq!(&out[floats..], b);
             });
         }
-        watch.finish_job(2, "loopback");
         std::process::exit(0);
     }
 
@@ -1563,7 +1555,7 @@ mod tests {
         match direction {
             "dispatch" => {
                 let payload = vec![0x4a; 640 * 1024];
-                watch.begin_job(Phase::Dispatch);
+                watch.enter(Phase::Dispatch, 0);
                 std::thread::scope(|scope| {
                     let reader = moving.then(|| scope.spawn(|| {
                         let mut chunk = [0; 32 * 1024];
@@ -1606,7 +1598,7 @@ mod tests {
             "gather" => {
                 let payload = vec![1.25f32; 80 * 1024];
                 peer.write_all(&(f32_to_bytes(&payload).len() as u64).to_le_bytes()).unwrap();
-                watch.begin_job(Phase::Gather);
+                watch.enter(Phase::Gather, 0);
                 std::thread::scope(|scope| {
                     let writer = moving.then(|| scope.spawn(|| {
                         for chunk in f32_to_bytes(&payload).chunks(16 * 1024) {
@@ -1625,7 +1617,6 @@ mod tests {
             _ => unreachable!(),
         }
         assert!(moving && start.elapsed() > limit);
-        watch.finish_job(2, "loopback");
         std::process::exit(0);
     }
 
@@ -1638,8 +1629,6 @@ mod tests {
                     let output = watchdog_child("serve::tests::control_transfer_child", "FUEGO_TEST_CONTROL_TRANSFER", case);
                     if !case.ends_with("stalled") {
                         assert!(output.status.success(), "{case}: {}", String::from_utf8_lossy(&output.stderr));
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        assert_eq!(stdout.matches("longest wait between signs of progress:").count(), 1, "{case}");
                     } else {
                         assert_eq!(output.status.code(), Some(75), "{case}: {}", String::from_utf8_lossy(&output.stderr));
                     }
@@ -2108,7 +2097,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_client_response_does_not_prevent_next_response() {
+    fn response_after_server_write_shutdown() {
         let listener = listener();
         let _first = connect(&listener);
         let (mut closed, _) = listener.accept().unwrap();

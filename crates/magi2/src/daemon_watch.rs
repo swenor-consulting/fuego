@@ -76,22 +76,14 @@ impl Progress {
     }
 }
 
-#[derive(Clone, Copy)]
-struct JobProgress {
-    last: Instant,
-    longest: Duration,
-    phase: Progress,
-}
-
 pub(crate) struct ControlWatch {
     current: Cell<Progress>,
     published: Arc<AtomicU64>,
-    job: Cell<Option<JobProgress>>,
 }
 
 impl ControlWatch {
     pub(crate) fn new() -> Self {
-        Self { current: Cell::new(Progress::default()), published: Arc::new(AtomicU64::new(0)), job: Cell::new(None) }
+        Self { current: Cell::new(Progress::default()), published: Arc::new(AtomicU64::new(0)) }
     }
 
     pub(crate) fn start(&self, rank: usize, first_peer: usize, peers: &[TcpStream]) -> Result<(), String> {
@@ -102,7 +94,7 @@ impl ControlWatch {
     pub(crate) fn start_observed(
         &self, rank: usize, peers: &[TcpStream], limit: Duration,
         diagnostic_grace: Option<Duration>,
-    ) -> Result<mpsc::Receiver<Duration>, String> {
+    ) -> Result<mpsc::Receiver<(u8, Instant)>, String> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.start_monitor(rank, 0, peers, limit, diagnostic_grace.unwrap_or(FATAL_LOG_GRACE), Some(tx))?;
         Ok(rx)
@@ -110,7 +102,7 @@ impl ControlWatch {
 
     fn start_monitor(
         &self, rank: usize, first_peer: usize, peers: &[TcpStream], limit: Duration, log_grace: Duration,
-        #[cfg(test)] observation: Option<mpsc::SyncSender<Duration>>,
+        #[cfg(test)] observation: Option<mpsc::SyncSender<(u8, Instant)>>,
     ) -> Result<(), String> {
         let peers = peers.iter().map(TcpStream::try_clone).collect::<io::Result<Vec<_>>>()
             .map_err(|e| format!("clone control channels: {e}"))?;
@@ -142,7 +134,7 @@ impl ControlWatch {
                 }
                 #[cfg(test)]
                 if let Some(tx) = &observation {
-                    let _ = tx.try_send(changed_at.elapsed());
+                    let _ = tx.try_send((Progress(stamp).phase(), Instant::now()));
                 }
             }
         }).map_err(|e| format!("start control monitor: {e}"))?;
@@ -158,34 +150,6 @@ impl ControlWatch {
             loop { thread::park(); }
         }
         self.current.set(Progress(stamp));
-        self.measure_gap(previous);
-    }
-
-    fn measure_gap(&self, phase: Progress) {
-        if let Some(mut job) = self.job.get() {
-            let now = Instant::now();
-            let gap = now.duration_since(job.last);
-            if gap > job.longest {
-                job.longest = gap;
-                job.phase = phase;
-            }
-            job.last = now;
-            self.job.set(Some(job));
-        }
-    }
-
-    pub(crate) fn begin_job(&self, phase: Phase) {
-        self.enter(phase, 0);
-        self.job.set(Some(JobProgress { last: Instant::now(), longest: Duration::ZERO, phase: self.current.get() }));
-    }
-
-    pub(crate) fn finish_job(&self, rank: usize, mode: &str) {
-        self.measure_gap(self.current.get());
-        let job = self.job.take().expect("active job");
-        self.enter(Phase::Idle, 0);
-        let phase = phase_label(job.phase.phase());
-        println!("[rank {rank} {mode}] longest wait between signs of progress: {:.3} s in {phase}, step {}",
-            job.longest.as_secs_f64(), job.phase.step());
     }
 
     pub(crate) fn transfer_progress(&self) {
