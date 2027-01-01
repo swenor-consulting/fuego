@@ -1133,7 +1133,7 @@ mod tests {
         }
     }
 
-    fn assert_write_first_refusal(early: bool, reason: &str) {
+    fn assert_write_first_refusal(early: bool, expected_json: &[u8]) {
         let listener = listener();
         std::thread::scope(|scope| {
             let server = scope.spawn(|| {
@@ -1160,9 +1160,7 @@ mod tests {
             write_msg(&mut peer, &tags).unwrap();
 
             let json = read_frame(&mut peer, "response", FrameSize::AtMost(1024)).unwrap();
-            let reply: serde_json::Value = serde_json::from_slice(&json).unwrap();
-            assert_eq!(reply["ok"], false);
-            assert_eq!(reply["error"], reason);
+            assert_eq!(json, expected_json);
             assert_eq!(peer.read(&mut [0]).unwrap(), 0, "expected orderly EOF");
             server.join().unwrap();
         });
@@ -1170,12 +1168,18 @@ mod tests {
 
     #[test]
     fn write_first_client_receives_early_refusal() {
-        assert_write_first_refusal(true, "steps must be in 1..=64");
+        assert_write_first_refusal(
+            true,
+            br#"{"ok":false,"error":"steps must be in 1..=64","elapsed_s":0.0,"step_times_s":[],"out_floats":0}"#,
+        );
     }
 
     #[test]
     fn write_first_client_receives_late_refusal() {
-        assert_write_first_refusal(false, "nonfinite latents at element 0");
+        assert_write_first_refusal(
+            false,
+            br#"{"ok":false,"error":"nonfinite latents at element 0","elapsed_s":0.0,"step_times_s":[],"out_floats":0}"#,
+        );
     }
 
     const TEST_LIMIT: Duration = Duration::from_millis(160);
