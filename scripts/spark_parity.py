@@ -45,6 +45,18 @@ QUALITY_MAX_DROP = 1
 QUALITY_INSTRUCTION = "Show a brief calculation, then put only the final integer on its own last line."
 QUALITY_ANSWER = re.compile(r"(?:.*[=:] )?([0-9]+)")
 
+# Suffixes for each profile's decode_mode; its prefix pins ranks and topology.
+# Only numbered speculative batch replies can witness concurrent draft acceptance.
+# Key = speculative solo. Value = plain, numbered speculative batch, batch fallback, prefill only.
+DECODE_PATHS = {
+    # server.rs:845,982,1284,3068 | 2603 | 3216,3361 | 2993
+    "dflash2": ("ar", re.compile(r"dflash2-batch([1-9][0-9]*)a(0|[1-9][0-9]*)"),
+                re.compile(r"dflash2-batch|specsched-batch"), "specsched"),
+    # ds_server.rs:2196 | 1884 | 1917 | 1587 (batch only)
+    "dspark": ("ar", re.compile(r"bdspark([1-9][0-9]*)a(0|[1-9][0-9]*)"),
+               re.compile(r"batch[1-9][0-9]*"), "batch"),
+}
+
 
 def tokenize(url, text):
     req = urllib.request.Request(
@@ -128,36 +140,30 @@ def accepted_draft(result):
     return t["avg_tok_per_round"] > 1
 
 
-def checked(result, setup, budget, *, spec, batch=False, force_length=True, allow_empty=False):
+def checked(result, setup, draft, budget, *, spec, batch=False, force_length=True, allow_empty=False):
     t = result["timings"]
     mode = t["mode"]
     if mode_setup(mode) != setup:
         raise GateError(f"expected setup {setup}, observed {mode}")
     suffix = mode[len(setup) + 1:]
-    if not spec:
-        right_path = suffix == "ar"
-    elif setup.startswith("ds1214-"):
-        right_path = suffix == "dspark" or (batch and suffix.startswith("bdspark"))
-        prefill_path = batch and suffix == "batch"
-    else:
-        right_path = suffix in ("dflash2", "saguaro") or (batch and suffix.startswith("dflash2-batch"))
-        prefill_path = suffix == "specsched"
-    # A quality reply may stop in prefill, before there is a decode mode.
-    # It counts as a wrong answer and cannot supply the C4 width witness.
+    plain, numbered, fallback, prefill = DECODE_PATHS[draft]
     finish, generated = result["finish_reason"], t["completion_tokens"]
     check_reply(result, budget)
-    prefill_stop = (spec and allow_empty and not force_length and prefill_path
+    # A natural EOS can stop in prefill. This reply cannot witness a draft round.
+    prefill_stop = (allow_empty and not force_length and suffix == prefill and (batch or draft == "dflash2")
                     and finish == "stop" and not result["_text"] and generated == t["rounds"] == 0)
-    if not (right_path or prefill_stop):
+    widths = numbered.fullmatch(suffix) if spec and batch else None
+    if not (suffix == (draft if spec else plain)
+            or (spec and (prefill_stop or widths or (batch and fallback.fullmatch(suffix))))):
         raise GateError(f"unexpected decode mode {mode}")
     if t["cached_prefix_tokens"] != 0:
         raise GateError("a cold comparison reused cached prompt tokens")
     if (result["prompt_tokens"] <= 0 or (not allow_empty and not result["_text"].strip())
             or (force_length and finish != "length")):
         raise GateError(f"incomplete comparison: generated {generated}/{budget} tokens with finish_reason={finish!r}")
-    if spec and force_length and not accepted_draft(result):
+    if spec and force_length and not batch and not accepted_draft(result):
         raise GateError("speculative request did not prove draft acceptance")
-    return mode
+    return widths
 
 
 def difference(url, ref, reply):
@@ -178,24 +184,21 @@ def difference(url, ref, reply):
     return f"first difference at context ~{position} (visible char {at}; candidate logprob gap unavailable)"
 
 
-def batch_replies(url, model, cases, setup, *, quality=False):
+def batch_replies(url, model, cases, setup, draft, *, quality=False):
     width = len(cases)
     barrier = threading.Barrier(width)
     with ThreadPoolExecutor(max_workers=width) as pool:
         futures = [pool.submit(generate, url, model, case, True, barrier,
                                force_length=not quality, allow_empty=quality) for case in cases]
         replies = [f.result() for f in futures]
-    modes = [checked(r, setup, budget, spec=True, batch=True, force_length=not quality, allow_empty=quality)
-             for r, (_, budget) in zip(replies, cases)]
-    # `aN` is the maximum number of drafted requests in a verify round in
-    # which this request accepted a draft. Request-wide ratios cannot prove it.
-    deepseek = setup.startswith("ds1214-")
-    prefix = f"{setup}-" + ("bdspark" if deepseek else "dflash2-batch")
-    witness = re.compile(rf"{re.escape(prefix)}([1-9][0-9]*)a{width}")
-    # DeepSeek reports active width at completion; Muse reports a peak.
-    if not any((match := witness.fullmatch(mode)) and (deepseek or int(match[1]) >= width) and r["timings"]["rounds"] > 0
-               for mode, r in zip(modes, replies)):
-        raise GateError(f"server did not prove draft acceptance at speculative batch width {width}: {', '.join(modes)}")
+    widths = [checked(r, setup, draft, budget, spec=True, batch=True, force_length=not quality, allow_empty=quality)
+              for r, (_, budget) in zip(replies, cases)]
+    # `aN` is peak width at draft acceptance; DeepSeek's first number is
+    # active width at completion, whereas Muse reports peak draft width.
+    if not any(seen and int(seen[2]) == width and (draft == "dspark" or int(seen[1]) >= width)
+               and (r["timings"]["rounds"] > 0 if quality else accepted_draft(r)) for seen, r in zip(widths, replies)):
+        modes = ", ".join(r["timings"]["mode"] for r in replies)
+        raise GateError(f"server did not prove draft acceptance at speculative batch width {width}: {modes}")
     if not quality and max(r["interval"][0] for r in replies) >= min(r["interval"][1] for r in replies):
         raise GateError("decode streams did not all overlap")
     # Natural EOS can yield no visible token interval; use the server's numbered
@@ -203,7 +206,7 @@ def batch_replies(url, model, cases, setup, *, quality=False):
     return replies
 
 
-def batches(url, model, cases, plain, setup):
+def batches(url, model, cases, plain, setup, draft):
     outcomes = []
     failed = False
     # Every fixture runs at both widths. Duplicate one to fill each final group.
@@ -212,7 +215,7 @@ def batches(url, model, cases, plain, setup):
         details = []
         for group_no, group in enumerate(groups, 1):
             try:
-                replies = batch_replies(url, model, [cases[i] for i in group], setup)
+                replies = batch_replies(url, model, [cases[i] for i in group], setup, draft)
                 for i, r in zip(group, replies):
                     diff = difference(url, plain[i], r)
                     checked_count += 1
@@ -228,17 +231,17 @@ def batches(url, model, cases, plain, setup):
     return failed, outcomes
 
 
-def eos_controls(url, model, setup):
+def eos_controls(url, model, setup, draft):
     # Forced length suppresses the stops we need to check in ordinary greedy requests.
     failures = []
     stopped = capped = 0
     budget = 64
     for i, prompt in enumerate(EOS_PROMPTS, 1):
         try:
-            ar, spec = [generate(url, model, (prompt, budget), draft, force_length=False)
-                        for draft in (False, True)]
-            for result, draft in ((ar, False), (spec, True)):
-                checked(result, setup, budget, spec=draft, force_length=False)
+            ar, spec = [generate(url, model, (prompt, budget), use_spec, force_length=False, allow_empty=True)
+                        for use_spec in (False, True)]
+            for result, use_spec in ((ar, False), (spec, True)):
+                checked(result, setup, draft, budget, spec=use_spec, force_length=False, allow_empty=True)
             diff = difference(url, ar, spec)
             if diff is not None:
                 failures.append(f"prompt {i}: {diff}")
@@ -317,7 +320,7 @@ def quality_scores(answers, alone, together):
     return scores, "; missed tasks: " + "; ".join(misses) if misses else ""
 
 
-def quality_sentinel(url, model, setup, cutoff):
+def quality_sentinel(url, model, setup, draft, cutoff):
     start = time.monotonic()
     short, long = quality_tasks()
     pad = prompt_padder(url)
@@ -332,7 +335,8 @@ def quality_sentinel(url, model, setup, cutoff):
         setup = mode_setup(warm["timings"]["mode"])
         if setup is None or setup.startswith("ds1214-") != (model_family(model) == "deepseek"):
             raise GateError("quality warm-up decode mode does not match the served model family")
-        checked(warm, setup, QUALITY_BUDGET, spec=True, force_length=False, allow_empty=True)
+        draft = "dspark" if model_family(model) == "deepseek" else "dflash2"
+        checked(warm, setup, draft, QUALITY_BUDGET, spec=True, force_length=False, allow_empty=True)
         warmup = f"standalone warm-up {time.monotonic() - planned:.1f}s (uncounted)"
     else:
         warmup = "warm-up covered by parity"
@@ -342,7 +346,7 @@ def quality_sentinel(url, model, setup, cutoff):
     for i, case in enumerate(cases, 1):
         try:
             reply = generate(url, model, case, True, force_length=False, allow_empty=True)
-            checked(reply, setup, QUALITY_BUDGET, spec=True, force_length=False, allow_empty=True)
+            checked(reply, setup, draft, QUALITY_BUDGET, spec=True, force_length=False, allow_empty=True)
         except (GateError, RuntimeError, OSError) as exc:
             _, misses = quality_scores(answers, alone, together)
             raise GateError(f"C=1 quality task {i} incomplete: {exc}{misses}") from exc
@@ -350,7 +354,7 @@ def quality_sentinel(url, model, setup, cutoff):
     solo_end = time.monotonic()
     for i in range(0, count, 4):
         try:
-            together.extend(batch_replies(url, model, cases[i:i + 4], setup, quality=True))
+            together.extend(batch_replies(url, model, cases[i:i + 4], setup, draft, quality=True))
         except (GateError, RuntimeError, OSError) as exc:
             _, misses = quality_scores(answers, alone, together)
             raise GateError(f"C=4 quality group {i // 4 + 1} incomplete: {exc}{misses}") from exc
@@ -372,16 +376,15 @@ def run(url, model, expected_mode):
     start = time.monotonic()
     family = model_family(model)
     setup = mode_setup(expected_mode)
-    if setup is None or setup.startswith("ds1214-") != (family == "deepseek"):
+    draft = "dspark" if family == "deepseek" else "dflash2"
+    if setup is None or setup.startswith("ds1214-") != (family == "deepseek") or expected_mode != f"{setup}-{draft}":
         raise GateError(f"expected decode mode {expected_mode!r} does not match the served model family")
     cases, boundaries, muse_chunk = plan(url, family)
     coverage, single, plain = [], [], []
     for i, case in enumerate(cases, 1):
-        ar, repeat, spec = [generate(url, model, case, draft) for draft in (False, False, True)]
-        for result, draft in ((ar, False), (repeat, False), (spec, True)):
-            mode = checked(result, setup, case[1], spec=draft)
-            if draft and mode != expected_mode:
-                raise GateError(f"expected speculative mode {expected_mode}, observed {mode}")
+        ar, repeat, spec = [generate(url, model, case, use_spec) for use_spec in (False, False, True)]
+        for result, use_spec in ((ar, False), (repeat, False), (spec, True)):
+            checked(result, setup, draft, case[1], spec=use_spec)
         begin = ar["prompt_tokens"]
         coverage.append((begin, begin + ar["timings"]["completion_tokens"] - 1))
         for name, result in (("repeat AR", repeat), ("spec vs AR", spec)):
@@ -403,16 +406,16 @@ def run(url, model, expected_mode):
     if single:
         summary += "; " + "; ".join(single)
     solo_end = time.monotonic()
-    batch_failed, outcomes = batches(url, model, cases, plain, setup)
+    batch_failed, outcomes = batches(url, model, cases, plain, setup, draft)
     summary += "; " + "; ".join(outcomes)
     batch_end = time.monotonic()
-    eos_failed, eos_detail = eos_controls(url, model, setup)
+    eos_failed, eos_detail = eos_controls(url, model, setup, draft)
     eos_end = time.monotonic()
     summary += f"; {eos_detail}"
     summary += (f"; parity C=1 long incl. planning {solo_end - start:.1f}s, "
                 f"C=2/C=4 text {batch_end - solo_end:.1f}s, solo EOS {eos_end - batch_end:.1f}s")
     try:
-        quality_ok, detail = quality_sentinel(url, model, setup, max(boundaries))
+        quality_ok, detail = quality_sentinel(url, model, setup, draft, max(boundaries))
     except (GateError, RuntimeError, OSError, TypeError, KeyError, ValueError) as exc:
         quality_ok, detail = False, f"quality sentinel incomplete after {time.monotonic() - eos_end:.1f}s: {exc}"
     failed = single or batch_failed or eos_failed or not quality_ok
@@ -430,7 +433,7 @@ def main():
     try:
         if a.quality_only:
             _, boundaries, _ = plan(a.url, model_family(a.model))
-            ok, detail = quality_sentinel(a.url, a.model, None, max(boundaries))
+            ok, detail = quality_sentinel(a.url, a.model, None, None, max(boundaries))
             status = "passed" if ok else "failed"
         else:
             status, detail = run(a.url, a.model, a.expected_mode)

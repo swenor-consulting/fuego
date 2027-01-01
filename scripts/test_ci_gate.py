@@ -778,6 +778,17 @@ class FakeServer(BaseHTTPRequestHandler):
             ct -= 1
             finish = "stop"
         eos_pair = not forced and ct == 64 and n in (19, 20)
+        if scenario == "batch-paths" and forced:
+            suffix = ({
+                9: "batch2", 10: "bdspark2a2", 11: "bdspark1a0", 12: "bdspark1a2", 13: "dspark",
+            } if model == self.deep_model else {
+                9: "dflash2-batch", 10: "dflash2-batch2a2", 11: "specsched-batch", 12: "dflash2-batch2a2",
+                13: "dflash2-batch4a0", 14: "dflash2",
+            }).get(n, suffix)
+        if spec and ((scenario == "eos-saguaro" and n == 18)
+                     or (scenario == "batch-peer-saguaro" and forced and n == 9)
+                     or (scenario == "quality-saguaro" and quality and quality_index == 0)):
+            suffix = "saguaro"
         if quality:
             question = prompt.splitlines()[-2]
             key = self.quality_keys[question]
@@ -810,6 +821,10 @@ class FakeServer(BaseHTTPRequestHandler):
                 if scenario in ("eos-stop-at-cap", "eos-generated-difference"):
                     finish = "stop"
             text = "word " * (ct - 1) + ("other" if mismatch else "word")
+        if scenario == "batch-paths" and model != self.deep_model and n in (17, 18):
+            ct, text = 0, ""
+            if spec:
+                suffix = "specsched"
         generated = ct
         if quality and scenario == "quality-zero-count" and quality_index >= 24 and key == 405:
             generated = ct = 0
@@ -827,7 +842,8 @@ class FakeServer(BaseHTTPRequestHandler):
         if quality and scenario == "quality-zero-rounds" and quality_index == 0:
             rounds = 1
         avg = (2.0 if spec else 1.0) if ct else 0.0
-        if suffix == "specsched":
+        if suffix in ("specsched", "specsched-batch", "dflash2-batch", "batch2") or suffix.endswith("a0"):
+            rounds = ct if model != self.deep_model else ct - 1
             avg = 1.0
         if scenario == "no-batch-accepts" and suffix.startswith("bdspark"):
             rounds = ct - 1
@@ -1115,6 +1131,27 @@ def read_sse_stream(raw_lines, **options):
                 self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
                 self.assertTrue(receipt["decode_speed_check"].startswith("passed"), out)
                 self.assertIn(f"expected setup tp2, observed {seen}", receipt["exact_ar_parity"])
+
+    def test_batch_parity_allows_server_fallback_peers_but_still_proves_width(self):
+        self.change()
+        for profile, tp_size, deep in (("muse1", 1, False), ("muse2", 2, False), ("deep4-switch", 4, True)):
+            with self.subTest(profile=profile):
+                code, out, receipt = self.run_gate(*self.serve(tp_size=tp_size, deep=deep, scenario="batch-paths"),
+                                                   "--profile", profile, *self.speed(tp_size=tp_size, deep=deep))
+                self.assertEqual((code, receipt["verified_profiles"]), (0, [profile]), out)
+                self.assertIn("C=2 measured, not required: 4 of 4 texts equal", receipt["exact_ar_parity"])
+                self.assertIn("default EOS 5/5 equal", receipt["exact_ar_parity"])
+
+    def test_tp2_parity_refuses_saguaro_witnesses(self):
+        self.change()
+        for scenario, detail in (("eos-saguaro", "prompt 1"), ("batch-peer-saguaro", "group 1 batch coverage failed"),
+                                 ("quality-saguaro", "C=1 quality task 1 incomplete")):
+            with self.subTest(scenario=scenario):
+                code, out, receipt = self.run_gate(*self.serve(tp_size=2, scenario=scenario),
+                                                   "--profile", "muse2", *self.speed(tp_size=2))
+                self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
+                self.assertIn(f"{detail}: unexpected decode mode tp2-saguaro", receipt["exact_ar_parity"])
+                self.assertTrue(receipt["decode_speed_check"].startswith("passed"), out)
 
     def test_speed_thinking_options_can_expand_only_on_head(self):
         self.change()
@@ -1445,7 +1482,7 @@ def read_sse_stream(raw_lines, **options):
         code, out, receipt = self.run_gate(*self.serve(scenario="no-batch-accepts", deep=True),
                                            "--profile", "deep4-switch", *self.speed(deep=True))
         self.assertEqual(code, 1, out)
-        self.assertIn("batch coverage failed: speculative request did not prove draft acceptance",
+        self.assertIn("batch coverage failed: server did not prove draft acceptance at speculative batch width 2",
                       receipt["exact_ar_parity"])
 
     def test_needles_runner_success_does_not_pass_quality(self):
@@ -1701,11 +1738,34 @@ def read_sse_stream(raw_lines, **options):
         self.change("scripts/ci_gate.py", gate.replace("required[:] = INSTALL_PROFILES", 'required[:] = ["muse1", "deep4-switch"]'))
         self.assert_refused("first installation requires exactly muse1, muse2, deep4-switch", base=base)
         self.git("reset", "-q", "--hard", base)
-        self.write("crates/bundle/README.md", "# Bundle\n")
         self.change(path, policy)
         code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1",
                                            *self.speed(base=base, same_binary=True), base=base)
         self.assertEqual((code, receipt["required_profiles"]), (0, ["muse1", "muse2", "deep4-switch"]), out)
+
+    def test_first_install_equal_speed_binaries_allow_reached_readme_but_not_source(self):
+        path = "spark-tiers.toml"
+        policy = (ROOT / path).read_text(encoding="utf-8")
+        self.git("checkout", "--orphan", "pre-install")
+        (self.repo / path).unlink()
+        readme = "crates/engine/README.md"
+        self.change(readme, "# Server before installation\n")
+        base = self.git("rev-parse", "HEAD")
+        self.write(readme, "# Server with the gate installed\n")
+        self.change(path, policy)
+        for profile, tp_size, deep in (("muse1", 1, False), ("muse2", 2, False), ("deep4-switch", 4, True)):
+            with self.subTest(profile=profile):
+                code, out, receipt = self.run_gate(*self.serve(tp_size=tp_size, deep=deep), "--profile", profile,
+                                                   *self.speed(base=base, tp_size=tp_size, deep=deep, same_binary=True),
+                                                   base=base)
+                self.assertEqual((code, receipt["required_profiles"], receipt["verified_profiles"]),
+                                 (0, ["muse1", "muse2", "deep4-switch"], [profile]), out)
+        self.change("crates/engine/src/main.rs")
+        code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1",
+                                           *self.speed(base=base, same_binary=True), base=base)
+        self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
+        self.assertEqual(receipt["missing_gates"],
+                         ["speed: inconclusive (both builds are the same binary although engine code changed)"], out)
 
     def test_changed_harness_accepts_equal_digests_but_build_inputs_do_not(self):
         path = "scripts/ci_spark.sh"
@@ -2218,7 +2278,7 @@ def read_sse_stream(raw_lines, **options):
         self.main_change("crates/bundle/Cargo.toml", '[package]\nname = "fuego-bundle"\n')
         self.git("merge", "-q", "--ff-only", "main")
         for path, profiles, proofs, same_binary in (
-            ("crates/bundle/README.md", ["muse1", "muse2", "deep4-switch"], [], False),
+            ("crates/bundle/README.md", ["muse1", "muse2", "deep4-switch"], [], True),
             ("crates/h3/README.md", [], [".github/spark-proofs/h3.md"], True),
         ):
             with self.subTest(path=path):

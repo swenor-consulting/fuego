@@ -268,7 +268,7 @@ def classify_commits(base, head, files, policy, *, fallback=None):
     hits = {name: entry["proof"] for name, entry in proofs.items()
             if any(under(path, entry["crate"]) for path in files)}
     all_profiles = {tier["profile"] for tier in tiers.values()}
-    required, reason, same_binary = set(), "committed crate paths", False
+    required, reason, same_binary, promotion_ok = set(), "committed crate paths", False, False
     try:
         blobs = set()
         for before, after, blobs_and_modes in changes(base, head):
@@ -297,15 +297,16 @@ def classify_commits(base, head, files, policy, *, fallback=None):
                  | local_crates(head, SHIPPED_CRATE, package_name=SHIPPED_PACKAGE))
         reached = {p for p in files if any(under(p, crate) for crate in reach)}
         nonbuild = {p for p in files if p not in reached and non_build(p)}
-        same_binary = not shared and len(nonbuild) == len(files)
-        if fallback:
-            raise ValueError(fallback)
         if not shared:
             known = set(members[0]) | set(members[1])
             for path in files:
                 if path not in reached and path not in nonbuild and not any(under(path, crate) for crate in known):
                     raise ValueError(f"unknown input: {path}")
+            same_binary = all(p.endswith(".md") for p in reached)
+            promotion_ok = len(nonbuild) == len(files)
             shared = next((p for p in files if p.endswith("/Cargo.toml") and p.removesuffix("/Cargo.toml") in reach), "")
+        if fallback:
+            raise ValueError(fallback)
         if shared:
             # Path reach alone cannot rule out changes to build features of reached packages.
             required, reason = all_profiles, f"shared build input: {shared}"
@@ -324,6 +325,7 @@ def classify_commits(base, head, files, policy, *, fallback=None):
     except SCOPE_ERRORS as e:
         required = all_profiles
         same_binary = same_binary and fallback == FIRST_INSTALL
+        promotion_ok = False
         reason = str(e)
     selected = {t["profile"]: t["model"] for t in tiers.values() if t["profile"] in required}
     models = list(dict.fromkeys(selected.values()))
@@ -334,7 +336,7 @@ def classify_commits(base, head, files, policy, *, fallback=None):
     return dict(scope=scope, required_models=models, required_profiles=list(selected), profile_models=selected,
                 primary_profile=primary, changed_files=len(files), reason=reason,
                 same_binary_ok=same_binary, required_crate_proofs=list(hits.values()),
-                **({"required_crate_proof": proof[1]} if proof else {}))
+                **({"required_crate_proof": proof[1]} if proof else {})), promotion_ok
 
 
 SCOPE_ERRORS = (GateError, ValueError, TypeError, KeyError, AttributeError, OSError)
@@ -355,7 +357,7 @@ def profile_definitions(policy, tiers):
     return profiles, with_checkpoint, without
 
 
-def attach_profiles(decision, baseline, active, proposed, legacy_speed=None):
+def attach_profiles(decision, baseline, active, proposed, promotion_ok, legacy_speed=None):
     required, staged = decision["required_profiles"], []
     if legacy_speed is not None:
         if active != set(INSTALL_PROFILES):
@@ -370,7 +372,7 @@ def attach_profiles(decision, baseline, active, proposed, legacy_speed=None):
         candidate, promoted = proposed
         if unstaged := promoted - baseline.keys():
             raise ValueError(f"tier profiles not on the trusted base: {', '.join(sorted(unstaged))}; stage them first")
-        if active != promoted and not decision["same_binary_ok"]:
+        if active != promoted and not promotion_ok:
             raise ValueError("tier swap cannot change build inputs; stage the new profile in a separate pull request")
         for name, rule in candidate.items():
             if name in baseline and rule != baseline[name]:
@@ -410,7 +412,7 @@ def diff_scope(base, *, head=None):
         fallback = FIRST_INSTALL if first_install else None
         if not first_install and (merge_base != base_commit or committed_file(base_commit, SCOPE_GATE) != Path(__file__).read_text(encoding="utf-8")):
             fallback = "trusted current base policy unavailable"
-        decision = classify_commits(merge_base, head, files, policy, fallback=fallback)
+        decision, promotion_ok = classify_commits(merge_base, head, files, policy, fallback=fallback)
         proposed = None
         if not first_install and TIERS in files:
             raw = tomllib.loads(committed_file(head, TIERS))
@@ -423,7 +425,7 @@ def diff_scope(base, *, head=None):
                 raise ValueError(f"cannot drop weights_checkpoint for {', '.join(sorted(checkpointed & unattested))}")
             proposed = candidate, {t["profile"] for t in candidate_tiers.values()}
         attach_profiles(decision, baseline, {t["profile"] for t in policy[0].values()}, proposed,
-                        legacy_speed)
+                        promotion_ok, legacy_speed)
     except SCOPE_ERRORS as e:
         raise GateError(f"cannot read the scope policy; require all models: {e}") from None
     return {**decision, "base": base, "base_commit": base_commit, "merge_base": merge_base}
