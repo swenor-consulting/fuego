@@ -14,12 +14,20 @@ namespace magi2 {
 
 static cublasHandle_t g_cublas = nullptr;
 
-static cublasHandle_t get_cublas() {
+static cublasStatus_t prepare_cublas(cudaStream_t stream, cublasHandle_t* out) {
     if (!g_cublas) {
-        cublasCreate(&g_cublas);
-        cublasSetMathMode(g_cublas, CUBLAS_DEFAULT_MATH);
+        cublasHandle_t handle;
+        cublasStatus_t st = cublasCreate(&handle);
+        if (st != CUBLAS_STATUS_SUCCESS) return st;
+        st = cublasSetMathMode(handle, CUBLAS_DEFAULT_MATH);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            cublasDestroy(handle);
+            return st;
+        }
+        g_cublas = handle;
     }
-    return g_cublas;
+    *out = g_cublas;
+    return cublasSetStream(g_cublas, stream);
 }
 
 // Unpack signed INT4 [-8..+7] directly to exact FP8 E4M3 (ZERO precision loss — all ints in [-8..+7] are exact in E4M3!)
@@ -401,15 +409,21 @@ struct LtAlgoCacheEntry {
 static LtAlgoCacheEntry g_lt_cache[32];
 static int g_lt_cache_count = 0;
 
-static cublasLtHandle_t get_cublas_lt() {
+static cublasStatus_t prepare_cublas_lt() {
     if (!g_lt) {
-        cublasLtCreate(&g_lt);
-        cudaMalloc(&g_lt_ws, G_LT_WS_BYTES);
+        cublasLtHandle_t handle;
+        cublasStatus_t st = cublasLtCreate(&handle);
+        if (st != CUBLAS_STATUS_SUCCESS) return st;
+        if (cudaMalloc(&g_lt_ws, G_LT_WS_BYTES) != cudaSuccess) {
+            cublasLtDestroy(handle);
+            return CUBLAS_STATUS_ALLOC_FAILED;
+        }
+        g_lt = handle;
     }
-    return g_lt;
+    return CUBLAS_STATUS_SUCCESS;
 }
 
-static bool get_cached_fp8_algo(
+static cublasStatus_t get_cached_fp8_algo(
     cublasLtHandle_t lt, cublasLtMatmulDesc_t desc,
     cublasLtMatrixLayout_t lB, cublasLtMatrixLayout_t lA, cublasLtMatrixLayout_t lC,
     int m, int n, int k, cublasLtMatmulAlgo_t* out_algo
@@ -417,23 +431,28 @@ static bool get_cached_fp8_algo(
     for (int i = 0; i < g_lt_cache_count; ++i) {
         if (g_lt_cache[i].valid && g_lt_cache[i].m == m && g_lt_cache[i].n == n && g_lt_cache[i].k == k) {
             *out_algo = g_lt_cache[i].algo;
-            return true;
+            return CUBLAS_STATUS_SUCCESS;
         }
     }
     cublasLtMatmulPreference_t pref;
-    cublasLtMatmulPreferenceCreate(&pref);
+    cublasStatus_t st = cublasLtMatmulPreferenceCreate(&pref);
+    if (st != CUBLAS_STATUS_SUCCESS) return st;
     size_t ws_sz = G_LT_WS_BYTES;
-    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_sz, sizeof(ws_sz));
+    st = cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_sz, sizeof(ws_sz));
     cublasLtMatmulHeuristicResult_t heur;
     int ret = 0;
-    cublasLtMatmulAlgoGetHeuristic(lt, desc, lB, lA, lC, lC, pref, 1, &heur, &ret);
+    if (st == CUBLAS_STATUS_SUCCESS) {
+        st = cublasLtMatmulAlgoGetHeuristic(lt, desc, lB, lA, lC, lC, pref, 1, &heur, &ret);
+    }
     cublasLtMatmulPreferenceDestroy(pref);
-    if (ret <= 0) return false;
+    if (st != CUBLAS_STATUS_SUCCESS) return st;
+    if (ret <= 0) return CUBLAS_STATUS_NOT_SUPPORTED;
+    if (heur.state != CUBLAS_STATUS_SUCCESS) return heur.state;
     *out_algo = heur.algo;
     if (g_lt_cache_count < 32) {
         g_lt_cache[g_lt_cache_count++] = { m, n, k, true, heur.algo };
     }
-    return true;
+    return CUBLAS_STATUS_SUCCESS;
 }
 
 } // namespace magi2
@@ -486,8 +505,9 @@ int magi2_cublas_attn_exact(
     void* ws, int rows, int valid, int H_q, int H_kv, cudaStream_t stream
 ) {
     if (valid == 0) return 0;
-    cublasHandle_t ch = magi2::get_cublas();
-    cublasSetStream(ch, stream);
+    cublasHandle_t ch;
+    const cublasStatus_t setup = magi2::prepare_cublas(stream, &ch);
+    if (setup != CUBLAS_STATUS_SUCCESS) return -int(setup);
 
     char* p = static_cast<char*>(ws);
     auto take = [&](size_t bytes) -> void* {
@@ -576,8 +596,9 @@ int magi2_f32_gemm_nt(
     int M, int N, int K, float beta, cudaStream_t stream
 ) {
     if (M == 0 || N == 0 || K == 0) return 0;
-    cublasHandle_t h = magi2::get_cublas();
-    cublasSetStream(h, stream);
+    cublasHandle_t h;
+    const cublasStatus_t setup = magi2::prepare_cublas(stream, &h);
+    if (setup != CUBLAS_STATUS_SUCCESS) return -int(setup);
     float alpha = 1.0f;
     cublasStatus_t st = cublasSgemm(
         h, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -612,21 +633,29 @@ int magi2_fp8_w4_gemm_nt(
     );
 
     void* gemm_out = (accum == 0 && M == M_pad) ? y_bf16 : tmp_out_bf16;
-    cublasLtHandle_t lt = magi2::get_cublas_lt();
+    cublasStatus_t st = magi2::prepare_cublas_lt();
+    if (st != CUBLAS_STATUS_SUCCESS) return -int(st);
+    cublasLtHandle_t lt = magi2::g_lt;
     cublasLtMatmulDesc_t desc;
-    cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+    st = cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    if (st != CUBLAS_STATUS_SUCCESS) return -int(st);
 
-    cublasLtMatrixLayout_t lB, lA, lC;
-    cublasLtMatrixLayoutCreate(&lB, CUDA_R_8F_E4M3, K, N, K);
-    cublasLtMatrixLayoutCreate(&lA, CUDA_R_8F_E4M3, K, M_pad, K);
-    cublasLtMatrixLayoutCreate(&lC, CUDA_R_16BF, N, M_pad, N);
+    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    cublasLtMatrixLayout_t lB = nullptr, lA = nullptr, lC = nullptr;
+    st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+    if (st == CUBLAS_STATUS_SUCCESS)
+        st = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+    if (st == CUBLAS_STATUS_SUCCESS)
+        st = cublasLtMatrixLayoutCreate(&lB, CUDA_R_8F_E4M3, K, N, K);
+    if (st == CUBLAS_STATUS_SUCCESS)
+        st = cublasLtMatrixLayoutCreate(&lA, CUDA_R_8F_E4M3, K, M_pad, K);
+    if (st == CUBLAS_STATUS_SUCCESS)
+        st = cublasLtMatrixLayoutCreate(&lC, CUDA_R_16BF, N, M_pad, N);
 
     cublasLtMatmulAlgo_t algo;
-    cublasStatus_t st = CUBLAS_STATUS_NOT_SUPPORTED;
-    if (magi2::get_cached_fp8_algo(lt, desc, lB, lA, lC, M_pad, N, K, &algo)) {
+    if (st == CUBLAS_STATUS_SUCCESS)
+        st = magi2::get_cached_fp8_algo(lt, desc, lB, lA, lC, M_pad, N, K, &algo);
+    if (st == CUBLAS_STATUS_SUCCESS) {
         float alpha = 1.0f, beta = 0.0f;
         st = cublasLtMatmul(
             lt, desc, &alpha, w_fp8, lB, x_fp8, lA, &beta,
@@ -634,9 +663,9 @@ int magi2_fp8_w4_gemm_nt(
             magi2::g_lt_ws, magi2::G_LT_WS_BYTES, stream
         );
     }
-    cublasLtMatrixLayoutDestroy(lB);
-    cublasLtMatrixLayoutDestroy(lA);
-    cublasLtMatrixLayoutDestroy(lC);
+    if (lB) cublasLtMatrixLayoutDestroy(lB);
+    if (lA) cublasLtMatrixLayoutDestroy(lA);
+    if (lC) cublasLtMatrixLayoutDestroy(lC);
     cublasLtMatmulDescDestroy(desc);
     if (st != CUBLAS_STATUS_SUCCESS) return -int(st);
 
@@ -655,8 +684,9 @@ int magi2_bf16_gemm_nt(
     int M, int N, int K, float beta, cudaStream_t stream
 ) {
     if (M == 0 || N == 0 || K == 0) return 0;
-    cublasHandle_t h = magi2::get_cublas();
-    cublasSetStream(h, stream);
+    cublasHandle_t h;
+    const cublasStatus_t setup = magi2::prepare_cublas(stream, &h);
+    if (setup != CUBLAS_STATUS_SUCCESS) return -int(setup);
     float alpha = 1.0f;
     cublasStatus_t st = cublasGemmEx(
         h, CUBLAS_OP_T, CUBLAS_OP_N,

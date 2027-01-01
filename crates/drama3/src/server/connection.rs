@@ -279,12 +279,12 @@ pub fn whole(parts: Vec<Vec<u8>>) -> (Body, usize) {
 /// What a body made piece by piece is told.
 pub enum Piece {
     Sound(Vec<u8>),
-    /// The line is complete.
+    /// The answer is complete.
     End,
 }
 
 /// A body that ends in order only after `Piece::End`. However else its sender goes away, the connection breaks
-/// off, so that no client takes what it got for the whole line.
+/// off, so that no client takes what it got for the whole answer.
 struct Pieces { from: mpsc::Receiver<Piece>, broken: bool }
 
 impl Stream for Pieces {
@@ -300,7 +300,7 @@ impl Stream for Pieces {
                 cx.waker().wake_by_ref();
                 Poll::Pending
             }
-            Poll::Ready(None) => Poll::Ready(Some(Err(io::Error::other("the line is not complete")))),
+            Poll::Ready(None) => Poll::Ready(Some(Err(io::Error::other("the answer is not complete")))),
             Poll::Pending => Poll::Pending,
         }
     }

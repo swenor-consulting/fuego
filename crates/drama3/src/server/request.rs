@@ -413,6 +413,8 @@ pub enum Cutting {
     File { pause_ms: u32 },
     /// Every line by itself, with what a redo needs.
     Lines,
+    /// The same, with the sound while it is made.
+    Stream,
 }
 
 /// Every line is a request of its own to the engine, so that no line takes the voice of another character.
@@ -424,8 +426,9 @@ pub fn parse_scene(body: &[u8], cx: &Context, places: impl FnOnce(usize) -> Resu
     let cutting = match (b.returns.as_deref().unwrap_or("file"), b.pause_ms) {
         ("file", pause) => Cutting::File { pause_ms: pause.unwrap_or(DEFAULT_PAUSE_MS) },
         ("lines", None) => Cutting::Lines,
-        ("lines", Some(_)) => return Err(bad("pause_ms is only for return file")),
-        _ => return Err(bad("return can only be file or lines")),
+        ("stream", None) => Cutting::Stream,
+        ("lines" | "stream", Some(_)) => return Err(bad("pause_ms is only for return file")),
+        _ => return Err(bad("return can only be file, lines or stream")),
     };
     if matches!(cutting, Cutting::File { pause_ms } if pause_ms > MAX_PAUSE_MS) {
         return Err(bad(format!("pause_ms can be at most {MAX_PAUSE_MS}")));

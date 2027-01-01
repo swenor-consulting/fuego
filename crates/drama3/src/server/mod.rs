@@ -28,7 +28,7 @@ use axum::middleware::{from_fn, from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use fuego_drama3::codec::{self, limited_codes, pcm16, wav_header, wav_pcm16, Clip, ClipEncoder, ClipMode, ClipSamples, Codec, StreamState, SAMPLE_RATE};
+use fuego_drama3::codec::{limited_codes, pcm16, wav_header, wav_pcm16, Clip, ClipEncoder, ClipMode, ClipSamples, Codec, CodecFile, StreamState, SAMPLE_RATE};
 use fuego_drama3::{build_prompt, SpokenPart, BatchError, Drama3Batch, Drama3Config, Drama3Runner, Frame, JoinedPrompts, LineId, Prompt, SamplerParams, Snapshot, StepOut, MAX_LINES, NUM_CODEBOOKS};
 use fuego_drama3::record::codebooks;
 use clips::Clips;
@@ -43,7 +43,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc as channel, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
-use worker::{Ask, Engine, Finished, Job, Load, Reply, Waits};
+use worker::{Ask, Engine, Finished, Job, Load, Reply, Turn, Waits};
 
 /// For a client that sends nothing of its request, or takes nothing of its answer.
 const IDLE: Duration = Duration::from_secs(30);
@@ -107,7 +107,7 @@ struct Server {
     cx: Arc<Context>,
     load: Arc<Load>,
     slots: usize,
-    beside_streams: usize,
+    beside_streams: Option<usize>,
 }
 
 fn ms(t: Duration) -> f64 {
@@ -204,10 +204,10 @@ impl Places {
 
 impl Server {
     /// Gives a line to the engine.
-    fn open(&self, line: Line, streamed: bool, place: Arc<OwnedSemaphorePermit>) -> Result<Open, ApiError> {
+    fn open(&self, line: Line, streamed: bool, turn: Option<Turn>, place: Arc<OwnedSemaphorePermit>) -> Result<Open, ApiError> {
         let (reply, from) = channel::unbounded_channel();
         let (text, seed) = (line.text.clone(), line.params.seed);
-        let job = Job { line, stream: streamed, sent: Instant::now(), keep_voice: true, _place: place.clone(), reply, asks: self.asks.clone() };
+        let job = Job { line, stream: streamed, turn, sent: Instant::now(), keep_voice: true, _place: place.clone(), reply, asks: self.asks.clone() };
         self.asks.send(Ask::Speak(job)).map_err(|_| ApiError::stopped())?;
         Ok(Open { text, seed, from, frames: Vec::new(), started: Instant::now(), first_sound: None, waited: Duration::ZERO, place })
     }
@@ -251,10 +251,8 @@ async fn speech(State(server): State<Server>, request: Request) -> Result<Respon
     let version = request.version();
     let ((line, delivery), mut places) = read(&server, request, |body, cx, _| request::parse(body, cx)).await?;
     let streamed = delivery == Delivery::Stream;
-    if streamed && version < Version::HTTP_11 {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", "stream needs HTTP/1.1: before it, a client cannot tell a complete answer from one that broke off"));
-    }
-    let mut open = server.open(line, streamed, places.one())?;
+    can_stream(streamed, version)?;
+    let mut open = server.open(line, streamed, None, places.one())?;
     let mut head = vec![("x-fuego-seed", open.seed.to_string())];
     if !streamed {
         let sound = open.all().await?;
@@ -274,12 +272,23 @@ async fn speech(State(server): State<Server>, request: Request) -> Result<Respon
     Ok(respond("audio/pcm", head, body, places))
 }
 
+fn can_stream(streamed: bool, version: Version) -> Result<(), ApiError> {
+    if streamed && version < Version::HTTP_11 {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_request", "stream needs HTTP/1.1: before it, a client cannot tell a complete answer from one that broke off"));
+    }
+    Ok(())
+}
+
 /// Experimental: lines of several characters, spoken together, or one of them again.
 async fn scene(State(server): State<Server>, request: Request) -> Result<Response, ApiError> {
+    let version = request.version();
     let ((lines, cutting), mut places) = read(&server, request, |body, cx, places| request::parse_scene(body, cx, |n| places.grow(n))).await?;
+    let streamed = matches!(cutting, Cutting::Stream);
+    can_stream(streamed, version)?;
     let mut open = Vec::new();
-    for line in lines {
-        open.push(server.open(line, false, places.one())?);
+    let turns = Turn::of_all(lines.len());
+    for (line, turn) in lines.into_iter().zip(turns) {
+        open.push(server.open(line, streamed, streamed.then_some(turn), places.one())?);
     }
     let seeds: Vec<_> = open.iter().map(|o| o.seed).collect();
     match cutting {
@@ -330,6 +339,13 @@ async fn scene(State(server): State<Server>, request: Request) -> Result<Respons
             parts.push(b"]}".to_vec());
             Ok(answer("application/json", Vec::new(), parts, open.into_iter().map(|o| o.place).collect()))
         }
+        Cutting::Stream => {
+            let (to, body) = pieces();
+            // What is held back counts with the place of its line, so all are kept until the answer is sent.
+            let held = open.iter().map(|o| o.place.clone()).collect();
+            tokio::spawn(send_scene(open, to));
+            Ok(respond("application/x-ndjson", vec![("x-fuego-play-after-ms", worker::RESERVE.as_millis().to_string())], body, held))
+        }
     }
 }
 
@@ -359,6 +375,48 @@ async fn send_sound(mut open: Open, first: Option<Vec<f32>>, to: channel::Sender
         };
     }
     let _ = to.send(Piece::End).await;
+}
+
+/// What a scene as a stream says. Only `written` knows its form.
+enum Said<'a> { Sound(&'a [f32]), Made(&'a Open), Failed(&'a Open, &'a ApiError) }
+
+/// One JSON object on a line of text, about line `i` of the scene; None is the end of the scene.
+fn written(said: Option<(usize, Said)>) -> Vec<u8> {
+    let object = match said {
+        Some((i, Said::Sound(sound))) => json!({"line": i, "audio": base64::encode(pcm16(sound))}),
+        Some((i, Said::Made(o))) => json!({"line": i, "seed": o.seed, "take": {"input": o.text, "codes": codebooks(&o.frames)}}),
+        Some((i, Said::Failed(o, e))) => json!({"line": i, "seed": o.seed, "error": e.json()}),
+        None => json!({"done": true}),
+    };
+    format!("{object}\n").into_bytes()
+}
+
+/// Sends the lines in their order. What later ones have ready waits in their channels. Returning early drops all that
+/// are left, which frees their slots. The places stay with the answer (`Held`).
+async fn send_scene(open: Vec<Open>, to: channel::Sender<Piece>) {
+    for (i, mut line) in open.into_iter().enumerate() {
+        loop {
+            let next = tokio::select! {
+                next = line.next() => next,
+                _ = to.closed() => return,
+            };
+            let said = match &next {
+                Ok(Some(sound)) => Said::Sound(sound),
+                Ok(None) => Said::Made(&line),
+                // The other lines are still good.
+                Err(e) => Said::Failed(&line, e),
+            };
+            if to.send(Piece::Sound(written(Some((i, said))))).await.is_err() {
+                return;
+            }
+            if !matches!(next, Ok(Some(_))) {
+                break;
+            }
+        }
+    }
+    if to.send(Piece::Sound(written(None))).await.is_ok() {
+        let _ = to.send(Piece::End).await;
+    }
 }
 
 /// A web page can have its own name lead to this machine and then read answers. A server that is bound to this
@@ -393,7 +451,8 @@ async fn health(State(server): State<Server>) -> Response {
     let step = server.load.since_around().map(|t| t.as_secs_f64());
     Json(json!({
         "status": "ok", "model": "drama-3", "engine": fuego_drama3::record::engine_with(server.cx.prompt_products), "sample_rate": SAMPLE_RATE,
-        "slots": server.slots, "slots_while_streaming": server.beside_streams, "speaking": lines.speaking, "waiting": lines.waiting, "left": lines.left,
+        "slots": server.slots, "slots_while_streaming": server.beside_streams.unwrap_or(BESIDE_STREAMS), "slots_while_streaming_set": server.beside_streams.is_some(),
+        "speaking": lines.speaking, "waiting": lines.waiting, "left": lines.left,
         "seconds_in_step": step, "clip_codes": server.cx.clip_codes.unwrap_or(ClipMode::Exact.name()),
     })).into_response()
 }
@@ -409,7 +468,8 @@ fn router(server: Server) -> Router {
         .with_state(server)
 }
 
-struct Setup { slots: usize, beside_streams: usize, queue: usize, keep_voices: Duration, waits: Waits }
+/// `beside_streams` is None if nobody set it: `BESIDE_STREAMS`, and all slots for one streamed scene alone.
+struct Setup { slots: usize, beside_streams: Option<usize>, queue: usize, keep_voices: Duration, waits: Waits }
 
 /// Marks the engine as stopped, however its thread ends.
 struct Alive(Arc<Load>);
@@ -494,6 +554,10 @@ impl Engine for Native {
         Ok(self.0.step(prompts)?)
     }
 
+    fn rest(&mut self, id: LineId, rests: bool) {
+        self.0.rest(id, rests);
+    }
+
     fn drop_line(&mut self, id: LineId) {
         self.0.drop_line(id);
     }
@@ -565,7 +629,7 @@ pub fn joined_products(value: &str) -> Result<bool, String> {
 }
 
 #[derive(Debug)]
-pub struct Options { model_dir: String, codec_dir: String, bind: String, slots: usize, beside_streams: usize, queue: usize, max_seq: usize, voice_minutes: usize, bf16_encoder: Option<String>, joined: bool }
+pub struct Options { model_dir: String, codec_dir: String, bind: String, slots: usize, beside_streams: Option<usize>, queue: usize, max_seq: usize, voice_minutes: usize, bf16_encoder: Option<String>, joined: bool }
 
 fn check_bind(value: &str) -> Result<(), String> {
     if value.parse::<SocketAddr>().is_ok() {
@@ -612,7 +676,7 @@ fn unknown_option(option: &str, position: usize) -> String {
 impl Options {
     pub fn read(args: &[String]) -> Result<Self, String> {
         let (mut model_dir, mut codec_dir, mut bf16_encoder, mut joined) = (None, None, None, false);
-        let (mut bind, mut slots, mut beside_streams, mut queue, mut max_seq, mut voice_minutes) = ("127.0.0.1:8080".to_string(), MAX_LINES, BESIDE_STREAMS, 24, 4096, VOICE_MINUTES);
+        let (mut bind, mut slots, mut beside_streams, mut queue, mut max_seq, mut voice_minutes) = ("127.0.0.1:8080".to_string(), MAX_LINES, None, 24, 4096, VOICE_MINUTES);
         let mut i = 0;
         while i < args.len() {
             let option = &args[i];
@@ -638,7 +702,7 @@ impl Options {
                     bind = value.clone();
                 }
                 "--slots" => slots = number()?,
-                "--slots-while-streaming" => beside_streams = number()?,
+                "--slots-while-streaming" => beside_streams = Some(number()?),
                 "--queue" => queue = number()?,
                 "--max-seq" => max_seq = number()?,
                 "--voice-minutes" => voice_minutes = number()?,
@@ -647,7 +711,7 @@ impl Options {
             i += 2;
         }
         let (Some(model_dir), Some(codec_dir)) = (model_dir, codec_dir) else { return Err("needs --model-dir and --codec-dir".into()) };
-        if !(1..=MAX_LINES).contains(&slots) || !(1..=MAX_LINES).contains(&beside_streams) || queue > 1024 || voice_minutes > 7 * 24 * 60 {
+        if !(1..=MAX_LINES).contains(&slots) || !(1..=MAX_LINES).contains(&beside_streams.unwrap_or(1)) || queue > 1024 || voice_minutes > 7 * 24 * 60 {
             return Err(format!("--slots and --slots-while-streaming must be 1 to {MAX_LINES}, --queue at most 1024 and --voice-minutes at most a week"));
         }
         if max_seq == 0 {
@@ -670,7 +734,7 @@ pub fn help_requested(args: &[String]) -> bool {
 
 /// Help for `fuego-drama3 serve`.
 pub fn usage() -> &'static str {
-    "Usage: fuego-drama3 serve --model-dir DIR --codec-dir DIR [OPTIONS]\nOptions:\n  --model-dir DIR                 Model directory (required)\n  --codec-dir DIR                 Codec directory (required)\n  --bind HOST:PORT                HTTP listener address (default: 127.0.0.1:8080)\n  --slots N                       Lines that speak at once, 1 to 12 (default: 12)\n  --slots-while-streaming N       The same while one line streams, 1 to 12 (default: 4)\n  --queue N                       Requests that may wait, at most 1024 (default: 24)\n  --max-seq N                     Rows of one line, prompt and speech (default: 4096)\n  --voice-minutes N               Saved-voice lifetime, at most one week (default: 15)\n  --bf16-encoder DIR              Clip codes as SGLang-Omni gives them (default: the exact ones)\n  --prompt-products per-piece|joined\n                                  Prompt product mode (default: per-piece)\n  -h, --help, help                Show help\n"
+    "Usage: fuego-drama3 serve --model-dir DIR --codec-dir DIR [OPTIONS]\nOptions:\n  --model-dir DIR                 Model directory (required)\n  --codec-dir DIR                 Codec directory (required)\n  --bind HOST:PORT                HTTP listener address (default: 127.0.0.1:8080)\n  --slots N                       Lines that speak at once, 1 to 12 (default: 12)\n  --slots-while-streaming N       The same while one line streams, 1 to 12 (default: 4, and all slots\n                                  for a single streamed scene with enough sound in advance;\n                                  a number set here limits which new lines begin;\n                                  lines that speak already finish)\n  --queue N                       Requests that may wait, at most 1024 (default: 24)\n  --max-seq N                     Rows of one line, prompt and speech (default: 4096)\n  --voice-minutes N               Saved-voice lifetime, at most one week (default: 15)\n  --bf16-encoder DIR              Clip codes as SGLang-Omni gives them (default: the exact ones)\n  --prompt-products per-piece|joined\n                                  Prompt product mode (default: per-piece)\n  -h, --help, help                Show help\n"
 }
 
 fn listener_start(addr: SocketAddr) -> (String, Option<&'static str>) {
@@ -707,11 +771,13 @@ pub fn serve(options: Options) -> Result<(), String> {
     let mode = ClipMode::open(bf16_encoder.as_deref().map(std::path::Path::new)).map_err(of("--bf16-encoder"))?;
     let clip_codes = (!mode.is_exact()).then(|| mode.name());
     let prompt_products = joined.then_some(JoinedPrompts::NAME);
-    // The model takes long to load, and the codec comes after it.
-    codec::is_in(&codec_dir).map_err(of("--codec-dir"))?;
+    // All of the codec's file is read here, before the model, which takes much longer.
+    let codec_file = CodecFile::open(&codec_dir).map_err(of("--codec-dir"))?;
     let tokenizer = load_tokenizer(&model_dir).map_err(of("--model-dir"))?;
+    let config = Drama3Config::load(&model_dir).map_err(of("--model-dir"))?;
+    config.check_context(max_seq).map_err(of("--max-seq"))?;
     let cx = Context {
-        semantic_begin: Drama3Config::load(&model_dir).map_err(of("--model-dir"))?.semantic_begin, max_seq,
+        semantic_begin: config.semantic_begin, max_seq,
         encode: Box::new(move |s| Ok(tokenizer.encode(s, true).map_err(|e| format!("tokenize: {e}"))?.get_ids().to_vec())),
         samples: Box::new({ let mode = mode.clone(); move |clip| mode.samples(clip) }),
         frames: Box::new({ let mode = mode.clone(); move |clip| mode.frames(clip) }), clip_codes, prompt_products,
@@ -719,14 +785,14 @@ pub fn serve(options: Options) -> Result<(), String> {
     println!("fuego-drama3: clip codes: {}", mode.name());
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     runtime.block_on(async {
-        // Before the weights are read, so that a taken port fails at once.
+        // Before the weights are read.
         let listener = Connections::bind(&bind, IDLE).await.map_err(|e| not_bound(&bind, &e))?;
         run(listener, Setup { slots, beside_streams, queue, keep_voices: Duration::from_secs(voice_minutes as u64 * 60), waits: worker::WAITS }, cx, move |cx| {
             let joined = joined.then(JoinedPrompts::prepare).transpose()?;
             let mut runner = Drama3Runner::load(&model_dir, max_seq)?;
             if let Some(joined) = joined { runner.join_prompts(joined) }
             let batch = Drama3Batch::new(runner, slots)?;
-            let (mut engine, clips, mut decoder) = (Native(batch), ClipEncoder::start(&codec_dir, &mode)?, Codec::load(&codec_dir)?);
+            let (mut engine, clips, mut decoder) = (Native(batch), ClipEncoder::start_with(&codec_file, &mode)?, Codec::of(codec_file)?);
             warm_up(&mut engine, &clips, &mut decoder, cx)?;
             Ok((engine, clips, decoder))
         }).await

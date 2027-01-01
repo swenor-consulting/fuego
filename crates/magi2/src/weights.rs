@@ -12,6 +12,7 @@ use std::{
     ffi::c_void,
     fs::File,
     io::{Read, Seek, SeekFrom},
+    os::fd::AsRawFd,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -151,6 +152,8 @@ impl CheckedRankPack {
         let mut host_sinks: HashMap<usize, [f32; 64]> = HashMap::new();
 
         let mut staging = vec![0u8; 32 * 1024 * 1024];
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
+        let page_floor = |offset: u64| offset - offset % page_size;
 
         for entry in &manifest.tensors {
             if !keep_tensor(&entry.name) {
@@ -172,6 +175,7 @@ impl CheckedRankPack {
             file.seek(SeekFrom::Start(entry.offset))
                 .map_err(|e| e.to_string())?;
             let mut copied = 0usize;
+            let mut advised = page_floor(entry.offset);
             while copied < nbytes {
                 let chunk = (nbytes - copied).min(staging.len());
                 file.read_exact(&mut staging[..chunk])
@@ -202,6 +206,15 @@ impl CheckedRankPack {
                     }
                 }
                 copied += chunk;
+                let end = page_floor(entry.offset + copied as u64);
+                if end > advised {
+                    // Ignore unsupported advice; loading does not depend on eviction.
+                    unsafe {
+                        libc::posix_fadvise(file.as_raw_fd(), advised as libc::off_t,
+                            (end - advised) as libc::off_t, libc::POSIX_FADV_DONTNEED);
+                    }
+                    advised = end;
+                }
             }
             ptr_map.insert(entry.name.clone(), (dptr as *const c_void, entry.shape.clone()));
         }

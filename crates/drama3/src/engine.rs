@@ -617,11 +617,16 @@ impl Drop for Drama3Runner {
     }
 }
 
+/// The context is refused before `weights` reads all files of the model.
+fn checked_config(cfg: Drama3Config, max_seq: usize, weights: impl FnOnce() -> Result<(), String>) -> Result<Drama3Config, String> {
+    cfg.check_context(max_seq)?;
+    weights()?;
+    Ok(cfg)
+}
+
 impl Drama3Runner {
     pub fn load(model_dir: &str, max_seq: usize) -> Result<Self, String> {
-        crate::files::check_model(model_dir)?;
-        let cfg = Drama3Config::load(model_dir)?;
-        cfg.check_context(max_seq)?;
+        let cfg = checked_config(Drama3Config::load(model_dir)?, max_seq, || crate::files::check_model(model_dir))?;
         let store = SafetensorsStore::open(model_dir)?;
         let layers = cfg.linear_layers.iter().enumerate()
             .map(|(i, &is_linear)| Layer::load(&store, i, is_linear))
@@ -1393,6 +1398,15 @@ impl Drama3Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_context_beyond_the_model_is_refused_before_the_weights_are_read() {
+        let cfg = Drama3Config::parse(&crate::config::tests::config().to_string()).unwrap();
+        let error = checked_config(cfg.clone(), cfg.max_positions + 1, || panic!("the weights are read")).unwrap_err();
+        assert!(error.contains("1 to 262144 rows; got 262145"), "{error}");
+        assert_eq!(checked_config(cfg.clone(), 4096, || Err("other weights".into())).unwrap_err(), "other weights");
+        assert_eq!(checked_config(cfg.clone(), cfg.max_positions, || Ok(())), Ok(cfg));
+    }
 
     thread_local! {
         /// Streams of this thread that are open.

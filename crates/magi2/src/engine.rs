@@ -65,6 +65,17 @@ fn grouped_projection_pieces(
         .flat_map(move |(m, rows)| projection_pieces(rows, peer_rows).map(move |piece| (m, piece)))
 }
 
+impl ExecutionModes {
+    fn projection_dispatch(self, packed_scratch: usize, output_scratch: usize) -> ProjectionDispatch {
+        ProjectionDispatch {
+            fp8: self.projections == ProjectionTier::Fp8,
+            historical: self.attention == AttentionTier::Snap1Block,
+            packed_scratch,
+            output_scratch,
+        }
+    }
+}
+
 impl ProjectionDispatch {
     fn kernel(self, rows: usize, n: usize, k: usize) -> ProjectionKernel {
         if !self.historical && rows <= 512 && k % 64 == 0 {
@@ -84,10 +95,7 @@ impl ProjectionDispatch {
     }
 
     fn report(self, layers: &[LayerWeights], sizes: [usize; NUM_MODALITY]) -> String {
-        if !self.fp8 {
-            return "grouped projections: FP8 disabled".into();
-        }
-        let mut counts = BTreeMap::<(&str, &str), (usize, usize)>::new();
+        let mut counts = BTreeMap::<(&str, &str), [usize; 3]>::new();
         let all = [("all", sizes.into_iter().sum())];
         let by_mod = [("video", sizes[0]), ("audio", sizes[1]), ("text", sizes[2])];
         let mut add = |name: &'static str, w: W4Tensor, num_mod| {
@@ -96,9 +104,12 @@ impl ProjectionDispatch {
                 if rows == 0 {
                     continue;
                 }
-                let (fp8, total) = counts.entry((name, modality)).or_default();
-                *fp8 += usize::from(self.kernel(rows, w.n / num_mod, w.k) == ProjectionKernel::Fp8);
-                *total += 1;
+                let [fp8, fused, bf16] = counts.entry((name, modality)).or_default();
+                match self.kernel(rows, w.n / num_mod, w.k) {
+                    ProjectionKernel::Fp8 => *fp8 += 1,
+                    ProjectionKernel::FusedW4A16 => *fused += 1,
+                    ProjectionKernel::UnpackedBf16 => *bf16 += 1,
+                }
             }
         };
         for layer in layers {
@@ -124,9 +135,9 @@ impl ProjectionDispatch {
                 }
             }
         }
-        let mut report = String::from("grouped projections selected FP8 (fp8/total layers by slice):");
-        for ((name, modality), (fp8, total)) in counts {
-            let _ = write!(report, " {name}[{modality}]={fp8}/{total}");
+        let mut report = String::from("grouped projection kernels (fp8/fused_w4a16/unpacked_bf16 by slice):");
+        for ((name, modality), [fp8, fused, bf16]) in counts {
+            let _ = write!(report, " {name}[{modality}]={fp8}/{fused}/{bf16}");
         }
         report
     }
@@ -139,12 +150,8 @@ mod projection_tests {
     #[test]
     fn fp8_mode_selects_grouped_kernels_by_local_slice_shape() {
         use ProjectionKernel::*;
-        let dispatch = ProjectionDispatch {
-            fp8: true,
-            historical: false,
-            packed_scratch: 402_653_184,
-            output_scratch: 402_653_184,
-        };
+        let modes = ExecutionModes::parse(&["--projections".into(), "fp8".into()]).unwrap();
+        let dispatch = modes.projection_dispatch(402_653_184, 402_653_184);
         // Full QKV has FP8 scratch for the film-size rank, but not the 720p rank.
         assert_eq!(dispatch.kernel(13_470, 10_240, 6144), Fp8);
         assert_eq!(dispatch.kernel(28_260, 10_240, 6144), UnpackedBf16);
@@ -153,7 +160,45 @@ mod projection_tests {
         assert_eq!(dispatch.kernel(13_470, 32_768, 6144), UnpackedBf16);
         assert_eq!(dispatch.kernel(28_260, 6144, 8192), Fp8);
         assert_eq!(dispatch.kernel(283, 10_240, 6144), FusedW4A16);
-        assert_eq!(ProjectionDispatch { fp8: false, ..dispatch }.kernel(13_470, 10_240, 6144), UnpackedBf16);
+    }
+
+    #[test]
+    fn projection_report_distinguishes_all_three_kernels() {
+        let w = W4Tensor { weight: ptr::null(), scale: ptr::null(), n: 10_240 * 3, k: 6144 };
+        let mhc = MhcWeights { proj: ptr::null(), bias: ptr::null() };
+        let layer = LayerWeights {
+            layer_idx: 0, num_mod: 3, mhc_attn: mhc, mhc_mlp: mhc,
+            attn: crate::weights::AttentionWeights {
+                linear_qkv: w, linear_proj: w, pre_norm: ptr::null(), linear_g: ptr::null(),
+                q_norm: ptr::null(), k_norm: ptr::null(), sinks_dev: ptr::null(), sinks_host: [0.0; 64],
+            },
+            mlp: LayerMlpWeights::Dense(crate::weights::DenseMlpWeights {
+                pre_norm: ptr::null(), gate_up: w, down: w,
+            }),
+        };
+        let modes = ExecutionModes { projections: ProjectionTier::Fp8, ..ExecutionModes::default() };
+        let report = modes.projection_dispatch(402_653_184, 402_653_184).report(&[layer], [21_000, 6_000, 32]);
+        for qkv in ["dense.attn.qkv[audio]=1/0/0", "dense.attn.qkv[text]=0/1/0", "dense.attn.qkv[video]=0/0/1"] {
+            assert!(report.split_whitespace().any(|entry| entry == qkv), "{report}");
+        }
+    }
+
+    #[test]
+    fn cli_attention_does_not_select_projection_precision() {
+        use ProjectionKernel::*;
+        for attention in ["exact", "fp8", "sol"] {
+            for (projections, expected) in [(None, UnpackedBf16), (Some("exact"), UnpackedBf16), (Some("fp8"), Fp8)] {
+                let mut args = vec!["--attn".into(), attention.into()];
+                if let Some(mode) = projections {
+                    args.extend(["--projections".into(), mode.into()]);
+                }
+                let modes = ExecutionModes::parse(&args).unwrap();
+                assert_eq!(
+                    modes.projection_dispatch(402_653_184, 402_653_184).kernel(13_470, 10_240, 6144),
+                    expected, "{attention}/{projections:?}",
+                );
+            }
+        }
     }
 }
 
@@ -355,7 +400,7 @@ pub struct Magi2Engine {
     pub weights: ResidentWeights,
     pub ws: EngineWorkspace,
     pub ring: RingAllToAll,
-    pub attn_tier: AttentionTier,
+    modes: ExecutionModes,
     // Only the solo check-ring comparison borrows a virtual rank's row shape.
     projection_peer_rows: Option<NonZeroUsize>,
 }
@@ -365,38 +410,29 @@ impl Magi2Engine {
         weights: ResidentWeights,
         max_total_rows: usize,
         ring: RingAllToAll,
-        attn_tier: AttentionTier,
-        expert_tier: ExpertTier,
+        modes: ExecutionModes,
     ) -> Result<Self, String> {
         validate_row_count(max_total_rows, weights.plan.world_size, "max_rows")?;
-        if expert_tier == ExpertTier::Exact && weights.layers.iter().any(|l| is_moe_layer(l.layer_idx)) {
+        if modes.experts == ExpertTier::Exact && weights.layers.iter().any(|l| is_moe_layer(l.layer_idx)) {
             check(unsafe { magi2_snap1_init_experts() }, "opt in to W4A16 shared memory")?;
         }
-        let ws = EngineWorkspace::alloc(max_total_rows, weights.plan, expert_tier)?;
+        let ws = EngineWorkspace::alloc(max_total_rows, weights.plan, modes.experts)?;
         Ok(Self {
             weights,
             ws,
             ring,
-            attn_tier,
+            modes,
             projection_peer_rows: None,
         })
     }
 
-    pub fn expert_tier(&self) -> ExpertTier {
-        if self.ws.moe_int8.is_some() {
-            ExpertTier::Int8
-        } else {
-            ExpertTier::Exact
-        }
+    pub fn modes(&self) -> ExecutionModes {
+        let experts = if self.ws.moe_int8.is_some() { ExpertTier::Int8 } else { ExpertTier::Exact };
+        ExecutionModes { experts, ..self.modes }
     }
 
     fn projection_dispatch(&self) -> ProjectionDispatch {
-        ProjectionDispatch {
-            fp8: matches!(self.attn_tier, AttentionTier::ExactFp8 | AttentionTier::SolSparse { .. }),
-            historical: self.attn_tier == AttentionTier::Snap1Block,
-            packed_scratch: self.ws.w_unpack_bf16.bytes,
-            output_scratch: self.ws.x_wide_slab_f32.bytes,
-        }
+        self.modes.projection_dispatch(self.ws.w_unpack_bf16.bytes, self.ws.x_wide_slab_f32.bytes)
     }
 
     pub(crate) fn projection_report(&self, sizes: [usize; NUM_MODALITY]) -> String {
@@ -537,7 +573,7 @@ impl Magi2Engine {
                 continue;
             }
             let w_ptr = unsafe { mhc.proj.add(mod_id * MHC_OUT_DIM * WIDE_HIDDEN) };
-            if self.attn_tier == AttentionTier::Snap1Block {
+            if self.modes.attention == AttentionTier::Snap1Block {
                 for done in (0..count).step_by(MHC_SLAB) {
                     let slab = (count - done).min(MHC_SLAB);
                     let r0 = start + done;
@@ -854,9 +890,9 @@ impl Magi2Engine {
 
         phase!("sdpa");
         let sinks_local = unsafe { layer.attn.sinks_dev.add(plan.q_head_start) };
-        match self.attn_tier {
+        match self.modes.attention {
             AttentionTier::Exact | AttentionTier::Snap1 | AttentionTier::Snap1Block => {
-                let historical = self.attn_tier != AttentionTier::Exact;
+                let historical = self.modes.attention != AttentionTier::Exact;
                 let launch = if historical { magi2_flash_attn_snap1 } else { magi2_flash_attn_exact };
                 check(
                     unsafe {
@@ -1601,18 +1637,18 @@ impl Magi2Engine {
 
     /// Profile the actual layer path with synchronized wall times per phase.
     pub fn profile_layer_breakdown(&mut self, layer: LayerWeights, ctx: &SeqContext) -> Result<(), String> {
+        let mode = self.modes();
         println!(
-            "=== PROFILE L{:02} ({}, lr={}, tr={}, attn={}, experts={}) ===",
+            "=== PROFILE L{:02} ({}, lr={}, tr={}, {mode}) ===",
             layer.layer_idx,
             if is_moe_layer(layer.layer_idx) { "MoE" } else { "Dense" },
-            ctx.local_rows, ctx.total_rows, self.attn_tier.label(), self.expert_tier().label()
+            ctx.local_rows, ctx.total_rows,
         );
         check(unsafe { cudaDeviceSynchronize() }, "profile initial sync")?;
         let mut profile = LayerProfile::default();
         self.run_layer_impl(layer, ctx, None, Some(&mut profile), None)?;
         profile.finish_phase()?;
         let mut total = 0.0;
-        let mode = format!("attn={} experts={}", self.attn_tier.label(), self.expert_tier().label());
         for (label, ms) in profile.phases {
             println!("  {label:32}: {ms:7.2} ms ({mode})");
             total += ms;
@@ -1622,11 +1658,12 @@ impl Magi2Engine {
     }
 
     /// A daemon step always completes all shape-driven layer collectives.
-    pub(crate) fn run_job_layers(&mut self, ctx: &SeqContext) -> Result<bool, String> {
+    pub(crate) fn run_job_layers(&mut self, ctx: &SeqContext, mut layer_complete: impl FnMut()) -> Result<bool, String> {
         let mut invalid_route = false;
         for index in 0..self.weights.layers.len() {
             let layer = self.weights.layers[index];
             self.run_layer_impl(layer, ctx, None, None, Some(&mut invalid_route))?;
+            layer_complete();
         }
         check(unsafe { cudaDeviceSynchronize() }, "sync all layers")?;
         Ok(invalid_route)

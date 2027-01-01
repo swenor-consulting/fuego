@@ -2,7 +2,7 @@ use super::{bind_case, check_block_pack};
 use fuego_magi2::{
     bf16_to_f32,
     check::{BlockCaseMetadata, Tap},
-    config::{AttentionTier, ExpertTier, MOE_NUM_HEADS, MOE_TOP_K},
+    config::{ExecutionModes, MOE_NUM_HEADS, MOE_TOP_K},
     engine::Magi2Engine,
     ring_a2a::RingAllToAll,
     stage::{
@@ -106,8 +106,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         weights_pack,
         rows,
         RingAllToAll::single_rank(),
-        AttentionTier::Exact,
-        ExpertTier::Exact,
+        ExecutionModes::default(),
     )?;
     let (mut scores, mut sigmoid, mut native_ids, mut native_weights, mut routed) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());

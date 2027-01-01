@@ -91,6 +91,26 @@ fn verified_subset_pack_preserves_selected_tensor_bytes() {
 }
 
 #[test]
+fn successful_pack_commands_do_not_print_local_paths() {
+    fn pathless(output: Output, summary: &str, input: &Inputs) {
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.starts_with(summary), "{stdout}");
+        assert!(!stdout.contains(input.0.to_str().unwrap()), "success printed a local path");
+    }
+
+    let input = Inputs::new();
+    pathless(input.pack(), "Packed rank 0/1", &input);
+    let output = Command::new(env!("CARGO_BIN_EXE_fuego-magi2-pack"))
+        .arg("verify")
+        .arg(input.0.join("out/magi2_rank0_of_1.fpack"))
+        .arg(input.0.join("out/magi2_rank0_of_1.manifest.json"))
+        .output().unwrap();
+    pathless(output, "Verified", &input);
+}
+
+#[test]
 fn rebuild_preserves_existing_pack_outputs() {
     let input = Inputs::new();
     let output = input.pack();

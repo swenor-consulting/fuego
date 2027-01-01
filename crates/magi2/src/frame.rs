@@ -15,19 +15,24 @@ pub(crate) fn read_frame_len(
     stream
         .read_exact(&mut prefix)
         .map_err(|e| format!("{label} length: {e}"))?;
-    let len = u64::from_le_bytes(prefix);
-    match size {
-        FrameSize::AtMost(max) if len > max as u64 => {
-            return Err(format!("{label} frame length {len} exceeds limit {max}"));
+    size.check(label, u64::from_le_bytes(prefix))
+}
+
+impl FrameSize {
+    pub(crate) fn check(self, label: &str, len: u64) -> Result<usize, String> {
+        match self {
+            FrameSize::AtMost(max) if len > max as u64 => {
+                return Err(format!("{label} frame length {len} exceeds limit {max}"));
+            }
+            FrameSize::Exactly(expected) if len != expected as u64 => {
+                return Err(format!(
+                    "{label} frame length {len} does not match expected {expected}"
+                ));
+            }
+            _ => {}
         }
-        FrameSize::Exactly(expected) if len != expected as u64 => {
-            return Err(format!(
-                "{label} frame length {len} does not match expected {expected}"
-            ));
-        }
-        _ => {}
+        Ok(len as usize)
     }
-    Ok(len as usize)
 }
 
 pub(crate) fn read_frame(

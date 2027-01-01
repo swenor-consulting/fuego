@@ -3,7 +3,7 @@
 use crate::batch_check::{codes_of, enough_lines, read_lines, without_state};
 use crate::commands::{by_way_of, clear_output, inputs_of, last_line, read_json, write, Request};
 use fuego_drama3::record::{engine, sha256_file};
-use fuego_drama3::codec::{self, ClipEncoder, ClipMode, SAMPLE_RATE};
+use fuego_drama3::codec::{self, ClipEncoder, ClipMode, CodecFile, SAMPLE_RATE};
 use fuego_drama3::{Codec, Drama3Batch, Drama3Runner, Frame, LineId, Prompt, SamplerParams, Snapshot, StepOut, MAX_LINES, PROMPT_TIME};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -116,10 +116,10 @@ fn clip_of(sound: &[f32]) -> codec::Clip {
 
 /// Drops a `ClipEncoder` in the middle of a clip while another waits: the one that runs has to give its codes, and
 /// the one that waits must never be heard of.
-fn check_drop(codec_dir: &str, codec: &mut Codec, sound: &[f32]) -> Result<(), String> {
+fn check_drop(codec_file: &CodecFile, codec: &mut Codec, sound: &[f32]) -> Result<(), String> {
     let long = sound.repeat(3); // long enough to be still running when the encoder is dropped
     let want = codec.encode(&long)?;
-    let encoder = ClipEncoder::start(codec_dir, &ClipMode::Exact)?;
+    let encoder = ClipEncoder::start_with(codec_file, &ClipMode::Exact)?;
     let (sent, codes) = std::sync::mpsc::channel();
     for (i, clip) in [sound, &long, sound].into_iter().enumerate() {
         let sent = sent.clone();
@@ -149,8 +149,10 @@ pub fn run(model_dir: &str, request: &str, out: &str, max_seq: usize, codec_dir:
     let codec_dir = codec_dir.ok_or("needs --codec-dir")?;
     let program = sha256_file(&std::env::current_exe().map_err(|e| e.to_string())?)?;
     println!("program {program}, {}", engine());
+    let mode = ClipMode::open(bf16_encoder.map(Path::new))?;
+    let codec_file = CodecFile::open(codec_dir)?;
     let mut runner = Drama3Runner::load(model_dir, max_seq)?;
-    let mut codec = Codec::load(codec_dir)?;
+    let mut codec = Codec::of(codec_file.clone())?;
     let (voices, lines) = read_lines(&mut runner, model_dir, request)?;
     let first = runner.cfg().semantic_begin;
     let mut clips = Vec::new();
@@ -179,10 +181,10 @@ pub fn run(model_dir: &str, request: &str, out: &str, max_seq: usize, codec_dir:
         *time = ms(t);
     }
     // The encoder keeps its buffers: a short clip after long ones has to give what it gives as the first.
-    if job(&mut Codec::load(codec_dir)?, &clips, 2)? != want[2] {
+    if job(&mut Codec::of(codec_file.clone())?, &clips, 2)? != want[2] {
         return Err("an earlier clip changes a later one in the encoder".into());
     }
-    check_drop(codec_dir, &mut codec, &clips[0].1)?;
+    check_drop(&codec_file, &mut codec, &clips[0].1)?;
     let alone = script.round(&mut batch, |_| true)?;
     // Whether a round has the frames, the voices and the saved states of the engine alone.
     let same = |r: &Round| {
@@ -204,9 +206,8 @@ pub fn run(model_dir: &str, request: &str, out: &str, max_seq: usize, codec_dir:
     }
 
     drop(codec);
-    let mut codec = Codec::load(codec_dir)?; // has not encoded yet
-    let mode = ClipMode::open(bf16_encoder.map(Path::new))?;
-    let encoder = ClipEncoder::start(codec_dir, &mode)?;
+    let mut codec = Codec::of(codec_file.clone())?; // has not encoded yet
+    let encoder = ClipEncoder::start_with(&codec_file, &mode)?;
     // Two clips, each whole and a third of it: the clips and lengths of the jobs that encode.
     let encode = |k: usize| -> Result<Vec<u32>, String> {
         let sound = &clips[k / 2].1;

@@ -1,15 +1,16 @@
 //! `fuego-magi2`: Native 4-Ring-Spark Blackwell SM121a MAGI-2 Transformer Runtime.
 //!
 //! Subcommands:
-//!   1. `check-block <case.json> <sha256> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8] [--proof] [--json]`
+//!   1. `check-block <case.json> <sha256> [mode flags] [--proof] [--json]`
 //!      Compares single-layer taps to digest-verified original block captures.
-//!   2. `time-block <case.json> <sha256> <total_rows> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8]`
+//!   2. `time-block <case.json> <sha256> <total_rows> [mode flags]`
 //!      Times the L02 block on synthetic repeats of captured rows.
 //!   3. `bench-ring <rank>`
 //!      Checks 4-Spark dual-rail RoCEv2 RingAllToAll correctness and bandwidth.
 //!   4. `serve <pack.fpack> <manifest.json> <rank> <world_size> <max_rows> <bind> [worker endpoints]`
 //!      Keeps all 40 layers resident in GB10 unified memory for denoising requests.
 //!
+//! Mode flags are `--attn`, `--projections`, and `--experts`.
 //! Four-rank commands read the RDMA topology file named by `FUEGO_MAGI2_RING`.
 
 use fuego_magi2::{
@@ -107,7 +108,7 @@ fn bind_case(
     Ok((case.open_captures()?, pack))
 }
 
-fn block_modes(flags: &[String]) -> Result<(AttentionTier, ExpertTier, bool), String> {
+fn block_modes(flags: &[String]) -> Result<(ExecutionModes, bool), String> {
     let (flags, json) = match flags {
         [flags @ .., last] if last == "--json" => (flags, true),
         flags => (flags, false),
@@ -116,19 +117,18 @@ fn block_modes(flags: &[String]) -> Result<(AttentionTier, ExpertTier, bool), St
         [flags @ .., last] if last == "--proof" => (flags, true),
         _ => (flags, false),
     };
-    let (attn, experts) = parse_modes(flags)?;
-    if proof && !matches!((attn, experts), (AttentionTier::Exact, ExpertTier::Exact)) {
-        return Err("check-block --proof requires exact attention and experts".into());
+    let modes = ExecutionModes::parse(flags)?;
+    if proof && modes != ExecutionModes::default() {
+        return Err("check-block --proof requires exact attention, projections, and experts".into());
     }
-    Ok((attn, experts, json))
+    Ok((modes, json))
 }
 
 fn cmd_check_block(args: &[String]) -> Result<CheckStatus, String> {
     if args.len() < 2 {
-        return Err("Usage: fuego-magi2 check-block <case.json> <sha256> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8] [--proof] [--json]".into());
+        return Err("Usage: fuego-magi2 check-block <case.json> <sha256> [--attn exact|snap1|snap1-block|fp8|sol] [--projections exact|fp8] [--experts exact|int8] [--proof] [--json]".into());
     }
-    let (attn, experts, json) = block_modes(&args[2..])?;
-    let mode = format!("attn={} experts={}", attn.label(), experts.label());
+    let (modes, json) = block_modes(&args[2..])?;
     let case = BlockCaseMetadata::open(Path::new(&args[0]), &args[1])?;
     let (mut case, pack) = bind_case(case, |case| check_block_pack(case, "check-block"))?;
     case.check_coords()?;
@@ -148,7 +148,7 @@ fn cmd_check_block(args: &[String]) -> Result<CheckStatus, String> {
 
     let weights = pack.load(Some(layer_idx))?;
     let layer = *weights.layers.first().ok_or("pack lacks the selected block")?;
-    let mut engine = Magi2Engine::new(weights, rows, RingAllToAll::single_rank(), attn, experts)?;
+    let mut engine = Magi2Engine::new(weights, rows, RingAllToAll::single_rank(), modes)?;
     let ctx = identity_context(rows, rows, sizes, &rope, rope_dim)?;
     engine.ws.hidden_a.upload(&hidden)?;
     drop(hidden);
@@ -175,6 +175,7 @@ fn cmd_check_block(args: &[String]) -> Result<CheckStatus, String> {
             case.observe(tap, &bytes)
         }
     })?;
+    let mode = engine.modes().to_string();
     let mut out = io::stdout().lock();
     let verdicts = if json {
         case.report_json(&mut out, &mode, &args[1])?
@@ -258,10 +259,10 @@ fn checked_rows(value: &str, world: usize, name: &str) -> Result<usize, String> 
 
 fn cmd_time_block(args: &[String]) -> Result<(), String> {
     let [case_path, case_sha256, rows, flags @ ..] = args else {
-        return Err("Usage: fuego-magi2 time-block <case.json> <sha256> <total_rows> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8]".into());
+        return Err("Usage: fuego-magi2 time-block <case.json> <sha256> <total_rows> [--attn exact|snap1|snap1-block|fp8|sol] [--projections exact|fp8] [--experts exact|int8]".into());
     };
     let rows = checked_rows(rows, 1, "total_rows")?;
-    let (attn, experts) = parse_modes(flags)?;
+    let modes = ExecutionModes::parse(flags)?;
     let case = BlockCaseMetadata::open(Path::new(case_path), case_sha256)?;
     if case.layer != 2 {
         return Err("time-block requires an L02 capture".into());
@@ -284,7 +285,7 @@ fn cmd_time_block(args: &[String]) -> Result<(), String> {
 
     let weights = pack.load(Some(case.layer))?;
     let layer = *weights.layers.first().ok_or("pack lacks the selected block")?;
-    let mut engine = Magi2Engine::new(weights, rows, RingAllToAll::single_rank(), attn, experts)?;
+    let mut engine = Magi2Engine::new(weights, rows, RingAllToAll::single_rank(), modes)?;
     let ctx = identity_device_context(rows, rows, output_counts, rope_seed, rope_stride / size_of::<f32>())?;
     let sync = || {
         let rc = unsafe { cudaDeviceSynchronize() };
@@ -324,6 +325,7 @@ fn cmd_time_block(args: &[String]) -> Result<(), String> {
     let mut ordered = wall_ms;
     ordered.sort_unstable_by(f64::total_cmp);
 
+    let modes = engine.modes();
     let receipt = serde_json::json!({
         "input_kind": "synthetic_repeated_captured_rows",
         "case_sha256": case_sha256.to_ascii_lowercase(),
@@ -334,19 +336,12 @@ fn cmd_time_block(args: &[String]) -> Result<(), String> {
         "rows": rows,
         "source_modality_counts": source_counts,
         "output_modality_counts": output_counts,
-        "attn": match attn {
-            AttentionTier::Exact => "exact",
-            AttentionTier::Snap1 => "snap1",
-            AttentionTier::Snap1Block => "snap1-block",
-            AttentionTier::ExactFp8 => "fp8",
-            AttentionTier::SolSparse { .. } => "sol",
-        },
-        "experts": match experts {
-            ExpertTier::Exact => "exact",
-            ExpertTier::Int8 => "int8",
-        },
-        "attn_label": attn.label(),
-        "experts_label": experts.label(),
+        "attn": modes.attention.name(),
+        "projections": modes.projections.name(),
+        "experts": modes.experts.name(),
+        "attn_label": modes.attention.label(),
+        "experts_label": modes.experts.label(),
+        "mode": modes.to_string(),
         "warmup_count": 1,
         "repeat_count": wall_ms.len(),
         "final_output_finite": true,
@@ -418,28 +413,6 @@ fn cmd_bench_ring(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_modes(args: &[String]) -> Result<(AttentionTier, ExpertTier), String> {
-    let mut attn = AttentionTier::Exact;
-    let mut experts = ExpertTier::Exact;
-    let mut flags = args.chunks_exact(2);
-    for flag in &mut flags {
-        match (flag[0].as_str(), flag[1].as_str()) {
-            ("--attn", "exact") => attn = AttentionTier::Exact,
-            ("--attn", "snap1") => attn = AttentionTier::Snap1,
-            ("--attn", "snap1-block") => attn = AttentionTier::Snap1Block,
-            ("--attn", "fp8" | "exact-fp8") => attn = AttentionTier::ExactFp8,
-            ("--attn", "sol") => attn = AttentionTier::SolSparse { alpha: 1000 },
-            ("--experts", "exact") => experts = ExpertTier::Exact,
-            ("--experts", "int8") => experts = ExpertTier::Int8,
-            (name, value) => return Err(format!("invalid option: {name} {value}")),
-        }
-    }
-    if let [name] = flags.remainder() {
-        return Err(format!("missing value for {name}"));
-    }
-    Ok((attn, experts))
-}
-
 fn identity_context(
     total: usize,
     local: usize,
@@ -493,7 +466,7 @@ fn deployment_pack(pack: &Path, manifest: &Path, rank: usize, world: usize) -> R
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     if args.len() < 6 {
         return Err(
-            "Usage: fuego-magi2 serve <pack.fpack> <manifest.json> <rank> <world_size> <max_rows> <client_bind_or_ctrl_bind> [worker1:port worker2:port worker3:port] [--attn exact|fp8|sol] [--experts exact|int8]".into(),
+            "Usage: fuego-magi2 serve <pack.fpack> <manifest.json> <rank> <world_size> <max_rows> <client_bind_or_ctrl_bind> [worker1:port worker2:port worker3:port] [--attn exact|fp8|sol] [--projections exact|fp8] [--experts exact|int8]".into(),
         );
     }
     let pack = PathBuf::from(&args[0]);
@@ -511,8 +484,8 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let tail = &args[6..];
     let flag_start = tail.iter().position(|v| v.starts_with("--")).unwrap_or(tail.len());
     let (workers, flags) = tail.split_at(flag_start);
-    let (attn, experts) = parse_modes(flags)?;
-    if matches!(attn, AttentionTier::Snap1 | AttentionTier::Snap1Block) {
+    let modes = ExecutionModes::parse(flags)?;
+    if matches!(modes.attention, AttentionTier::Snap1 | AttentionTier::Snap1Block) {
         return Err("snap1 attention is available only for single-rank block checks and profiles".into());
     }
     if workers.len() != if rank == 0 { world - 1 } else { 0 } {
@@ -521,45 +494,38 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let workers: Vec<SocketAddr> = workers.iter().enumerate().map(|(i, addr)| {
         addr.parse().map_err(|_| format!("rank {} control endpoint must be an IP address and port", i + 1))
     }).collect::<Result<_, _>>()?;
-    let mode = format!("attn={} experts={}", attn.label(), experts.label());
-
     let pack = deployment_pack(&pack, &manifest, rank, world)?;
     let listener = TcpListener::bind(bind_addr).map_err(|e| format!("rank {rank}: cannot bind configured endpoint: {e}"))?;
-    println!("[rank {rank}/{world} {mode}] Connecting 4-Ring dual-rail 200 GbE RoCEv2...");
+    println!("[rank {rank}/{world} {modes}] Connecting 4-Ring dual-rail 200 GbE RoCEv2...");
     let mut ring = connect_ring4(rank, 32 * 1024 * 1024)?;
     let ring_instance = fuego_magi2::serve::exchange_ring_instance(&mut ring, rank)?;
     let t0 = Instant::now();
-    println!("[rank {rank}/{world} {mode}] Loading resident MAGI-2 pack...");
+    println!("[rank {rank}/{world} {modes}] Loading resident MAGI-2 pack...");
     let source = pack.source_checksums_sha256().to_owned();
     let weights = pack.load(None)?;
     println!(
-        "[rank {rank}/{world} {mode}] Loaded {:.2} GB in {:.1}s",
+        "[rank {rank}/{world} {modes}] Loaded {:.2} GB in {:.1}s",
         weights.total_device_bytes as f64 / 1e9,
         t0.elapsed().as_secs_f64()
     );
 
-    let mut engine = Magi2Engine::new(weights, max_rows, ring, attn, experts)?;
-    if let Err(error) = run_daemon(&mut engine, listener, &workers, max_rows, &source, ring_instance) {
-        eprintln!("[rank {rank} {mode}] Stopping resident daemon: {error}");
-        // A different rank can still be in a collective. Close the control
-        // sockets before any possibly blocking GPU or RDMA teardown.
-        unsafe { libc::_exit(1) };
-    }
+    let mut engine = Magi2Engine::new(weights, max_rows, ring, modes)?;
+    run_daemon(&mut engine, listener, &workers, max_rows, &source, ring_instance);
     Ok(())
 }
 
 fn cmd_profile_layer(args: &[String]) -> Result<(), String> {
     if args.len() < 4 {
-        return Err("Usage: fuego-magi2 profile-layer <pack.fpack> <manifest.json> <layer_idx> <total_rows> [--attn exact|snap1|snap1-block|fp8|sol] [--experts exact|int8]".into());
+        return Err("Usage: fuego-magi2 profile-layer <pack.fpack> <manifest.json> <layer_idx> <total_rows> [--attn exact|snap1|snap1-block|fp8|sol] [--projections exact|fp8] [--experts exact|int8]".into());
     }
     let pack = PathBuf::from(&args[0]);
     let manifest = PathBuf::from(&args[1]);
     let layer_idx: usize = args[2].parse().map_err(|_| "bad layer_idx")?;
     let total_rows = checked_rows(&args[3], 1, "total_rows")?;
-    let (attn, experts) = parse_modes(&args[4..])?;
+    let modes = ExecutionModes::parse(&args[4..])?;
     let weights = deployment_pack(&pack, &manifest, 0, 1)?.load(Some(layer_idx))?;
     let lr = total_rows;
-    let mut engine = Magi2Engine::new(weights, total_rows, RingAllToAll::single_rank(), attn, experts)?;
+    let mut engine = Magi2Engine::new(weights, total_rows, RingAllToAll::single_rank(), modes)?;
 
     // Synthetic profile uses the identity rotation: sin(0) = 0, cos(0) = 1.
     const DIM: usize = 96;
@@ -574,7 +540,7 @@ fn cmd_profile_layer(args: &[String]) -> Result<(), String> {
     let mut ctx = identity_context(total_rows, lr, [lr - text - audio, audio, text], &rope, DIM)?;
     ctx.keep_tail_block = total_rows.saturating_sub(512) / 64;
     let layer = engine.weights.layers[0];
-    let mode = format!("attn={} experts={}", attn.label(), experts.label());
+    let mode = engine.modes();
     println!("--- PROFILE ({mode}) ---");
     engine.ws.hidden_a.zero()?;
     engine.profile_layer_breakdown(layer, &ctx)?;
@@ -635,21 +601,34 @@ mod tests {
 
     #[test]
     fn block_proof_refuses_approximate_modes() {
-        let exact = ["--attn", "exact", "--experts", "exact", "--proof", "--json"].map(str::to_owned);
-        assert!(matches!(block_modes(&exact), Ok((AttentionTier::Exact, ExpertTier::Exact, true))));
+        let exact = ["--attn", "exact", "--projections", "exact", "--experts", "exact", "--proof", "--json"].map(str::to_owned);
+        assert_eq!(block_modes(&exact), Ok((ExecutionModes::default(), true)));
         for (flag, value) in [
             ("--attn", "snap1"),
             ("--attn", "snap1-block"),
             ("--attn", "fp8"),
             ("--attn", "sol"),
+            ("--projections", "fp8"),
             ("--experts", "int8"),
         ] {
             let args = [flag, value, "--proof", "--json"].map(str::to_owned);
             assert_eq!(
-                block_modes(&args).err().unwrap(),
-                "check-block --proof requires exact attention and experts"
+                block_modes(&args).unwrap_err(),
+                "check-block --proof requires exact attention, projections, and experts"
             );
-            assert!(block_modes(&args[..2]).is_ok());
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_projection_flags_and_retired_attention_alias() {
+        for (flags, error) in [
+            (&["--projections"][..], "missing value for --projections"),
+            (&["--projections", "int8"], "invalid option: --projections int8"),
+            (&["--attn", "exact-fp8"], "invalid option: --attn exact-fp8"),
+            (&["--attn", "snap1-block", "--projections", "fp8"], "--attn snap1-block requires --projections exact"),
+        ] {
+            let flags: Vec<_> = flags.iter().map(|&s| s.to_owned()).collect();
+            assert_eq!(ExecutionModes::parse(&flags), Err(error.into()));
         }
     }
 

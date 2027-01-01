@@ -1,7 +1,7 @@
 use super::{bind_case, check_block_pack, connect_ring4, identity_device_context, read_case_pack_manifest};
 use fuego_magi2::{
     check::{open_verified, BlockCase, BlockCaseMetadata},
-    config::{AttentionTier, ExpertTier, MOD_VIDEO, NUM_MODALITY, WIDE_HIDDEN},
+    config::{ExecutionModes, MOD_VIDEO, NUM_MODALITY, WIDE_HIDDEN},
     cuda_ffi::DevBuf,
     engine::{Magi2Engine, SeqContext},
     pack::RankPackManifest,
@@ -177,7 +177,7 @@ fn prepare_dump(case: BlockCase, pack: CheckedRankPack, rows: &Range<usize>) -> 
     let hidden = case.read_hidden()?;
 
     let weights = pack.load(Some(case.layer))?;
-    let engine = Magi2Engine::new(weights, case.rows, RingAllToAll::single_rank(), AttentionTier::Exact, ExpertTier::Exact)?;
+    let engine = Magi2Engine::new(weights, case.rows, RingAllToAll::single_rank(), ExecutionModes::default())?;
     engine.ws.hidden_a.upload(&hidden[rows.start * ROW_BYTES..rows.end * ROW_BYTES])?;
     Ok((engine, ctx, case.pack.sha256))
 }
