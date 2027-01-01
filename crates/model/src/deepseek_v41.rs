@@ -1031,6 +1031,31 @@ fn linear_window_slot(start_pos: usize, qi: usize, col: usize, win: usize, win_r
     }
 }
 
+fn sp4_contiguous_queries(start_pos: usize, rows: usize, ratio: usize, index_topk: usize) -> usize {
+    if start_pos > 0 {
+        0
+    } else if ratio == 0 || rows / ratio <= index_topk {
+        // An incomplete compressed group needs no sparse index row.
+        rows
+    } else {
+        index_topk * ratio
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sp4_contiguous_queries_count_complete_groups() {
+    for (rows, expected) in [(1023, 1023), (1024, 1024), (1025, 1025), (1026, 1024), (1027, 1024)] {
+        assert_eq!(sp4_contiguous_queries(0, rows, 2, 512), expected, "rows={rows}");
+    }
+    for (rows, expected) in [(511, 511), (512, 512), (513, 512)] {
+        assert_eq!(sp4_contiguous_queries(0, rows, 1, 512), expected, "rows={rows}");
+    }
+    assert_eq!(sp4_contiguous_queries(0, 1025, 0, 512), 1025);
+    assert_eq!(sp4_contiguous_queries(2, 1025, 2, 512), 0);
+    assert_eq!(sp4_contiguous_queries(2, 1025, 0, 512), 0);
+}
+
 /// Cap a verification step so each query uses the same short/long attention path
 /// as a one-token step at its position.
 pub fn verify_rows_before_index_cutoff(
@@ -4333,14 +4358,7 @@ impl DeepSeekV41Runner {
             let cmp_start = if compress_ratio > 0 { start_pos / compress_ratio } else { 0 };
             let n_new_cmp = if compress_ratio > 0 { t / compress_ratio } else { 0 };
             let cmp_len = cmp_start + n_new_cmp;
-            let t_contig = if start_pos > 0 {
-                0
-            } else if compress_ratio == 0 {
-                t
-            } else {
-                (self.cfg.index_topk * compress_ratio).min(t)
-            };
-            let short_ctx = compress_ratio == 0 || (start_pos == 0 && cmp_len <= self.cfg.index_topk);
+            let t_contig = sp4_contiguous_queries(start_pos, t, compress_ratio, self.cfg.index_topk);
             let win_topk = (start_pos + t).min(win);
             let mut total_topk = win_topk;
 
@@ -4477,7 +4495,7 @@ impl DeepSeekV41Runner {
                         }
                     }
                 }
-                if !short_ctx {
+                if t_contig < t {
                     let rem_t = t - t_contig;
                     let win_rows_before_tail = win_prefix + t_contig;
                     let cmp_topk_len = self.cfg.index_topk.min(cmp_len);

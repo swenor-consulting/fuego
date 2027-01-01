@@ -1900,8 +1900,10 @@ fn a_scene_takes_all_slots_only_when_it_is_heard_and_leaves_them_with_its_client
     let h = host_timed(12, 24, HELD);
     assert_eq!(post(&h, line("Hello.", 20)).status, 200);
     let from = h.seen.lock().unwrap().rounds.len();
+    // No line ends before its client leaves, however late this thread looks.
+    h.hold_cuts(true);
     let scene = open_scene(&h, &scene_of(&[20; 12], "A long one"));
-    until("all speak and some rest", || counts(&h) == (12, 0) && h.seen.lock().unwrap().rounds.last().unwrap().iter().any(|l| !l.2));
+    until("all speak and some have rested", || counts(&h) == (12, 0) && h.seen.lock().unwrap().rounds[from..].iter().any(|r| r.iter().any(|l| !l.2)));
     {
         // The step in which a prompt is done, and those before it, come before any sound.
         let seen = h.seen.lock().unwrap();
@@ -1911,6 +1913,7 @@ fn a_scene_takes_all_slots_only_when_it_is_heard_and_leaves_them_with_its_client
     drop(scene);
     until("all have left", || counts(&h) == (0, 0));
     assert_eq!(h.seen.lock().unwrap().dropped, 12);
+    h.hold_cuts(false);
     let next = scene_stream(&["One"; 14], json!({}));
     assert!(told(&post_scene(&h, &next), 14).iter().all(|(_, end)| end["take"].is_object()), "and all slots are free");
 }
