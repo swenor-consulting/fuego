@@ -1219,11 +1219,13 @@ def read_sse_stream(raw_lines, **options):
 
     def test_omitting_topology_cannot_accept_a_live_or_measured_topology(self):
         path = "spark-tiers.toml"
-        policy = (self.repo / path).read_text(encoding="utf-8").replace('profile = "deep4-switch"', 'profile = "deep4-candidate"')
-        self.change(path, policy.replace(', topology = "switch"', ""))
+        policy = (self.repo / path).read_text(encoding="utf-8")
+        self.main_change(path, policy.replace(', topology = "switch"', ""))
+        self.git("merge", "-q", "--ff-only", "main")
+        self.change()
         self.assert_refused("expected no topology report", *self.serve(deep=True, topology="ring"),
-                            "--profile", "deep4-candidate", *self.speed(deep=True))
-        code, out, receipt = self.run_gate(*self.serve(deep=True, topology=None), "--profile", "deep4-candidate",
+                            "--profile", "deep4-switch", *self.speed(deep=True))
+        code, out, receipt = self.run_gate(*self.serve(deep=True, topology=None), "--profile", "deep4-switch",
                                            *self.speed(deep=True))
         self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
         self.assertIn("speed session reports 'switch'", out)
@@ -1576,6 +1578,9 @@ def read_sse_stream(raw_lines, **options):
             self.git("reset", "-q", "--hard", base)
             self.change(path, invalid)
             self.assert_refused("first installation requires exactly muse1, muse2, deep4-switch", base=base)
+        self.git("reset", "-q", "--hard", base)
+        self.change(path, policy.replace('model = "deepseek"', 'model = "muse"'))
+        self.assert_refused("first installation must retain every legacy text model", base=base)
         self.git("reset", "-q", "--hard", base)
         self.change(path, policy)
         gate = (self.repo / "scripts/ci_gate.py").read_text(encoding="utf-8")

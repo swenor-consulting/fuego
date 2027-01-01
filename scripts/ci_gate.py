@@ -371,12 +371,16 @@ def profile_definitions(policy, tiers, speed):
     return profiles, with_checkpoint, without
 
 
-def attach_profiles(decision, baseline, proposed, first_install):
+def attach_profiles(decision, baseline, proposed, legacy_speed=None):
     active = {name for name, rule in baseline.items() if "requires_on" in rule}
     required = decision["required_profiles"]
-    if first_install:
+    if legacy_speed is not None:
         if active != set(INSTALL_PROFILES):
             raise ValueError(f"first installation requires exactly {', '.join(INSTALL_PROFILES)}")
+        families = {{"deep": "deepseek"}.get(r["model"], r["model"]) for r in legacy_speed.values()
+                    if (r.get("decode") or {}).get("code_python")}
+        if not families or not families <= {baseline[name]["model"] for name in INSTALL_PROFILES}:
+            raise ValueError("first installation must retain every legacy text model")
         required[:] = INSTALL_PROFILES
     elif proposed is not None:
         if unstaged := proposed.keys() - baseline.keys():
@@ -395,7 +399,7 @@ def attach_profiles(decision, baseline, proposed, first_install):
     models = {name: baseline[name]["model"] for name in required}
     decision.update(required_models=list(dict.fromkeys(models.values())), profile_models=models,
                     profile_definitions=baseline,
-                    profile_sources=dict.fromkeys(baseline, FIRST_INSTALL if first_install else "trusted base"))
+                    profile_sources=dict.fromkeys(baseline, FIRST_INSTALL if legacy_speed is not None else "trusted base"))
 
 
 def resolve(ref):
@@ -433,7 +437,7 @@ def diff_scope(base, *, head=None):
             if checkpointed & unattested:
                 raise ValueError(f"cannot drop weights_checkpoint for {', '.join(sorted(checkpointed & unattested))}")
             proposed = {name: rule for name, rule in candidate.items() if "requires_on" in rule}
-        attach_profiles(decision, baseline, proposed, first_install)
+        attach_profiles(decision, baseline, proposed, speed if first_install else None)
     except SCOPE_ERRORS as e:
         raise GateError(f"cannot read the scope policy; require all models: {e}") from None
     return {**decision, "base": base, "base_commit": base_commit, "merge_base": merge_base}
