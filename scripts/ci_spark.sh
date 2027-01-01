@@ -21,6 +21,7 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 URL=""
 PROFILE=""
 SPEED_FILE=""
+SPEED_OPTIONS=()
 BASE_REF="origin/main"
 MAX_DROP_PCT="2.0"
 ALLOW_DIRTY=0
@@ -40,6 +41,7 @@ while [[ $# -gt 0 ]]; do
         --profile) PROFILE="$2"; shift 2 ;;
         --base) BASE_REF="$2"; shift 2 ;;
         --speed-file) SPEED_FILE="$2"; shift 2 ;;
+        --identical-programs-verified) SPEED_OPTIONS=(--identical-programs-verified); shift ;;
         --max-drop-pct) MAX_DROP_PCT="$2"; shift 2 ;;
         --allow-dirty) ALLOW_DIRTY=1; shift ;;
         --skip-cargo) RUN_CARGO=0; shift ;;
@@ -60,6 +62,10 @@ if [[ "$RUN_SMB" -eq 1 && -z "$URL" ]]; then
     exit 2
 fi
 
+if [[ "${#SPEED_OPTIONS[@]}" -ne 0 && ( "$RUN_REGRESSION" -eq 0 || -z "$URL" || -z "$SPEED_FILE" ) ]]; then
+    echo "ERROR: --identical-programs-verified requires the live speed check (--url and --speed-file)" >&2
+    exit 2
+fi
 if [[ -n "$SPEED_FILE" && ! -f "$SPEED_FILE" ]]; then
     echo "ERROR: --speed-file $SPEED_FILE not found; measure it with scripts/spark_speed.py" >&2
     exit 2
@@ -165,7 +171,8 @@ if [[ -n "$URL" ]]; then
         if [[ -z "$SPEED_FILE" ]]; then
             echo "WARN: no --speed-file; the speed of this build is not proven." >&2
         elif ! python3 scripts/spark_speed.py compare --file "$SPEED_FILE" --max-drop-pct "$MAX_DROP_PCT" \
-            --scope "$SCOPE_JSON" --commit "$GIT_SHA" --profile "$PROFILE" --server-file "$WORK/server.json" >> "$WORK/regression.tsv"; then
+            --scope "$SCOPE_JSON" --commit "$GIT_SHA" --profile "$PROFILE" --server-file "$WORK/server.json" \
+            "${SPEED_OPTIONS[@]}" >> "$WORK/regression.tsv"; then
             record speed failed "check stopped with an error, see log"
         fi
         tee -a "$GATES" < "$WORK/regression.tsv"

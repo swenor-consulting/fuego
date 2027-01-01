@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -266,7 +267,7 @@ def load(path):
         raise GateError(f"cannot read measurement file {path}: {type(e).__name__}") from None
 
 
-def problem(sessions, max_drop_pct, expected=None, same_binary_ok=True):
+def problem(sessions, max_drop_pct, expected=None, same_binary_ok=True, *, identical_programs_verified=False):
     """Why these sessions prove nothing, or None."""
     builds = tuple(s["build"] for s in sessions)
     if builds != ORDER:
@@ -288,8 +289,14 @@ def problem(sessions, max_drop_pct, expected=None, same_binary_ok=True):
         binaries[build] = mine[0]["binary_sha256"]
         if expected and mine[0]["commit"] != expected[build]:
             return f"{build} was measured at {mine[0]['commit'][:12]}, this run needs {expected[build][:12]}"
-    if not same_binary_ok and binaries["base"] == binaries["head"]:
-        return "both builds are the same binary although engine code changed"
+    if identical_programs_verified:
+        if binaries["base"] != binaries["head"]:
+            return "--identical-programs-verified requires identical executable digests"
+        if not isinstance(binaries["base"], str) or not re.fullmatch(r"[0-9a-f]{64}", binaries["base"]):
+            return "--identical-programs-verified needs the executable's SHA-256 digest"
+    elif not same_binary_ok and binaries["base"] == binaries["head"]:
+        return ("base and head programs are byte-identical; verify that both revisions were built, "
+                "then rerun with --identical-programs-verified")
 
     names = [w[0] for w in WORKLOADS]
     warmup, first_base = sessions[0], sessions[1]
@@ -351,9 +358,9 @@ def changes(sessions):
     return out
 
 
-def compare(sessions, max_drop_pct, expected=None, same_binary_ok=True):
+def compare(sessions, max_drop_pct, expected=None, same_binary_ok=True, *, identical_programs_verified=False):
     """Return (status, detail); status is 'passed', 'failed' or 'inconclusive'."""
-    why = problem(sessions, max_drop_pct, expected, same_binary_ok)
+    why = problem(sessions, max_drop_pct, expected, same_binary_ok, identical_programs_verified=identical_programs_verified)
     if why:
         return "inconclusive", why
     delta = changes(sessions)
@@ -445,6 +452,7 @@ def main():
     p.add_argument("--commit", help="gate mode: the PR head")
     p.add_argument("--profile", help="gate mode: the profile of the running server")
     p.add_argument("--server-file", help="gate mode: observed live server identity from preflight")
+    p.add_argument("--identical-programs-verified", action="store_true", help="gate mode: operator verified both builds")
     p = sub.add_parser("muse-parity", help="compare old chat and raw speed requests on the same Muse base build")
     p.add_argument("--url", required=True)
     a = ap.parse_args()
@@ -462,6 +470,8 @@ def main():
             sessions.append(measure(a.url, a.build, commit)[1])
             save(a.out, sessions)
             return 0
+        if a.cmd == "compare" and a.identical_programs_verified and not a.scope:
+            raise GateError("--identical-programs-verified requires gate scope")
         if a.cmd == "compare" and a.scope:
             scope = loads_strict_json(a.scope)
             sessions = load(a.file)
@@ -495,8 +505,14 @@ def main():
                                     raise GateError(f"{s['build']} speed session {kind} {sample['workload']}: "
                                                     f"needs decode_mode {mode!r}; observed {observed!r}")
             expected = {"base": scope["merge_base"], "head": a.commit}
-            status, detail = compare(sessions, a.max_drop_pct, expected, scope["same_binary_ok"])
+            status, detail = compare(sessions, a.max_drop_pct, expected, scope["same_binary_ok"],
+                                     identical_programs_verified=a.identical_programs_verified)
             print("speed", status, detail, sep="\t")
+            if a.identical_programs_verified and status != "inconclusive":
+                attested = dict(statement="base and head programs are byte-identical; both builds verified by the operator",
+                                binary_sha256=sessions[1]["binary_sha256"], base_commit=expected["base"],
+                                head_commit=expected["head"])
+                print("identical_programs", "passed", json.dumps(attested), sep="\t")
             return 0
         sessions = run(a.base, a.port, a.out, a.serve_args) if a.cmd == "run" else load(a.file)
         status, detail = compare(sessions, a.max_drop_pct)

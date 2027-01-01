@@ -371,7 +371,7 @@ class TestSpeed(unittest.TestCase):
         for s in data:
             s["binary_sha256"] = "same"
         self.check("passed", "", data)
-        self.check("inconclusive", "same binary", data, same_binary_ok=False)
+        self.check("inconclusive", "base and head programs are byte-identical", data, same_binary_ok=False)
 
     def test_only_the_server_may_use_the_gpu(self):
         for out, ok in (("12\n", True), ("12\n13\n", False), ("", False)):
@@ -1065,7 +1065,7 @@ def read_sse_stream(raw_lines, **options):
         mode = f"ds1214-tp4-{topology}-dspark" if deep else f"tp{tp_size}-dflash2"
         for session in data:
             if same_binary:
-                session["binary_sha256"] = "identical-binary"
+                session["binary_sha256"] = "a" * 64
             for sample in session["samples"] + session.get("warmup_samples", []):
                 sample["decode_mode"] = mode
         path.write_text(json.dumps({"sessions": data}), encoding="utf-8")
@@ -1743,7 +1743,7 @@ def read_sse_stream(raw_lines, **options):
                                            *self.speed(base=base, same_binary=True), base=base)
         self.assertEqual((code, receipt["required_profiles"]), (0, ["muse1", "muse2", "deep4-switch"]), out)
 
-    def test_first_install_equal_speed_binaries_allow_reached_readme_but_not_source(self):
+    def test_first_install_equal_speed_binaries_require_operator_verification(self):
         path = "spark-tiers.toml"
         policy = (ROOT / path).read_text(encoding="utf-8")
         self.git("checkout", "--orphan", "pre-install")
@@ -1753,19 +1753,34 @@ def read_sse_stream(raw_lines, **options):
         base = self.git("rev-parse", "HEAD")
         self.write(readme, "# Server with the gate installed\n")
         self.change(path, policy)
-        for profile, tp_size, deep in (("muse1", 1, False), ("muse2", 2, False), ("deep4-switch", 4, True)):
-            with self.subTest(profile=profile):
-                code, out, receipt = self.run_gate(*self.serve(tp_size=tp_size, deep=deep), "--profile", profile,
-                                                   *self.speed(base=base, tp_size=tp_size, deep=deep, same_binary=True),
-                                                   base=base)
-                self.assertEqual((code, receipt["required_profiles"], receipt["verified_profiles"]),
-                                 (0, ["muse1", "muse2", "deep4-switch"], [profile]), out)
-        self.change("crates/engine/src/main.rs")
-        code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1",
-                                           *self.speed(base=base, same_binary=True), base=base)
-        self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
-        self.assertEqual(receipt["missing_gates"],
-                         ["speed: inconclusive (both builds are the same binary although engine code changed)"], out)
+        flag = "--identical-programs-verified"
+        self.assert_refused(f"{flag} requires the live speed check", flag, base=base)
+        warning = ("speed: inconclusive (base and head programs are byte-identical; verify that both revisions were "
+                   "built, then rerun with --identical-programs-verified)")
+        confirmation = "base and head programs are byte-identical; both builds verified by the operator"
+        for source in (False, True):
+            if source:
+                self.change("crates/engine/src/main.rs")
+            head = self.git("rev-parse", "HEAD")
+            for flag_given, equal in ((False, True), (True, True), (True, False)):
+                with self.subTest(source=source, flag=flag_given, equal=equal):
+                    code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1",
+                                                       *self.speed(base=base, same_binary=equal),
+                                                       *([flag] if flag_given else []), base=base)
+                    verified = flag_given and equal
+                    self.assertEqual(code, 0 if verified else 1, out)
+                    self.assertEqual(receipt["required_profiles"], ["muse1", "muse2", "deep4-switch"])
+                    self.assertEqual(receipt["verified_profiles"], ["muse1"] if verified else [])
+                    if verified:
+                        self.assertEqual(receipt["identical_programs"], {
+                            "statement": confirmation, "binary_sha256": "a" * 64, "base_commit": base, "head_commit": head,
+                        })
+                        self.assertIn(f"- Identical programs: {confirmation}; SHA-256 `{'a' * 64}`, "
+                                      f"base `{base}`, head `{head}`", out.partition("COPY-PASTE SPARK CI PROOF FOR PR")[2])
+                    else:
+                        self.assertNotIn("identical_programs", receipt)
+                        self.assertEqual(receipt["missing_gates"], [warning if equal else
+                                         "speed: inconclusive (--identical-programs-verified requires identical executable digests)"])
 
     def test_changed_harness_accepts_equal_digests_but_build_inputs_do_not(self):
         path = "scripts/ci_spark.sh"
@@ -1774,11 +1789,12 @@ def read_sse_stream(raw_lines, **options):
         code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed(same_binary=True))
         self.assertEqual((code, receipt["verified_profiles"], receipt["required_profiles"]),
                          (0, ["muse1"], ["muse1", "muse2", "deep4-switch"]), out)
-        for build_input in ("Cargo.lock", "crates/kernels/new.cu"):
+        for build_input in ("Cargo.lock", "crates/kernels/new.cu", "docs/.gitattributes"):
             with self.subTest(build_input=build_input):
                 self.git("reset", "-q", "--hard", harness)
                 self.change(build_input)
-                self.assert_incomplete(["speed: inconclusive (both builds are the same binary although engine code changed)"],
+                self.assert_incomplete(["speed: inconclusive (base and head programs are byte-identical; verify that both "
+                                         "revisions were built, then rerun with --identical-programs-verified)"],
                                        *self.serve(), "--profile", "muse1", *self.speed(same_binary=True))
 
     def test_invalid_installed_policy_cannot_grant_relief(self):
@@ -2278,7 +2294,7 @@ def read_sse_stream(raw_lines, **options):
         self.main_change("crates/bundle/Cargo.toml", '[package]\nname = "fuego-bundle"\n')
         self.git("merge", "-q", "--ff-only", "main")
         for path, profiles, proofs, same_binary in (
-            ("crates/bundle/README.md", ["muse1", "muse2", "deep4-switch"], [], True),
+            ("crates/bundle/README.md", ["muse1", "muse2", "deep4-switch"], [], False),
             ("crates/h3/README.md", [], [".github/spark-proofs/h3.md"], True),
         ):
             with self.subTest(path=path):

@@ -268,7 +268,7 @@ def classify_commits(base, head, files, policy, *, fallback=None):
     hits = {name: entry["proof"] for name, entry in proofs.items()
             if any(under(path, entry["crate"]) for path in files)}
     all_profiles = {tier["profile"] for tier in tiers.values()}
-    required, reason, same_binary, promotion_ok = set(), "committed crate paths", False, False
+    required, reason, same_binary = set(), "committed crate paths", False
     try:
         blobs = set()
         for before, after, blobs_and_modes in changes(base, head):
@@ -302,8 +302,7 @@ def classify_commits(base, head, files, policy, *, fallback=None):
             for path in files:
                 if path not in reached and path not in nonbuild and not any(under(path, crate) for crate in known):
                     raise ValueError(f"unknown input: {path}")
-            same_binary = all(p.endswith(".md") for p in reached)
-            promotion_ok = len(nonbuild) == len(files)
+            same_binary = not reached
             shared = next((p for p in files if p.endswith("/Cargo.toml") and p.removesuffix("/Cargo.toml") in reach), "")
         if fallback:
             raise ValueError(fallback)
@@ -325,7 +324,6 @@ def classify_commits(base, head, files, policy, *, fallback=None):
     except SCOPE_ERRORS as e:
         required = all_profiles
         same_binary = same_binary and fallback == FIRST_INSTALL
-        promotion_ok = False
         reason = str(e)
     selected = {t["profile"]: t["model"] for t in tiers.values() if t["profile"] in required}
     models = list(dict.fromkeys(selected.values()))
@@ -336,7 +334,7 @@ def classify_commits(base, head, files, policy, *, fallback=None):
     return dict(scope=scope, required_models=models, required_profiles=list(selected), profile_models=selected,
                 primary_profile=primary, changed_files=len(files), reason=reason,
                 same_binary_ok=same_binary, required_crate_proofs=list(hits.values()),
-                **({"required_crate_proof": proof[1]} if proof else {})), promotion_ok
+                **({"required_crate_proof": proof[1]} if proof else {}))
 
 
 SCOPE_ERRORS = (GateError, ValueError, TypeError, KeyError, AttributeError, OSError)
@@ -357,7 +355,7 @@ def profile_definitions(policy, tiers):
     return profiles, with_checkpoint, without
 
 
-def attach_profiles(decision, baseline, active, proposed, promotion_ok, legacy_speed=None):
+def attach_profiles(decision, baseline, active, proposed, legacy_speed=None):
     required, staged = decision["required_profiles"], []
     if legacy_speed is not None:
         if active != set(INSTALL_PROFILES):
@@ -372,7 +370,7 @@ def attach_profiles(decision, baseline, active, proposed, promotion_ok, legacy_s
         candidate, promoted = proposed
         if unstaged := promoted - baseline.keys():
             raise ValueError(f"tier profiles not on the trusted base: {', '.join(sorted(unstaged))}; stage them first")
-        if active != promoted and not promotion_ok:
+        if active != promoted and not decision["same_binary_ok"]:
             raise ValueError("tier swap cannot change build inputs; stage the new profile in a separate pull request")
         for name, rule in candidate.items():
             if name in baseline and rule != baseline[name]:
@@ -412,7 +410,7 @@ def diff_scope(base, *, head=None):
         fallback = FIRST_INSTALL if first_install else None
         if not first_install and (merge_base != base_commit or committed_file(base_commit, SCOPE_GATE) != Path(__file__).read_text(encoding="utf-8")):
             fallback = "trusted current base policy unavailable"
-        decision, promotion_ok = classify_commits(merge_base, head, files, policy, fallback=fallback)
+        decision = classify_commits(merge_base, head, files, policy, fallback=fallback)
         proposed = None
         if not first_install and TIERS in files:
             raw = tomllib.loads(committed_file(head, TIERS))
@@ -425,7 +423,7 @@ def diff_scope(base, *, head=None):
                 raise ValueError(f"cannot drop weights_checkpoint for {', '.join(sorted(checkpointed & unattested))}")
             proposed = candidate, {t["profile"] for t in candidate_tiers.values()}
         attach_profiles(decision, baseline, {t["profile"] for t in policy[0].values()}, proposed,
-                        promotion_ok, legacy_speed)
+                        legacy_speed)
     except SCOPE_ERRORS as e:
         raise GateError(f"cannot read the scope policy; require all models: {e}") from None
     return {**decision, "base": base, "base_commit": base_commit, "merge_base": merge_base}
@@ -651,6 +649,7 @@ def report(a):
     scope = json.loads(a.scope)
     gates = {gate: (status, detail) for gate, status, detail in
              (line.split("\t") for line in Path(a.gates).read_text(encoding="utf-8").splitlines())}
+    identical = gates.pop("identical_programs", None)
     server, profile = json.loads(Path(a.server_file).read_text(encoding="utf-8")), a.profile if a.model else ""
     if profile and a.model != server.get("model"):
         raise GateError("the receipt model differs from live /health")
@@ -674,6 +673,8 @@ def report(a):
     receipt.update({k: scope[k] for k in ("base_commit", "required_models", "required_profiles", "required_crate_proofs")})
     receipt.update({k: {name: scope[k][name] for name in scope["required_profiles"]}
                     for k in ("profile_definitions", "profile_sources")})
+    if identical:
+        receipt["identical_programs"] = json.loads(identical[1])
     if a.max_drop_pct != DEFAULT_MAX_DROP_PCT:
         receipt["max_drop_pct"] = a.max_drop_pct
     raw = json.dumps(receipt, indent=2) + "\n"
@@ -686,6 +687,10 @@ def report(a):
         print(f"- {key.replace('_', ' ').capitalize()}: `{receipt[key]}`")
     for key in ("required_profiles", "required_crate_proofs", "verified_profiles", "pending_maintainer_profiles"):
         print(f"- {key.replace('_', ' ').capitalize()}: `{', '.join(receipt[key]) or 'none'}`")
+    if identical:
+        attested = receipt["identical_programs"]
+        print(f"- Identical programs: {attested['statement']}; SHA-256 `{attested['binary_sha256']}`, "
+              f"base `{attested['base_commit']}`, head `{attested['head_commit']}`")
     if profile:
         print(f"- Profile definition: {scope['profile_sources'][profile]}; {server['topology_check']}")
     if a.max_drop_pct != DEFAULT_MAX_DROP_PCT:
