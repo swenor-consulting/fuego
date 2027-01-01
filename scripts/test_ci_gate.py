@@ -71,7 +71,7 @@ class TestPolicyInputs(unittest.TestCase):
         for target in re.findall(r'\bpython3[ \t]+(?:-I[ \t]+)?(?:-m[ \t]+unittest[ \t]+)?("[^"]+"|[^\s;|&)]+)', shell):
             if target == '"$SCOPE_GATE"':
                 pending.add(Path(ci_gate.SCOPE_GATE))
-            elif target not in ('-c', '"$SMB_DIR/run.py"'):
+            elif target not in ('-', '-c', '"$SMB_DIR/run.py"'):
                 self.assertRegex(target, r'^(?:[\w.-]+/)*[\w.-]+\.py$')
                 pending.add(Path(target))
         visited = set()
@@ -1485,17 +1485,87 @@ def read_sse_stream(raw_lines, **options):
         self.assertIn("batch coverage failed: server did not prove draft acceptance at speculative batch width 2",
                       receipt["exact_ar_parity"])
 
-    def test_needles_runner_success_does_not_pass_quality(self):
+    def smb_metadata(self):
+        path = self.tmp / "smb-meta.json"
+        path.write_text(json.dumps({
+            "hardware": "fixture Spark", "topology": "single", "model": "fixture model", "model_revision": "fixture rev",
+            "quantisation": "FP4", "kv_cache_dtype": "BF16", "serving_engine": "Fuego",
+            "context_limit": 36864, "competing_traffic": "none",
+        }), encoding="utf-8")
+        return path
+
+    def test_smb_metadata_is_required_before_any_gate(self):
+        path = self.tmp / "smb-meta.json"
+        required = ("hardware, topology, model, model_revision, quantisation, "
+                    "kv_cache_dtype, serving_engine, context_limit, competing_traffic")
+        for value, error in (
+            (None, "--sparkmodelbench requires --smb-metadata FILE"),
+            ('{"hardware":"Spark","engine":"Fuego","name":"trial"}', "--smb-metadata is missing: topology, model"),
+            ("[", "--smb-metadata must be readable, valid JSON"),
+            ("[]", "--smb-metadata must contain a JSON object"),
+        ):
+            with self.subTest(error=error):
+                args = ["--sparkmodelbench", "--url", "http://127.0.0.1:1", "--profile", "muse1"]
+                if value is not None:
+                    path.write_text(value, encoding="utf-8")
+                    args += ["--smb-metadata", str(path)]
+                code, out, receipt = self.run_gate(*args)
+                self.assertEqual((code, receipt), (2, None), out)
+                self.assertIn(error, out)
+                self.assertIn(f"Required JSON fields: {required}", out)
+                self.assertNotIn("CI Gate", out)
+
+    def test_smb_checkout_must_exist_before_any_gate(self):
+        path = self.smb_metadata()
+        missing = self.tmp / "missing-checkout"
+        code, out, receipt = self.run_gate("--sparkmodelbench", "--url", "http://127.0.0.1:1", "--profile", "muse1",
+                                           "--smb-dir", str(missing), "--smb-metadata", str(path))
+        self.assertEqual((code, receipt), (2, None), out)
+        self.assertIn("--smb-dir must be an existing SparkModelBench checkout with run.py", out)
+        self.assertNotIn("CI Gate", out)
+        self.assertFalse(missing.exists())
+
+    def test_smb_runs_the_pinned_checkout_and_records_needles_as_measurement(self):
         self.change()
-        smb = self.tmp / "smb"
-        (smb / ".git").mkdir(parents=True)
-        (smb / "run.py").write_text("print('Needles: 6/12')\n")
-        code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed(),
-                                           "--sparkmodelbench", "--smb-dir", str(smb),
-                                           "--smb-out", str(self.tmp / "smb-out"), "--smb-lanes", "needles",
-                                           "--smb-metadata", str(self.tmp / "smb-meta.json"))
+        origin, smb = self.tmp / "smb-origin", self.tmp / "smb"
+        origin.mkdir()
+        runner = origin / "run.py"
+        runner.write_text(
+            "import json, sys\nfrom pathlib import Path\n"
+            "meta = Path(sys.argv[sys.argv.index('--metadata') + 1])\n"
+            "assert json.loads(meta.read_text())['serving_engine'] == 'Fuego'\n"
+            "print('Needles: 6/12')\n", encoding="utf-8")
+        self.git("-C", str(origin), "init", "-q", "-b", "main")
+        self.git("-C", str(origin), "add", "run.py")
+        self.git("-C", str(origin), "commit", "-qm", "approved runner")
+        approved = self.git("-C", str(origin), "rev-parse", "HEAD")
+        self.git("clone", "-q", str(origin), str(smb))
+        runner.write_text("raise SystemExit('unexpected runner update')\n", encoding="utf-8")
+        self.git("-C", str(origin), "commit", "-qam", "newer incompatible runner")
+        self.assertNotEqual(self.git("-C", str(origin), "rev-parse", "HEAD"), approved)
+
+        options = ["--sparkmodelbench", "--smb-dir", str(smb), "--smb-metadata", str(self.smb_metadata())]
+        code, out, receipt = self.run_gate("--url", "http://127.0.0.1:1", *options, "--smb-out", str(smb))
+        self.assertEqual((code, receipt), (2, None), out)
+        self.assertIn("--smb-out must not overwrite either checkout or the metadata", out)
+        self.assertNotIn("CI Gate", out)
+
+        dirty = smb / "uncommitted.py"
+        dirty.write_text("fixture\n", encoding="utf-8")
+        code, out, receipt = self.run_gate("--url", "http://127.0.0.1:1", *options)
+        self.assertEqual((code, receipt), (2, None), out)
+        self.assertIn("--smb-dir must be clean with its pinned submodules initialized", out)
+        self.assertNotIn("CI Gate", out)
+        dirty.unlink()
+
+        code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed(), *options,
+                                           "--smb-out", str(self.tmp / "smb-out"), "--smb-lanes", "needles")
         self.assertEqual(code, 0, out)
+        self.assertEqual(self.git("-C", str(smb), "rev-parse", "HEAD"), approved)
+        self.assertIn(f"SparkModelBench checkout: {approved}", out)
+        self.assertIn(f"- Sparkmodelbench: `passed (runner completed: needles; commit {approved})`", out)
         self.assertIn("Needles: 6/12", out)
+        self.assertEqual(receipt["sparkmodelbench"], f"passed (runner completed: needles; commit {approved})")
         self.assertEqual(receipt["needles"], "measured (no base comparison or quality threshold)")
 
     def test_speed_needs_a_measurement_of_these_builds(self):

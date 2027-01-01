@@ -107,8 +107,11 @@ Then start the server of your commit and run the gate:
 ```bash
 ./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile muse1 --speed-file /tmp/fuego_speed.json
 # Or include Enntity/sparkmodelbench Protocol 4 lanes:
-./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile muse1 --speed-file /tmp/fuego_speed.json --sparkmodelbench
+./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile muse1 --speed-file /tmp/fuego_speed.json \
+  --sparkmodelbench --smb-dir /path/to/approved/sparkmodelbench --smb-metadata /path/to/metadata.json
 ```
+
+For SparkModelBench, prepare a clean checkout of the approved Protocol 4 runner with its pinned submodules initialized. The gate never clones or updates it; it prints the checkout commit and records it beside the result. Supply a JSON object with `hardware`, `topology`, `model`, `model_revision`, `quantisation`, `kv_cache_dtype`, `serving_engine`, `context_limit`, and `competing_traffic`. Keep the checkout and metadata unchanged during the run, and keep `--smb-out` separate from both.
 
 If scope cannot rule out a change to the executable and the digests match, verify both builds before rerunning `ci_spark.sh` with `--identical-programs-verified`; the flag is refused for different digests. In the PR’s Spark proof, link the build log showing both revisions and how you checked their digests, alongside the flag’s receipt entry.
 
