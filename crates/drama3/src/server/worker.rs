@@ -5,7 +5,7 @@ use super::clips::{ClipQueue, Clips, Close};
 use super::gather::{Gather, LONGEST, LOOK};
 use super::request::{Context, Line, VoiceKey};
 use super::sound::{self, failed, hand, Codes, Decoder, Ending, Listener, Piece, Work};
-use super::ApiError;
+use super::{ApiError, BESIDE_STREAMS};
 use fuego_drama3::codec::{frame_codes, FRAME_SAMPLES, SAMPLE_RATE};
 use fuego_drama3::{build_prompt, BatchError, Frame, Prompt, SamplerParams, SpokenPart, StepOut, NUM_CODEBOOKS};
 use std::collections::VecDeque;
@@ -25,6 +25,9 @@ const NEXT_FRAMES: usize = 4;
 /// How long after the first sound a player of a stream should start, and so the sound it has in advance from then
 /// on if the line is made as fast as it is played. What a stream has beyond it may be spent on new lines.
 pub const RESERVE: Duration = Duration::from_millis(250);
+/// What a scene has to have beyond `RESERVE` so that more than `BESIDE_STREAMS` of its lines go on. A step of 12 lines
+/// takes up to 80 ms with their sound.
+const FOR_ALL: Duration = Duration::from_millis(250);
 /// New voices that are read together while a line is streamed. Otherwise as many as there are slots: then only the end
 /// of all lines counts, and their clips should be ready early.
 const TOGETHER: usize = 4;
@@ -70,6 +73,8 @@ pub trait Engine {
     /// Any error here ends the engine. A new line may give nothing for some steps, while its prompt is read.
     /// `prompts` is about how long the speaking lines wait for the prompts of others.
     fn step(&mut self, prompts: Duration) -> Result<Vec<(Self::Id, StepOut)>, String>;
+    /// The line makes no frames in the next steps, or goes on. That changes nothing in what it says.
+    fn rest(&mut self, id: Self::Id, rests: bool);
     fn drop_line(&mut self, id: Self::Id);
     /// Samples that the sound of a frame will have.
     fn samples_of(&self, _frame: &Codes) -> usize {
@@ -432,10 +437,11 @@ fn take<E: Engine>(
 
 /// Runs until no request can come any more, or until the engine cannot go on. A voice that was not used for
 /// `keep` is forgotten. At most `beside_streams` lines speak while one of them is a stream, because more do not
-/// keep up with playback.
+/// keep up with playback. If nobody set that number, it is `BESIDE_STREAMS`, and a streamed scene that speaks alone
+/// takes all slots: nobody hears its later lines yet, so they rest while the player has little in advance.
 #[allow(clippy::too_many_arguments)]
 pub fn run<E: Engine, C: Clips>(
-    engine: E, encoder: C, decoder: impl Decoder, cx: &Context, asks: mpsc::Receiver<Ask>, load: &Load, keep: Duration, beside_streams: usize, waits: Waits,
+    engine: E, encoder: C, decoder: impl Decoder, cx: &Context, asks: mpsc::Receiver<Ask>, load: &Load, keep: Duration, beside_streams: Option<usize>, waits: Waits,
 ) -> Result<(), String> {
     let clock = &tokio::runtime::Handle::current();
     std::thread::scope(|s| {
@@ -461,7 +467,7 @@ pub fn run<E: Engine, C: Clips>(
 
 #[allow(clippy::too_many_arguments)]
 fn speak<E: Engine>(
-    mut engine: E, queue: &ClipQueue, cx: &Context, asks: mpsc::Receiver<Ask>, load: &Load, keep: Duration, beside_streams: usize, waits: Waits, work: mpsc::Sender<Work>,
+    mut engine: E, queue: &ClipQueue, cx: &Context, asks: mpsc::Receiver<Ask>, load: &Load, keep: Duration, beside_streams: Option<usize>, waits: Waits, work: mpsc::Sender<Work>,
 ) -> Result<(), String> {
     let mut waiting: VecDeque<Waiting<E>> = VecDeque::new();
     let mut speaking: Vec<Speaking<E>> = Vec::new();
@@ -509,6 +515,9 @@ fn speak<E: Engine>(
             if nothing_to_step {
                 return Ok(());
             }
+            if beside_streams.is_none() {
+                let_rest(&mut engine, &waiting, &speaking, &voices, &reader);
+            }
             let out = engine.step(spare(&speaking).unwrap_or(Duration::MAX))?;
             take_voices(&mut engine, &mut waiting, speaking.is_empty(), &mut voices, &out)?;
             take_frames(&mut engine, &mut speaking, &mut voices, out);
@@ -555,18 +564,23 @@ fn drop_left<E: Engine>(engine: &mut E, queue: &ClipQueue, waiting: &mut VecDequ
 #[allow(clippy::too_many_arguments)]
 fn start<E: Engine>(
     engine: &mut E, cx: &Context, waiting: &mut VecDeque<Waiting<E>>, speaking: &mut Vec<Speaking<E>>, voices: &mut Voices<E::Voice>,
-    reader: &mut ClipReader, gather: &mut Gather, beside_streams: usize, overtaken: Duration,
+    reader: &mut ClipReader, gather: &mut Gather, beside_streams: Option<usize>, overtaken: Duration,
 ) -> Result<(), String> {
     let room = |engine: &E, waiting: &VecDeque<Waiting<E>>, speaking: &[Speaking<E>]| {
-        engine.free_slots().min(if has_streams(waiting, speaking) { beside_streams.saturating_sub(speaking.len()) } else { usize::MAX })
+        engine.free_slots().min(if has_streams(waiting, speaking) { beside_streams.unwrap_or(BESIDE_STREAMS).saturating_sub(speaking.len()) } else { usize::MAX })
     };
     let places = room(engine, waiting, speaking);
     read_voices(engine, cx, waiting, speaking, voices, reader, gather, places)?;
+    let wide = if beside_streams.is_none() { last_of_scene_alone(waiting, speaking, voices) } else { None };
     let mut at = 0;
     let mut held = false;
-    while at < waiting.len() && room(engine, waiting, speaking) > 0 {
+    while at < waiting.len() {
+        let room = if Some(waiting[at].line) <= wide { engine.free_slots() } else { room(engine, waiting, speaking) };
+        if room == 0 {
+            break;
+        }
         let is_ready = waiting[at].state.is_some() || voices.has(&waiting[at].job.line.voice);
-        if is_ready && first(waiting, at, false).count() >= room(engine, waiting, speaking) {
+        if is_ready && first(waiting, at, false).count() >= room {
             at += 1;
             continue;
         }
@@ -595,6 +609,46 @@ fn start<E: Engine>(
         }
     }
     Ok(())
+}
+
+/// If only lines of one streamed scene speak and it is heard: the last of its lines that wait before those of others. They
+/// may take all slots, unless the voice of one is not read yet: a clip is read only with much sound in advance.
+fn last_of_scene_alone<E: Engine>(waiting: &VecDeque<Waiting<E>>, speaking: &[Speaking<E>], voices: &Voices<E::Voice>) -> Option<u64> {
+    let scene = scene_alone(speaking)?;
+    spare(speaking)?;
+    let is_of = |w: &&Waiting<E>| w.job.turn.as_ref().is_some_and(|t| Arc::ptr_eq(&t.scene, scene));
+    if speaking.iter().any(Speaking::reads) || waiting.iter().filter(is_of).any(|w| w.state.is_none() && !voices.has(&w.job.line.voice)) {
+        return None;
+    }
+    waiting.iter().take_while(is_of).last().map(|w| w.line)
+}
+
+/// The streamed scene of all lines that speak, if it is one.
+fn scene_alone<E: Engine>(speaking: &[Speaking<E>]) -> Option<&Arc<Mutex<Heard>>> {
+    let scene = &speaking.first()?.job.turn.as_ref()?.scene;
+    speaking.iter().all(|s| s.job.turn.as_ref().is_some_and(|t| Arc::ptr_eq(&t.scene, scene))).then_some(scene)
+}
+
+/// Says which lines make a frame in the next step: all, or of a scene that has more than `BESIDE_STREAMS` and little sound
+/// in advance only the first, which is heard. A line that reads a new voice goes on too, because others wait for it.
+fn let_rest<E: Engine>(engine: &mut E, waiting: &VecDeque<Waiting<E>>, speaking: &[Speaking<E>], voices: &Voices<E::Voice>, reader: &ClipReader) {
+    let place = |s: &Speaking<E>| s.job.turn.as_ref().map(|t| t.line);
+    let many = speaking.len() > BESIDE_STREAMS && scene_alone(speaking).is_some();
+    let heard = if many && spare(speaking).is_none_or(|t| t < FOR_ALL.max(clip_time(engine, waiting, voices, reader))) {
+        speaking.iter().filter_map(place).min()
+    } else {
+        None
+    };
+    for s in speaking {
+        engine.rest(s.id, heard.is_some() && place(s) != heard && !s.reads());
+    }
+}
+
+/// What the next clip needs that is not read yet for want of time, or a scene would use up that time for ever.
+fn clip_time<E: Engine>(engine: &E, waiting: &VecDeque<Waiting<E>>, voices: &Voices<E::Voice>, reader: &ClipReader) -> Duration {
+    let next = |w: &Waiting<E>| w.job.line.clips.get(w.asked).filter(|_| w.references.is_none() && !w.is_ahead() && !voices.has(&w.job.line.voice)).map(|c| c.samples.len());
+    let encoding: usize = waiting.iter().map(Waiting::encoding).sum();
+    waiting.iter().find_map(next).filter(|_| engine.free_slots() > 0).map_or(Duration::ZERO, |samples| reader.time_of(encoding + samples))
 }
 
 /// Tells a line that it will not speak. A broken engine is an error here too.
@@ -903,6 +957,7 @@ mod tests {
         fn free_slots(&self) -> usize { unreachable!() }
         fn admit(&mut self, _: &(), _: &Prompt, _: SamplerParams, _: usize) -> Result<u64, BatchError> { unreachable!() }
         fn step(&mut self, _: Duration) -> Result<Vec<(u64, StepOut)>, String> { unreachable!() }
+        fn rest(&mut self, _: u64, _: bool) { unreachable!() }
         fn drop_line(&mut self, _: u64) { (self.0)() }
     }
 

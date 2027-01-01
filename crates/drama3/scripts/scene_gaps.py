@@ -107,6 +107,8 @@ def scene_of(kind, turn, seed):
 
 served = health()
 assert served["engine"]["commit"] == a.revision and (served["slots"], served["slots_while_streaming"]) == (12, 4), served
+# A server before the field has only one mode.
+assert not served.get("slots_while_streaming_set"), "somebody set --slots-while-streaming"
 log, out = pathlib.Path(a.log), []
 for turn in range(-1, ROUNDS):  # the first turn only warms up
     for number, kind in enumerate(KINDS):

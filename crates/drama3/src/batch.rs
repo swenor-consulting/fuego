@@ -102,6 +102,8 @@ struct Line {
     /// Whether its voice is to be kept for `take_voice`, and the voice from when it is read until the first draw.
     keep: bool,
     voice: Option<Arc<Snapshot>>,
+    /// Makes no frame until it is told to go on. Its state stays in its slot, and rows that wait still run.
+    rests: bool,
 }
 
 impl Line {
@@ -112,7 +114,7 @@ impl Line {
 
     /// Whether it makes a frame in this step.
     fn speaks(&self) -> bool {
-        self.ready() && self.limit > 0
+        self.ready() && self.limit > 0 && !self.rests
     }
 }
 
@@ -540,7 +542,7 @@ impl Drama3Batch {
         let id = LineId(NEXT_ID.fetch_add(1, Ordering::Relaxed));
         let mut rows = Vec::with_capacity(prompt.rows.len() + limit);
         rows.extend(&prompt.rows);
-        self.lines[slot] = Some(Line { id, rows, done, cut: prompt.reference_rows, sampled, params, made: 0, limit, told: false, keep: false, voice: None, drawn: false, faulty: false });
+        self.lines[slot] = Some(Line { id, rows, done, cut: prompt.reference_rows, sampled, params, made: 0, limit, told: false, keep: false, voice: None, drawn: false, faulty: false, rests: false });
         id
     }
 
@@ -557,13 +559,19 @@ impl Drama3Batch {
         Ok(out)
     }
 
-    /// Makes the next frame of every line whose prompt is read; none, if all prompts need another step. A
+    /// Makes the next frame of every line whose prompt is read and that does not `rest`; none, if all prompts need another step. A
     /// line whose limit is reached gives its last `Frame` and `Cut` in the same step. `prompts` is about how
     /// long the lines that speak wait for the prompts of others, usually `PROMPT_TIME`; more of it brings new
     /// lines to speak earlier. Prompts always get on a little, voices in every second step at least, and they have
     /// all the time they need if no line speaks.
     pub fn step(&mut self, prompts: Duration) -> Result<Vec<(LineId, StepOut)>, BatchError> {
         self.guarded(|batch| batch.step_all(prompts))
+    }
+
+    /// Lets a line make no frames in the next steps, or go on. It costs the others nothing, and the line goes on with the
+    /// bytes it would have made. False if it has already left.
+    pub fn rest(&mut self, id: LineId, rests: bool) -> bool {
+        self.lines.iter_mut().flatten().find(|l| l.id == id).map(|l| l.rests = rests).is_some()
     }
 
     /// Ends a line early. False if it has already left.
