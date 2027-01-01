@@ -3,7 +3,7 @@
 
   python3 -m unittest crates/drama3/scripts/test_play_scene.py
 """
-import base64, http.server, json, os, pathlib, shlex, signal, subprocess, sys, tempfile, threading, time, unittest, wave
+import base64, http.server, json, os, pathlib, shlex, signal, socket, subprocess, sys, tempfile, threading, time, unittest, unittest.mock, wave
 
 SCRIPT = pathlib.Path(__file__).with_name("play_scene.py")
 sys.path.insert(0, str(SCRIPT.parent))
@@ -22,7 +22,7 @@ def sound(i, pcm):
 
 
 def end(i, frames=2, **more):
-    return {"line": i, "seed": 2**64 - 1 - i, **(more or {"take": take(frames, ("One", "Two")[i])})}
+    return {"line": i, "seed": 2**64 - 1 - i, **({"waited_ms": 0, "take": take(frames, ("One", "Two")[i])} if not more else more)}
 
 
 WHOLE = [sound(0, ONE), sound(0, TWO), end(0, 4), sound(1, TWO), end(1), {"done": True}]
@@ -37,6 +37,9 @@ class Answer(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         s = self.server
         s.asked = self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if s.head is not None:
+            self.close_connection = True
+            return self.wfile.write(s.head)
         self.send_response(s.status)
         if s.status != 200:
             body = json.dumps({"error": {"code": "busy", "message": "too few places"}}).encode()
@@ -52,15 +55,15 @@ class Answer(http.server.BaseHTTPRequestHandler):
                 continue
             data = x if isinstance(x, bytes) else json.dumps(x).encode() + b"\n"
             self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
-        if s.says[-1] == {"done": True} and s.ends:
-            self.wfile.write(b"0\r\n\r\n")
+        if s.says[-1] == {"done": True}:
+            self.wfile.write(s.ends)
         self.close_connection = True
 
 
 class PlayScene(unittest.TestCase):
     def setUp(self):
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Answer)
-        self.server.status, self.server.says, self.server.ends = 200, WHOLE, True
+        self.server.status, self.server.says, self.server.ends, self.server.head = 200, WHOLE, b"0\r\n\r\n", None
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -114,12 +117,61 @@ class PlayScene(unittest.TestCase):
                 (self.dir / "out.wav").unlink()
 
     def test_an_answer_without_the_end_of_its_body_is_incomplete(self):
-        self.server.ends = False
+        self.server.ends = b""
         r = self.run_script(WHOLE, "--out", self.dir / "out.wav", "--takes", self.dir / "takes.json", "--pause-ms", "0")
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("INCOMPLETE", r.stderr)
         self.assertEqual(self.written(), ONE + TWO + TWO, "what came is kept")
         self.assertEqual(len(json.loads((self.dir / "takes.json").read_text())), 2)
+
+    def test_a_break_inside_the_last_empty_chunk_loses_nothing(self):
+        for ends in (b"0", b"0\r", b"0\r\n", b"0\r\n\r"):
+            with self.subTest(ends):
+                self.server.ends = ends
+                r = self.run_script(WHOLE, "--out", self.dir / "out.wav", "--pause-ms", "0")
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                self.assertEqual(self.written(), ONE + TWO + TWO)
+                (self.dir / "out.wav").unlink()
+
+    def test_a_connection_that_breaks_before_the_first_line_is_incomplete(self):
+        status, after, chunked = b"HTTP/1.1 200 OK\r\n", b"x-fuego-play-after-ms: 250\r\n", b"Transfer-Encoding: chunked\r\n"
+        for head in (b"", b"HTTP/1.1", status, status + after[:12], status + chunked, status + chunked + after[:22], status + chunked + after[:23], status + after, status + after + chunked[:20],
+                     status + after + chunked, b"HTTP/1.1 503 Busy\r\nContent-Length: 50\r\n\r\n{",
+                     # Whole, but without chunks nobody could tell.
+                     status + after + b"\r\n" + b"".join(json.dumps(x).encode() + b"\n" for x in WHOLE)):
+            with self.subTest(head):
+                self.server.head = head
+                r = self.run_script(WHOLE, "--takes", self.dir / "takes.json")
+                self.assertEqual(r.returncode, 1)
+                self.assertRegex(r.stderr, r"^INCOMPLETE: .*; lines without an end: \[0, 1\]\n$")
+                # If only the empty line behind the headers is missing, http.client does not say so, and the files are made.
+                self.assertEqual((self.dir / "takes.json").exists(), head == status + after + chunked)
+                (self.dir / "takes.json").unlink(missing_ok=True)
+        with socket.create_server(("127.0.0.1", 0)) as s:
+            nobody = s.getsockname()[1]
+        r = self.run_script(WHOLE, "--url", f"http://127.0.0.1:{nobody}", "--takes", self.dir / "takes.json")
+        self.assertEqual(r.returncode, 1)
+        self.assertRegex(r.stderr, rf"^NO CONNECTION to http://127.0.0.1:{nobody}: .*refused\n$")
+        self.assertFalse((self.dir / "takes.json").exists())
+
+    def test_a_scene_that_is_refused_before_all_of_it_was_sent(self):
+        connection, response = unittest.mock.Mock(), unittest.mock.Mock(status=413)
+        response.read.return_value = b"too large"
+        connection.request.side_effect = BrokenPipeError("half of it")
+        connection.getresponse.return_value = response
+        with self.assertRaisesRegex(SystemExit, "^REFUSED: 413 too large$"):
+            play_scene.ask(connection, {})
+        connection.getresponse.side_effect = ConnectionResetError("no answer")
+        with self.assertRaisesRegex(play_scene.BrokenOff, "half of it"):
+            play_scene.ask(connection, {})
+
+    def test_the_player_has_the_pause_before_the_sound_that_follows(self):
+        """Here that sound never comes. If it only came late, a player without the pause would run dry."""
+        copy = shlex.join([sys.executable, "-c", "import sys; open(sys.argv[1], 'wb').write(sys.stdin.buffer.read())", str(self.dir / "played")])
+        r = self.run_script(WHOLE[:3], "--out", self.dir / "out.wav", "--play", copy, "--pause-ms", "100")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual((self.dir / "played").read_bytes(), ONE + TWO + bytes(TENTH))
+        self.assertEqual(self.written(), ONE + TWO, "a file ends with sound")
 
     def test_only_a_whole_line_gets_a_redo(self):
         """What ends line 0 with all its sound, or with other sound than the take has: the line gets an error, and no redo"""
@@ -136,7 +188,7 @@ class PlayScene(unittest.TestCase):
                 ("no text", "bad_take", sounds, {"codes": good}), ("no codes", "bad_take", sounds, {"input": "One"}), ("a field that the server refuses", "bad_take", sounds, {**take(4), "seed": 1})):
             with self.subTest(what):
                 (self.dir / "takes.json").unlink(missing_ok=True)
-                r = self.run_script([*sent, end(0, take=ended), *WHOLE[3:]], "--takes", self.dir / "takes.json")
+                r = self.run_script([*sent, end(0, waited_ms=5, take=ended), *WHOLE[3:]], "--takes", self.dir / "takes.json")
                 self.assertEqual((r.returncode, r.stderr), (1, "NOT ALL LINES ARE WHOLE: [0]\n"))
                 takes = json.loads((self.dir / "takes.json").read_text())
                 self.assertEqual([sorted(x) for x in takes], [["error", "line", "seed"], ["line", "redo", "seed"]])
@@ -154,6 +206,7 @@ class PlayScene(unittest.TestCase):
         table += [({k: v for k, v in x.items() if k != gone}, x) for x in (piece, ended, failed) for gone in x]
         table += [({**x, "line": v}, x) for x in (piece, ended, failed) for v in (-1, 1 << 64, True, 1.0, "1", None)]
         table += [({**x, "seed": v}, x) for x in (ended, failed) for v in (-1, 1 << 64, True, 1.0, "1", None)]
+        table += [({**ended, "waited_ms": v}, ended) for v in (-1, 1 << 64, True, 1.0, "1", None)] + [({**failed, "waited_ms": 1}, failed)]
         table += [({**piece, "audio": v}, piece) for v in (None, 1, [], "A", "AA!A=", "\u00e4AAA", base64.b64encode(TWO + b"\0").decode())]
         table += [({**ended, **failed}, ended), ({**ended, **piece}, ended), ({**ended, "done": True}, ended), ({**piece, "done": True}, piece)]
         table += [({**ended, "take": v}, ended) for v in (None, [], "no", 1)]

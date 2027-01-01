@@ -22,6 +22,9 @@ const LONG_ROWS: usize = 1200;
 /// Rows of a voice that leaves no room for its text in a pass beside others. It is made of line 0 too.
 const FULL_ROWS: usize = 1024;
 
+/// Frames after which a line rests.
+const REST_AT: usize = 5;
+
 /// A line as the runner makes it alone; what every batch has to repeat.
 struct Alone {
     voice: usize,
@@ -39,6 +42,18 @@ struct Alone {
 /// What a batch made of a line.
 #[derive(Default)]
 struct Made { frames: Vec<Frame>, last: Option<StepOut> }
+
+/// Whether nothing came for a line since it had so many frames, its end neither: that one brings no frame.
+fn no_event_since(frames: usize, made: &Made) -> bool {
+    made.frames.len() == frames && made.last.is_none()
+}
+
+/// The two longest lines, if both still speak after so many frames.
+fn two_that_speak(lengths: &[usize], after: usize) -> Option<[usize; 2]> {
+    let mut order: Vec<_> = (0..lengths.len()).filter(|&i| lengths[i] > after).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(lengths[i]));
+    order.first_chunk().copied()
+}
 
 struct Lines { voices: Vec<Snapshot>, lines: Vec<Alone> }
 
@@ -484,39 +499,45 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
         every && waited > 2 && wrong.is_empty(),
     );
 
-    // While a line rests, another is dropped, and a whole prompt is read in its slot. Each of them may end before that.
-    let (other, rested, gone) = (all.admit(&mut batch, 0)?, all.admit(&mut batch, 1)?, all.admit(&mut batch, 2)?);
-    let (mut ids, mut made) = (vec![(other, 0), (rested, 1), (gone, 2)], BTreeMap::new());
-    let speaks = |ids: &[(LineId, usize)]| ids.iter().any(|x| x.0 == rested);
-    while speaks(&ids) && made.get(&1).is_none_or(|m: &Made| m.frames.len() < 5) { step(&mut batch, &mut made, &mut ids)? }
-    // Only the slot of a line that still speaks is one that was in use.
-    let in_use = ids.iter().any(|x| x.0 == gone);
-    if speaks(&ids) && in_use {
+    // While a line rests, another is dropped, and a whole prompt is read in its slot. The line that rests enters first and the
+    // one that is dropped next, so that slot is the lowest free one whenever the third line ends.
+    let lengths: Vec<_> = all.lines[..MAX_LINES].iter().map(|l| l.frames.len()).collect();
+    let mut left_out = Vec::new();
+    if let Some([rests, leaves]) = two_that_speak(&lengths, REST_AT) {
+        let mut others = (0..MAX_LINES).filter(|i| ![rests, leaves].contains(i));
+        let (third, next) = (others.next().unwrap(), others.next().unwrap());
+        let (rested, gone) = (all.admit(&mut batch, rests)?, all.admit(&mut batch, leaves)?);
+        let (mut ids, mut made) = (vec![(rested, rests), (gone, leaves), (all.admit(&mut batch, third)?, third)], BTreeMap::new());
+        while ids.iter().any(|x| x.0 == rested) && made.get(&rests).is_none_or(|m: &Made| m.frames.len() < REST_AT) { step(&mut batch, &mut made, &mut ids)? }
         batch.rest(rested, true);
+        let freed = batch.slot_of(gone);
         batch.drop_line(gone);
         ids.retain(|x| x.0 != gone);
-        ids.push((whole(&mut batch, 4)?, 4));
-        let before = made[&1].frames.len();
-        while ids.len() > 1 { step(&mut batch, &mut made, &mut ids)? }
-        let none = made[&1].frames.len() == before && step(&mut batch, &mut made, &mut ids).is_ok() && made[&1].frames.len() == before;
+        let new = whole(&mut batch, next)?;
+        ids.push((new, next));
+        let (rests_in, taken) = (batch.slot_of(rested), batch.slot_of(new));
+        let before = made[&rests].frames.len();
+        while ids.iter().any(|x| x.0 != rested) { step(&mut batch, &mut made, &mut ids)? }
+        let none = no_event_since(before, &made[&rests]) && step(&mut batch, &mut made, &mut ids).is_ok() && no_event_since(before, &made[&rests]);
         batch.rest(rested, false);
         // It is alone now: each step gives a frame or its end.
         let mut woken = true;
         while !ids.is_empty() && woken {
-            let before = made[&1].frames.len();
+            let before = made[&rests].frames.len();
             step(&mut batch, &mut made, &mut ids)?;
-            woken = ids.is_empty() || made[&1].frames.len() > before;
+            woken = ids.is_empty() || made[&rests].frames.len() > before;
         }
         if !woken {
-            println!("  line 1 was to go on alone after its rest and did not");
+            println!("  line {rests} was to go on alone after its rest and did not");
             batch.drop_line(rested);
         }
-        let wrong: Vec<_> = [0, 1, 4].into_iter().filter(|i| !all.agrees(*i, &made[i])).collect();
-        verdict(&format!("5. a line that rests until all others have ended makes no frame meanwhile, and then its own bytes; wrong: {wrong:?}"), none && woken && wrong.is_empty());
+        let wrong: Vec<_> = [rests, third, next].into_iter().filter(|i| !all.agrees(*i, &made[i])).collect();
+        verdict(
+            &format!("5. line {rests} rests in slot {rests_in:?} until all others have ended, also line {next} in slot {taken:?}, which line {leaves} had left ({freed:?}); it gives no frame and no end meanwhile, and then its own bytes; wrong: {wrong:?}"),
+            none && woken && rests_in.is_some() && taken.is_some() && taken == freed && wrong.is_empty(),
+        );
     } else {
-        ids.iter().for_each(|x| { batch.drop_line(x.0); });
-        let frames = |i| made.get(&i).map_or(0, |m: &Made| m.frames.len());
-        verdict(&format!("5. line 1 rests after 5 frames while the slot of line 2 is used again; one of them ended too early, after {} and {}, so this was not checked", frames(1), frames(2)), false);
+        left_out.push(format!("a line that rests while a slot is used again, as no two lines have more than {REST_AT} frames"));
     }
 
     // While two lines speak: one line reads a voice in many steps. Then a spoiled line and a healthy one read
@@ -779,10 +800,12 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
 
     // A new line dropped while its voice is half read, and one whose voice is read and whose text is not; another line
     // takes the slot at once, while the pass goes on for a second new line.
-    let (mut good, mut wrong) = (true, Vec::new());
+    // Another one speaks all the time, or both would be read in one step.
+    let speaker = (0..MAX_LINES).filter(|i| ![2, 4, twelve[1]].contains(i)).max_by_key(|&i| all.lines[i].frames.len()).unwrap();
+    let (mut good, mut wrong) = (all.lines[speaker].frames.len() > layers + 2, Vec::new());
     for parts in [3, layers + 1] {
-        let (mut ids, mut made) = (vec![(all.admit(&mut batch, 0)?, 0)], BTreeMap::new());
-        while !made.contains_key(&0) { step(&mut batch, &mut made, &mut ids)? }
+        let (mut ids, mut made) = (vec![(all.admit(&mut batch, speaker)?, speaker)], BTreeMap::new());
+        while !made.contains_key(&speaker) { step(&mut batch, &mut made, &mut ids)? }
         let given_up = { let l = &all.lines[2]; batch.admit_new_voice(&l.prompt, l.params, l.limit)? };
         let stays = { let l = &all.lines[twelve[1]]; batch.admit_new_voice(&l.prompt, l.params, l.limit)? };
         for _ in 0..parts { step_for(&mut batch, &mut made, &mut ids, Duration::ZERO)? }
@@ -792,9 +815,38 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
         let mut kept = Vec::new();
         while !ids.is_empty() { step_keeping(&mut batch, &mut made, &mut ids, PROMPT_TIME, &mut kept)? }
         good &= kept.len() == 1 && kept[0].0 == twelve[1] && kept[0].1.same_bytes(&voices[twelve[1]]) && batch.free_slots() == MAX_LINES;
-        wrong.extend([0, 4, twelve[1]].into_iter().filter(|i| !all.agrees(*i, &made[i])));
+        wrong.extend([speaker, 4, twelve[1]].into_iter().filter(|i| !all.agrees(*i, &made[i])));
     }
     verdict(&format!("3. a new line dropped half read leaves nothing to the line that takes its slot, nor to the one read with it; wrong: {wrong:?}"), good && wrong.is_empty());
+
+    // The voice of a new line that is held waits where it is: before its pass, in the layers, in the towers. Meanwhile a line
+    // with a saved voice speaks, and one that reads a voice and is not held.
+    let (mut good, mut wrong) = (all.lines[long_line].frames.len() > layers + 20 && long_line != 2, BTreeSet::new());
+    for parts in [0, 3, layers + 1] {
+        let (mut ids, mut made) = (vec![(all.admit(&mut batch, long_line)?, long_line)], BTreeMap::new());
+        while !made.contains_key(&long_line) { step(&mut batch, &mut made, &mut ids)? }
+        let rests = { let l = &all.lines[2]; batch.admit_new_voice(&l.prompt, l.params, l.limit)? };
+        ids.push((rests, 2));
+        let mut kept = Vec::new();
+        for _ in 0..parts { step_keeping(&mut batch, &mut made, &mut ids, Duration::ZERO, &mut kept)? }
+        batch.hold_voice(rests, true);
+        for _ in 0..6 {
+            step_keeping(&mut batch, &mut made, &mut ids, PROMPT_TIME, &mut kept)?;
+            good &= batch.planned() == 0;
+        }
+        for i in [0, twelve[1]].into_iter().filter(|&i| i != long_line) {
+            let l = &all.lines[i];
+            ids.push((if i == 0 { all.admit(&mut batch, 0)? } else { batch.admit_new_voice(&l.prompt, l.params, l.limit)? }, i));
+            while !made.contains_key(&i) { step_keeping(&mut batch, &mut made, &mut ids, PROMPT_TIME, &mut kept)? }
+        }
+        // The voice beside it was read in a pass of its own.
+        good &= !made.contains_key(&2) && !kept.iter().any(|k| k.0 == 2);
+        batch.hold_voice(rests, false);
+        while !ids.is_empty() { step_keeping(&mut batch, &mut made, &mut ids, PROMPT_TIME, &mut kept)? }
+        good &= kept.iter().all(|(i, v)| v.same_bytes(&voices[*i])) && [2, twelve[1]].iter().all(|i| kept.iter().filter(|k| k.0 == *i).count() == 1) && batch.free_slots() == MAX_LINES;
+        wrong.extend(made.keys().filter(|&&i| !all.agrees(i, &made[&i])).copied());
+    }
+    verdict(&format!("3. the voice of a new line that is held is not read, wherever its pass is, and then has its own bytes, as the line and those beside it; wrong: {wrong:?}"), good && wrong.is_empty());
 
     // New lines of one voice read it once in their pass, beside lines with other voices. The first of them, which
     // the voice is read for, or a later one is dropped in the middle, and another line takes the slot at once.
@@ -956,7 +1008,7 @@ pub fn run_check(model_dir: &str, request: &str, out: &str, max_seq: usize, join
     }
     // Line 3 is always one of them: the check cuts it after its first frame.
     let absent: Vec<usize> = (0..given).filter(|&i| all.lines[i].states.is_empty()).collect();
-    let left_out: Vec<String> = without_state(&absent, STATE_AT).into_iter().collect();
+    left_out.extend(without_state(&absent, STATE_AT));
     println!("{}", last_line(&by_way_of(format!("{given} lines alone and together"), joined.then_some("joined prompt products")), &left_out));
     Ok(())
 }
@@ -1300,6 +1352,24 @@ mod tests {
                 assert!(order.len() == MAX_LINES && lines.iter().all(|i| order.contains(i)), "{lines:?} in {order:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_line_that_ends_while_it_rests_is_seen_although_it_has_all_its_frames() {
+        let made = |n: usize, last| Made { frames: vec![[0; NUM_CODEBOOKS + 1]; n], last };
+        assert!(no_event_since(5, &made(5, None)));
+        assert!(!no_event_since(5, &made(6, None)));
+        // A line of exactly five frames agrees with the one alone, so nothing else shows that its end came too early.
+        let ended = made(5, Some(StepOut::End));
+        assert!(same_as_alone(&ended.frames.clone(), StepOut::End, &[], &ended, &[]));
+        assert!(!no_event_since(5, &ended));
+    }
+
+    #[test]
+    fn a_line_rests_whichever_lines_are_short() {
+        assert_eq!(two_that_speak(&[1, 130, 106, 1, 90], REST_AT), Some([1, 2]));
+        assert_eq!(two_that_speak(&[3, 2, 6, 1, 90], REST_AT), Some([4, 2]), "the first lines are short");
+        assert_eq!(two_that_speak(&[5, 5, 90], REST_AT), None, "one that has ended leaves no slot");
     }
 
     #[test]

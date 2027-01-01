@@ -104,6 +104,8 @@ struct Line {
     voice: Option<Arc<Snapshot>>,
     /// Makes no frame until it is told to go on. Its state stays in its slot, and rows that wait still run.
     rests: bool,
+    /// Its voice is read only in a pass that reads one for a line without this. Text and frames go on.
+    voice_waits: bool,
 }
 
 impl Line {
@@ -542,7 +544,7 @@ impl Drama3Batch {
         let id = LineId(NEXT_ID.fetch_add(1, Ordering::Relaxed));
         let mut rows = Vec::with_capacity(prompt.rows.len() + limit);
         rows.extend(&prompt.rows);
-        self.lines[slot] = Some(Line { id, rows, done, cut: prompt.reference_rows, sampled, params, made: 0, limit, told: false, keep: false, voice: None, drawn: false, faulty: false, rests: false });
+        self.lines[slot] = Some(Line { id, rows, done, cut: prompt.reference_rows, sampled, params, made: 0, limit, told: false, keep: false, voice: None, drawn: false, faulty: false, rests: false, voice_waits: false });
         id
     }
 
@@ -568,10 +570,16 @@ impl Drama3Batch {
         self.guarded(|batch| batch.step_all(prompts))
     }
 
-    /// Lets a line make no frames in the next steps, or go on. It costs the others nothing, and the line goes on with the
-    /// bytes it would have made. False if it has already left.
+    /// Lets a line make no frames in the next steps, or go on. It costs the others nothing, and the line
+    /// goes on with the bytes it would have made. False if it has already left.
     pub fn rest(&mut self, id: LineId, rests: bool) -> bool {
         self.lines.iter_mut().flatten().find(|l| l.id == id).map(|l| l.rests = rests).is_some()
+    }
+
+    /// Lets the voice of a line wait in the next steps if it is not read yet, or go on. If another line needs a voice
+    /// meanwhile, what was read of this one is lost, see `give_up_voices`. False if the line has already left.
+    pub fn hold_voice(&mut self, id: LineId, waits: bool) -> bool {
+        self.lines.iter_mut().flatten().find(|l| l.id == id).map(|l| l.voice_waits = waits).is_some()
     }
 
     /// Ends a line early. False if it has already left.
@@ -607,7 +615,8 @@ impl Drama3Batch {
         })?.map_err(BatchError::Capacity)
     }
 
-    fn slot_of(&self, id: LineId) -> Option<usize> {
+    /// None once it has left.
+    pub fn slot_of(&self, id: LineId) -> Option<usize> {
         self.lines.iter().position(|l| l.as_ref().is_some_and(|l| l.id == id))
     }
 
@@ -629,12 +638,17 @@ impl Drama3Batch {
             }
             prompts.pass.take_if(|pass| pass.pieces.iter().all(|p| p.gone));
         }
+        self.clear_slot(slot, line.rows.len());
+    }
+
+    /// Nothing of the first `rows` of a line stays in its slot.
+    fn clear_slot(&self, slot: usize, rows: usize) {
         let r = &self.runner;
         clear(at(&self.linear, slot * r.linear_state.bytes), r.linear_state.bytes);
         clear(at(&self.conv, slot * r.conv_state.bytes), r.conv_state.bytes);
         clear(at(&self.hidden, slot * H * 2), H * 2);
         for cache in 0..r.caches() {
-            clear(at(&self.kv, slot * r.kv.bytes + cache * r.max_seq * KV_ROW), line.rows.len() * KV_ROW);
+            clear(at(&self.kv, slot * r.kv.bytes + cache * r.max_seq * KV_ROW), rows * KV_ROW);
         }
     }
 
@@ -715,14 +729,19 @@ impl Drama3Batch {
         self.planned = 0;
         // The next part of a voice that got none in the last step. The texts leave it the time, and wait if there is
         // no more; then it is their turn again.
+        self.give_up_voices();
         let voices = &self.prompts[VOICES];
-        let due = voices.pass.as_ref().filter(|_| voices.waited).map(|pass| pass.cost(self.runner.layers.len()));
+        let all_rest = self.lines.iter().flatten().all(|l| l.done >= l.cut || l.voice_waits);
+        let due = voices.pass.as_ref().filter(|_| voices.waited && !all_rest).map(|pass| pass.cost(self.runner.layers.len()));
         for kind in [TEXTS, VOICES] {
             // A line that has just read its text speaks before others read their voices.
             if !spoke && speaks(self) {
                 left = 0;
             }
-            let wanted = |_: usize, l: &Line| (l.done < l.cut) == (kind == VOICES);
+            if kind == VOICES && all_rest {
+                continue;
+            }
+            let wanted = |_: usize, l: &Line| if l.done < l.cut { kind == VOICES && !l.voice_waits } else { kind == TEXTS };
             // With nobody to wait for it, one long pass: it ends in this step.
             let (voices, room) = if speaks(self) { (VOICES_AT_ONCE, CHUNK) } else { (MAX_LINES, ROOM) };
             if self.prompts[kind].pass.is_some() || self.begin_prompts(kind, if kind == VOICES { voices } else { MAX_LINES }, room, &wanted) {
@@ -738,6 +757,26 @@ impl Drama3Batch {
             }
         }
         Ok(faults)
+    }
+
+    /// Gives up the pass of voices if one in it is read only for lines whose voice waits while another line needs one: that one
+    /// gets a pass without them. What was read of all voices of the pass is lost, and is read again from the first row.
+    fn give_up_voices(&mut self) {
+        let reads = |l: &Line| l.done < l.cut && !l.voice_waits;
+        let in_use = |slot: &usize| self.lines[*slot].as_ref().is_some_and(reads);
+        let Some(pass) = &self.prompts[VOICES].pass else { return };
+        if !self.lines.iter().flatten().any(reads) || pass.pieces.iter().filter(|p| !p.gone).all(|p| p.lines().iter().any(in_use)) {
+            return;
+        }
+        let pass = self.prompts[VOICES].pass.take().unwrap();
+        self.prompts[VOICES].waited = false;
+        for slot in pass.pieces.iter().filter(|p| !p.gone).flat_map(Piece::lines) {
+            // The states of the layers that were read have gone on.
+            let line = self.lines[slot].as_mut().unwrap();
+            line.done = 0;
+            let rows = line.rows.len();
+            self.clear_slot(slot, rows);
+        }
     }
 
     /// Runs parts of the pass while their `cost` is `left`, in microseconds; the first in any case if it `must`.

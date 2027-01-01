@@ -23,6 +23,8 @@ struct Seen { encoded: usize, voices: usize, dropped: usize, most: usize, admitt
     rounds: Vec<Vec<(i32, bool, bool)>>,
     /// No line makes the frame at which it would be cut.
     hold_cuts: bool,
+    /// How many voices had been read when each line got a place.
+    voices_at: Vec<usize>,
     /// The text of each line that got a place, and how many had one then.
     entered: Vec<(i32, usize)>,
     /// Clips that the encoder has begun.
@@ -31,16 +33,20 @@ struct Seen { encoded: usize, voices: usize, dropped: usize, most: usize, admitt
     admitted_at: Vec<Instant>,
     /// The states of voices that were ever given to the server.
     states: Vec<Weak<i32>>,
+    /// The most of them that were in memory at once.
+    most_states: usize,
     /// The engine makes this many steps in all, and whether it stands at the next one now.
-    stop_at: Option<usize>, stands: bool }
+    stop_at: Option<usize>, stands: bool,
+    /// The voices in the order in which they were read.
+    new_voices: Vec<i32> }
 
-struct Talker { id: u64, voice: i32, text: i32, kind: i32, limit: usize, made: usize, long: bool, odd: Option<&'static str>, reading: usize, new_voice: bool, keeps: bool, since: usize, rests: bool }
+struct Talker { id: u64, voice: i32, text: i32, kind: i32, limit: usize, made: usize, long: bool, odd: Option<&'static str>, reading: usize, new_voice: bool, keeps: bool, since: usize, rests: bool, voice_waits: bool }
 
 /// A voice is read in one step, unless a test holds it.
 struct Fake { slots: usize, next: u64, lines: Vec<Talker>, seen: Arc<Mutex<Seen>>, steps: usize, voices: Vec<HalfRead>, kept: Vec<(u64, i32)> }
 
 /// A voice that has a slot until it is dropped.
-struct HalfRead { id: u64, voice: i32, read: bool }
+struct HalfRead { id: u64, voice: i32, read: bool, waits: bool }
 
 /// A step takes this long, so that lines do not grow much while a test looks. No result depends on it.
 const STEP: Duration = Duration::from_millis(2);
@@ -64,7 +70,9 @@ impl Fake {
 
     fn state(&self, voice: i32) -> Arc<i32> {
         let state = Arc::new(voice);
-        self.seen.lock().unwrap().states.push(Arc::downgrade(&state));
+        let mut seen = self.seen.lock().unwrap();
+        seen.states.push(Arc::downgrade(&state));
+        seen.most_states = seen.most_states.max(seen.states.iter().filter(|s| s.strong_count() > 0).count());
         state
     }
 
@@ -84,7 +92,7 @@ impl Engine for Fake {
         assert!(self.free_slots() > 0);
         self.next += 1;
         let voice = prompt.rows[..prompt.reference_rows].iter().map(|r| r[1]).max().unwrap();
-        self.voices.push(HalfRead { id: self.next, voice, read: false });
+        self.voices.push(HalfRead { id: self.next, voice, read: false, waits: false });
         self.saw_voice(prompt);
         Ok(self.next)
     }
@@ -143,10 +151,12 @@ impl Engine for Fake {
         }
         assert!(self.free_slots() > 0);
         self.next += 1;
-        self.lines.push(Talker { id: self.next, voice: **voice, text: mark(text), kind: ["big", "deaf", "crash"].iter().position(|w| text.contains(w)).map_or(0, |at| at as i32 + 1), limit, made: 0, long: text.contains("long"), odd, reading: 3, new_voice: false, keeps: false, since: self.steps, rests: false });
+        self.lines.push(Talker { id: self.next, voice: **voice, text: mark(text), kind: ["big", "deaf", "crash"].iter().position(|w| text.contains(w)).map_or(0, |at| at as i32 + 1), limit, made: 0, long: text.contains("long"), odd, reading: 3, new_voice: false, keeps: false, since: self.steps, rests: false, voice_waits: false });
         let mut seen = self.seen.lock().unwrap();
         seen.most = seen.most.max(self.lines.len());
         seen.admitted.push(self.steps);
+        let read = seen.states.len();
+        seen.voices_at.push(read);
         seen.entered.push((mark(text), self.lines.len()));
         seen.admitted_at.push(Instant::now());
         Ok(self.next)
@@ -167,8 +177,8 @@ impl Engine for Fake {
         };
         self.steps += 1;
         let mut out = Vec::new();
-        for v in self.voices.iter_mut().filter(|_| !hold_voices) {
-            v.read = true;
+        for v in self.voices.iter_mut().filter(|v| !hold_voices && !v.waits) {
+            if !std::mem::replace(&mut v.read, true) { self.seen.lock().unwrap().new_voices.push(v.voice) }
             out.push((v.id, if v.voice == 66 { StepOut::Fault } else { StepOut::VoiceRead }));
         }
         self.voices.retain(|v| v.voice != 66 || !v.read);
@@ -179,8 +189,11 @@ impl Engine for Fake {
         for l in &mut self.lines {
             if l.new_voice {
                 // One voice in a step, for all who share it.
-                if !hold_voices && *read.get_or_insert(l.voice) == l.voice {
+                if !hold_voices && !l.voice_waits && *read.get_or_insert(l.voice) == l.voice {
                     l.new_voice = false;
+                    let mut seen = self.seen.lock().unwrap();
+                    if seen.new_voices.last() != Some(&l.voice) { seen.new_voices.push(l.voice) }
+                    drop(seen);
                     // For voice 77 the engine has no memory to keep it.
                     l.keeps = !matches!(l.voice, 66 | 77);
                     if l.voice == 66 { out.push((l.id, StepOut::Fault)) }
@@ -233,6 +246,11 @@ impl Engine for Fake {
 
     fn rest(&mut self, id: u64, rests: bool) {
         self.lines.iter_mut().filter(|l| l.id == id).for_each(|l| l.rests = rests);
+    }
+
+    fn hold_voice(&mut self, id: u64, waits: bool) {
+        self.lines.iter_mut().filter(|l| l.id == id).for_each(|l| l.voice_waits = waits);
+        self.voices.iter_mut().filter(|v| v.id == id).for_each(|v| v.waits = waits);
     }
 
     fn drop_line(&mut self, id: u64) {
@@ -350,6 +368,12 @@ impl Host {
     }
 
     /// The voices that are being read stay half read, while the engine goes on.
+    /// This many more clips are read, and then none until `hold_clips(false)`.
+    fn let_clips_through(&self, n: usize) {
+        let mut seen = self.seen.lock().unwrap();
+        seen.hold = Some(seen.encoded + n);
+    }
+
     fn hold_voices(&self, hold: bool) {
         self.seen.lock().unwrap().hold_voices = hold;
     }
@@ -438,14 +462,21 @@ const KEEP: Duration = Duration::from_secs(VOICE_MINUTES as u64 * 60);
 /// What a test may change: the waits of the engine, how long a sound takes, whether the clock stands, and the lines beside a stream.
 struct Times { waits: Waits, sound: Duration, held: bool, beside_streams: Option<usize> }
 
-const USUAL: Times = Times { waits: worker::WAITS, sound: Duration::ZERO, held: false, beside_streams: None };
+/// Most tests are about other things, and who listens in them has next to nothing in advance. So voices for somebody new need
+/// no more of it than others, except with `LISTENS`.
+const WAITS: Waits = Waits { spared: Duration::ZERO, per_step: Duration::MAX, ..worker::WAITS };
+
+const USUAL: Times = Times { waits: WAITS, sound: Duration::ZERO, held: false, beside_streams: None };
 
 /// The clock of the server stands until the test moves it with `passes`. Its limits are the real ones.
-const HELD: Times = Times { waits: Waits { ask: ask_by_the_clock, ..worker::WAITS }, held: true, ..USUAL };
+const HELD: Times = Times { waits: Waits { ask: ask_by_the_clock, ..WAITS }, held: true, ..USUAL };
+
+/// The same with all limits as they are.
+const LISTENS: Times = Times { waits: Waits { ask: ask_by_the_clock, ..worker::WAITS }, ..HELD };
 
 /// The wait for the clips of others has no end of its own here. So a line that starts while clips are held did not
 /// wait for them, however slow the machine is, and one that waits wrongly never starts.
-const GATHERS: Times = Times { waits: Waits { gather: FOR_EVER, ..worker::WAITS }, ..USUAL };
+const GATHERS: Times = Times { waits: Waits { gather: FOR_EVER, ..WAITS }, ..USUAL };
 
 /// Waits until the server's clock shows the end.
 fn ask_by_the_clock(asks: &mpsc::Receiver<Ask>, end: Instant) -> Result<Ask, mpsc::RecvTimeoutError> {
@@ -866,7 +897,7 @@ fn a_line_that_ends_by_itself_is_not_counted_as_left() {
 
 #[test]
 fn a_line_whose_sound_cannot_be_made_is_not_counted_as_left() {
-    let h = host_timed(4, 4, Times { waits: Waits { first_sound: Duration::ZERO, ..worker::WAITS }, ..USUAL });
+    let h = host_timed(4, 4, Times { waits: Waits { first_sound: Duration::ZERO, ..WAITS }, ..USUAL });
     assert_eq!(post(&h, line("Hello.", 20)).status, 200);
     // With a saved voice: three steps for the prompt and one frame. While the engine makes the next one, the sound of the
     // first fails, and the request ends with that error.
@@ -1095,9 +1126,24 @@ fn a_scene_as_a_stream_has_the_lines_that_the_other_answers_have() {
     for (i, (sound, end)) in told(&stream, 3).into_iter().enumerate() {
         let line = &whole["lines"][i];
         assert_eq!(sound, base64::decode(line["audio"].as_str().unwrap()).unwrap()[44..], "line {i}");
-        assert_eq!(end, json!({"line": i, "seed": line["seed"], "take": line["take"]}));
+        assert!(end["waited_ms"].is_u64());
+        assert_eq!(end, json!({"line": i, "seed": line["seed"], "waited_ms": end["waited_ms"], "take": line["take"]}));
     }
     assert_eq!(stream.body.windows(7).filter(|w| w == b"\"audio\"").count(), 3 * 5, "each of the first frames is a piece");
+}
+
+#[test]
+fn a_streamed_scene_answers_at_once_and_says_at_the_end_how_long_it_waited() {
+    let h = host_timed(4, 4, HELD);
+    h.hold_clips(true);
+    let mut scene = open_scene(&h, &scene_of(&[30], "One"));
+    assert!(read_head(&mut scene).starts_with("HTTP/1.1 200"), "the head comes while it waits");
+    until("it waits", || counts(&h) == (0, 1));
+    h.passes(Duration::from_millis(3000));
+    h.hold_clips(false);
+    let mut body = String::new();
+    scene.read_to_string(&mut body).unwrap();
+    assert!(body.contains("\"waited_ms\":3000,") || body.contains("\"waited_ms\":3000}"), "{body}");
 }
 
 #[test]
@@ -1619,6 +1665,446 @@ fn a_new_voice_waits_while_a_stream_has_nothing_to_spare() {
     assert_eq!(h.seen.lock().unwrap().most, 1, "the stream has ended first");
 }
 
+/// Moves the clock until whoever hears one big frame could lose only `left` more than `RESERVE`. The clock stood since that
+/// frame was made.
+fn leaves_to_spare(h: &Host, left: Duration) {
+    h.some_steps();
+    h.passes(Duration::from_secs(1) * BIG_FRAME as u32 / SAMPLE_RATE - left);
+    h.some_steps();
+}
+
+#[test]
+fn voices_for_somebody_new_are_read_only_while_who_listens_has_much_in_advance() {
+    let ms = Duration::from_millis;
+    // Its clip is being read, its voice has a slot, or its text comes with it.
+    for (what, beside, in_slot) in [("clip", 1, false), ("voice", 1, true), ("with its text", 2, true)] {
+        let h = host_timed(8, 8, Times { beside_streams: Some(beside), ..LISTENS });
+        assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+        h.hold_cuts(true);
+        h.hold_clips(!in_slot);
+        h.hold_voices(in_slot);
+        let listens = open(h.at, "application/json", with(streamed("a long big one", 20), json!({"max_new_tokens": 2})).to_string().as_bytes());
+        until("it is heard", || h.seen.lock().unwrap().sounded.iter().any(|c| c[1] == mark("a long big one") as u16));
+        leaves_to_spare(&h, ms(1200));
+        let new = open(h.at, "application/json", with(streamed("a new one", 32), json!({"max_new_tokens": 9})).to_string().as_bytes());
+        until("its voice is on the way", || { let seen = h.seen.lock().unwrap(); if in_slot { seen.voices == 2 } else { seen.begun == 2 } });
+        // A second one: a voice that is the only one is not held back.
+        let other = open(h.at, "application/json", with(streamed("another one", 33), json!({"max_new_tokens": 9})).to_string().as_bytes());
+        until("both are there", || { let (speak, wait) = counts(&h); speak + wait == 3 });
+        h.passes(ms(900));
+        h.some_steps();
+        h.hold_clips(false);
+        h.hold_voices(false);
+        h.some_steps();
+        h.some_steps();
+        assert!(!sounds(&h, 32) && !sounds(&h, 33) && h.seen.lock().unwrap().states.len() == 1, "{what}: nobody hears it yet");
+        // Nobody listens any more.
+        drop(listens);
+        h.hold_cuts(false);
+        for new in [new, other] {
+            assert_eq!(read(new).status, 200, "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_voice_that_is_the_only_one_to_be_read_is_not_held_back_unless_a_streamed_scene_needs_it() {
+    let ms = Duration::from_millis;
+    let h = host_timed(8, 8, Times { waits: Waits { voices_first: ms(100), ..LISTENS.waits }, beside_streams: Some(2), ..LISTENS });
+    let _listens = one_listens(&h, None);
+    leaves_to_spare(&h, ms(300));
+    // The clock stands, so nothing is read here because it was held back for long.
+    for (read_before, new) in [(1, streamed("a new one", 32)), (2, line("a file", 33))] {
+        let new = open(h.at, "application/json", new.to_string().as_bytes());
+        until("its voice is read at once", || states(&h) == read_before + 1);
+        assert_eq!(read(new).status, 200);
+        until("only the one who listens is left", || counts(&h) == (1, 0));
+    }
+    let scene = open_scene(&h, &with(scene_of(&[34], "One"), json!({"max_new_tokens": 9})));
+    until("it waits", || counts(&h) == (1, 1));
+    h.some_steps();
+    h.some_steps();
+    assert_eq!((counts(&h), states(&h)), ((1, 1), 3), "the voice of a scene is held back");
+    h.passes(ms(100));
+    until("its voice is read", || states(&h) == 4);
+    h.hold_cuts(false);
+    assert_eq!(told(&read(scene), 1).len(), 1);
+}
+
+#[test]
+fn a_line_for_somebody_new_speaks_once_its_voice_is_read_however_little_others_have() {
+    let ms = Duration::from_millis;
+    let h = host_timed(8, 8, Times { beside_streams: Some(2), ..LISTENS });
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    h.hold_cuts(true);
+    let _listens = open(h.at, "application/json", with(streamed("a long big one", 20), json!({"max_new_tokens": 2})).to_string().as_bytes());
+    until("it is heard", || h.seen.lock().unwrap().sounded.iter().any(|c| c[1] == mark("a long big one") as u16));
+    leaves_to_spare(&h, ms(1200));
+    h.hold_voices(true);
+    let new = open(h.at, "application/json", with(streamed("a new one", 32), json!({"max_new_tokens": 9})).to_string().as_bytes());
+    until("its voice has a slot", || h.seen.lock().unwrap().voices == 2);
+    // A single voice would not be held back. This one's clip is not read before the end.
+    h.hold_clips(true);
+    let _more = open(h.at, "application/json", streamed("one more", 33).to_string().as_bytes());
+    until("one more waits", || {
+        let (speak, wait) = counts(&h);
+        speak + wait == 3
+    });
+    h.let_steps(0);
+    h.until_the_engine_stands();
+    h.hold_voices(false);
+    // The step that stands now reads the voice. The line's text takes three more.
+    h.let_steps(1);
+    h.until_the_engine_stands();
+    assert!(!sounds(&h, 32), "it has not spoken yet");
+    h.passes(ms(900));
+    h.let_all_steps();
+    until("it speaks", || sounds(&h, 32));
+    h.hold_clips(false);
+    h.hold_cuts(false);
+    assert_eq!(read(new).status, 200);
+}
+
+/// A stream is heard that has much in advance, and its voice 20 is saved.
+fn one_listens(h: &Host, scene: Option<serde_json::Value>) -> TcpStream {
+    let few = json!({"max_new_tokens": 2});
+    h.hold_cuts(true);
+    let listens = match scene {
+        Some(scene) => open_scene(h, &with(scene, few)),
+        None => open(h.at, "application/json", with(streamed("a long big one", 20), few).to_string().as_bytes()),
+    };
+    until("it is heard", || h.seen.lock().unwrap().sounded.iter().any(|c| c[1] == mark("a long big one") as u16));
+    listens
+}
+
+fn states(h: &Host) -> usize {
+    h.seen.lock().unwrap().states.len()
+}
+
+/// One that speaks beside the one who listens, in the last of two slots. What comes meanwhile is there together once it has
+/// gone: a voice that is the only one to be read is not held back.
+fn takes_the_last_slot(h: &Host) -> TcpStream {
+    let other = open(h.at, "application/json", with(line("a long other", 20), json!({"max_new_tokens": 30})).to_string().as_bytes());
+    until("no slot is free", || counts(h) == (2, 0));
+    other
+}
+
+#[test]
+fn the_time_in_which_no_slot_was_free_does_not_bring_a_voice_forward() {
+    let ms = Duration::from_millis;
+    let h = host_timed(2, 8, Times { beside_streams: Some(2), ..LISTENS });
+    let listens = one_listens(&h, None);
+    let other = takes_the_last_slot(&h);
+    leaves_to_spare(&h, ms(6300));
+    let new = [32, 33].map(|voice| open(h.at, "application/json", with(streamed("a new one", voice), json!({"max_new_tokens": 9})).to_string().as_bytes()));
+    until("they wait", || counts(&h) == (2, 2));
+    h.passes(ms(6000));
+    drop(other);
+    until("a slot is free", || counts(&h).0 == 1);
+    h.some_steps();
+    h.some_steps();
+    assert_eq!(states(&h), 1, "they were sent 6 s ago, but could not have begun");
+    drop(listens);
+    h.hold_cuts(false);
+    new.into_iter().for_each(|n| assert_eq!(read(n).status, 200));
+}
+
+#[test]
+fn of_requests_that_were_held_back_for_long_a_stream_gets_its_voice_before_an_older_file() {
+    let ms = Duration::from_millis;
+    let h = host_timed(2, 8, Times { waits: Waits { voices_first: ms(100), held_back: ms(100), ..LISTENS.waits }, beside_streams: Some(2), ..LISTENS });
+    let _listens = one_listens(&h, None);
+    let other = takes_the_last_slot(&h);
+    leaves_to_spare(&h, ms(300));
+    let file = open(h.at, "application/json", line("a file", 33).to_string().as_bytes());
+    until("the file waits", || counts(&h) == (2, 1));
+    let new = open(h.at, "application/json", streamed("a new one", 32).to_string().as_bytes());
+    until("both wait", || counts(&h) == (2, 2));
+    drop(other);
+    until("a slot is free", || counts(&h) == (1, 2));
+    h.some_steps();
+    assert_eq!(states(&h), 1, "what is there is for the one who listens");
+    h.passes(ms(100));
+    until("the file has its voice too", || states(&h) == 3);
+    assert_eq!(h.seen.lock().unwrap().new_voices, [20, 32, 33]);
+    h.hold_cuts(false);
+    assert_eq!((read(new).status, read(file).status), (200, 200));
+}
+
+#[test]
+fn a_file_that_is_held_back_keeps_no_stream_with_a_saved_voice_out_and_ends_beside_who_listens() {
+    let ms = Duration::from_millis;
+    let h = host_timed(2, 8, Times { waits: Waits { overtaken: ms(50), voices_first: ms(150), held_back: ms(150), ..LISTENS.waits }, beside_streams: Some(2), ..LISTENS });
+    let _listens = one_listens(&h, None);
+    let other = takes_the_last_slot(&h);
+    leaves_to_spare(&h, ms(300));
+    let files = [33, 34].map(|voice| open(h.at, "application/json", line("a file", voice).to_string().as_bytes()));
+    until("the files wait", || counts(&h) == (2, 2));
+    drop(other);
+    until("a slot is free", || counts(&h) == (1, 2));
+    h.some_steps();
+    h.passes(ms(100));
+    assert_eq!(post(&h, streamed("a short one", 20)).status, 200, "it takes the last place as usual");
+    assert_eq!(states(&h), 1, "no file has begun");
+    h.passes(ms(50));
+    files.into_iter().for_each(|file| assert_eq!(read(file).status, 200));
+    until("only the one who listens is left", || counts(&h) == (1, 0));
+}
+
+#[test]
+fn a_scene_whose_first_voice_was_held_back_for_long_waits_for_no_other() {
+    let ms = Duration::from_millis;
+    let h = host_timed(8, 8, Times { waits: Waits { voices_first: ms(100), held_back: ms(100), ..LISTENS.waits }, beside_streams: Some(3), ..LISTENS });
+    // By the server's clock a clip takes 100 ms to read, so those of the scene are not read at once.
+    h.hold_clips(true);
+    let first = open(h.at, "application/json", line("Hello.", 20).to_string().as_bytes());
+    until("its clip is being read", || h.seen.lock().unwrap().begun == 1);
+    h.passes(ms(100));
+    h.hold_clips(false);
+    assert_eq!(read(first).status, 200);
+    let _listens = one_listens(&h, None);
+    leaves_to_spare(&h, ms(300));
+    let scene = open_scene(&h, &with(scene_of(&[32, 33], "One"), json!({"max_new_tokens": 9})));
+    until("it waits", || counts(&h) == (1, 2));
+    h.some_steps();
+    h.passes(ms(100));
+    until("it speaks, and the clock stands", || sounds(&h, 32));
+    h.hold_cuts(false);
+    assert_eq!(told(&read(scene), 2).len(), 2);
+}
+
+#[test]
+fn a_scene_waits_longer_for_its_voices_than_others_whose_voice_is_held_back() {
+    let ms = Duration::from_millis;
+    // The voice of its first line is new, or only that of the second.
+    for voices in [[32, 33], [20, 33]] {
+        let h = host_timed(8, 8, Times { waits: Waits { voices_first: ms(200), held_back: ms(100), ..LISTENS.waits }, beside_streams: Some(3), ..LISTENS });
+        // By the server's clock a clip takes 100 ms to read, so those of the scene are not read at once.
+        h.hold_clips(true);
+        let first = open(h.at, "application/json", line("Hello.", 20).to_string().as_bytes());
+        until("its clip is being read", || h.seen.lock().unwrap().begun == 1);
+        h.passes(ms(100));
+        h.hold_clips(false);
+        assert_eq!(read(first).status, 200);
+        let _listens = one_listens(&h, None);
+        leaves_to_spare(&h, ms(400));
+        let scene = open_scene(&h, &with(scene_of(&voices, "One"), json!({"max_new_tokens": 9})));
+        until("it waits", || counts(&h) == (1, 2));
+        h.some_steps();
+        h.passes(ms(100));
+        h.some_steps();
+        assert_eq!((counts(&h), states(&h)), ((1, 2), 1), "{voices:?}: it cannot begin yet, so no voice is read for it");
+        h.passes(ms(100));
+        until("it begins", || counts(&h).0 > 1);
+        h.hold_cuts(false);
+        assert_eq!(told(&read(scene), 2).len(), 2);
+    }
+}
+
+#[test]
+fn a_scene_begins_with_the_voices_of_its_first_six_lines_if_no_time_is_left_for_more() {
+    let ms = Duration::from_millis;
+    for read_before in [5, 6] {
+        let h = host_timed(12, 24, Times { beside_streams: Some(3), ..LISTENS });
+        assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+        let listens = one_listens(&h, None);
+        leaves_to_spare(&h, ms(1200));
+        h.let_clips_through(read_before);
+        let few = json!({"max_new_tokens": 9});
+        let scene = open_scene(&h, &with(scene_of(&[30, 31, 32, 33, 34, 35, 36], "One"), few));
+        until("the first voices are read", || states(&h) == 1 + read_before);
+        h.some_steps();
+        assert!(voices_before(&h, "One").is_none(), "there is time for the others");
+        h.passes(ms(900));
+        h.hold_clips(false);
+        if read_before == 6 {
+            until("it begins", || voices_before(&h, "One") == Some(7));
+            // Not more than the line that is played next needs is read for it from now on.
+            assert_eq!(states(&h), 7);
+        } else {
+            h.some_steps();
+            h.some_steps();
+            assert!(voices_before(&h, "One").is_none(), "a voice of its first lines is not read yet");
+        }
+        drop(listens);
+        h.hold_cuts(false);
+        assert_eq!(told(&read(scene), 7).len(), 7);
+    }
+}
+
+#[test]
+fn a_scene_that_is_heard_takes_nothing_from_others_for_a_line_that_comes_much_later() {
+    // The new voice is that of the fourth line, or of the next one.
+    for (alone, voices) in [(false, &[20, 20, 20, 31][..]), (true, &[20, 20, 20, 31]), (false, &[20, 31])] {
+        let h = host_timed(8, 8, Times { beside_streams: Some(5), ..LISTENS });
+        assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+        h.hold_voices(true);
+        // Nobody speaks when it comes, so it does not wait for its voice.
+        let scene = one_listens(&h, Some(scene_of(voices, "a long big one")));
+        let other = (!alone).then(|| open(h.at, "application/json", with(streamed("an other big one", 20), json!({"max_new_tokens": 2})).to_string().as_bytes()));
+        until("the other is heard", || alone || h.seen.lock().unwrap().sounded.iter().any(|c| c[1] == mark("an other big one") as u16));
+        leaves_to_spare(&h, Duration::from_millis(300));
+        h.hold_voices(false);
+        if alone || voices.len() == 2 {
+            until("nobody else listens, or it is needed soon", || states(&h) == 2);
+        } else {
+            h.some_steps();
+            h.some_steps();
+            assert_eq!(states(&h), 1, "its voice has time");
+        }
+        h.hold_cuts(false);
+        assert_eq!(told(&read(scene), voices.len()).len(), voices.len());
+        // It is cut at its limit, so its connection breaks off, and what came of it can end anywhere.
+        drop(other);
+    }
+}
+
+#[test]
+fn a_voice_that_was_stopped_in_the_last_slot_is_read_when_the_time_of_another_has_come() {
+    let ms = Duration::from_millis;
+    let h = host_timed(2, 8, Times { waits: Waits { held_back: ms(500), ..LISTENS.waits }, beside_streams: Some(1), ..LISTENS });
+    // By the server's clock half a second of clip takes 100 ms to read.
+    h.hold_clips(true);
+    let first = open(h.at, "application/json", line("Hello.", 20).to_string().as_bytes());
+    until("its clip is being read", || h.seen.lock().unwrap().begun == 1);
+    h.passes(ms(100));
+    h.hold_clips(false);
+    assert_eq!(read(first).status, 200);
+    let listens = one_listens(&h, None);
+    leaves_to_spare(&h, ms(700));
+    h.hold_clips(true);
+    h.hold_voices(true);
+    let file = open(h.at, "application/json", line("a file", 33).to_string().as_bytes());
+    until("its clip is being read too", || h.seen.lock().unwrap().begun == 2);
+    // There is a slot, but not the time for this clip.
+    let long = with(streamed("a new one", 32), json!({"references": [reference(&clip_at(32, 2.0, 44_100))]}));
+    let stream = open(h.at, "application/json", long.to_string().as_bytes());
+    until("both wait", || counts(&h) == (1, 2));
+    h.some_steps();
+    h.hold_clips(false);
+    until("the voice of the file has the last slot", || h.seen.lock().unwrap().voices == 2);
+    h.passes(ms(400));
+    h.some_steps();
+    h.hold_voices(false);
+    h.some_steps();
+    assert_eq!(states(&h), 1, "what is there is for the one who listens");
+    // Now the stream was held back for long, and it comes first. But it needs the slot.
+    h.passes(ms(100));
+    until("the voice of the file is read", || states(&h) == 2);
+    drop(listens);
+    h.hold_cuts(false);
+    assert_eq!((read(file).status, read(stream).status), (200, 200));
+}
+
+#[test]
+fn voices_that_are_held_back_leave_room_for_one_that_a_listener_needs() {
+    let ms = Duration::from_millis;
+    let h = host_timed(12, 24, Times { beside_streams: Some(1), ..LISTENS });
+    for voice in [20, 21] {
+        assert_eq!(post(&h, line("Hello.", voice)).status, 200);
+    }
+    let scene = one_listens(&h, Some(scene_of(&[20, 21], "a long big one")));
+    leaves_to_spare(&h, ms(1200));
+    h.hold_voices(true);
+    let new: Vec<_> = (32..36).map(|voice| open(h.at, "application/json", streamed("a new one", voice).to_string().as_bytes())).collect();
+    until("as many as are read together have slots", || h.seen.lock().unwrap().voices == 2 + 4);
+    h.passes(ms(900));
+    assert_eq!(delete(&h, json!([reference(&clip_at(21, 0.5, 44_100))])).status, 200);
+    h.hold_voices(false);
+    until("the voice of the next line of the scene is read again", || states(&h) == 3);
+    h.some_steps();
+    assert_eq!(states(&h), 3, "and none of the others");
+    h.hold_cuts(false);
+    assert_eq!(told(&read(scene), 2).len(), 2);
+    new.into_iter().for_each(|n| assert_eq!(read(n).status, 200));
+}
+
+#[test]
+fn a_voice_that_a_listener_needs_too_is_read_although_somebody_new_asked_first() {
+    let h = host_timed(8, 8, Times { waits: Waits { voices_first: Duration::from_millis(100), held_back: Duration::from_millis(100), ..LISTENS.waits }, beside_streams: Some(2), ..LISTENS });
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    h.hold_voices(true);
+    h.hold_cuts(true);
+    let new = open(h.at, "application/json", streamed("a new one", 32).to_string().as_bytes());
+    until("its voice has a slot", || h.seen.lock().unwrap().voices == 2);
+    let scene = open_scene(&h, &with(scene_of(&[20, 32], "a long big one"), json!({"max_new_tokens": 2})));
+    until("the scene waits for that voice", || counts(&h) == (1, 2));
+    h.some_steps();
+    h.passes(Duration::from_millis(100));
+    until("it has waited long enough and is heard", || h.seen.lock().unwrap().sounded.iter().any(|c| c[1] == mark("a long big one") as u16));
+    leaves_to_spare(&h, Duration::from_millis(300));
+    h.hold_voices(false);
+    until("it is read", || sounds(&h, 32));
+    h.hold_cuts(false);
+    assert_eq!((told(&read(scene), 2).len(), read(new).status), (2, 200));
+}
+
+#[test]
+fn later_lines_of_a_scene_alone_rest_until_somebody_new_can_have_a_voice() {
+    let h = host_timed(12, 24, LISTENS);
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    let scene = one_listens(&h, Some(scene_of(&[20; 6], "a long big one")));
+    until("all its lines speak", || counts(&h) == (6, 0));
+    leaves_to_spare(&h, Duration::from_millis(300));
+    let rest = || h.seen.lock().unwrap().rounds.last().unwrap().iter().filter(|l| !l.2).count();
+    assert_eq!(rest(), 0, "it has enough for all of them");
+    // No clip is read before both are there: a voice that is the only one to be read is not held back.
+    h.hold_clips(true);
+    let files = [33, 34].map(|voice| open(h.at, "application/json", line("a file", voice).to_string().as_bytes()));
+    until("the files wait", || counts(&h) == (6, 2));
+    h.some_steps();
+    assert_eq!(rest(), 5, "only the line that is heard goes on, so that there is time for the files");
+    h.hold_clips(false);
+    h.hold_cuts(false);
+    assert_eq!(told(&read(scene), 6).len(), 6);
+    files.into_iter().for_each(|file| assert_eq!(read(file).status, 200));
+}
+
+#[test]
+fn nobody_new_passes_an_older_one_whose_clip_takes_too_long_now() {
+    let ms = Duration::from_millis;
+    let h = host_timed(3, 8, Times { beside_streams: Some(3), ..LISTENS });
+    // By the server's clock half a second of clip takes 100 ms to read.
+    h.hold_clips(true);
+    let first = open(h.at, "application/json", line("Hello.", 20).to_string().as_bytes());
+    until("its clip is being read", || h.seen.lock().unwrap().begun == 1);
+    h.passes(ms(100));
+    h.hold_clips(false);
+    assert_eq!(read(first).status, 200);
+    let listens = one_listens(&h, None);
+    // Both slots become free, or only the older one could have its clip read.
+    let others = [(); 2].map(|_| open(h.at, "application/json", with(line("a long other", 20), json!({"max_new_tokens": 30})).to_string().as_bytes()));
+    until("no slot is free", || counts(&h) == (3, 0));
+    leaves_to_spare(&h, ms(700));
+    let long = with(streamed("the older", 32), json!({"references": [reference(&clip_at(32, 2.0, 44_100))]}));
+    let older = open(h.at, "application/json", long.to_string().as_bytes());
+    until("the older waits", || counts(&h) == (3, 1));
+    let younger = open(h.at, "application/json", streamed("the younger", 33).to_string().as_bytes());
+    until("both wait", || counts(&h) == (3, 2));
+    drop(others);
+    until("the slots are free", || counts(&h) == (1, 2));
+    h.some_steps();
+    assert_eq!(h.seen.lock().unwrap().begun, 1, "200 ms are enough for the younger only");
+    drop(listens);
+    h.hold_cuts(false);
+    assert_eq!((read(older).status, read(younger).status), (200, 200));
+}
+
+#[test]
+fn the_voice_of_a_later_line_of_a_scene_that_is_heard_is_read_with_little_in_advance() {
+    let h = host_timed(8, 8, Times { beside_streams: Some(1), ..LISTENS });
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    h.hold_cuts(true);
+    h.hold_voices(true);
+    let scene = open_scene(&h, &with(scene_of(&[20, 31], "a long big one"), json!({"max_new_tokens": 2})));
+    until("it is heard", || h.seen.lock().unwrap().sounded.iter().any(|c| c[1] == mark("a long big one") as u16));
+    leaves_to_spare(&h, Duration::from_millis(300));
+    h.hold_voices(false);
+    until("its voice is read", || h.seen.lock().unwrap().states.len() == 2);
+    h.hold_cuts(false);
+    assert_eq!(told(&read(scene), 2).len(), 2);
+}
+
 #[test]
 fn prompts_get_the_time_that_streams_have_in_advance() {
     // While the clock stands, nobody plays, so a stream has all the sound that was made of it in advance.
@@ -1645,12 +2131,827 @@ fn prompts_get_the_time_that_streams_have_in_advance() {
     h.let_all_steps();
 }
 
+#[test]
+fn prompts_get_no_more_than_the_limit_of_a_step_while_somebody_listens() {
+    let (ms, limit) = (Duration::from_millis, worker::WAITS.per_step);
+    let h = host_timed(4, 4, Times { beside_streams: Some(2), ..LISTENS });
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    assert!(h.seen.lock().unwrap().prompts.iter().all(|&t| t == Duration::MAX), "nobody listens yet");
+    let last = || *h.seen.lock().unwrap().prompts.last().unwrap();
+    let _listens = one_listens(&h, None);
+    leaves_to_spare(&h, ms(1200));
+    assert_eq!(last(), limit);
+    h.passes(ms(1150));
+    h.some_steps();
+    assert!(last() < limit, "what the listener has still decides if it is less");
+}
+
 /// A streamed scene of long lines, whose line i has the voice `voices[i]`.
 fn scene_of(voices: &[u16], first: &str) -> serde_json::Value {
     let names: std::collections::BTreeSet<_> = voices.iter().collect();
     let characters: Vec<_> = names.into_iter().map(|v| character(&v.to_string(), *v)).collect();
     let lines: Vec<_> = voices.iter().enumerate().map(|(i, v)| json!({"character": v.to_string(), "input": if i == 0 { first } else { "A long one" }})).collect();
     json!({"characters": characters, "lines": lines, "return": "stream"})
+}
+
+#[test]
+fn a_scene_that_has_begun_goes_on_before_older_requests_take_its_place() {
+    let few = json!({"max_new_tokens": 2});
+    // The voices of the scene's later lines are saved, or new, or there is no memory to keep one. The older voices are read
+    // when its first line ends, or not yet, although they were sent long ago. As many as are read ahead would keep a new one
+    // of the scene out.
+    for (places, voices, are_read) in [(1, &[20, 20][..], true), (1, &[20, 21], true), (1, &[20, 77], true), (2, &[20, 20, 20], false)] {
+        let h = host_timed(8, 12, Times { beside_streams: Some(places), ..LISTENS });
+        assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+        h.hold_cuts(true);
+        h.hold_voices(true);
+        // They have all places until the scene is there too.
+        let others: Vec<_> = (0..places).map(|_| open(h.at, "application/json", with(line("a long other", 20), json!({"max_new_tokens": 30})).to_string().as_bytes())).collect();
+        until("they speak", || counts(&h) == (places as u64, 0));
+        let older: Vec<_> = (40..44).map(|voice| {
+            let older = open(h.at, "application/json", with(streamed("an older one", voice), few.clone()).to_string().as_bytes());
+            until("its voice is being read", || h.seen.lock().unwrap().voices == voice as usize - 38);
+            older
+        }).collect();
+        let scene = open_scene(&h, &with(scene_of(voices, "a long big one"), few.clone()));
+        let entered = |text: &str| h.seen.lock().unwrap().entered.iter().filter(|e| e.0 == mark(text)).count();
+        until("the scene waits too", || counts(&h) == (places as u64, 4 + voices.len() as u64));
+        drop(others);
+        until("the scene begins", || entered("a long big one") == 1);
+        if are_read {
+            h.hold_voices(false);
+            until("their voices are there", || states(&h) >= 5);
+        }
+        h.passes(Duration::from_secs(4));
+        h.some_steps();
+        h.hold_cuts(false);
+        until("the scene goes on", || entered("A long one") == voices.len() - 1);
+        let order: Vec<i32> = h.seen.lock().unwrap().entered.iter().map(|e| e.0).collect();
+        assert!(order[1 + places..][..voices.len()].iter().all(|&e| e != mark("an older one")), "{voices:?}: no older one between its lines");
+        h.hold_voices(false);
+        assert_eq!(told(&read(scene), voices.len()).len(), voices.len());
+        older.into_iter().for_each(|o| assert_eq!(read(o).status, 200));
+    }
+}
+
+#[test]
+fn a_scene_that_began_alone_goes_on_before_the_lines_of_a_later_file() {
+    let few = json!({"max_new_tokens": 2});
+    let h = host_timed(12, 24, Times { beside_streams: Some(1), ..LISTENS });
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    h.hold_cuts(true);
+    h.hold_voices(true);
+    let scene = open_scene(&h, &with(scene_of(&[20, 21], "a long big one"), few.clone()));
+    until("the voice of its second line is being read", || counts(&h) == (1, 1) && h.seen.lock().unwrap().voices == 2);
+    // Its first line ends before that.
+    h.hold_cuts(false);
+    until("it is silent", || counts(&h) == (0, 1));
+    let file = open_scene(&h, &with(scene_of(&[20; 4], "a file"), with(few, json!({"return": "lines"}))));
+    until("the file is there", || counts(&h).1 == 5 || counts(&h).0 > 0);
+    h.some_steps();
+    assert_eq!(counts(&h), (0, 5), "its voice is saved, but the place is the scene's");
+    h.hold_voices(false);
+    assert_eq!(told(&read(scene), 2).len(), 2);
+    assert_eq!(read(file).status, 200);
+    let order: Vec<i32> = h.seen.lock().unwrap().entered.iter().map(|e| e.0).collect();
+    assert_eq!(order[1..4], [mark("a long big one"), mark("A long one"), mark("a file")]);
+}
+
+#[test]
+fn a_scene_whose_first_line_fails_before_it_is_heard_goes_on_beside_others() {
+    let h = host_timed(8, 12, Times { beside_streams: Some(2), ..LISTENS });
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    h.hold_cuts(true);
+    h.hold_voices(true);
+    let others: Vec<_> = (0..2).map(|_| open(h.at, "application/json", with(line("a long other", 20), json!({"max_new_tokens": 30})).to_string().as_bytes())).collect();
+    until("they speak", || counts(&h) == (2, 0));
+    // As many as are read ahead.
+    let older: Vec<_> = (40..44).map(|voice| {
+        let older = open(h.at, "application/json", with(streamed("an older one", voice), json!({"max_new_tokens": 2})).to_string().as_bytes());
+        until("its voice is being read", || h.seen.lock().unwrap().voices == voice as usize - 38);
+        older
+    }).collect();
+    let entered = |text: &str| h.seen.lock().unwrap().entered.iter().filter(|e| e.0 == mark(text)).count();
+    let scene = open_scene(&h, &with(scene_of(&[20, 21], "no-start"), json!({"max_new_tokens": 1})));
+    until("the scene waits too", || counts(&h) == (2, 6));
+    drop(others);
+    until("the scene begins", || entered("no-start") == 1);
+    h.hold_cuts(false);
+    until("its first line has failed", || counts(&h) == (0, 5));
+    let speaks = open(h.at, "application/json", streamed("a long big one", 20).to_string().as_bytes());
+    until("somebody else speaks", || entered("a long big one") == 1);
+    h.hold_voices(false);
+    until("the voices of the older ones are there", || states(&h) >= 5);
+    // They leave the place to it, so its voice has to be read although they are as many as are read ahead.
+    until("the scene goes on", || entered("A long one") == 1);
+    let order: Vec<i32> = h.seen.lock().unwrap().entered.iter().map(|e| e.0).collect();
+    let first = |text: &str| order.iter().position(|&e| e == mark(text));
+    assert!(first("an older one").is_none_or(|at| at > first("A long one").unwrap()), "no older one before it");
+    drop((speaks, scene));
+    older.into_iter().for_each(|o| assert_eq!(read(o).status, 200));
+}
+
+/// Two requests with new voices that are held back for the sake of one who listens, and a scene that comes after them.
+fn behind_two_that_are_held_back(h: &Host, older: [serde_json::Value; 2], scene: &serde_json::Value) -> (TcpStream, [TcpStream; 2], TcpStream) {
+    let listens = one_listens(h, None);
+    leaves_to_spare(h, Duration::from_millis(400));
+    // A single voice would not be held back.
+    h.hold_clips(true);
+    let older = older.map(|o| open(h.at, "application/json", o.to_string().as_bytes()));
+    until("the older ones wait", || counts(h) == (1, 2));
+    let entered = || h.seen.lock().unwrap().entered.len();
+    let before = entered();
+    let scene = open_scene(h, scene);
+    // On a busy machine a short one is over before anybody has counted it.
+    until("the scene waits too, or has begun", || { let (speak, wait) = counts(h); speak + wait == 4 || entered() > before });
+    h.hold_clips(false);
+    h.some_steps();
+    h.some_steps();
+    (listens, older, scene)
+}
+
+/// The five seconds for a voice that is held back are short.
+fn held_shortly(slots: usize, places: usize) -> Host {
+    host_timed(slots, 8, Times { waits: Waits { held_back: Duration::from_millis(100), ..LISTENS.waits }, beside_streams: Some(places), ..LISTENS })
+}
+
+fn has_entered(h: &Host, text: &str) -> bool {
+    h.seen.lock().unwrap().entered.iter().any(|e| e.0 == mark(text))
+}
+
+#[test]
+fn a_scene_does_not_begin_before_an_older_stream_that_is_held_back() {
+    // They keep their places until cuts are let through.
+    let older = || [32, 33].map(|voice| with(streamed("an older one", voice), json!({"max_new_tokens": 2})));
+    // Its voice is saved, or new, and then it would take the last place and wait there. With two slots they do not stand still.
+    for (slots, places, voice) in [(8, 4, 20), (8, 2, 34), (2, 4, 20)] {
+        let h = held_shortly(slots, places);
+        let (listens, older, scene) = behind_two_that_are_held_back(&h, older(), &scene_of(&[voice], "One"));
+        assert_eq!((counts(&h), states(&h)), ((1, 3), 1), "{slots} {places} {voice}: the scene waits for them");
+        h.passes(Duration::from_millis(100));
+        until("an older one begins", || has_entered(&h, "an older one"));
+        assert!(places > 2 || !has_entered(&h, "One"), "they have the last place");
+        drop(listens);
+        h.hold_cuts(false);
+        older.into_iter().for_each(|o| assert_eq!(read(o).status, 200));
+        assert_eq!(told(&read(scene), 1).len(), 1);
+    }
+}
+
+#[test]
+fn a_scene_whose_voice_is_read_before_those_of_older_streams_does_not_begin_before_them() {
+    // Its turn comes before theirs.
+    let h = host_timed(8, 8, Times { waits: Waits { voices_first: Duration::from_millis(100), ..LISTENS.waits }, beside_streams: Some(4), ..LISTENS });
+    let (listens, older, scene) = behind_two_that_are_held_back(&h, [streamed("an older one", 32), streamed("an older one", 33)], &scene_of(&[34], "One"));
+    h.passes(Duration::from_millis(100));
+    until("its voice is there", || states(&h) == 2);
+    h.some_steps();
+    assert_eq!((counts(&h), has_entered(&h, "One")), ((1, 3), false), "it waits for them");
+    drop(listens);
+    h.hold_cuts(false);
+    older.into_iter().for_each(|o| assert_eq!(read(o).status, 200));
+    assert_eq!(told(&read(scene), 1).len(), 1);
+}
+
+#[test]
+fn a_scene_does_not_wait_for_younger_streams_that_are_held_back() {
+    let h = host_timed(8, 8, Times { beside_streams: Some(2), ..LISTENS });
+    let listens = one_listens(&h, None);
+    let other = open(h.at, "application/json", with(line("a long other", 20), json!({"max_new_tokens": 30})).to_string().as_bytes());
+    until("both speak", || counts(&h) == (2, 0));
+    let scene = open_scene(&h, &with(scene_of(&[20], "a long big one"), json!({"max_new_tokens": 2})));
+    until("the scene has no place", || counts(&h) == (2, 1));
+    leaves_to_spare(&h, Duration::from_millis(400));
+    h.hold_clips(true);
+    let younger = [32, 33].map(|voice| open(h.at, "application/json", streamed("a younger one", voice).to_string().as_bytes()));
+    until("the younger ones wait", || counts(&h) == (2, 3));
+    h.hold_clips(false);
+    h.some_steps();
+    h.some_steps();
+    drop(other);
+    until("the scene begins", || counts(&h) == (2, 2));
+    assert_eq!(states(&h), 1, "the younger ones are held back");
+    drop(listens);
+    h.hold_cuts(false);
+    assert_eq!(told(&read(scene), 1).len(), 1);
+    younger.into_iter().for_each(|y| assert_eq!(read(y).status, 200));
+}
+
+#[test]
+fn a_scene_does_not_wait_for_an_older_stream_whose_turn_has_come() {
+    let h = held_shortly(8, 4);
+    let listens = one_listens(&h, None);
+    leaves_to_spare(&h, Duration::from_millis(400));
+    h.hold_clips(true);
+    // The file is there because a single voice would not be held back.
+    let older = [streamed("an older one", 32), line("a file", 33)].map(|o| open(h.at, "application/json", o.to_string().as_bytes()));
+    until("the older ones wait", || counts(&h) == (1, 2));
+    h.some_steps();
+    let scene = open_scene(&h, &scene_of(&[20], "One"));
+    until("the scene waits too, or speaks", || { let (speak, wait) = counts(&h); speak + wait == 4 });
+    h.some_steps();
+    assert!(!has_entered(&h, "One"), "the older stream is held back");
+    h.passes(Duration::from_millis(100));
+    until("the scene begins, while the clip of the older one is read", || has_entered(&h, "One"));
+    drop(listens);
+    h.hold_clips(false);
+    h.hold_cuts(false);
+    assert_eq!(told(&read(scene), 1).len(), 1);
+    older.into_iter().for_each(|o| assert_eq!(read(o).status, 200));
+}
+
+#[test]
+fn a_scene_does_not_wait_for_the_later_voices_of_an_older_one_that_speaks() {
+    let h = host_timed(8, 8, Times { waits: Waits { voices_first: Duration::from_millis(100), ..LISTENS.waits }, beside_streams: Some(6), ..LISTENS });
+    let listens = one_listens(&h, None);
+    leaves_to_spare(&h, Duration::from_millis(400));
+    let older = open_scene(&h, &with(scene_of(&[20, 32, 33], "another long big one"), json!({"max_new_tokens": 2})));
+    until("the older one waits for its voices", || counts(&h) == (1, 3));
+    h.some_steps();
+    h.hold_voices(true);
+    h.passes(Duration::from_millis(100));
+    until("it is heard", || h.seen.lock().unwrap().sounded.iter().any(|c| c[1] == mark("another long big one") as u16));
+    h.some_steps();
+    let scene = open_scene(&h, &scene_of(&[20], "One"));
+    until("the other one begins", || has_entered(&h, "One"));
+    assert_eq!(states(&h), 1, "the voices of the older one are still to be read");
+    drop(listens);
+    h.hold_voices(false);
+    h.hold_cuts(false);
+    assert_eq!((told(&read(older), 3).len(), told(&read(scene), 1).len()), (3, 1));
+}
+
+#[test]
+fn a_scene_begins_before_older_files_that_are_held_back() {
+    let h = held_shortly(8, 4);
+    let (_listens, files, scene) = behind_two_that_are_held_back(&h, [line("a file", 32), line("a file", 33)], &scene_of(&[20], "One"));
+    assert_eq!(told(&read(scene), 1).len(), 1);
+    assert_eq!(states(&h), 1, "the files still wait");
+    h.hold_cuts(false);
+    files.into_iter().for_each(|f| assert_eq!(read(f).status, 200));
+}
+
+#[test]
+fn a_scene_does_not_begin_before_an_older_scene_that_is_held_back() {
+    let h = held_shortly(8, 4);
+    let listens = one_listens(&h, None);
+    leaves_to_spare(&h, Duration::from_millis(400));
+    let older = open_scene(&h, &with(scene_of(&[32, 33], "an older one"), json!({"max_new_tokens": 2})));
+    until("it waits", || counts(&h) == (1, 2));
+    h.some_steps();
+    let scene = open_scene(&h, &scene_of(&[20], "One"));
+    until("both wait", || { let (speak, wait) = counts(&h); speak + wait == 4 });
+    h.some_steps();
+    assert_eq!(counts(&h), (1, 3), "there is a place, but the older one would want it");
+    // Nobody listens any more, so nothing is held back. The clock stands.
+    drop(listens);
+    h.hold_cuts(false);
+    assert_eq!((told(&read(older), 2).len(), told(&read(scene), 1).len()), (2, 1));
+}
+
+#[test]
+fn a_client_that_leaves_while_its_scene_waits_frees_its_turn_and_the_slot_of_its_voice() {
+    // With eight slots the younger scene waits only for the turn, with two also for the slot.
+    for slots in [8, 2] {
+        let h = host_timed(slots, 8, Times { beside_streams: Some(2), ..LISTENS });
+        let _listens = one_listens(&h, None);
+        h.hold_voices(true);
+        let gone = open_scene(&h, &scene_of(&[32], "One"));
+        until("its voice has a slot", || h.seen.lock().unwrap().voices == 2);
+        leaves_to_spare(&h, Duration::from_millis(400));
+        let next = open_scene(&h, &scene_of(&[20], "Another one"));
+        until("the younger scene is there", || { let (speak, wait) = counts(&h); speak + wait == 3 });
+        h.some_steps();
+        h.some_steps();
+        assert_eq!(counts(&h), (1, 2), "{slots}: it waits for the older one");
+        drop(gone);
+        // The voice is still held, and the clock stands.
+        assert_eq!(told(&read(next), 1).len(), 1, "{slots}");
+        until("only the one who listens is left", || counts(&h) == (1, 0));
+    }
+}
+
+#[test]
+fn new_streams_that_keep_coming_do_not_keep_a_scene_waiting() {
+    let h = host_timed(8, 8, Times { beside_streams: Some(2), ..LISTENS });
+    let listens = one_listens(&h, None);
+    leaves_to_spare(&h, Duration::from_millis(400));
+    h.hold_clips(true);
+    let scene = open_scene(&h, &scene_of(&[32], "One"));
+    until("it waits", || counts(&h) == (1, 1));
+    h.some_steps();
+    // While it is held back, others may go first.
+    assert_eq!(read(open(h.at, "application/json", streamed("an early one", 20).to_string().as_bytes())).status, 200);
+    h.passes(Duration::from_millis(7600));
+    h.some_steps();
+    let late = open(h.at, "application/json", streamed("a late one", 20).to_string().as_bytes());
+    until("the late one is there", || { let (speak, wait) = counts(&h); speak + wait == 3 });
+    h.some_steps();
+    assert_eq!(counts(&h), (1, 2), "a place is free, and after that time nobody new takes it");
+    h.hold_clips(false);
+    drop(listens);
+    assert_eq!(told(&read(scene), 1).len(), 1);
+    assert_eq!(read(late).status, 200);
+    let order: Vec<i32> = h.seen.lock().unwrap().entered.iter().map(|e| e.0).collect();
+    let at = |text: &str| order.iter().position(|m| *m == mark(text)).unwrap();
+    assert!(at("an early one") < at("One") && at("One") < at("a late one"), "{order:?}");
+}
+
+#[test]
+fn a_scene_that_has_begun_goes_on_beside_older_streams_that_are_held_back() {
+    let few = json!({"max_new_tokens": 2});
+    let h = host_timed(8, 8, Times { beside_streams: Some(3), ..LISTENS });
+    let listens = one_listens(&h, None);
+    let other = open(h.at, "application/json", with(line("a long other", 20), json!({"max_new_tokens": 30})).to_string().as_bytes());
+    until("both speak", || counts(&h) == (2, 0));
+    // Who listens has much in advance, so nothing is held back yet. The scene begins and has the last place.
+    h.hold_clips(true);
+    let older = [32, 33].map(|voice| open(h.at, "application/json", with(streamed("an older one", voice), few.clone()).to_string().as_bytes()));
+    until("the older ones wait", || counts(&h) == (2, 2));
+    let scene = open_scene(&h, &with(scene_of(&[20, 20], "a long big one"), few));
+    until("the scene begins", || counts(&h) == (3, 3));
+    leaves_to_spare(&h, Duration::from_millis(400));
+    h.hold_clips(false);
+    h.some_steps();
+    h.some_steps();
+    drop(other);
+    until("its next line has the place", || counts(&h) == (3, 2));
+    assert_eq!(states(&h), 1, "the older ones are held back");
+    drop(listens);
+    h.hold_cuts(false);
+    assert_eq!(told(&read(scene), 2).len(), 2);
+    older.into_iter().for_each(|o| assert_eq!(read(o).status, 200));
+}
+
+#[test]
+fn an_older_request_whose_clip_is_read_first_does_not_take_the_place_of_a_silent_scene() {
+    let few = json!({"max_new_tokens": 2});
+    let h = host_timed(12, 24, Times { beside_streams: Some(1), ..LISTENS });
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    h.hold_cuts(true);
+    h.hold_clips(true);
+    let older = open(h.at, "application/json", with(streamed("an older one", 40), few.clone()).to_string().as_bytes());
+    until("its clip is being read", || h.seen.lock().unwrap().begun == 2);
+    let scene = open_scene(&h, &with(scene_of(&[20, 21], "a long big one"), few));
+    until("the scene begins", || counts(&h) == (1, 2));
+    h.hold_cuts(false);
+    until("it is silent", || counts(&h) == (0, 2));
+    h.hold_clips(false);
+    assert_eq!(told(&read(scene), 2).len(), 2);
+    assert_eq!(read(older).status, 200);
+    let order: Vec<i32> = h.seen.lock().unwrap().entered.iter().map(|e| e.0).collect();
+    assert_eq!(order[1..], [mark("a long big one"), mark("A long one"), mark("an older one")]);
+}
+
+#[test]
+fn of_a_scene_that_has_begun_only_two_lines_go_before_an_older_request() {
+    let few = json!({"max_new_tokens": 2});
+    // Two with a new voice among those that wait. With saved voices only the next line of a silent scene does.
+    for (voices, speak) in [([20, 20, 20, 50], 2), ([20; 4], 1)] {
+        let h = begins_at_once(3);
+        assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+        h.hold_cuts(true);
+        h.hold_clips(true);
+        let others = [0, 1].map(|_| open(h.at, "application/json", with(line("a long other", 20), json!({"max_new_tokens": 30})).to_string().as_bytes()));
+        until("they speak", || counts(&h) == (2, 0));
+        let older = open(h.at, "application/json", with(streamed("an older one", 40), few.clone()).to_string().as_bytes());
+        until("its clip is being read", || counts(&h) == (2, 1));
+        let scene = open_scene(&h, &with(scene_of(&voices, "a long big one"), few.clone()));
+        until("the scene begins", || counts(&h) == (3, 4));
+        // The older one has waited for so long that nobody overtakes it, although places are free.
+        h.passes(Duration::from_secs(4));
+        drop(others);
+        until("the scene has its places", || counts(&h) == (speak, 5 - speak));
+        h.some_steps();
+        h.some_steps();
+        assert_eq!(counts(&h), (speak, 5 - speak), "{voices:?}: the next place is for the older one");
+        h.hold_clips(false);
+        until("the older one has it", || counts(&h) == (3, 2));
+        assert!(has_entered(&h, "an older one"));
+        h.hold_cuts(false);
+        assert_eq!(told(&read(scene), 4).len(), 4);
+        assert_eq!(read(older).status, 200);
+    }
+}
+
+#[test]
+fn a_line_behind_two_whose_voices_are_read_takes_a_place_that_is_free_but_not_before_an_older_request() {
+    let few = json!({"max_new_tokens": 2});
+    for (older, places, speak) in [(false, 4, 2), (true, 6, 1)] {
+        let h = begins_at_once(places);
+        assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+        h.hold_cuts(true);
+        h.hold_clips(true);
+        let others: Vec<_> = (1..places).map(|_| open(h.at, "application/json", with(line("a long other", 20), json!({"max_new_tokens": 30})).to_string().as_bytes())).collect();
+        until("they speak", || counts(&h) == (places as u64 - 1, 0));
+        let older = older.then(|| open(h.at, "application/json", with(streamed("an older one", 40), few.clone()).to_string().as_bytes()));
+        let waits = u64::from(older.is_some());
+        until("its clip is being read", || counts(&h) == (places as u64 - 1, waits));
+        let mut scene = with(scene_of(&[20, 30, 31, 20], "a long big one"), few.clone());
+        scene["lines"][3]["input"] = json!("the last");
+        let scene = open_scene(&h, &scene);
+        until("the scene begins", || counts(&h) == (places as u64, 3 + waits));
+        if older.is_some() {
+            // So long that nobody overtakes it, but for a scene in the places that it keeps.
+            h.passes(Duration::from_secs(4));
+        }
+        drop(others);
+        until("the others are gone", || counts(&h) == (speak, 5 - speak - 1 + waits));
+        h.some_steps();
+        h.some_steps();
+        assert_eq!(counts(&h), (speak, 5 - speak - 1 + waits), "{places}");
+        assert_eq!(has_entered(&h, "the last"), older.is_none());
+        h.hold_clips(false);
+        h.hold_cuts(false);
+        assert_eq!(told(&read(scene), 4).len(), 4);
+        older.into_iter().for_each(|o| assert_eq!(read(o).status, 200));
+    }
+}
+
+#[test]
+fn a_scene_keeps_the_place_for_a_new_voice_also_when_that_was_just_read() {
+    let few = json!({"max_new_tokens": 2});
+    let h = begins_at_once(3);
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    h.hold_cuts(true);
+    h.hold_clips(true);
+    let [gone, stays] = [0, 1].map(|_| open(h.at, "application/json", with(line("a long other", 20), json!({"max_new_tokens": 30})).to_string().as_bytes()));
+    until("they speak", || counts(&h) == (2, 0));
+    let older = open(h.at, "application/json", with(streamed("an older one", 40), few.clone()).to_string().as_bytes());
+    until("its clip is being read", || h.seen.lock().unwrap().begun == 2);
+    let scene = open_scene(&h, &with(scene_of(&[20, 30, 20], "a long big one"), few));
+    // The last line has a saved voice. That does not take the place from the one before it.
+    until("the scene begins", || counts(&h) == (3, 3));
+    h.let_one_clip_through();
+    until("the older voice is there", || states(&h) == 2);
+    drop(gone);
+    until("a place is free", || counts(&h) == (2, 3));
+    h.some_steps();
+    h.some_steps();
+    assert_eq!(counts(&h), (2, 3), "the older one is ready, but the place is the scene's");
+    h.hold_clips(false);
+    until("it is used", || counts(&h) == (3, 2));
+    assert!(has_entered(&h, "A long one") && !has_entered(&h, "an older one"), "by the scene");
+    h.hold_cuts(false);
+    assert_eq!(told(&read(scene), 3).len(), 3);
+    assert_eq!(read(older).status, 200);
+    drop(stays);
+}
+
+#[test]
+fn between_two_lines_of_a_scene_that_is_heard_a_step_takes_no_more_text_than_while_one_speaks() {
+    // Each line begins when the one before is over, and has no frame then.
+    let h = host_timed(4, 8, Times { beside_streams: Some(1), ..LISTENS });
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    assert_eq!(told(&read(open_scene(&h, &with(scene_of(&[20, 20, 20], "a big one"), json!({"max_new_tokens": 7})))), 3).len(), 3);
+    let seen = h.seen.lock().unwrap();
+    let [_, first, second, _] = seen.admitted[..] else { panic!("{:?}", seen.admitted) };
+    assert_eq!(seen.prompts[first as usize], Duration::MAX, "nobody hears it yet");
+    let later = &seen.prompts[second as usize..];
+    assert!(later.iter().all(|time| *time <= worker::WAITS.per_step), "{later:?}");
+}
+
+/// A scene waits for no voice here before it begins.
+fn begins_at_once(places: usize) -> Host {
+    host_timed(12, 24, Times { waits: Waits { voices_first: Duration::ZERO, ..LISTENS.waits }, beside_streams: Some(places), ..LISTENS })
+}
+
+/// Single streams with a saved voice, which keep their places until cuts are let through.
+fn four_streams(h: &Host) -> Vec<TcpStream> {
+    let all = (0..4).map(|_| open(h.at, "application/json", with(streamed("a single one", 20), json!({"max_new_tokens": 2})).to_string().as_bytes())).collect();
+    until("all are there", || { let seen = counts(h); seen.0 + seen.1 >= 4 });
+    all
+}
+
+/// Lets all go on, and sees that nobody stands still.
+fn all_end(h: &Host, scenes: Vec<(TcpStream, usize)>, others: Vec<TcpStream>) {
+    h.hold_cuts(false);
+    h.hold_clips(false);
+    scenes.into_iter().for_each(|(scene, n)| assert_eq!(told(&read(scene), n).len(), n));
+    others.into_iter().for_each(|o| assert_eq!(read(o).status, 200));
+}
+
+#[test]
+fn a_scene_that_has_begun_keeps_two_places_as_long_as_it_has_lines_for_them() {
+    // Whether its first line is over, its voices, and how many of four streams get a place. The new voices are not read yet.
+    for (is_over, voices, enter) in [(false, &[20, 30, 31][..], 2), (false, &[20, 30], 2), (false, &[20], 3), (true, &[20, 30, 31, 32], 2), (true, &[20, 30, 31], 2), (true, &[20, 30], 3)] {
+        let h = host_timed(12, 24, Times { beside_streams: Some(4), ..LISTENS });
+        assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+        h.hold_cuts(true);
+        h.hold_clips(true);
+        // The first line speaks five frames, and the later ones would for ever.
+        let scene = open_scene(&h, &with(scene_of(voices, "a big one"), json!({"max_new_tokens": if is_over { 7 } else { 2 }})));
+        let (speak, wait) = (u64::from(!is_over), voices.len() as u64 - 1);
+        // Its lines come one after the other, so only then the numbers say that the first one is over.
+        until("it has begun", || has_entered(&h, "a big one") && counts(&h) == (speak, wait));
+        let others = four_streams(&h);
+        until("some get a place", || counts(&h) == (speak + enter, wait + 4 - enter));
+        h.some_steps();
+        h.some_steps();
+        assert_eq!(counts(&h), (speak + enter, wait + 4 - enter), "{is_over} {voices:?}");
+        all_end(&h, vec![(scene, voices.len())], others);
+    }
+}
+
+#[test]
+fn a_scene_that_has_not_begun_keeps_no_place_for_its_lines() {
+    let h = host_timed(12, 24, Times { beside_streams: Some(4), ..LISTENS });
+    let other = someone_speaks(&h);
+    h.hold_clips(true);
+    let scene = open_scene(&h, &with(scene_of(&[30, 31, 32], "One"), json!({"max_new_tokens": 2})));
+    until("it waits", || counts(&h) == (1, 3));
+    let mut others = four_streams(&h);
+    until("three of them have the other places", || counts(&h) == (4, 4));
+    others.push(other);
+    all_end(&h, vec![(scene, 3)], others);
+}
+
+#[test]
+fn two_scenes_that_have_begun_take_no_place_from_each_other_and_keep_none_free_between_them() {
+    let few = json!({"max_new_tokens": 2});
+    let begin = |h: &Host, second: &[u16]| {
+        assert_eq!(post(h, line("Hello.", 20)).status, 200);
+        h.hold_cuts(true);
+        h.hold_clips(true);
+        let one = open_scene(h, &with(scene_of(&[20, 30], "a long big one"), few.clone()));
+        until("the first begins", || counts(h) == (1, 1));
+        let two = open_scene(h, &with(scene_of(second, "a big second"), few.clone()));
+        until("the second begins", || has_entered(h, "a big second"));
+        vec![(one, 2), (two, second.len())]
+    };
+    let h = begins_at_once(4);
+    let scenes = begin(&h, &[20, 20, 20, 50]);
+    until("it has two places", || counts(&h) == (3, 3));
+    h.some_steps();
+    h.some_steps();
+    assert_eq!(counts(&h), (3, 3), "the fourth is for the next line of the first");
+    h.hold_clips(false);
+    until("which gets it", || counts(&h) == (4, 2));
+    all_end(&h, scenes, Vec::new());
+    // One place for the next lines of both: one of them gets it.
+    let h = begins_at_once(3);
+    let scenes = begin(&h, &[20, 31]);
+    until("both speak", || counts(&h) == (2, 2));
+    h.hold_clips(false);
+    until("the place is used", || counts(&h) == (3, 1));
+    all_end(&h, scenes, Vec::new());
+}
+
+#[test]
+fn with_one_or_two_places_others_wait_for_a_scene_that_has_begun_and_nobody_stands_still() {
+    for places in [1, 2] {
+        let h = host_timed(12, 24, Times { beside_streams: Some(places), ..LISTENS });
+        assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+        h.hold_cuts(true);
+        h.hold_clips(true);
+        let scenes: Vec<_> = (0..2).map(|i| {
+            let scene = open_scene(&h, &with(scene_of(&[20, 30 + i, 40, 50 + i], "a long big one"), json!({"max_new_tokens": 2})));
+            until("it is there", || { let (speak, wait) = counts(&h); speak + wait == 4 * (u64::from(i) + 1) });
+            (scene, 4)
+        }).collect();
+        let others = four_streams(&h);
+        until("all are there", || counts(&h) == (1, 11));
+        h.some_steps();
+        assert_eq!(counts(&h), (1, 11), "{places}");
+        all_end(&h, scenes, others);
+    }
+}
+
+#[test]
+fn a_scene_does_not_take_all_slots_while_another_is_silent() {
+    let few = json!({"max_new_tokens": 2});
+    let h = host_timed(12, 24, LISTENS);
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    let entered = |text: &str| h.seen.lock().unwrap().entered.iter().filter(|e| e.0 == mark(text)).count();
+    h.hold_cuts(true);
+    h.hold_clips(true);
+    // The clip of the older scene is still being read when the other one begins.
+    let long = open_scene(&h, &scene_of(&[30; 8], "a long big one"));
+    until("its clip is being read", || h.seen.lock().unwrap().begun == 2 && counts(&h) == (0, 8));
+    let mut two = with(scene_of(&[20, 21], "another long big one"), few);
+    two["lines"][1]["input"] = json!("the late one");
+    let other = open_scene(&h, &two);
+    until("the other one begins", || entered("another long big one") == 1);
+    h.some_steps();
+    h.let_one_clip_through();
+    until("the older one has the places that are left, and the other one keeps one", || counts(&h) == (3, 7));
+    assert_eq!((entered("a long big one"), entered("the late one")), (1, 0));
+    until("the older one is heard", || h.seen.lock().unwrap().sounded.iter().any(|c| c[1] == mark("a long big one") as u16));
+    h.some_steps();
+    h.hold_cuts(false);
+    // Alone it could have all slots, and then there would be no place for the other one until most of its lines are over.
+    until("the other one is silent, and a place is left for it", || counts(&h) == (3, 6));
+    h.some_steps();
+    h.some_steps();
+    assert_eq!(counts(&h), (3, 6));
+    h.hold_clips(false);
+    until("the other one goes on", || entered("the late one") == 1);
+    let order: Vec<i32> = h.seen.lock().unwrap().entered.iter().map(|e| e.0).collect();
+    assert_eq!(order[1..6], [mark("another long big one"), mark("a long big one"), mark("A long one"), mark("A long one"), mark("the late one")]);
+    // Its sound is long, and would be made before the end of the other one.
+    drop(long);
+    assert_eq!(told(&read(other), 2).len(), 2);
+}
+
+/// An older scene with these voices waits, and a younger one of which every line but the first needs voice 30 has begun before
+/// it, while the voices of the older one are being read. Nobody else speaks.
+fn behind_a_younger_scene(places: usize, older: &[u16], first: &str) -> (Host, TcpStream, TcpStream) {
+    let few = json!({"max_new_tokens": 2});
+    let h = begins_at_once(places);
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    h.hold_cuts(true);
+    h.hold_voices(true);
+    let others: Vec<_> = (0..places).map(|_| open(h.at, "application/json", with(line("a long other", 20), json!({"max_new_tokens": 30})).to_string().as_bytes())).collect();
+    until("they speak", || counts(&h) == (places as u64, 0));
+    let new = older.iter().collect::<std::collections::BTreeSet<_>>().len();
+    let waits = open_scene(&h, &with(scene_of(older, "an older one"), few.clone()));
+    until("its voices are being read", || h.seen.lock().unwrap().voices == 1 + new && counts(&h).1 == older.len() as u64);
+    // As many lines as it may have places, so that it keeps them all.
+    let voices: Vec<u16> = std::iter::once(20).chain((0..places).map(|_| 30)).collect();
+    let mut scene = with(scene_of(&voices, first), few);
+    (1..voices.len()).for_each(|i| scene["lines"][i]["input"] = json!("the next"));
+    let scene = open_scene(&h, &scene);
+    until("the scene waits too", || counts(&h) == (places as u64, (older.len() + voices.len()) as u64));
+    drop(others);
+    until("its first line has begun", || has_entered(&h, first));
+    until("nobody else speaks", || counts(&h).1 == (older.len() + places) as u64);
+    (h, waits, scene)
+}
+
+#[test]
+fn a_scene_goes_on_although_only_waiting_lines_of_others_hold_the_voice_that_it_needs() {
+    // Its first line fails before it is heard, and the older scene has as many voices as are read ahead. Or it is heard, and
+    // the older one holds the same voice as often.
+    for (places, older, first) in [(1, [30, 31, 32, 33], "no-start"), (2, [30, 31, 32, 33], "no-start"), (1, [30; 4], "a long big one"), (2, [30; 4], "a long big one")] {
+        let (h, waits, scene) = behind_a_younger_scene(places, &older, first);
+        // So nobody saves it. Each line that was there before reads it for itself.
+        delete(&h, json!([reference(&clip_at(30, 0.5, 44_100))]));
+        h.hold_voices(false);
+        until("the older one has its voices", || states(&h) >= 5);
+        h.hold_cuts(false);
+        until("the scene goes on", || has_entered(&h, "the next"));
+        let order: Vec<i32> = h.seen.lock().unwrap().entered.iter().map(|e| e.0).collect();
+        let at = |text: &str| order.iter().position(|m| *m == mark(text));
+        assert!(at("an older one").is_none_or(|older| older > at("the next").unwrap()), "{places}: it keeps the place, {order:?}");
+        assert_eq!((read(scene).status, read(waits).status), (200, 200));
+    }
+}
+
+#[test]
+fn a_scene_goes_on_if_the_voice_that_it_needs_was_forgotten_while_others_hold_it() {
+    let (h, waits, scene) = {
+        let few = json!({"max_new_tokens": 2});
+        let h = begins_at_once(1);
+        assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+        h.hold_cuts(true);
+        h.hold_voices(true);
+        let other = open(h.at, "application/json", with(line("a long other", 20), json!({"max_new_tokens": 30})).to_string().as_bytes());
+        until("it speaks", || counts(&h) == (1, 0));
+        let waits = open_scene(&h, &with(scene_of(&[30, 31, 32, 33], "an older one"), few.clone()));
+        until("its voices are being read", || h.seen.lock().unwrap().voices == 5);
+        let mut scene = with(scene_of(&[20, 30], "no-start"), few);
+        scene["lines"][1]["input"] = json!("the next");
+        let scene = open_scene(&h, &scene);
+        until("the scene waits too", || counts(&h) == (1, 6));
+        // From here on step by step.
+        h.let_steps(0);
+        h.until_the_engine_stands();
+        drop(other);
+        h.some_health(20);
+        (h, waits, scene)
+    };
+    for _ in 0..10 {
+        if has_entered(&h, "no-start") { break }
+        h.let_steps(1);
+        h.until_the_engine_stands();
+    }
+    assert!(has_entered(&h, "no-start"), "its prompt is read now");
+    // The voices of the older one are saved in the next step, and forgotten before the first line has failed.
+    h.hold_voices(false);
+    h.let_steps(1);
+    h.until_the_engine_stands();
+    assert_eq!(states(&h), 5);
+    h.passes(KEEP);
+    h.hold_cuts(false);
+    h.let_all_steps();
+    until("the scene goes on", || has_entered(&h, "the next"));
+    assert!(!has_entered(&h, "an older one") || h.seen.lock().unwrap().voices > 5, "it read the voice anew");
+    assert_eq!((read(scene).status, read(waits).status), (200, 200));
+}
+
+#[test]
+fn while_others_read_the_voice_of_a_silent_scene_no_more_are_read_than_usual() {
+    let (h, waits, scene) = behind_a_younger_scene(1, &[30], "a long big one");
+    h.hold_cuts(false);
+    until("the scene is silent", || counts(&h) == (0, 2));
+    let few = json!({"max_new_tokens": 2});
+    let others: Vec<_> = (40..48).map(|voice| open(h.at, "application/json", with(streamed("another one", voice), few.clone()).to_string().as_bytes())).collect();
+    until("all wait", || counts(&h) == (0, 10));
+    h.some_steps();
+    h.some_steps();
+    assert_eq!(h.seen.lock().unwrap().voices, 1 + 4, "that of both scenes and three more");
+    h.hold_voices(false);
+    assert_eq!((read(scene).status, read(waits).status), (200, 200));
+    others.into_iter().for_each(|o| assert_eq!(read(o).status, 200));
+}
+
+#[test]
+fn a_silent_scene_that_has_its_voice_lets_nobody_read_one_more() {
+    let few = json!({"max_new_tokens": 2});
+    let h = begins_at_once(1);
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    h.hold_cuts(true);
+    h.hold_voices(true);
+    let mut scene = with(scene_of(&[20, 30], "a long big one"), few.clone());
+    scene["lines"][1]["input"] = json!("the next");
+    let scene = open_scene(&h, &scene);
+    until("its next voice is being read", || counts(&h) == (1, 1) && h.seen.lock().unwrap().voices == 2);
+    // With it as many as are read ahead, and one more.
+    let others: Vec<_> = (40..44).map(|voice| {
+        let mut other = with(streamed("another one", voice), few.clone());
+        if voice == 43 {
+            // The last has no clip, so its voice could be read at once.
+            other.as_object_mut().unwrap().remove("references");
+        }
+        let other = open(h.at, "application/json", other.to_string().as_bytes());
+        until("it is there", || counts(&h).1 == u64::from(voice) - 38);
+        other
+    }).collect();
+    until("three more are being read", || h.seen.lock().unwrap().voices == 5);
+    // It is read for that line alone.
+    delete(&h, json!([reference(&clip_at(30, 0.5, 44_100))]));
+    h.hold_cuts(false);
+    until("the scene is silent", || counts(&h) == (0, 5));
+    h.some_steps();
+    assert_eq!(h.seen.lock().unwrap().voices, 5);
+    h.let_steps(0);
+    h.until_the_engine_stands();
+    h.hold_voices(false);
+    // The step that stands now ends the reading. Before the next one the line gets its place.
+    h.let_steps(1);
+    h.until_the_engine_stands();
+    assert!(has_entered(&h, "the next"));
+    assert_eq!((states(&h), h.seen.lock().unwrap().voices), (5, 5), "nobody read a voice beyond the four");
+    h.let_all_steps();
+    assert_eq!(told(&read(scene), 2).len(), 2);
+    others.into_iter().for_each(|o| assert_eq!(read(o).status, 200));
+}
+
+#[test]
+fn of_two_scenes_that_fall_silent_at_once_the_older_one_does_not_take_both_places() {
+    let h = begins_at_once(3);
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    let entered = |text: &str| h.seen.lock().unwrap().entered.iter().position(|e| e.0 == mark(text));
+    h.hold_cuts(true);
+    let [gone, stays] = [0, 1].map(|_| open(h.at, "application/json", with(line("a long other", 20), json!({"max_new_tokens": 2000})).to_string().as_bytes()));
+    until("they speak", || counts(&h) == (2, 0));
+    h.hold_clips(true);
+    // The older scene begins after the other one, which has the last place. Its last voice stays new, so it may use two places.
+    let scene = |voices: &[u16], texts: &[&str]| {
+        let mut scene = with(scene_of(voices, texts[0]), json!({"max_new_tokens": 2}));
+        texts.iter().enumerate().for_each(|(i, text)| scene["lines"][i]["input"] = json!(text));
+        scene
+    };
+    let older = open_scene(&h, &scene(&[30, 20, 20, 50], &["a long big one", "the second", "the third", "the last"]));
+    until("its clips are being read", || counts(&h) == (2, 4) && h.seen.lock().unwrap().begun >= 2);
+    let other = open_scene(&h, &scene(&[20, 20], &["another long big one", "the other second"]));
+    until("the other one begins", || counts(&h) == (3, 5));
+    h.let_one_clip_through();
+    until("the voice of the older one is there", || states(&h) == 2);
+    drop(gone);
+    until("the older one begins", || entered("a long big one").is_some() && counts(&h) == (3, 4));
+    h.some_steps();
+    h.some_steps();
+    assert_eq!(counts(&h), (3, 4));
+    // Both first lines end in the same step. Two places are free, one for each.
+    h.hold_cuts(false);
+    until("both go on", || entered("the other second").is_some() && entered("the third").is_some());
+    assert!(entered("the second").is_some() && entered("the other second") < entered("the third"), "{:?}", h.seen.lock().unwrap().entered);
+    h.hold_clips(false);
+    assert_eq!(told(&read(older), 4).len(), 4);
+    assert_eq!(told(&read(other), 2).len(), 2);
+    drop(stays);
+}
+
+#[test]
+fn while_the_voice_of_a_silent_scene_is_read_no_more_others_are_than_usual() {
+    let few = json!({"max_new_tokens": 2});
+    let h = host_timed(12, 24, Times { beside_streams: Some(1), ..LISTENS });
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    h.hold_cuts(true);
+    h.hold_voices(true);
+    let scene = open_scene(&h, &with(scene_of(&[20, 21], "a long big one"), few.clone()));
+    until("the voice of its second line is being read", || counts(&h) == (1, 1) && h.seen.lock().unwrap().voices == 2);
+    h.hold_cuts(false);
+    until("it is silent", || counts(&h) == (0, 1));
+    let others: Vec<_> = (40..48).map(|voice| open(h.at, "application/json", with(streamed("another one", voice), few.clone()).to_string().as_bytes())).collect();
+    until("all wait", || counts(&h) == (0, 9));
+    h.some_steps();
+    h.some_steps();
+    assert_eq!(h.seen.lock().unwrap().voices, 1 + 4, "that of the scene and three more");
+    h.hold_voices(false);
+    assert_eq!(told(&read(scene), 2).len(), 2);
+    others.into_iter().for_each(|o| assert_eq!(read(o).status, 200));
 }
 
 /// Lines with this voice that got a place, by the sound that was made of them.
@@ -1900,8 +3201,10 @@ fn a_scene_takes_all_slots_only_when_it_is_heard_and_leaves_them_with_its_client
     let h = host_timed(12, 24, HELD);
     assert_eq!(post(&h, line("Hello.", 20)).status, 200);
     let from = h.seen.lock().unwrap().rounds.len();
+    // No line ends before its client leaves, however late this thread looks.
+    h.hold_cuts(true);
     let scene = open_scene(&h, &scene_of(&[20; 12], "A long one"));
-    until("all speak and some rest", || counts(&h) == (12, 0) && h.seen.lock().unwrap().rounds.last().unwrap().iter().any(|l| !l.2));
+    until("all speak and some have rested", || counts(&h) == (12, 0) && h.seen.lock().unwrap().rounds[from..].iter().any(|r| r.iter().any(|l| !l.2)));
     {
         // The step in which a prompt is done, and those before it, come before any sound.
         let seen = h.seen.lock().unwrap();
@@ -1911,6 +3214,7 @@ fn a_scene_takes_all_slots_only_when_it_is_heard_and_leaves_them_with_its_client
     drop(scene);
     until("all have left", || counts(&h) == (0, 0));
     assert_eq!(h.seen.lock().unwrap().dropped, 12);
+    h.hold_cuts(false);
     let next = scene_stream(&["One"; 14], json!({}));
     assert!(told(&post_scene(&h, &next), 14).iter().all(|(_, end)| end["take"].is_object()), "and all slots are free");
 }
@@ -1953,6 +3257,274 @@ fn a_scene_with_many_lines_leaves_time_to_read_the_clip_of_another_client() {
     }
 }
 
+/// A long stream of another client that speaks until `hold_cuts` ends.
+fn someone_speaks(h: &Host) -> TcpStream {
+    assert_eq!(post(h, line("Hello.", 20)).status, 200, "voice 20 is saved");
+    h.hold_cuts(true);
+    let other = open(h.at, "application/json", with(streamed("a long other", 20), json!({"max_new_tokens": 30})).to_string().as_bytes());
+    until("it is heard", || counts(h) == (1, 0) && h.seen.lock().unwrap().sounded.iter().any(|c| c[1] == mark("a long other") as u16));
+    other
+}
+
+/// Voices that had been read when a line with this text got its place.
+fn voices_before(h: &Host, text: &str) -> Option<usize> {
+    let seen = h.seen.lock().unwrap();
+    seen.entered.iter().position(|e| e.0 == mark(text)).map(|at| seen.voices_at[at])
+}
+
+#[test]
+fn a_second_scene_begins_only_when_all_its_new_voices_are_read() {
+    // New voices in later lines, in the first one too, and more than are read together, also behind many saved ones.
+    for voices in [&[20, 30, 20, 31][..], &[30, 20, 31], &[30, 30, 31, 30], &[20, 30, 31, 32, 33, 34, 35], &[30, 31, 32, 33, 34, 35, 36, 37, 38], &[20, 20, 20, 20, 20, 20, 30]] {
+        let h = host_timed(12, 24, HELD);
+        let other = someone_speaks(&h);
+        let before = h.seen.lock().unwrap().states.len();
+        h.hold_voices(true);
+        let scene = open_scene(&h, &with(scene_of(voices, "One"), json!({"max_new_tokens": 30})));
+        until("its voices are being read", || h.seen.lock().unwrap().voices > before);
+        h.some_steps();
+        assert_eq!(counts(&h), (1, voices.len() as u64), "{voices:?}: it waits");
+        h.hold_voices(false);
+        until("it speaks", || voices_before(&h, "One").is_some());
+        let new = voices.iter().filter(|v| **v != 20).collect::<std::collections::BTreeSet<_>>().len();
+        assert_eq!(voices_before(&h, "One"), Some(before + new), "{voices:?}: all are read before the first line has a place");
+        h.hold_cuts(false);
+        std::thread::scope(|s| { s.spawn(|| read(other)); assert_eq!(told(&read(scene), voices.len()).len(), voices.len()); });
+        assert!(h.seen.lock().unwrap().most_voices <= 4, "no more are read together than before");
+    }
+}
+
+#[test]
+fn a_scene_waits_for_no_voice_if_it_has_no_need() {
+    let begins = |h: &Host, scene: &serde_json::Value, speaking: u64, what: &str| {
+        h.hold_voices(true);
+        let scene = open_scene(h, scene);
+        until(what, || voices_before(h, "One").is_some() && counts(h).0 > speaking);
+        h.hold_voices(false);
+        scene
+    };
+    // Saved voices only, beside a stream.
+    let h = host_timed(12, 24, HELD);
+    let _other = someone_speaks(&h);
+    let _scene = begins(&h, &scene_of(&[20; 4], "One"), 1, "with saved voices it begins");
+    // Alone.
+    let h = host_timed(12, 24, HELD);
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    let _scene = begins(&h, &scene_of(&[20, 30, 31], "One"), 0, "alone it begins");
+}
+
+#[test]
+fn a_scene_waits_for_its_voices_beside_lines_that_are_no_streams_too() {
+    let h = host_timed(12, 24, HELD);
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    h.hold_cuts(true);
+    let _other = open(h.at, "application/json", with(line("a long other", 20), json!({"max_new_tokens": 30})).to_string().as_bytes());
+    until("it speaks", || counts(&h) == (1, 0));
+    let before = h.seen.lock().unwrap().states.len();
+    h.hold_voices(true);
+    let _scene = open_scene(&h, &with(scene_of(&[20, 30, 31], "One"), json!({"max_new_tokens": 30})));
+    until("its voices are being read", || h.seen.lock().unwrap().voices > before);
+    h.some_steps();
+    assert_eq!(counts(&h), (1, 3), "it waits");
+    h.hold_voices(false);
+    until("it speaks", || voices_before(&h, "One").is_some());
+    assert_eq!(voices_before(&h, "One"), Some(before + 2));
+}
+
+#[test]
+fn of_two_scenes_that_begin_together_the_later_one_waits_for_its_voices() {
+    let h = host_timed(12, 24, HELD);
+    h.hold_clips(true);
+    let scene = |voices: &[u16], first: &str| open_scene(&h, &with(scene_of(voices, first), json!({"max_new_tokens": 30})));
+    let _first = scene(&[30], "One");
+    // Its first line has the same voice, so both could begin in the same step.
+    let _second = scene(&[30, 31, 32, 33, 34], "Two");
+    until("both wait for their clips", || counts(&h) == (0, 6));
+    h.hold_voices(true);
+    h.hold_cuts(true);
+    h.hold_clips(false);
+    until("the first begins", || counts(&h).0 > 0);
+    h.some_steps();
+    assert_eq!(counts(&h), (1, 5), "only the first");
+    h.hold_voices(false);
+    until("both speak", || voices_before(&h, "Two").is_some());
+    assert!(voices_before(&h, "Two").unwrap() >= 5);
+}
+
+#[test]
+fn a_scene_that_waits_for_voices_does_not_wait_for_ever() {
+    let scene = |voices: &[u16]| with(scene_of(voices, "One"), json!({"max_new_tokens": 30}));
+    let host = || { let h = host_timed(12, 24, HELD); let other = someone_speaks(&h); (h, other) };
+    let waits = |h: &Host, lines: u64| { until("it is there", || counts(h) == (1, lines)); h.some_steps(); assert_eq!(counts(h), (1, lines), "it waits"); };
+    // The other line comes to its end, or its client leaves: then it begins at once.
+    for leaves in [false, true] {
+        let (h, other) = host();
+        h.hold_voices(true);
+        let _scene = open_scene(&h, &scene(&[20, 30, 20]));
+        waits(&h, 3);
+        if leaves { drop(other) } else { h.hold_cuts(false); assert!(read(other).status == 200) }
+        until("it begins although no voice is read", || voices_before(&h, "One").is_some());
+    }
+    // A clip that is never ready: it waits 7.5 s, once, and then begins as it did before.
+    let (h, _other) = host();
+    h.hold_clips(true);
+    let _scene = open_scene(&h, &scene(&[20, 30, 20, 31]));
+    waits(&h, 4);
+    h.passes(Duration::from_millis(7400));
+    h.some_steps();
+    assert_eq!(counts(&h), (1, 4), "not yet 7.5 s");
+    h.passes(Duration::from_millis(200));
+    until("it begins, and leaves a place for the second line", || counts(&h) == (3, 2) && voices_before(&h, "One").is_some());
+    // A clip that cannot be read, and voices for which there is no memory.
+    for voices in [&[20, 55, 20][..], &[20, 77, 20], &[77, 20, 77, 30]] {
+        let (h, _other) = host();
+        let _scene = open_scene(&h, &scene(voices));
+        until(&format!("{voices:?}: it begins"), || voices_before(&h, "One").is_some());
+    }
+    // Its own client leaves, and the slots are free for others.
+    let (h, _other) = host();
+    h.hold_voices(true);
+    let gone = open_scene(&h, &scene(&[20, 30, 20]));
+    waits(&h, 3);
+    drop(gone);
+    until("it has left", || counts(&h) == (1, 0));
+    h.hold_voices(false);
+    let _three: Vec<_> = (0..3).map(|i| open(h.at, "application/json", streamed(&format!("a long one {i}"), 20).to_string().as_bytes())).collect();
+    until("all four places are used", || counts(&h) == (4, 0));
+}
+
+#[test]
+fn the_time_that_a_scene_waits_for_voices_does_not_begin_again() {
+    let h = host_timed(12, 24, Times { beside_streams: Some(2), ..HELD });
+    let other = someone_speaks(&h);
+    h.hold_clips(true);
+    let _older = open(h.at, "application/json", with(streamed("a long older one", 40), json!({"max_new_tokens": 30})).to_string().as_bytes());
+    until("the older one is there", || counts(&h) == (1, 1));
+    let _scene = open_scene(&h, &with(scene_of(&[20, 30], "One"), json!({"max_new_tokens": 30})));
+    until("the scene is there", || counts(&h) == (1, 3));
+    h.some_steps();
+    h.passes(Duration::from_millis(7400));
+    // The scene has the only free place, so the older one waits although its voice is read now.
+    h.let_one_clip_through();
+    h.some_steps();
+    assert_eq!(counts(&h), (1, 3));
+    drop(other);
+    until("the older one speaks and the scene still waits", || counts(&h) == (1, 2) && voices_before(&h, "a long older one").is_some());
+    h.some_steps();
+    assert_eq!(voices_before(&h, "One"), None);
+    h.passes(Duration::from_millis(200));
+    until("the scene begins", || voices_before(&h, "One").is_some());
+}
+
+#[test]
+fn a_scene_with_many_new_voices_takes_no_saved_voice_from_a_line_that_waits() {
+    let h = host_timed(12, 48, HELD);
+    let _other = someone_speaks(&h);
+    assert_eq!(post(&h, line("Hello.", 21)).status, 200);
+    let stream = |text: &str, voice| open(h.at, "application/json", with(streamed(text, voice), json!({"max_new_tokens": 30})).to_string().as_bytes());
+    let _two = [stream("a long second", 20), stream("a long third", 20)];
+    until("three speak", || counts(&h) == (3, 0));
+    let states = || h.seen.lock().unwrap().states.len();
+    let (before, read) = (states(), h.seen.lock().unwrap().voices);
+    h.hold_voices(true);
+    let _scene = open_scene(&h, &with(scene_of(&(30..46).collect::<Vec<_>>(), "One"), json!({"max_new_tokens": 6})));
+    until("the scene has the fourth place", || counts(&h) == (3, 16) && h.seen.lock().unwrap().voices > read);
+    let _waits = stream("a long last one", 21);
+    until("a line with a saved voice waits", || counts(&h) == (3, 17));
+    h.some_steps();
+    h.hold_voices(false);
+    until("all new voices are read", || states() >= before + 16);
+    h.hold_cuts(false);
+    until("all are over", || counts(&h) == (0, 0));
+    assert_eq!(states(), before + 16, "the saved voice is not read again");
+}
+
+#[test]
+fn a_scene_that_waits_for_voices_keeps_no_more_of_them_in_memory_than_other_lines() {
+    let h = host_timed(12, 48, HELD);
+    let _other = someone_speaks(&h);
+    // As many saved voices as the server keeps.
+    let saved: Vec<u16> = (80..96).collect();
+    saved.iter().for_each(|&v| assert_eq!(post(&h, line("Hello.", v)).status, 200));
+    h.hold_voices(true);
+    let _scene = open_scene(&h, &with(scene_of(&(30..46).collect::<Vec<_>>(), "One"), json!({"max_new_tokens": 6})));
+    until("it is there", || counts(&h) == (1, 16));
+    h.some_steps();
+    // Lines wait for each of the saved ones.
+    let _later = open_scene(&h, &with(scene_of(&saved, "Two"), json!({"max_new_tokens": 6})));
+    until("the other scene is there", || counts(&h) == (1, 32));
+    h.hold_voices(false);
+    until("it begins", || voices_before(&h, "One").is_some());
+    h.hold_cuts(false);
+    until("all are over", || counts(&h) == (0, 0));
+    // 16 that are saved, 4 of lines that wait, and the one that a line has just read with its text.
+    let most = h.seen.lock().unwrap().most_states;
+    assert!(most <= 21, "{most} voices in memory");
+}
+
+#[test]
+fn two_scenes_that_wait_for_voices_beside_a_third_both_begin() {
+    for voices in [&[20, 30, 31, 32][..], &[20, 30, 31, 32, 33, 34], &[20, 77, 30]] {
+        let h = host_timed(12, 48, HELD);
+        let _other = someone_speaks(&h);
+        h.hold_voices(true);
+        let named = |name: &str, more: u16| {
+            let voices: Vec<_> = voices.iter().map(|&v| if matches!(v, 20 | 77) { v } else { v + more }).collect();
+            with(scene_of(&voices, name), json!({"max_new_tokens": 6}))
+        };
+        let _first = open_scene(&h, &named("One", 0));
+        until("the first is there", || counts(&h) == (1, voices.len() as u64));
+        let _second = open_scene(&h, &named("Two", 10));
+        until("both are there", || counts(&h) == (1, 2 * voices.len() as u64));
+        h.some_steps();
+        assert_eq!(counts(&h).0, 1);
+        h.hold_voices(false);
+        h.hold_cuts(false);
+        until("both begin", || voices_before(&h, "One").is_some() && voices_before(&h, "Two").is_some());
+        let entered: Vec<_> = h.seen.lock().unwrap().entered.iter().map(|e| e.0).collect();
+        assert!(entered.iter().position(|e| *e == mark("One")) < entered.iter().position(|e| *e == mark("Two")), "the older one first");
+    }
+}
+
+#[test]
+fn a_scene_that_waits_for_voices_keeps_its_place() {
+    let h = host_timed(12, 24, HELD);
+    let _other = someone_speaks(&h);
+    let single = |text: &str| open(h.at, "application/json", with(streamed(text, 20), json!({"max_new_tokens": 30})).to_string().as_bytes());
+    let _two = [single("a long b"), single("a long c")];
+    until("three speak", || counts(&h) == (3, 0));
+    h.hold_voices(true);
+    let _scene = open_scene(&h, &scene_of(&[20, 30], "One"));
+    until("it waits", || counts(&h) == (3, 2));
+    h.some_steps();
+    let _later = single("a long d");
+    until("a later one is there", || counts(&h) == (3, 3));
+    h.some_steps();
+    assert_eq!(counts(&h), (3, 3), "nobody takes the place meanwhile, as if the scene spoke");
+    h.hold_voices(false);
+    until("the scene takes it", || counts(&h) == (4, 2) && voices_before(&h, "One").is_some());
+}
+
+#[test]
+fn a_scene_does_not_take_all_slots_while_another_waits_for_voices_in_a_place() {
+    let h = host_timed(12, 24, HELD);
+    assert_eq!(post(&h, line("Hello.", 20)).status, 200);
+    h.hold_clips(true);
+    h.hold_cuts(true);
+    let first = with(scene_of(&[20, 30, 20, 20, 20, 20, 20, 20], "a long big one"), json!({"max_new_tokens": 30}));
+    let _first = open_scene(&h, &first);
+    until("three speak, and the fourth place is that of the second line", || counts(&h) == (3, 5));
+    let _second = open_scene(&h, &with(scene_of(&[20, 31, 20], "Two"), json!({"max_new_tokens": 30})));
+    until("the second scene waits", || counts(&h) == (3, 8));
+    h.some_steps();
+    h.let_one_clip_through();
+    until("the voice of the first scene is read", || h.seen.lock().unwrap().states.len() == 2);
+    h.some_steps();
+    assert_eq!(counts(&h), (3, 8), "the fourth place is that of the second scene now");
+    h.hold_clips(false);
+    until("it begins", || voices_before(&h, "Two").is_some());
+}
+
 /// Many small cases: one or two scenes and a line of another client, with few places. All has to end, and a line that
 /// gets a place leaves one for every earlier line of its scene that gets its own later.
 #[test]
@@ -1969,7 +3541,7 @@ fn no_mix_of_scenes_stands_still_or_takes_the_place_of_an_earlier_line() {
         let set = case % 3 > 0;
         let places = if set { places } else { BESIDE_STREAMS };
         let slots = places + any(4) as usize;
-        let h = host_timed(slots, 24, Times { beside_streams: set.then_some(places), ..HELD });
+        let h = host_timed(slots, 24, Times { beside_streams: set.then_some(places), ..LISTENS });
         assert_eq!(post(&h, line("Hello.", 20)).status, 200);
         h.hold_clips(any(2) == 0);
         let (mut texts, mut clients, mut names) = (Vec::new(), Vec::new(), 'a'..='z');
@@ -2153,7 +3725,7 @@ fn read_head(tcp: &mut TcpStream) -> String {
 #[test]
 fn saved_voices_do_not_overtake_a_new_one_for_ever() {
     for (overtaken, first) in [(FOR_EVER, 11), (Duration::ZERO, 10)] {
-        let h = host_timed(4, 4, Times { waits: Waits { overtaken, ..worker::WAITS }, ..USUAL });
+        let h = host_timed(4, 4, Times { waits: Waits { overtaken, ..WAITS }, ..USUAL });
         // A stream without time to spare, so that the new voice is not read.
         let mut stream = open(h.at, "application/json", streamed("A long one", 20).to_string().as_bytes());
         stream.read_exact(&mut [0; 200]).unwrap();
@@ -3081,7 +4653,7 @@ fn sixteen_voices_are_kept_and_the_one_unused_for_longest_leaves() {
 
 #[test]
 fn the_first_sound_of_a_stream_is_made_before_the_next_step() {
-    let waits = Waits { first_sound: FOR_EVER, ..worker::WAITS };
+    let waits = Waits { first_sound: FOR_EVER, ..WAITS };
     let h = host_timed(4, 4, Times { waits, sound: Duration::from_millis(6), ..USUAL });
     let long = open(h.at, "application/json", line("A long one", 20).to_string().as_bytes());
     until("it speaks", || health(&h).json()["speaking"] == 1);

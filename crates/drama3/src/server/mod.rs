@@ -384,7 +384,7 @@ enum Said<'a> { Sound(&'a [f32]), Made(&'a Open), Failed(&'a Open, &'a ApiError)
 fn written(said: Option<(usize, Said)>) -> Vec<u8> {
     let object = match said {
         Some((i, Said::Sound(sound))) => json!({"line": i, "audio": base64::encode(pcm16(sound))}),
-        Some((i, Said::Made(o))) => json!({"line": i, "seed": o.seed, "take": {"input": o.text, "codes": codebooks(&o.frames)}}),
+        Some((i, Said::Made(o))) => json!({"line": i, "seed": o.seed, "waited_ms": o.waited.as_millis() as u64, "take": {"input": o.text, "codes": codebooks(&o.frames)}}),
         Some((i, Said::Failed(o, e))) => json!({"line": i, "seed": o.seed, "error": e.json()}),
         None => json!({"done": true}),
     };
@@ -556,6 +556,10 @@ impl Engine for Native {
 
     fn rest(&mut self, id: LineId, rests: bool) {
         self.0.rest(id, rests);
+    }
+
+    fn hold_voice(&mut self, id: LineId, waits: bool) {
+        self.0.hold_voice(id, waits);
     }
 
     fn drop_line(&mut self, id: LineId) {

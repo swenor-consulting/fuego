@@ -18,7 +18,7 @@ import argparse, base64, http.client, json, os, pathlib, queue, shlex, shutil, s
 
 RATE, WIDTH, FRAME = 44100, 2, 2048  # FRAME: samples of sound for each frame of the codes
 CODEBOOKS, CODES, MAX_FRAMES = 10, 4096, 4096
-FORMS = {("audio", "line"): "sound", ("line", "seed", "take"): "take", ("error", "line", "seed"): "error", ("done",): "done"}
+FORMS = {("audio", "line"): "sound", ("line", "seed", "take", "waited_ms"): "take", ("error", "line", "seed"): "error", ("done",): "done"}
 APLAY = f"aplay -q -t raw -f S16_LE -c 1 -r {RATE}"
 
 
@@ -30,8 +30,6 @@ def texts(response):
     """The lines of text of the answer, to the end of its body. readline() of http.client takes a connection that breaks off
     between two chunks for the end, read1() does not. A connection that breaks after `done`, inside the last, empty chunk, is not always seen;
     nothing of the scene is missing then."""
-    if not response.chunked:
-        raise BrokenOff("the answer is not chunked, so nobody could tell whether it is whole")
     rest = b""
     try:
         while piece := response.read1(1 << 16):
@@ -43,6 +41,26 @@ def texts(response):
         raise BrokenOff("the answer ends inside a line of text")
 
 
+def ask(connection, scene):
+    """Sends the scene. Gives the answer, whose lines are still to come, and the seconds after which a player should start. BrokenOff if the
+    connection breaks before, also inside the headers: http.client takes that for their end, so what has to be there is looked for."""
+    unsent = None
+    try:
+        connection.request("POST", "/v1/experimental/drama3/scenes", json.dumps({**scene, "return": "stream"}), {"Content-Type": "application/json"})
+    except OSError as e:
+        unsent = e  # a server that refuses a scene before it has read all of it may have said why
+    try:
+        response = connection.getresponse()
+        if response.status != 200:
+            sys.exit(f"REFUSED: {response.status} {response.read().decode(errors='replace')}")
+    except (OSError, http.client.HTTPException) as e:
+        raise BrokenOff(f"the connection broke off before the first line: {unsent or e!r}") from e
+    after = response.headers.get("x-fuego-play-after-ms", "")
+    if not response.chunked or not after.isdecimal():
+        raise BrokenOff("the headers of the answer are not whole, or not those of a stream")
+    return response, int(after) / 1000
+
+
 def once(fields):
     """An object of JSON whose fields come once each; json alone would keep the last and say nothing"""
     if len(x := dict(fields)) != len(fields):
@@ -51,13 +69,13 @@ def once(fields):
 
 
 def record(text):
-    """What a line of text of the answer says: ("sound", line, PCM), ("take" or "error", line, {"seed", "take" or "error"}) or ("done", None, None).
+    """What a line of text of the answer says: ("sound", line, PCM), ("take" or "error", line, {"seed", "waited_ms" and "take", or "error"}) or ("done", None, None).
     ValueError, TypeError or RecursionError if it is not exactly one of the four forms in the README."""
     x = json.loads(text.decode(), object_pairs_hook=once)
     kind = FORMS.get(tuple(sorted(x))) if type(x) is dict else None
     if kind == "done" and x["done"] is True:
         return kind, None, None
-    if kind in ("sound", "take", "error") and all(type(x[k]) is int and 0 <= x[k] < 1 << 64 for k in ("line", "seed") if k in x):
+    if kind in ("sound", "take", "error") and all(type(x[k]) is int and 0 <= x[k] < 1 << 64 for k in ("line", "seed", "waited_ms") if k in x):
         line = x.pop("line")
         if kind == "sound" and len(pcm := base64.b64decode(x["audio"], validate=True)) % WIDTH == 0:
             return kind, line, pcm
@@ -166,11 +184,14 @@ def main():
     lines, pause = scene["lines"], bytes(RATE * a.pause_ms // 1000 * WIDTH)
 
     connection = http.client.HTTPConnection(urllib.parse.urlparse(a.url).netloc, timeout=300)
-    connection.request("POST", "/v1/experimental/drama3/scenes", json.dumps({**scene, "return": "stream"}), {"Content-Type": "application/json"})
-    response = connection.getresponse()
-    if response.status != 200:
-        sys.exit(f"REFUSED: {response.status} {response.read().decode(errors='replace')}")
-    wait = int(response.headers["x-fuego-play-after-ms"]) / 1000
+    try:
+        connection.connect()
+    except OSError as e:
+        sys.exit(f"NO CONNECTION to {a.url}: {e}")
+    try:
+        response, wait = ask(connection, scene)
+    except BrokenOff as e:
+        sys.exit(f"INCOMPLETE: {e}; lines without an end: {list(range(len(lines)))}")
 
     listener, ends, size, done, broken, faults = Listener(wait), {}, [0] * len(lines), False, None, []
     sound_file, takes_file = create(a.out, a.takes)
@@ -212,6 +233,8 @@ def main():
                 else:
                     word = "WAS CUT" if what["error"]["code"] == "cut" else "FAILED"
                     print(f"LINE {i} {word} after {seconds:.1f} s: {what['error']['message']}", file=sys.stderr)
+                # A player gets the pause at once and not with the sound that follows: if that comes late, it plays the pause meanwhile.
+                # Otherwise it would run dry, and the pause would come on top.
                 if size[i] and pause and i + 1 < len(lines):
                     hear(now, pause, f"after line {i}")
     except BrokenOff as e:

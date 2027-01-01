@@ -50,7 +50,7 @@ def ask(method, path, sent=None):
     c.request(method, path, sent, {"Content-Type": "application/json"})
     r = c.getresponse()
     if r.status != 200:
-        sys.exit(f"STOPPED: a request failed, tell the coordinator: {r.status} {r.read()[:300]}")
+        sys.exit(f"STOPPED: a request failed: {r.status} {r.read()[:300]}")
     return c, r
 
 
@@ -61,8 +61,11 @@ def health():
     return out
 
 
-def until_idle():
+def until_idle(longest=120):
+    end = time.monotonic() + longest
     while (h := health())["speaking"] or h["waiting"]:
+        if time.monotonic() > end:
+            sys.exit(f"STOPPED: the server is not idle after {longest} s, {h['speaking']} lines speak and {h['waiting']} wait; does somebody else use it?")
         time.sleep(0.05)
 
 
@@ -74,7 +77,7 @@ def play(sent):
     c.close()
     came = [(at, json.loads(said)) for at, said in came]  # after the scene, so that it costs no time
     if failed := [x for _, x in came if "error" in x]:
-        sys.exit(f"STOPPED: a line failed or was cut, tell the coordinator: {failed}")
+        sys.exit(f"STOPPED: a line failed or was cut: {failed}")
     pieces = [(at, x["line"], len(base64.b64decode(x["audio"])) // 2) for at, x in came if "audio" in x]
     ends = [(x["line"], len(x["take"]["codes"][0]) * 2048) for _, x in came if "take" in x]
     in_order = [x["line"] for _, x in came[:-1]] == sorted(x["line"] for _, x in came[:-1]) and all("take" in x for (_, x), (_, then) in zip(came, came[1:]) if x.get("line") != then.get("line"))
