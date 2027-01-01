@@ -38,8 +38,9 @@ decode_mode = "ds1214-tp4-switch-dspark"
 [tiers."8"]
 status = "open"
 
-# Existing opt-in benchmark profile, not a required Spark tier. The Muse
-# TP4 server has a single switch path; report topology before adding a choice.
+# Auxiliary entries register definitions, not proof that the setups run.
+# Accompanying behavior changes still need Spark evidence; promotion needs both receipts.
+# The Muse TP4 server has a single switch path; report topology before adding a choice.
 [auxiliary_profiles.muse4]
 setup = "Muse Glimmer 1.5 30B NVFP4 + DFlash-2"
 crate = "crates/engine"

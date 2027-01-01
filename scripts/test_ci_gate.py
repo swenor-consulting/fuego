@@ -1681,10 +1681,22 @@ def read_sse_stream(raw_lines, **options):
         ring = (original.replace('(switch)', '(ring)').replace('"deep4-switch"', '"deep4-ring"')
                 .replace('topology = "switch"', 'topology = "ring"')
                 .replace("ds1214-tp4-switch-dspark", "ds1214-tp4-ring-dspark"))
-        swap = policy.replace("[auxiliary_profiles.deep4-ring]\n" + aux, "").replace(original, ring)
-        self.change(path, swap.replace('profile = "deep4-ring"', 'profile = "deep4-new"'))
+        unregistered = policy.replace("[auxiliary_profiles.deep4-ring]\n" + aux, "")
+        swap = unregistered.replace(original, ring)
+        self.main_change(path, unregistered)
+        self.git("reset", "-q", "--hard", "main")
+        self.change(path, swap)
+        self.assert_refused("tier profiles not on the trusted base: deep4-ring; stage them first")
+        self.git("reset", "-q", "--hard", "main")
+        self.change(path, policy)
+        staged = subprocess.run([sys.executable, "-I", "scripts/ci_gate.py", "scope", "--base", "main"],
+                                cwd=self.repo, env=GIT_ENV, capture_output=True, text=True, check=True)
+        scope = json.loads(staged.stdout)
+        self.assertEqual(scope["required_profiles"], ["muse1", "muse2", "deep4-switch"])
+        self.assertEqual(scope["staged_profiles"], ["deep4-ring"])
+        self.assertEqual(staged.stderr, "staged, not proven: deep4-ring\n")
+        self.git("branch", "-f", "main", "HEAD")
         self.change("crates/model/src/new_model.rs")
-        self.assert_refused("tier profiles not on the trusted base: deep4-new; stage them first")
         self.change(path, swap)
         self.assert_refused("tier swap cannot change build inputs")
         for entry in ('crate = "crates/engine"\n', 'package = "fuego"\n'):
@@ -1699,7 +1711,9 @@ def read_sse_stream(raw_lines, **options):
                                                                        .replace('"fuego"', '"fuego-h3"')))
                 self.assert_refused("profile 'deep4-ring' changed definition")
         self.change(path, swap)
-        self.assertEqual(self.scope()["required_profiles"], ["muse1", "muse2", "deep4-switch", "deep4-ring"])
+        scope = self.scope()
+        self.assertEqual(scope["required_profiles"], ["muse1", "muse2", "deep4-switch", "deep4-ring"])
+        self.assertEqual(scope["staged_profiles"], [])
         for topology in ("switch", "ring"):
             with self.subTest(topology=topology):
                 profile = f"deep4-{topology}"

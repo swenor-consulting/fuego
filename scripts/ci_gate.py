@@ -359,7 +359,7 @@ def profile_definitions(policy, tiers, speed):
 
 
 def attach_profiles(decision, baseline, active, proposed, legacy_speed=None):
-    required = decision["required_profiles"]
+    required, staged = decision["required_profiles"], []
     if legacy_speed is not None:
         if active != set(INSTALL_PROFILES):
             raise ValueError(f"first installation requires exactly {', '.join(INSTALL_PROFILES)}")
@@ -368,6 +368,7 @@ def attach_profiles(decision, baseline, active, proposed, legacy_speed=None):
         if not families or not families <= {baseline[name]["model"] for name in INSTALL_PROFILES}:
             raise ValueError("first installation must retain every legacy text model")
         required[:] = INSTALL_PROFILES
+        staged = sorted(baseline.keys() - active)
     elif proposed is not None:
         candidate, promoted = proposed
         if unstaged := promoted - baseline.keys():
@@ -379,8 +380,9 @@ def attach_profiles(decision, baseline, active, proposed, legacy_speed=None):
                 raise ValueError(f"profile {name!r} changed definition; stage a new profile name first")
             if name in promoted and name not in active:
                 required.append(name)
+        staged = sorted(candidate.keys() - baseline.keys())
     models = {name: baseline[name]["model"] for name in required}
-    decision.update(required_models=list(dict.fromkeys(models.values())), profile_models=models,
+    decision.update(required_models=list(dict.fromkeys(models.values())), profile_models=models, staged_profiles=staged,
                     profile_definitions=baseline,
                     profile_sources=dict.fromkeys(baseline, FIRST_INSTALL if legacy_speed is not None else "trusted base"))
 
@@ -722,7 +724,10 @@ def main():
             if proof:
                 raise GateError(f"text-model gate does not prove this scope; use the DGX Spark proof in {proof}")
         if a.cmd == "scope":
-            print(json.dumps(diff_scope(a.base)))
+            decision = diff_scope(a.base)
+            for name in decision["staged_profiles"]:
+                print(f"staged, not proven: {name}", file=sys.stderr)
+            print(json.dumps(decision))
         elif a.cmd == "crate-proof":
             result = crate_proof(a.proven, a.base)
             print(json.dumps(result))
