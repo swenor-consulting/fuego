@@ -110,7 +110,7 @@ else
 fi
 SCOPE_JSON="$(python3 -I "$SCOPE_GATE" scope --base "$BASE_COMMIT")" || exit 2
 if [[ -z "$BASE_POLICY" ]]; then
-    # The candidate packages profile definitions; the bootstrap requirements are fixed.
+    # Output check only; maintainers independently check the fixed profiles, definitions and legacy requirements.
     if ! python3 -I -c 'import json, sys; sys.exit(json.load(sys.stdin)["required_profiles"] != ["muse1", "muse2", "deep4-switch"])' <<< "$SCOPE_JSON"; then
         echo "first installation requires exactly muse1, muse2, deep4-switch" >&2
         exit 2

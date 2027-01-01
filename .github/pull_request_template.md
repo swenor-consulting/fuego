@@ -9,7 +9,7 @@ Describe what changed and why.
 
 ## DGX Spark & Cross-Model Regression Proof
 
-Run `scope` from the trusted base revision as shown in [CONTRIBUTING.md](https://github.com/swenor-consulting/fuego/blob/main/CONTRIBUTING.md#4-spark-hardware--sparkmodelbench-ci-gate). Follow every crate proof listed in `required_crate_proofs`. The current primary profiles are `muse1` and `deep4-switch`; network or split paths named in the tier file add `muse2`. Use the exact names returned in `required_profiles`, not the model families.
+Run `scope` from the trusted base revision as shown in [CONTRIBUTING.md](https://github.com/swenor-consulting/fuego/blob/main/CONTRIBUTING.md#4-spark-hardware--sparkmodelbench-ci-gate). Follow every crate proof listed in `required_crate_proofs`. Use the exact names returned in `required_profiles`, not the model families.
 
 For each required profile you can serve, measure speed against the merge base with `scripts/spark_speed.py` and run `./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile <profile> --speed-file <file>` on the clean PR head. Add `--sparkmodelbench` for kernel, sampling, or serving changes. Paste the generated proof below. An `INCOMPLETE` block is not a passing proof.
 
