@@ -13,12 +13,14 @@ from pathlib import Path, PurePosixPath
 DEFAULT_MAX_DROP_PCT = 2.0
 TIERS = "spark-tiers.toml"
 RESULTS = "bench/results/v1.json"
-FIRST_INSTALL = "first installation: profile definitions from this change, to be confirmed by the reviewer"
-GATE_FILES = {"scripts/spark_speed.py", "scripts/spark_parity.py", "scripts/test_ci_gate.py", "scripts/eval_broad.py"}
+FIRST_INSTALL = "first installation: maintainers must confirm the fixed profiles and their definitions"
+INSTALL_PROFILES = ("muse1", "muse2", "deep4-switch")
 SCOPE_GATE = "scripts/ci_gate.py"
-SHARED_FILES = {"Cargo.toml", "Cargo.lock", ".cargo", SCOPE_GATE, "scripts/ci_spark.sh"}
-SHARED_PREFIXES = (".cargo/", "rust-toolchain", ".github/spark-proofs/", "crates/cuda-build/")
-HARNESS_PREFIXES = ("bench/", "scripts/fixtures/")
+POLICY_FILES = {SCOPE_GATE, "scripts/ci_spark.sh", "scripts/spark_speed.py", "scripts/spark_parity.py",
+                "scripts/test_ci_gate.py", "CONTRIBUTING.md"}
+SHARED_FILES = {"Cargo.toml", "Cargo.lock", ".cargo"}
+SHARED_PREFIXES = (".cargo/", "rust-toolchain", "crates/cuda-build/")
+NATIVE_INCLUDES = {".h", ".hh", ".hpp", ".hxx", ".cuh", ".inc", ".inl", ".ipp"}
 DEPENDENCY_TABLES = ("dependencies", "build-dependencies", "dev-dependencies", "build_dependencies", "dev_dependencies")
 
 HOST_GATES = ("registry", "cargo")
@@ -109,7 +111,7 @@ def check_source_paths(folder, manifest, package):
             raise ValueError(f"explicit Cargo source path {path!r} leaves {folder}")
 
 
-def local_crates(head, crate, *, package_name=None):
+def local_crates(head, crate, *, package_name=None, build_scripts=None):
     """Walk all committed path edges, regardless of features, target or dependency kind."""
     root = committed_manifest(head, ".")
     if root.keys() & {"patch", "replace"} or git("ls-tree", "--full-tree", head, "--", ".cargo"):
@@ -140,6 +142,8 @@ def local_crates(head, crate, *, package_name=None):
             raise ValueError(f"unexpected package name in {folder}/Cargo.toml: expected {expected!r}")
         seen[folder] = name
         check_source_paths(folder, manifest, package)
+        if build_scripts is not None and isinstance(build := package.get("build", "build.rs"), str):
+            build_scripts.add(os.path.normpath(f"{folder}/{build}"))
         for table in (manifest, *manifest.get("target", {}).values()):
             for key in DEPENDENCY_TABLES:
                 for name, spec in table.get(key, {}).items():
@@ -272,6 +276,7 @@ def classify_commits(base, head, files, policy, *, fallback=None):
     primary = next(iter(tiers.values()))["profile"]
     hits = {name: entry["proof"] for name, entry in proofs.items()
             if any(under(path, entry["crate"]) for path in files)}
+    all_profiles = {tier["profile"] for tier in tiers.values()}
     required, reason, same_binary = set(), "committed crate paths", False
     try:
         blobs = set()
@@ -291,37 +296,48 @@ def classify_commits(base, head, files, policy, *, fallback=None):
         if any(m != [] and not strings(m) for m in members):
             raise ValueError("invalid workspace members in Cargo.toml")
         known = set(members[0]) | set(members[1])
-        shared = "workspace membership changed in Cargo.toml" if members[0] != members[1] else ""
-        for path in files:
-            if path in SHARED_FILES or path.startswith(SHARED_PREFIXES) or PurePosixPath(path).name == ".gitattributes":
-                shared = shared or f"shared build input: {path}"
-            elif not (non_build(path) or any(under(path, crate) for crate in known)):
-                raise ValueError(f"unknown input: {path}")
-            if path.endswith("/Cargo.toml") and (folder := path.removesuffix("/Cargo.toml")) in members[1]:
-                committed_manifest(head, folder)
         same_binary = all(map(non_build, files))
         if fallback:
             raise ValueError(fallback)
-        reach = {(crate, name): local_crates(base, crate, package_name=name) | local_crates(head, crate, package_name=name)
-                 for crate, name in {(t["crate"], t["package"]) for t in tiers.values()}} if not shared else {}
-        for tier in tiers.values():
-            if any(path == glob or (glob.endswith("/") and under(path, glob[:-1]))
-                   for glob in tier.get("requires_on", ()) for path in files):
-                required.add(tier["profile"])
-            if "requires_on" not in tier and (shared or any(
-                    not non_build(path) and (path not in exceptions or tier["model"] in exceptions[path])
-                    and any(under(path, crate) for crate in reach[tier["crate"], tier["package"]])
-                    for path in files)):
-                required.add(tier["profile"])
-        if any(path in GATE_FILES or path.startswith(HARNESS_PREFIXES) for path in files):
+        shared = ""
+        for path in files:
+            if path in SHARED_FILES or path.startswith(SHARED_PREFIXES) or PurePosixPath(path).name == ".gitattributes":
+                shared = shared or path
+            elif not (non_build(path) or any(under(path, crate) for crate in known)):
+                raise ValueError(f"unknown input: {path}")
+        if not shared:
+            reach, scripts = {}, {}
+            for crate, name in {(t["crate"], t["package"]) for t in tiers.values()}:
+                tracked = scripts[crate, name] = set()
+                reach[crate, name] = (local_crates(base, crate, package_name=name, build_scripts=tracked)
+                                      | local_crates(head, crate, package_name=name, build_scripts=tracked))
+            shared = next((p for p in files if p.endswith("/Cargo.toml")), "")
+        if shared:
+            # Path reach alone cannot rule out feature or lock changes in a workspace build.
+            required, reason = all_profiles, f"shared build input: {shared}"
+        else:
+            for tier in tiers.values():
+                key = tier["crate"], tier["package"]
+                triggers = tier.get("requires_on", ())
+                for path in files:
+                    reaches = not non_build(path) and any(under(path, crate) for crate in reach[key])
+                    if triggers:
+                        hit = (any(path == p or (p.endswith("/") and under(path, p[:-1])) for p in triggers)
+                               or (reaches and (path in scripts[key] or PurePosixPath(path).suffix in NATIVE_INCLUDES)))
+                    else:
+                        hit = (path.startswith(".github/spark-proofs/") or
+                               (reaches and (path not in exceptions or tier["model"] in exceptions[path])))
+                    if hit:
+                        required.add(tier["profile"])
+                        break
+        if TIERS in files or any(path in POLICY_FILES or path.startswith("scripts/fixtures/") for path in files):
+            required, reason = all_profiles, "tier policy changed" if TIERS in files else "gate policy changed"
+        elif any(path == "scripts/eval_broad.py" or path.startswith("bench/") for path in files):
             required.add(primary)
-            reason = "gate harness changed"
-        reason = shared or reason
-        if TIERS in files:
-            required.update(t["profile"] for t in tiers.values())
-            reason = "tier policy changed"
+            if reason == "committed crate paths":
+                reason = "gate harness changed"
     except SCOPE_ERRORS as e:
-        required = {tier["profile"] for tier in tiers.values()}
+        required = all_profiles
         same_binary = same_binary and fallback == FIRST_INSTALL
         reason = str(e)
     selected = {t["profile"]: t["model"] for t in tiers.values() if t["profile"] in required}
@@ -355,29 +371,31 @@ def profile_definitions(policy, tiers, speed):
     return profiles, with_checkpoint, without
 
 
-def attach_profiles(decision, baseline, speed, proposed, first_install):
+def attach_profiles(decision, baseline, proposed, first_install):
     active = {name for name, rule in baseline.items() if "requires_on" in rule}
-    definitions, sources = baseline.copy(), dict.fromkeys(baseline, FIRST_INSTALL if first_install else "trusted base")
     required = decision["required_profiles"]
     if first_install:
-        families = {{"deep": "deepseek"}.get(r["model"], r["model"]) for r in speed.values()
-                    if (r.get("decode") or {}).get("code_python")}
-        if not families or not families <= set(decision["required_models"]):
-            raise ValueError("first installation must retain every legacy text model")
+        if active != set(INSTALL_PROFILES):
+            raise ValueError(f"first installation requires exactly {', '.join(INSTALL_PROFILES)}")
+        required[:] = INSTALL_PROFILES
     elif proposed is not None:
+        if unstaged := proposed.keys() - baseline.keys():
+            raise ValueError(f"tier profiles not on the trusted base: {', '.join(sorted(unstaged))}; stage them first")
+        if active != proposed.keys() and not decision["same_binary_ok"]:
+            raise ValueError("tier swap cannot change build inputs; stage the new profile in a separate pull request")
         for name, rule in proposed.items():
-            existing = baseline.get(name)
-            if existing is not None and any(rule[k] != v for k, v in existing.items() if k != "requires_on"):
-                raise ValueError(f"profile {name!r} changed definition; choose a new profile name")
-            if name in active and rule["requires_on"] != existing["requires_on"]:
-                decision["reason"] += f"; requires_on changed for {name}"
-            if name not in active:
-                definitions[name] = rule
-                sources[name] = "defined by this change"
-        required.extend(name for name in proposed if name not in active)
-    models = {name: definitions[name]["model"] for name in required}
+            existing = baseline[name]
+            if any(rule[k] != v for k, v in existing.items() if k != "requires_on"):
+                raise ValueError(f"profile {name!r} changed definition; stage a new profile name first")
+            if name in active:
+                if rule["requires_on"] != existing["requires_on"]:
+                    decision["reason"] += f"; requires_on changed for {name}"
+            else:
+                required.append(name)
+    models = {name: baseline[name]["model"] for name in required}
     decision.update(required_models=list(dict.fromkeys(models.values())), profile_models=models,
-                    profile_definitions=definitions, profile_sources=sources)
+                    profile_definitions=baseline,
+                    profile_sources=dict.fromkeys(baseline, FIRST_INSTALL if first_install else "trusted base"))
 
 
 def resolve(ref):
@@ -410,11 +428,12 @@ def diff_scope(base, *, head=None):
         proposed = None
         if not first_install and TIERS in files:
             raw = tomllib.loads(committed_file(head, TIERS))
-            candidate, _, unattested = profile_definitions(raw, tier_policy(raw, (base_commit, head))[0], speed)
+            candidate_speed = json.loads(committed_file(head, RESULTS))["speed"]
+            candidate, _, unattested = profile_definitions(raw, tier_policy(raw, (base_commit, head))[0], candidate_speed)
             if checkpointed & unattested:
                 raise ValueError(f"cannot drop weights_checkpoint for {', '.join(sorted(checkpointed & unattested))}")
             proposed = {name: rule for name, rule in candidate.items() if "requires_on" in rule}
-        attach_profiles(decision, baseline, speed, proposed, first_install)
+        attach_profiles(decision, baseline, proposed, first_install)
     except SCOPE_ERRORS as e:
         raise GateError(f"cannot read the scope policy; require all models: {e}") from None
     return {**decision, "base": base, "base_commit": base_commit, "merge_base": merge_base}

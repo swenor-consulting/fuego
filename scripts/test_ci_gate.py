@@ -1544,7 +1544,7 @@ def read_sse_stream(raw_lines, **options):
                                          if line.startswith("Scope: ")))
                 self.assertEqual(actual, documented)
                 self.assertEqual((receipt["required_profiles"], receipt["verified_profiles"], actual["same_binary_ok"]),
-                                 (["muse1", "deep4-switch"], ["muse1"], True))
+                                 (["muse1", "muse2", "deep4-switch"], ["muse1"], True))
 
     def test_receipt_stops_if_the_installed_base_gate_cannot_answer(self):
         path = "scripts/ci_gate.py"
@@ -1564,19 +1564,29 @@ def read_sse_stream(raw_lines, **options):
                 self.git("branch", "-f", "main", base)
                 self.git("reset", "-q", "--hard", base)
 
-    def test_scope_gate_installation_cannot_reduce_old_base_requirements(self):
-        policy = (ROOT / "spark-tiers.toml").read_text(encoding="utf-8")
+    def test_first_install_requires_the_fixed_profile_set(self):
+        path = "spark-tiers.toml"
+        policy = (ROOT / path).read_text(encoding="utf-8")
         self.git("checkout", "--orphan", "pre-install")
-        (self.repo / "spark-tiers.toml").unlink()
+        (self.repo / path).unlink()
         self.commit()
-        self.change("spark-tiers.toml", policy)
+        base = self.git("rev-parse", "HEAD")
+        no_tp2 = policy[:policy.index('[tiers."2"]')] + policy[policy.index('[tiers."4"]'):]
+        for invalid in (no_tp2, policy.replace('profile = "muse2"', 'profile = "muse2-other"')):
+            self.git("reset", "-q", "--hard", base)
+            self.change(path, invalid)
+            self.assert_refused("first installation requires exactly muse1, muse2, deep4-switch", base=base)
+        self.git("reset", "-q", "--hard", base)
+        self.change(path, policy)
+        gate = (self.repo / "scripts/ci_gate.py").read_text(encoding="utf-8")
+        self.change("scripts/ci_gate.py", gate.replace("required[:] = INSTALL_PROFILES", 'required[:] = ["muse1", "deep4-switch"]'))
+        self.assert_refused("first installation requires exactly muse1, muse2, deep4-switch", base=base)
+        self.git("reset", "-q", "--hard", base)
         self.write("crates/bundle/README.md", "# Bundle\n")
-        self.commit()
-        base = self.git("rev-parse", "HEAD~2")
-        result = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed(base=base, same_binary=True), base=base)
-        code, out, receipt = result
-        self.assertEqual((code, receipt["required_models"]), (0, BOTH), out)
-        self.assertIn("first installation: profile definitions from this change, to be confirmed by the reviewer", out)
+        self.change(path, policy)
+        code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1",
+                                           *self.speed(base=base, same_binary=True), base=base)
+        self.assertEqual((code, receipt["required_profiles"]), (0, ["muse1", "muse2", "deep4-switch"]), out)
 
     def test_a_trigger_cannot_remove_the_primary_proof(self):
         path = "spark-tiers.toml"
@@ -1607,7 +1617,7 @@ def read_sse_stream(raw_lines, **options):
         harness = self.git("rev-parse", "HEAD")
         code, out, receipt = self.run_gate(*self.serve(), "--profile", "muse1", *self.speed(same_binary=True))
         self.assertEqual((code, receipt["verified_profiles"], receipt["required_profiles"]),
-                         (0, ["muse1"], ["muse1", "deep4-switch"]), out)
+                         (0, ["muse1"], ["muse1", "muse2", "deep4-switch"]), out)
         for build_input in ("Cargo.lock", "crates/kernels/new.cu"):
             with self.subTest(build_input=build_input):
                 self.git("reset", "-q", "--hard", harness)
@@ -1675,11 +1685,6 @@ def read_sse_stream(raw_lines, **options):
                 edited = re.sub(r", weights_checkpoint = \{[^}]+\}", "", policy, count=count)
                 self.change(path, edited.replace('model = "deepseek"', f'model = "{label}"'))
                 self.assert_refused(f"{error} weights_checkpoint for deepseek-v4.1-flash", "--profile", "deep4-candidate")
-        self.git("reset", "-q", "--hard", "main")
-        self.change(path, policy)
-        code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-candidate",
-                                           *self.speed(deep=True, same_binary=True))
-        self.assertEqual((code, receipt["verified_profiles"]), (0, ["deep4-candidate"]), out)
 
     def test_existing_profile_name_cannot_change_topology(self):
         path = "spark-tiers.toml"
@@ -1687,41 +1692,31 @@ def read_sse_stream(raw_lines, **options):
         self.change(path, policy.replace('topology = "switch"', 'topology = "ring"'))
         self.assert_refused("profile 'deep4-switch' changed definition")
 
-    def test_new_tier_winner_does_not_replace_base_proof(self):
+    def test_tier_swap_requires_a_profile_already_on_the_trusted_base(self):
         path = "spark-tiers.toml"
         policy = (self.repo / path).read_text(encoding="utf-8")
         original = policy.split('[tiers."4"]\n', 1)[1].split('[tiers."8"]', 1)[0]
-        replacement = ('status = "ready"\nmodel = "muse"\nsetup = "Muse alternative TP4"\n'
-                       'crate = "crates/engine"\npackage = "fuego"\nprofile = "muse4-candidate"\n'
-                       'health = { model = "muse-glimmer-1.5-30b-nvfp4", tp_size = 4, saguaro = false }\n'
-                       'decode_mode = "tp4-dflash2"\nunreported = ["topology"]\n')
-        self.change(path, policy.replace(original, replacement + "\n"))
-        swap = self.git("rev-parse", "HEAD")
-        scope = self.scope()
-        self.assertEqual(scope["required_profiles"], ["muse1", "muse2", "deep4-switch", "muse4-candidate"])
-        code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-switch",
-                                           *self.speed(deep=True, same_binary=True))
-        self.assertEqual((code, receipt["verified_profiles"]), (0, ["deep4-switch"]), out)
-        self.assertIn("muse4-candidate", receipt["pending_maintainer_profiles"])
-        self.assertEqual(receipt["profile_sources"]["deep4-switch"], "trusted base")
-        self.assertEqual(receipt["profile_sources"]["muse4-candidate"], "defined by this change")
-        code, out, receipt = self.run_gate(*self.serve(tp_size=4), "--profile", "muse4-candidate",
-                                           *self.speed(tp_size=4, same_binary=True))
-        self.assertEqual((code, receipt["verified_profiles"]), (0, ["muse4-candidate"]), out)
-        self.assertIn("deep4-switch", receipt["pending_maintainer_profiles"])
-        self.change("crates/kernels/new.cu")
-        code, out, receipt = self.run_gate(*self.serve(deep=True), "--profile", "deep4-switch",
-                                           *self.speed(deep=True, same_binary=True))
-        self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
-        self.assertIn("both builds are the same binary", out)
-        self.git("reset", "-q", "--hard", swap)
-        self.git("branch", "-f", "main", swap)
-        self.change("crates/model/src/muse.rs")
-        self.assertEqual(self.scope()["required_profiles"], ["muse1", "muse2", "muse4-candidate"])
-        self.git("reset", "-q", "--hard", swap)
-        self.change(path, policy.replace(original, replacement.replace('model = "muse"', 'model = "other"')
-                                         .replace('profile = "muse4-candidate"', 'profile = "other4"') + "\n"))
-        self.assertEqual(self.scope()["required_profiles"], ["muse1", "muse2", "muse4-candidate", "other4"])
+        aux = policy.split("[auxiliary_profiles.deep4-ring]\n", 1)[1].split("# Temporary", 1)[0]
+        swap = policy.replace("[auxiliary_profiles.deep4-ring]\n" + aux, "").replace(
+            original, original.replace('"deep4-switch"', '"deep4-ring"').replace('topology = "switch"', 'topology = "ring"')
+            .replace("ds1214-tp4-switch-dspark", "ds1214-tp4-ring-dspark"))
+        self.change(path, swap.replace('profile = "deep4-ring"', 'profile = "deep4-new"'))
+        self.change("crates/model/src/new_model.rs")
+        self.assert_refused("tier profiles not on the trusted base: deep4-new; stage them first")
+        self.change(path, swap)
+        self.assert_refused("tier swap cannot change build inputs")
+        self.git("reset", "-q", "--hard", "main")
+        self.change(path, swap)
+        self.assertEqual(self.scope()["required_profiles"], ["muse1", "muse2", "deep4-switch", "deep4-ring"])
+        for topology in ("switch", "ring"):
+            with self.subTest(topology=topology):
+                profile = f"deep4-{topology}"
+                code, out, receipt = self.run_gate(*self.serve(deep=True, topology=topology), "--profile", profile,
+                                                    *self.speed(deep=True, topology=topology, same_binary=True))
+                self.assertEqual((code, receipt["verified_profiles"]), (0, [profile]), out)
+                self.assertEqual(receipt["profile_sources"][profile], "trusted base")
+                self.assertIn("deep4-ring" if topology == "switch" else "deep4-switch",
+                              receipt["pending_maintainer_profiles"])
 
     def test_reopening_tier_does_not_remove_base_profile(self):
         path = "spark-tiers.toml"
@@ -1760,6 +1755,9 @@ def read_sse_stream(raw_lines, **options):
             ("crates/kernels/csrc/muse_v3_kv.cu", ["muse1", "muse2", "deep4-switch"]),
             ("crates/kernels/csrc/muse_ops.cu", ["muse1", "muse2", "deep4-switch"]),
             ("crates/kernels/src/lib.rs", ["muse1", "muse2", "deep4-switch"]),
+            ("crates/kernels/build.rs", ["muse1", "muse2", "deep4-switch"]),
+            ("crates/kernels/csrc/peer.cuh", ["muse1", "muse2", "deep4-switch"]),
+            ("crates/rdma/build.rs", ["muse1", "muse2", "deep4-switch"]),
             ("crates/rdma/src/lib.rs", ["muse1", "muse2", "deep4-switch"]),
             ("DESIGN.md", []),
             ("bench/test_engine_contract.py", ["muse1"]),
@@ -1769,6 +1767,14 @@ def read_sse_stream(raw_lines, **options):
                 self.git("reset", "-q", "--hard", "main")
                 self.change(path)
                 self.assertEqual(self.scope()["required_profiles"], profiles)
+
+    def test_configured_build_script_of_a_split_dependency(self):
+        path = "crates/kernels/Cargo.toml"
+        manifest = (self.repo / path).read_text(encoding="utf-8").replace("[package]\n", '[package]\nbuild = "nvcc.rs"\n')
+        self.main_change(path, manifest)
+        self.git("merge", "-q", "--ff-only", "main")
+        self.change("crates/kernels/nvcc.rs")
+        self.assertEqual(self.scope()["required_profiles"], ["muse1", "muse2", "deep4-switch"])
 
     def proven_h3(self, *, h3_dependencies=""):
         self.write("rust-toolchain.toml", '[toolchain]\nchannel = "stable"\n')
@@ -1821,7 +1827,7 @@ def read_sse_stream(raw_lines, **options):
     def test_crate_proof_refuses_a_proven_head_with_shared_scope(self):
         self.proven_h3()
         self.change("crates/h3/.gitattributes", "*.cu text\n")
-        self.assertEqual(self.scope()["required_profiles"], ["muse1", "deep4-switch"])
+        self.assertEqual(self.scope()["required_profiles"], ["muse1", "muse2", "deep4-switch"])
         self.carry(self.git("rev-parse", "HEAD"), valid=False, reason="head scope is shared")
 
     def test_crate_proof_refuses_unchanged_crate_symlink(self):
@@ -2070,7 +2076,7 @@ def read_sse_stream(raw_lines, **options):
         self.carry(proven, valid=False, reason="crates/h3 entry changed in spark-tiers.toml")
 
     def test_docs_only_change_does_not_require_sparks(self):
-        for path in ("README.md", "CONTRIBUTING.md", "DESIGN.md", "docs/design-brief.md", ".github/review-policy.md"):
+        for path in ("README.md", "DESIGN.md", "docs/design-brief.md", ".github/review-policy.md"):
             self.change(path, "# Editorial revision\n")
             result = self.scope()
             self.assertEqual((result["scope"], result["required_profiles"], result["required_crate_proofs"]),
@@ -2147,27 +2153,33 @@ def read_sse_stream(raw_lines, **options):
                 proven = self.proven_h3(h3_dependencies=dependencies)
                 self.carry(proven, valid=False, reason="Cargo.toml")
 
-    def test_known_shared_inputs_require_the_primary_profiles_until_a_rank_trigger_changes(self):
-        main = self.git("rev-parse", "main")
+    def test_policy_changes_always_require_all_ready_profiles(self):
+        trusted = self.tmp / "trusted_gate.py"
+        trusted.write_text(self.git("show", "main:scripts/ci_gate.py") + "\n", encoding="utf-8")
+        for path in ("scripts/ci_gate.py", "scripts/ci_spark.sh", "scripts/spark_speed.py",
+                     "scripts/spark_parity.py", "scripts/test_ci_gate.py", "scripts/fixtures/muse_raw.sse",
+                     "CONTRIBUTING.md"):
+            with self.subTest(path=path):
+                self.git("reset", "-q", "--hard", "main")
+                self.change(path)
+                result = self.scope(trusted)
+                self.assertEqual((result["required_profiles"], result["reason"], result["same_binary_ok"]),
+                                 (["muse1", "muse2", "deep4-switch"], "gate policy changed", True))
+
+    def test_lock_workspace_and_feature_changes_require_all_ready_profiles(self):
+        manifest = (self.repo / "Cargo.toml").read_text(encoding="utf-8")
         for path, text in (
             ("Cargo.lock", "updated lock\n"),
-            ("Cargo.toml", (self.repo / "Cargo.toml").read_text(encoding="utf-8")
-             .replace('"crates/model"', '"crates/model", "crates/extra"')),
-            ("scripts/ci_gate.py", (self.repo / "scripts/ci_gate.py").read_text(encoding="utf-8") + "\n# scope change\n"),
+            ("Cargo.toml", manifest.replace('"crates/model"', '"crates/model", "crates/extra"')),
+            ("crates/rdma/Cargo.toml", (self.repo / "crates/rdma/Cargo.toml").read_text(encoding="utf-8")
+             + '[features]\ndefault = ["rdma"]\nrdma = []\n'),
         ):
             with self.subTest(path=path):
-                self.git("reset", "-q", "--hard", main)
+                self.git("reset", "-q", "--hard", "main")
                 self.change(path, text)
-                if path == "scripts/ci_gate.py":
-                    trusted = self.tmp / "trusted_gate.py"
-                    trusted.write_text(self.git("show", "main:scripts/ci_gate.py") + "\n", encoding="utf-8")
-                else:
-                    trusted = None
-                result = self.scope(trusted)
-                self.assertEqual(result["required_profiles"], ["muse1", "deep4-switch"])
-                self.assertEqual(result["same_binary_ok"], path == "scripts/ci_gate.py")
-                self.change("crates/kernels/csrc/muse_ops.cu")
-                self.assertEqual(self.scope(trusted)["required_profiles"], ["muse1", "muse2", "deep4-switch"])
+                result = self.scope()
+                self.assertEqual((result["required_profiles"], result["same_binary_ok"]),
+                                 (["muse1", "muse2", "deep4-switch"], False))
 
     def test_tp1_receipt_leaves_tp2_pending_for_the_same_model(self):
         self.change("crates/model/src/tp.rs")
@@ -2186,6 +2198,8 @@ def read_sse_stream(raw_lines, **options):
              "dependency path"),
             ("patch table", "Cargo.toml", root + '\n[patch.crates-io]\ntokio = { path = "crates/model" }\n',
              "Cargo.toml"),
+            ("Cargo config override", ".cargo/config.toml", "[build]\nrustflags = []\n",
+             ".cargo/config.toml"),
             ("changed profile", "Cargo.toml", root + '\n[profile.release]\nlto = true\n',
              "Cargo.toml"),
         )
@@ -2194,7 +2208,8 @@ def read_sse_stream(raw_lines, **options):
                 self.git("reset", "-q", "--hard", "main")
                 self.change(path, text)
                 result = self.scope()
-                self.assertEqual((result["scope"], result["required_models"]), ("shared", BOTH))
+                self.assertEqual((result["scope"], result["required_profiles"]),
+                                 ("shared", ["muse1", "muse2", "deep4-switch"]))
                 self.assertIn(reason, result.get("reason", ""))
 
     def test_base_ref(self):

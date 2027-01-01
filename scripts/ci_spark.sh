@@ -109,6 +109,13 @@ else
     fi
 fi
 SCOPE_JSON="$(python3 -I "$SCOPE_GATE" scope --base "$BASE_COMMIT")" || exit 2
+if [[ -z "$BASE_POLICY" ]]; then
+    # The candidate packages profile definitions; the bootstrap requirements are fixed.
+    if ! python3 -I -c 'import json, sys; sys.exit(json.load(sys.stdin)["required_profiles"] != ["muse1", "muse2", "deep4-switch"])' <<< "$SCOPE_JSON"; then
+        echo "first installation requires exactly muse1, muse2, deep4-switch" >&2
+        exit 2
+    fi
+fi
 echo "Scope: $SCOPE_JSON"
 PREFLIGHT=(--scope "$SCOPE_JSON" --url "$URL" --profile "$PROFILE" --max-drop-pct "$MAX_DROP_PCT" --server-out "$WORK/server.json")
 if [[ "$RUN_REGRESSION" -eq 0 ]]; then PREFLIGHT+=(--skip-regression); fi
