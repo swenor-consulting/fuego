@@ -971,7 +971,7 @@ fn run_local_job(
                 engine.ring.all_to_all(&[word.as_slice(); 4], &mut [r0, r1, r2, r3]);
             })
         },
-        |step, computed, start| {
+        |step, computed, start, continues| {
             if row_start == 0 {
                 let elapsed = start.elapsed().as_secs_f64();
                 step_times.push(elapsed);
@@ -979,7 +979,7 @@ fn run_local_job(
                 println!("[rank 0 {mode}] step {}/{} in {elapsed:.2}s{tag}", step + 1,
                     if req.single_step_only { 1 } else { req.steps });
             }
-            if !req.single_step_only && step + 1 < req.steps {
+            if continues {
                 watch.enter(Phase::Update, step + 2);
             }
         },
@@ -996,7 +996,7 @@ fn denoise_local<T>(
     state: &mut T,
     mut compute: impl FnMut(&mut T, &[f32], usize) -> Result<Option<Vec<f32>>, String>,
     mut exchange_failure: impl FnMut(&mut T, bool) -> bool,
-    mut observe_step: impl FnMut(usize, bool, Instant),
+    mut observe_step: impl FnMut(usize, bool, Instant, bool),
 ) -> Result<Option<Vec<f32>>, String> {
     let plan = req.compute_steps.as_deref().filter(|s| s.len() < req.steps);
     let mut history = plan.map(|_| VelocityHistory::new(req.cache_order.unwrap_or(DEFAULT_CACHE_ORDER) as usize));
@@ -1030,7 +1030,7 @@ fn denoise_local<T>(
             !latents_are_valid(&x, req, step)
         };
         let failed = exchange_failure(state, failed);
-        observe_step(step, computed, start);
+        observe_step(step, computed, start, !failed && step + 1 < count);
         if failed {
             return Ok(None);
         }
@@ -1781,7 +1781,7 @@ mod tests {
         let out = denoise_local(&req, 0, vec![10.0; 4 * LATENT_CH], &mut (), |_, _, step| {
             calls.push(step);
             Ok(Some(vec![2.0 * (step + 1) as f32; 4 * LATENT_CH]))
-        }, |_, failed| failed, |_, _, _| {}).unwrap().unwrap();
+        }, |_, failed| failed, |_, _, _, _| {}).unwrap().unwrap();
         assert_eq!(calls, [0, 1, 2, 3]);
         let mut expected = [10.0; 256];
         expected[64..112].fill(5.0);
@@ -1805,7 +1805,7 @@ mod tests {
                     assert_eq!(x[0], 9.0);
                 }
                 Ok(Some(vec![if step == 0 { 2.0 } else { 4.0 }; 64]))
-            }, |_, failed| failed, |_, _, _| {}).unwrap().unwrap();
+            }, |_, failed| failed, |_, _, _, _| {}).unwrap().unwrap();
             assert_eq!(calls, [0, 2]);
             let mut expected = [10.0; 64];
             match row_start {
@@ -1830,7 +1830,7 @@ mod tests {
             let out = denoise_local(&req, 1, vec![10.0; 64], &mut (), |_, _, step| {
                 assert_eq!(step, 0);
                 Ok(Some(vec![2.0; 64]))
-            }, |_, failed| failed, |_, _, _| {}).unwrap().unwrap();
+            }, |_, failed| failed, |_, _, _, _| {}).unwrap().unwrap();
             assert_eq!(out, [expected; 64]);
             if !single_step_only {
                 assert_eq!(serde_json::to_string(&req.into_step_cache_report().unwrap()).unwrap(),
@@ -1977,7 +1977,7 @@ mod tests {
             let x = denoise_local(&req, row_start, x.to_vec(), &mut (), |_, _, step| {
                 assert_eq!(build_local_raw_t(&req, row_start, lr, step), times[step]);
                 Ok(Some(vec![1.0; 2 * LATENT_CH]))
-            }, |_, failed| failed, |_, _, _| {}).unwrap().unwrap();
+            }, |_, failed| failed, |_, _, _, _| {}).unwrap().unwrap();
             for (row, values) in x.chunks_exact(LATENT_CH).enumerate() {
                 assert_eq!(values[0].to_bits(), expected[row].to_bits());
                 if row_start + row >= 3 {
@@ -2081,7 +2081,8 @@ mod tests {
                     let status_tx = status_tx.clone();
                     let req = &request;
                     scope.spawn(move || {
-                        for job in 0..2 {
+                        let mut announced_steps = [0; 2];
+                        for (job, announced) in announced_steps.iter_mut().enumerate() {
                             let mut completed = 0;
                             let mut calls = Vec::new();
                             let output = denoise_local(req, rank, vec![0.0; LATENT_CH], &mut (), |_, _, step| {
@@ -2099,7 +2100,10 @@ mod tests {
                                     status_tx.send((rank, *word)).unwrap();
                                     *received = rx.recv_timeout(TEST_DEADLINE).unwrap();
                                 })
-                            }, |_, _, _| completed += 1).unwrap();
+                            }, |_, _, _, continues| {
+                                completed += 1;
+                                *announced += usize::from(continues);
+                            }).unwrap();
                             assert_eq!(output.is_some(), job == 1, "rank {rank}, job {job}");
                             assert_eq!(completed, if job == 0 { failed_step + 1 } else { steps });
                             if approximate {
@@ -2107,6 +2111,7 @@ mod tests {
                                 assert_eq!(calls, expected, "rank {rank}, job {job}");
                             }
                         }
+                        assert_eq!(announced_steps, [failed_step, steps - 1], "rank {rank}: next-step announcements");
                     });
                 }
                 for _ in 0..failed_step + 1 + steps {
