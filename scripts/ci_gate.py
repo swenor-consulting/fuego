@@ -286,34 +286,38 @@ def classify_commits(base, head, files, policy, *, fallback=None):
         members = [committed_manifest(c, ".")["workspace"]["members"] for c in (base, head)]
         if any(m != [] and not strings(m) for m in members):
             raise ValueError("invalid workspace members in Cargo.toml")
-        known = set(members[0]) | set(members[1])
-        same_binary = all(map(non_build, files))
-        if fallback:
+        if fallback and fallback != FIRST_INSTALL:
             raise ValueError(fallback)
-        shared = ""
+        shared = next((p for p in files if p in SHARED_FILES or p.startswith(SHARED_PREFIXES)
+                       or PurePosixPath(p).name == ".gitattributes"), "")
         for path in files:
-            if path in SHARED_FILES or path.startswith(SHARED_PREFIXES) or PurePosixPath(path).name == ".gitattributes":
-                shared = shared or path
-            elif not (non_build(path) or any(under(path, crate) for crate in known)):
-                raise ValueError(f"unknown input: {path}")
             if path.endswith("/Cargo.toml") and (folder := path.removesuffix("/Cargo.toml")) in members[1]:
                 committed_manifest(head, folder)
+        reach = (set() if shared else local_crates(base, SHIPPED_CRATE, package_name=SHIPPED_PACKAGE)
+                 | local_crates(head, SHIPPED_CRATE, package_name=SHIPPED_PACKAGE))
+        reached = {p for p in files if any(under(p, crate) for crate in reach)}
+        nonbuild = {p for p in files if p not in reached and non_build(p)}
+        same_binary = not shared and len(nonbuild) == len(files)
+        if fallback:
+            raise ValueError(fallback)
         if not shared:
-            reach = (local_crates(base, SHIPPED_CRATE, package_name=SHIPPED_PACKAGE)
-                     | local_crates(head, SHIPPED_CRATE, package_name=SHIPPED_PACKAGE))
+            known = set(members[0]) | set(members[1])
+            for path in files:
+                if path not in reached and path not in nonbuild and not any(under(path, crate) for crate in known):
+                    raise ValueError(f"unknown input: {path}")
             shared = next((p for p in files if p.endswith("/Cargo.toml") and p.removesuffix("/Cargo.toml") in reach), "")
         if shared:
             # Path reach alone cannot rule out changes to build features of reached packages.
             required, reason = all_profiles, f"shared build input: {shared}"
         else:
             for tier in tiers.values():
-                if any(path.startswith(".github/spark-proofs/") or (
-                        not non_build(path) and (path not in exceptions or tier["model"] in exceptions[path])
-                        and any(under(path, crate) for crate in reach)) for path in files):
+                if any(path.startswith(".github/spark-proofs/") or
+                       (path in reached and (path not in exceptions or tier["model"] in exceptions[path]))
+                       for path in files):
                     required.add(tier["profile"])
         if TIERS in files or any(path in POLICY_FILES or path.startswith("scripts/fixtures/") for path in files):
             required, reason = all_profiles, "tier policy changed" if TIERS in files else "gate policy changed"
-        elif any(path in ("scripts/eval_broad.py", "scripts/eval_fuego.py") or path.startswith("bench/") for path in files):
+        elif any(path in ("scripts/eval_broad.py", "scripts/eval_fuego.py") or path.startswith("bench/") for path in nonbuild):
             required.add(primary)
             if reason == "committed crate paths":
                 reason = "gate harness changed"
@@ -411,6 +415,9 @@ def diff_scope(base, *, head=None):
         if not first_install and TIERS in files:
             raw = tomllib.loads(committed_file(head, TIERS))
             candidate_tiers = tier_policy(raw, (base_commit, head))[0]
+            for slot, tier in policy[0].items():
+                if slot not in candidate_tiers or candidate_tiers[slot]["health"]["model"] != tier["health"]["model"]:
+                    raise ValueError(f"cannot retire ready Spark tier {slot} ({tier['profile']}); retiring a setup requires a gate change")
             candidate, _, unattested = profile_definitions(raw, candidate_tiers)
             if checkpointed & unattested:
                 raise ValueError(f"cannot drop weights_checkpoint for {', '.join(sorted(checkpointed & unattested))}")
