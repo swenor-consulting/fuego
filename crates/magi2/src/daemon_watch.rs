@@ -54,6 +54,10 @@ fn claim_expiry(published: &AtomicU64, stamp: u64) -> bool {
     published.compare_exchange(stamp, EXPIRED, Ordering::Relaxed, Ordering::Relaxed).is_ok()
 }
 
+fn claim_peer_failure(published: &AtomicU64) -> Progress {
+    Progress(published.swap(EXPIRED, Ordering::Relaxed))
+}
+
 #[derive(Clone, Copy, Default)]
 struct Progress(u64);
 
@@ -121,9 +125,9 @@ impl ControlWatch {
             loop {
                 match poll_control_close(&mut fds, tick) {
                     Ok(Some(i)) => stop_daemon(format!("[rank {rank}] Control channel to rank {} closed in {}; stopping daemon",
-                        first_peer + i, Progress(observed.load(Ordering::Relaxed)).describe()), log_grace),
+                        first_peer + i, claim_peer_failure(&observed).describe()), log_grace),
                     Err(error) => stop_daemon(format!("[rank {rank}] Control monitor failed in {}: {error}; stopping daemon",
-                        Progress(observed.load(Ordering::Relaxed)).describe()), log_grace),
+                        claim_peer_failure(&observed).describe()), log_grace),
                     Ok(None) => {}
                 }
                 let stamp = observed.load(Ordering::Relaxed);
@@ -150,7 +154,7 @@ impl ControlWatch {
         let generation = (previous.0 & !0xff_ffff).wrapping_add(1 << 24);
         let stamp = generation | u64::from(phase) << 16 | u64::from(step) << 8 | u64::from(layer);
         if self.published.compare_exchange(previous.0, stamp, Ordering::Relaxed, Ordering::Relaxed).is_err() {
-            // The monitor won expiry. Do not start another phase before it exits.
+            // The monitor claimed a fatal event. Do not start another phase.
             loop { thread::park(); }
         }
         self.current.set(Progress(stamp));
@@ -178,10 +182,10 @@ impl ControlWatch {
     pub(crate) fn finish_job(&self, rank: usize, mode: &str) {
         self.measure_gap(self.current.get());
         let job = self.job.take().expect("active job");
+        self.enter(Phase::Idle, 0);
         let phase = phase_label(job.phase.phase());
         println!("[rank {rank} {mode}] longest wait between signs of progress: {:.3} s in {phase}, step {}",
             job.longest.as_secs_f64(), job.phase.step());
-        self.enter(Phase::Idle, 0);
     }
 
     pub(crate) fn transfer_progress(&self) {
@@ -260,5 +264,15 @@ mod tests {
         let current_snapshot = watch.published.load(Ordering::Relaxed);
         assert!(claim_expiry(&watch.published, current_snapshot));
         assert_eq!(watch.published.load(Ordering::Relaxed), EXPIRED);
+    }
+
+    #[test]
+    fn peer_failure_prevents_publishing_response() {
+        let watch = ControlWatch::new();
+        watch.enter(Phase::Gather, 0);
+        let stamp = claim_peer_failure(&watch.published);
+        assert_eq!(stamp.describe(), "gather");
+        assert_eq!(watch.published.compare_exchange(stamp.0, u64::from(Phase::Response as u8) << 16,
+            Ordering::Relaxed, Ordering::Relaxed), Err(EXPIRED));
     }
 }

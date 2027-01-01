@@ -19,7 +19,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    io::{self, Read, Write},
+    io::{self, IoSlice, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     time::{Duration, Instant},
 };
@@ -603,9 +603,16 @@ impl Read for WatchedControl<'_> {
 
 impl Write for WatchedControl<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // A blocking send can wait for socket buffer space before returning
-        // its byte count. Bound one send independently of the rotation size.
-        let n = self.0.write(&buf[..buf.len().min(16 * 1024)])?;
+        let n = self.0.write(&buf[..buf.len().min(CONTROL_CHUNK)])?;
+        if n != 0 {
+            self.1.transfer_progress();
+        }
+        Ok(n)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        debug_assert!(bufs.iter().map(|b| b.len()).sum::<usize>() <= CONTROL_CHUNK);
+        let n = self.0.write_vectored(bufs)?;
         if n != 0 {
             self.1.transfer_progress();
         }
@@ -617,27 +624,41 @@ impl Write for WatchedControl<'_> {
     }
 }
 
-// One turn per rank per stripe. Use the same fraction of each wire length:
-// otherwise short text slices finish early and their ranks can sit in the
-// first collective while other ranks are still receiving bulk data.
-const CONTROL_CHUNK: usize = 256 * 1024;
+// One blocking call per rank per turn; even a short call yields to the next
+// rank. Requires at least 1 Mbit/s of sustained progress per control connection
+// (see README). Proportional stripes keep short and long slices near the same
+// fraction instead of sending short slices into the first collective early.
+const CONTROL_CHUNK: usize = 16 * 1024;
 
 fn control_stripes(
     streams: &mut [TcpStream], watch: &ControlWatch, largest: usize,
-    mut piece: impl FnMut(usize, &mut WatchedControl<'_>, usize, usize) -> Result<(), String>,
+    len: impl Fn(usize) -> usize,
+    mut transfer: impl FnMut(usize, &mut WatchedControl<'_>, std::ops::Range<usize>) -> io::Result<usize>,
 ) -> Result<(), String> {
     let stripes = largest.div_ceil(CONTROL_CHUNK);
+    let mut offsets = vec![0; streams.len()];
     for stripe in 0..stripes {
-        for (i, stream) in streams.iter_mut().enumerate() {
-            piece(i, &mut WatchedControl(stream, watch), stripe, stripes)
-                .map_err(|e| format!("control rank {}: {e}", i + 1))?;
+        loop {
+            let mut pending = false;
+            for (i, (stream, offset)) in streams.iter_mut().zip(&mut offsets).enumerate() {
+                let end = len(i) * (stripe + 1) / stripes;
+                if *offset == end {
+                    continue;
+                }
+                match transfer(i, &mut WatchedControl(stream, watch), *offset..end) {
+                    Ok(0) => return Err(format!("control rank {}: connection stopped transferring job data", i + 1)),
+                    Ok(n) => *offset += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(format!("control rank {}: {e}", i + 1)),
+                }
+                pending |= *offset < end;
+            }
+            if !pending {
+                break;
+            }
         }
     }
     Ok(())
-}
-
-fn stripe_range(len: usize, stripe: usize, stripes: usize) -> std::ops::Range<usize> {
-    len * stripe / stripes .. len * (stripe + 1) / stripes
 }
 
 struct DispatchFrames<'a>([&'a [u8]; 5]);
@@ -647,31 +668,26 @@ impl DispatchFrames<'_> {
         self.0.iter().map(|b| 8 + b.len()).sum()
     }
 
-    fn write_piece(&self, stream: &mut impl Write, range: std::ops::Range<usize>) -> io::Result<()> {
+    fn write_piece(&self, stream: &mut WatchedControl<'_>, range: std::ops::Range<usize>) -> io::Result<usize> {
+        let prefixes = self.0.map(|body| (body.len() as u64).to_le_bytes());
         let mut offset = 0;
-        for body in self.0 {
-            let prefix = (body.len() as u64).to_le_bytes();
-            for bytes in [prefix.as_slice(), body] {
-                let start = range.start.saturating_sub(offset);
-                let end = range.end.saturating_sub(offset).min(bytes.len());
-                if start < end {
-                    stream.write_all(&bytes[start..end])?;
-                }
-                offset += bytes.len();
-                if offset >= range.end {
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
+        // A stripe can span any number of prefixes, empty frames and bodies.
+        // Vectored I/O sends their original bytes with one call and no copy.
+        let bufs: [IoSlice<'_>; 10] = std::array::from_fn(|i| {
+            let bytes = if i % 2 == 0 { prefixes[i / 2].as_slice() } else { self.0[i / 2] };
+            let start = range.start.saturating_sub(offset).min(bytes.len());
+            let end = range.end.saturating_sub(offset).min(bytes.len());
+            offset += bytes.len();
+            IoSlice::new(&bytes[start..end])
+        });
+        stream.write_vectored(&bufs)
     }
 }
 
 fn dispatch_job(workers: &mut [TcpStream], watch: &ControlWatch, frames: &[DispatchFrames<'_>]) -> Result<(), String> {
     let largest = frames.iter().map(DispatchFrames::wire_len).max().unwrap_or(0);
-    control_stripes(workers, watch, largest, |i, stream, stripe, stripes| {
-        let frames = &frames[i];
-        frames.write_piece(stream, stripe_range(frames.wire_len(), stripe, stripes)).map_err(|e| e.to_string())
+    control_stripes(workers, watch, largest, |i| frames[i].wire_len(), |i, stream, range| {
+        frames[i].write_piece(stream, range)
     })
 }
 
@@ -682,10 +698,9 @@ fn gather_job(workers: &mut [TcpStream], watch: &ControlWatch, local_floats: usi
             .map_err(|e| format!("control rank {}: {e}", i + 1))?;
     }
     let bytes = f32_to_bytes_mut(out);
-    control_stripes(workers, watch, size, |i, stream, stripe, stripes| {
+    control_stripes(workers, watch, size, |_| size, |i, stream, range| {
         let rank_bytes = &mut bytes[i * size..(i + 1) * size];
-        stream.read_exact(&mut rank_bytes[stripe_range(size, stripe, stripes)])
-            .map_err(|e| format!("worker output body: {e}"))
+        stream.read(&mut rank_bytes[range])
     })?;
     require_finite("worker output", out)
 }
@@ -800,18 +815,17 @@ fn run_daemon_inner(
             println!("[rank 0 {mode}] rows(video,audio,text)={:?}; {}", ctx.sizes, engine.projection_report(ctx.sizes));
             drop(rope_all);
 
-            let output = run_local_job(
+            let (output, step_times) = run_local_job(
                 engine, &req, &ctx, 0, x_local, &text_all, mod_local, &mode, watch,
-            );
+            )?;
             watch.within_step(Phase::Cleanup);
             drop(ctx);
             drop(text_all);
             drop(mod_all);
             drop(req_bytes);
-            let (output, step_times) = output?;
             let Some(mut full_out) = output else {
-                watch.enter(Phase::Response, 0);
                 let response = SampleResponse::for_job(req, modes, t_job.elapsed().as_secs_f64(), step_times, None);
+                watch.enter(Phase::Response, 0);
                 write_client_response(&mut stream, &mode, &response, None)?;
                 drop(stream);
                 watch.finish_job(rank, &mode);
@@ -824,8 +838,8 @@ fn run_daemon_inner(
             full_out.resize(req.total_rows * LATENT_CH, 0.0);
             gather_job(&mut workers, watch, lr * LATENT_CH, &mut full_out[lr * LATENT_CH..])?;
 
-            watch.enter(Phase::Response, 0);
             let resp = SampleResponse::for_job(req, modes, t_job.elapsed().as_secs_f64(), step_times, Some(full_out.len()));
+            watch.enter(Phase::Response, 0);
             write_client_response(&mut stream, &mode, &resp, Some(f32_to_bytes(&full_out)))?;
             drop(stream);
             drop(full_out);
@@ -856,15 +870,15 @@ fn run_daemon_inner(
             println!("[rank {rank} {mode}] rows(video,audio,text)={:?}; {}", ctx.sizes, engine.projection_report(ctx.sizes));
 
             drop(rope_local);
-            let output = run_local_job(
+            let (output, _) = run_local_job(
                 engine, &req, &ctx, row_start, x_local, &text_local, &mod_local, &mode, watch,
-            );
+            )?;
             watch.within_step(Phase::Cleanup);
             drop(ctx);
             drop(text_local);
             drop(mod_local);
             drop(req_bytes);
-            if let (Some(output), _) = output? {
+            if let Some(output) = output {
                 watch.enter(Phase::WorkerOutput, 0);
                 write_msg(&mut WatchedControl(&mut ctrl, watch), f32_to_bytes(&output))?;
             }
@@ -1079,7 +1093,7 @@ mod tests {
                 assert_eq!(result.unwrap_err(), expected_error);
                 drop(workers);
                 for mut peer in peers {
-                    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    peer.set_read_timeout(Some(TEST_DEADLINE)).unwrap();
                     match peer.read(&mut [0]) {
                         Ok(0) => (),
                         Err(error) if error.kind() == io::ErrorKind::ConnectionReset => (),
@@ -1250,8 +1264,8 @@ mod tests {
                 assert!(receive_client_job(&mut stream, "test", 4, 512, AttentionTier::Exact).unwrap().is_none());
             });
             let mut peer = connect(&listener);
-            peer.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
-            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            peer.set_write_timeout(Some(TEST_DEADLINE)).unwrap();
+            peer.set_read_timeout(Some(TEST_DEADLINE)).unwrap();
             let req = SampleRequest {
                 total_rows: 512, valid: 512, text_rows: 510, steps: if early { 0 } else { 1 },
                 ..sample_request()
@@ -1291,8 +1305,9 @@ mod tests {
         );
     }
 
-    const TEST_LIMIT: Duration = Duration::from_millis(600);
-    const TEST_DEADLINE: Duration = Duration::from_secs(12);
+    const STALLED_LIMIT: Duration = Duration::from_millis(600);
+    const HEALTHY_LIMIT: Duration = Duration::from_secs(3);
+    const TEST_DEADLINE: Duration = Duration::from_secs(20);
 
     fn watchdog_child(test: &str, variable: &str, case: &str) -> std::process::Output {
         use std::process::{Command, Stdio};
@@ -1325,7 +1340,11 @@ mod tests {
         // Assert diagnostic content separately from the production fallback
         // bound, which the blocked-sink case exercises unchanged.
         let wants_diagnostic = case != "blocked log";
-        let observations = watch.start_observed(2, std::slice::from_ref(&ctrl), TEST_LIMIT,
+        let limit = match case.as_str() {
+            "idle" | "layer progress" | "blocked timing log" => HEALTHY_LIMIT,
+            _ => STALLED_LIMIT,
+        };
+        let observations = watch.start_observed(2, std::slice::from_ref(&ctrl), limit,
             wants_diagnostic.then_some(TEST_DEADLINE / 2)).unwrap();
         let stderr = io::stderr();
         let _held_log = (case == "blocked log").then(|| stderr.lock());
@@ -1336,7 +1355,7 @@ mod tests {
                 drop(peer);
             }
             "idle" => {
-                while observations.recv_timeout(TEST_DEADLINE).unwrap() < TEST_LIMIT {}
+                while observations.recv_timeout(TEST_DEADLINE).unwrap() < limit {}
                 write_msg(&mut peer, b"job").unwrap();
                 assert_eq!(read_worker_request(&mut ctrl, &watch).unwrap(), b"job");
                 std::process::exit(0);
@@ -1346,10 +1365,26 @@ mod tests {
                 let _ = read_worker_request(&mut ctrl, &watch);
                 panic!("partial control prefix did not time out through the watchdog");
             }
+            "blocked timing log" => {
+                watch.begin_job(Phase::Response);
+                let (locked, witness) = std::sync::mpsc::channel();
+                std::thread::scope(|scope| {
+                    scope.spawn(move || {
+                        let _guard = io::stdout().lock();
+                        locked.send(()).unwrap();
+                        // The completed job must survive a blocked diagnostic
+                        // for at least one full active silence interval.
+                        while observations.recv_timeout(TEST_DEADLINE).unwrap() < limit {}
+                    });
+                    witness.recv_timeout(TEST_DEADLINE).unwrap();
+                    watch.finish_job(2, "loopback");
+                });
+                std::process::exit(0);
+            }
             "layer progress" => {
                 watch.enter(Phase::Layers, 3);
                 let start = Instant::now();
-                while start.elapsed() <= TEST_LIMIT {
+                while start.elapsed() <= limit {
                     observations.recv_timeout(TEST_DEADLINE).unwrap();
                     watch.layer_complete();
                 }
@@ -1390,11 +1425,11 @@ mod tests {
         std::thread::scope(|scope| {
             for case in ["dispatch", "receive", "context setup", "pre-adapter", "layer exchange",
                          "post-adapter", "step update", "step status exchange", "worker output", "gather",
-                         "job cleanup", "client response", "dead", "blocked log", "idle", "layer progress"] {
+                         "job cleanup", "client response", "dead", "blocked log", "idle", "layer progress", "blocked timing log"] {
                 scope.spawn(move || {
                     let output = watchdog_child("serve::tests::control_watchdog_child", "FUEGO_TEST_WATCHDOG_CASE", case);
                     let stderr = String::from_utf8_lossy(&output.stderr);
-                    if matches!(case, "idle" | "layer progress") {
+                    if matches!(case, "idle" | "layer progress" | "blocked timing log") {
                         assert!(output.status.success(), "{case}: {stderr}");
                         return;
                     }
@@ -1412,8 +1447,7 @@ mod tests {
         });
     }
 
-    fn small_tcp_buffer(stream: &impl AsRawFd, option: libc::c_int) {
-        let size: libc::c_int = 16 * 1024;
+    fn small_tcp_buffer(stream: &impl AsRawFd, option: libc::c_int, size: libc::c_int) {
         assert_eq!(unsafe {
             libc::setsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, option,
                 (&size as *const libc::c_int).cast(), size_of::<libc::c_int>() as _)
@@ -1421,30 +1455,45 @@ mod tests {
     }
 
     fn control_rotation(direction: &str) -> ! {
+        const TURN: usize = 16 * 1024;
+        // Dispatch must carry several KiB per round without TCP window-update
+        // delays dominating the paced reader. Both windows still fit below an
+        // old dispatch turn; gather instead needs tight backpressure.
+        let buffer = if direction == "dispatch" { 32 * 1024 } else { 4096 };
         let listener = listener();
-        small_tcp_buffer(&listener, libc::SO_RCVBUF);
+        small_tcp_buffer(&listener, libc::SO_RCVBUF, buffer);
         let mut peers = [connect(&listener), connect(&listener)];
         let mut ctrl = [listener.accept().unwrap().0, listener.accept().unwrap().0];
         for stream in peers.iter().chain(&ctrl) {
-            small_tcp_buffer(stream, libc::SO_SNDBUF);
-            small_tcp_buffer(stream, libc::SO_RCVBUF);
+            small_tcp_buffer(stream, libc::SO_SNDBUF, buffer);
+            small_tcp_buffer(stream, libc::SO_RCVBUF, buffer);
+            stream.set_nodelay(true).unwrap();
         }
 
         let watch = ControlWatch::new();
-        watch.start_observed(2, &ctrl, TEST_LIMIT, None).unwrap();
+        let observations = watch.start_observed(2, &ctrl, HEALTHY_LIMIT, None).unwrap();
+        observations.recv_timeout(TEST_DEADLINE).unwrap();
         let [first, second] = &mut peers;
         let (second_served, permit_first) = std::sync::mpsc::channel();
         if direction == "dispatch" {
-            let a = vec![0x21; 3 * CONTROL_CHUNK];
-            let b = vec![0x62; 2 * CONTROL_CHUNK];
+            let a = vec![0x21; 36 * TURN];
+            let b = vec![0x62; 24 * TURN];
             let frames = [DispatchFrames([b"a", &a, &[], b"c", b"d"]), DispatchFrames([b"ab", &b, b"x", &[], b"zz"])];
-            let stripes = frames[0].wire_len().div_ceil(CONTROL_CHUNK);
-            let check_wire = |stream: &mut TcpStream, frames: &DispatchFrames<'_>, served: &dyn Fn()| {
+            let check_wire = |stream: &mut TcpStream, frames: &DispatchFrames<'_>, slow: bool, served: &dyn Fn()| {
                 let mut wire = vec![0; frames.wire_len()];
-                let turn = stripe_range(wire.len(), 0, stripes).end;
-                stream.read_exact(&mut wire[..turn]).unwrap();
+                // Both read an initial prefix of the first stripe. The slow
+                // reader then waits for proof that the ready peer was served.
+                // This gate cannot be passed by the old 256 KiB turns.
+                let first = 8 * 1024;
+                stream.read_exact(&mut wire[..first]).unwrap();
                 served();
-                stream.read_exact(&mut wire[turn..]).unwrap();
+                for chunk in wire[first..].chunks_mut(TURN) {
+                    if slow {
+                        // Offer 1.31 Mbit/s for full chunks, not a 120 s silence.
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    stream.read_exact(chunk).unwrap();
+                }
                 let mut expected = Vec::new();
                 for body in frames.0 {
                     write_msg(&mut expected, body).unwrap();
@@ -1452,15 +1501,17 @@ mod tests {
                 assert_eq!(wire, expected);
             };
             watch.begin_job(Phase::Dispatch);
+            let start = Instant::now();
             std::thread::scope(|scope| {
                 let [a, b] = &frames;
                 let check_wire = &check_wire;
-                scope.spawn(move || check_wire(first, a, &|| permit_first.recv_timeout(TEST_DEADLINE).unwrap()));
-                scope.spawn(move || check_wire(second, b, &|| second_served.send(()).unwrap()));
+                scope.spawn(move || check_wire(first, a, true, &|| permit_first.recv_timeout(TEST_DEADLINE).unwrap()));
+                scope.spawn(move || check_wire(second, b, false, &|| second_served.send(()).unwrap()));
                 dispatch_job(&mut ctrl, &watch, &frames).unwrap();
             });
+            assert!(start.elapsed() > HEALTHY_LIMIT);
         } else {
-            let floats = 2 * CONTROL_CHUNK / size_of::<f32>();
+            let floats = 2 * TURN / size_of::<f32>();
             let a = vec![1.0; floats];
             let b = vec![2.0; floats];
             watch.begin_job(Phase::Gather);
@@ -1468,9 +1519,9 @@ mod tests {
                 let write = |stream: &mut TcpStream, output: &[f32], served: &dyn Fn()| {
                     let bytes = f32_to_bytes(output);
                     stream.write_all(&(bytes.len() as u64).to_le_bytes()).unwrap();
-                    stream.write_all(&bytes[..CONTROL_CHUNK]).unwrap();
+                    stream.write_all(&bytes[..TURN]).unwrap();
                     served();
-                    stream.write_all(&bytes[CONTROL_CHUNK..]).unwrap();
+                    stream.write_all(&bytes[TURN..]).unwrap();
                 };
                 let (a, b) = (&a, &b);
                 scope.spawn(move || write(first, a, &|| permit_first.recv_timeout(TEST_DEADLINE).unwrap()));
@@ -1494,19 +1545,20 @@ mod tests {
         }
         let moving = behavior == "moving";
         let listener = listener();
-        small_tcp_buffer(&listener, libc::SO_RCVBUF);
+        small_tcp_buffer(&listener, libc::SO_RCVBUF, 16 * 1024);
         let mut peer = connect(&listener);
         let (mut ctrl, _) = listener.accept().unwrap();
-        small_tcp_buffer(&ctrl, libc::SO_SNDBUF);
+        small_tcp_buffer(&ctrl, libc::SO_SNDBUF, 16 * 1024);
         peer.set_nodelay(true).unwrap();
         ctrl.set_nodelay(true).unwrap();
 
         let watch = ControlWatch::new();
-        let observations = watch.start_observed(2, std::slice::from_ref(&ctrl), TEST_LIMIT, None).unwrap();
+        let limit = if moving { HEALTHY_LIMIT } else { STALLED_LIMIT };
+        let observations = watch.start_observed(2, std::slice::from_ref(&ctrl), limit, None).unwrap();
         // Start after the monitor is polling. Pacing sets the network load, not
         // the assertion: every turn must actually deliver its bytes.
         observations.recv_timeout(TEST_DEADLINE).unwrap();
-        let pause = Duration::from_millis(65);
+        let pause = Duration::from_millis(175);
         let start = Instant::now();
         match direction {
             "dispatch" => {
@@ -1572,7 +1624,7 @@ mod tests {
             }
             _ => unreachable!(),
         }
-        assert!(moving && start.elapsed() > TEST_LIMIT);
+        assert!(moving && start.elapsed() > limit);
         watch.finish_job(2, "loopback");
         std::process::exit(0);
     }
@@ -1974,7 +2026,7 @@ mod tests {
                             }, |_, failed| {
                                 exchange_step_failure(failed, |word, received| {
                                     status_tx.send((rank, *word)).unwrap();
-                                    *received = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                    *received = rx.recv_timeout(TEST_DEADLINE).unwrap();
                                 })
                             }, |_, _, _| completed += 1).unwrap();
                             assert_eq!(output.is_some(), job == 1, "rank {rank}, job {job}");
@@ -1990,7 +2042,7 @@ mod tests {
                     let mut received = [StepWord::default(); 4];
                     let mut ranks = [false; 4];
                     for _ in 0..4 {
-                        let (rank, word): (usize, StepWord) = status_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        let (rank, word): (usize, StepWord) = status_rx.recv_timeout(TEST_DEADLINE).unwrap();
                         assert!(!ranks[rank]);
                         ranks[rank] = true;
                         received[rank] = word;
@@ -2068,7 +2120,7 @@ mod tests {
         write_client_response(&mut closed, "test", &response, Some(b"skip")).unwrap();
 
         let mut healthy = connect(&listener);
-        healthy.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        healthy.set_read_timeout(Some(TEST_DEADLINE)).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
         write_client_response(&mut stream, "test", &response, Some(b"data")).unwrap();
         let expected = serde_json::to_vec(&response).unwrap();
