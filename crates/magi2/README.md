@@ -43,6 +43,7 @@ Run the same build on all four Sparks: the routed expert weights alone take 216 
 
 A request puts the `video_rows` clip rows first, then `audio_rows` audio rows. The remaining rows up to `valid` are text followed by reference-image rows tagged as video.
 From `valid` to `total_rows`, padding is tagged as text and counts toward `text_rows` along with the actual text.
+For Sol attention, the server caps `keep_tail_block` at `video_rows / 64` rounded down when conditioning follows the video, so a tile shared with audio, text or references is protected. Without conditioning, the cap is `valid / 64` rounded up, excluding padding. Earlier cutoffs stay in effect; rank 0 logs the requested and applied values when it lowers a cutoff.
 
 `MAX_ROWS` limits the total padded request rows and tensor frames. For four ranks, set a multiple of four from 4 through 131,008. This is one 64-row tile below Sol attention's 2,048-tile limit so even the routed hidden element count stays below the signed 32-bit boundary. Single-rank block diagnostics still stop at 65,535 rows: the local mHC row count occupies CUDA grid Y. Attention handles partial tiles. These are geometry limits, not guarantees of available memory or throughput.
 

@@ -32,7 +32,7 @@ pub struct SampleRequest {
     pub frame0_rows: usize,      // H * W (for first-frame pinning!)
     pub audio_rows: usize,       // A
     pub text_rows: usize,        // total TEXT rows (including pad)
-    pub keep_tail_block: usize,  // first 64-block of non-video tail
+    pub keep_tail_block: usize,  // requested first protected Sol attention tile
     pub steps: usize,            // 16 (or 1 for single-step parity mode!)
     pub single_step_only: bool,  // if true, return raw velocity [total_rows, 64] FP32 from step 0!
     pub has_first_frame: bool,
@@ -180,9 +180,16 @@ fn write_client_response(
     Ok(())
 }
 
+struct ClientJob {
+    bytes: Vec<u8>,
+    req: SampleRequest,
+    input: SampleInput,
+    lowered_cutoff_from: Option<usize>,
+}
+
 fn receive_client_job(
     stream: &mut TcpStream, mode: &str, world: usize, max_rows: usize, attn: AttentionTier,
-) -> Result<Option<(Vec<u8>, SampleRequest, SampleInput)>, String> {
+) -> Result<Option<ClientJob>, String> {
     let mut frames = client_frames(ClientIo::new(stream), max_rows);
     match read_client_job(&mut frames, world, max_rows, attn) {
         Ok(job) => Ok(Some(job)),
@@ -297,7 +304,7 @@ fn read_request(
     if req.valid == 0 || req.valid > req.total_rows
         || req.video_rows.checked_add(req.audio_rows).is_none_or(|n| n > req.valid)
         || req.frame0_rows > req.video_rows
-        || req.keep_tail_block > req.total_rows.div_ceil(64)
+        || req.keep_tail_block > req.total_rows.div_ceil(SOL_TILE_ROWS)
     {
         return Err("invalid request row geometry".into());
     }
@@ -408,9 +415,9 @@ fn read_inputs<const N: usize>(
 
 fn read_client_job(
     stream: &mut JobFrames<impl Read, 5>, world: usize, max_rows: usize, attn: AttentionTier,
-) -> Result<(Vec<u8>, SampleRequest, SampleInput), String> {
-    let bytes = stream.bytes("request", FrameSize::AtMost(REQUEST_BYTES))?;
-    let req = read_request(&bytes, world, max_rows, attn)?;
+) -> Result<ClientJob, String> {
+    let mut bytes = stream.bytes("request", FrameSize::AtMost(REQUEST_BYTES))?;
+    let mut req = read_request(&bytes, world, max_rows, attn)?;
     let text_size = FrameSize::Exactly(req.text_rows * TEXT_IN_CH * 4);
     let mut input = read_inputs(stream, req.total_rows, text_size, ("coordinates", COORD_CH))?;
     let audio_end = req.video_rows + req.audio_rows;
@@ -424,7 +431,24 @@ fn read_client_job(
     }
     // Compute once before dispatch so a bad position refuses only this job.
     input.positions = compute_fourier_rope_4axis(&input.positions, req.valid)?;
-    Ok((bytes, req, input))
+    let mut lowered_cutoff_from = None;
+    if matches!(attn, AttentionTier::SolSparse { .. }) {
+        // The layout check above admits clip video first and excludes padding.
+        // A tile that straddles the boundary must also be protected.
+        let latest = if req.video_rows < req.valid {
+            req.video_rows / SOL_TILE_ROWS
+        } else {
+            req.valid.div_ceil(SOL_TILE_ROWS)
+        };
+        let requested = req.keep_tail_block;
+        if requested > latest {
+            req.keep_tail_block = latest;
+            // Each worker builds its context from this same admitted cutoff.
+            bytes = serde_json::to_vec(&req).map_err(|e| format!("cannot encode admitted Sol request: {e}"))?;
+            lowered_cutoff_from = Some(requested);
+        }
+    }
+    Ok(ClientJob { bytes, req, input, lowered_cutoff_from })
 }
 
 fn f32_to_bytes(v: &[f32]) -> &[u8] {
@@ -777,12 +801,15 @@ fn run_daemon_inner(
         for incoming in listener.incoming() {
             let mut stream = incoming.map_err(|e| e.to_string())?;
             let _ = stream.set_nodelay(true);
-            let Some((req_bytes, req, input)) =
+            let Some(ClientJob { bytes: req_bytes, req, input, lowered_cutoff_from }) =
                 receive_client_job(&mut stream, &mode, world, max_rows, modes.attention)?
             else {
                 continue;
             };
             watch.enter(Phase::Dispatch, 0);
+            if let Some(requested) = lowered_cutoff_from {
+                println!("[rank 0 sol] keep_tail_block requested={requested} used={}", req.keep_tail_block);
+            }
             let SampleInput { x: x_all, text: mut text_all, positions: rope_all, modality: mod_all } = input;
             let t_job = Instant::now();
 
@@ -1646,6 +1673,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sol_cutoff_cannot_leave_conditioning_tiles_sparse() {
+        let cases = [
+            // Mixed video/audio tile, first wholly non-video tile, and a partial final tile.
+            (63, 1, 193, 4, 0),
+            (64, 1, 193, 4, 1),
+            (65, 1, 193, 2, 1),
+            // Only reference rows behind the video, with no audio or text.
+            (65, 0, 193, 4, 1),
+            // Earlier opt-in protection remains valid.
+            (129, 1, 193, 1, 1),
+            // All valid rows are video; padding cannot create a conditioning tile.
+            (193, 0, 193, 4, 4),
+            (193, 0, 193, 5, 4),
+        ];
+        for (video_rows, audio_rows, valid, supplied, expected) in cases {
+            let mut modality = [MOD_VIDEO; 260];
+            modality[video_rows..video_rows + audio_rows].fill(MOD_AUDIO);
+            modality[valid..].fill(MOD_TEXT);
+            let mut coords = [0.0; 260 * COORD_CH];
+            for row in coords.chunks_exact_mut(COORD_CH).take(valid) {
+                row[4..].fill(1.0);
+            }
+            for (tier, expected) in [
+                (AttentionTier::SolSparse { alpha: 1000 }, expected),
+                (AttentionTier::Exact, supplied),
+                (AttentionTier::ExactFp8, supplied),
+            ] {
+                let req = SampleRequest {
+                    total_rows: 260,
+                    valid,
+                    video_rows,
+                    audio_rows,
+                    text_rows: 260 - valid,
+                    keep_tail_block: supplied,
+                    attn_mode: tier.name().into(),
+                    ..sample_request()
+                };
+                let wire = job_wire(&req, &[0.0; 260 * LATENT_CH], &vec![0.0; req.text_rows * TEXT_IN_CH],
+                    &coords, &modality);
+                let job = read_client_job(&mut client_frames(wire.as_slice(), 260), 4, 260, tier).unwrap();
+                let worker = read_request(&job.bytes, 4, 260, tier).unwrap();
+                assert_eq!(
+                    (job.req.keep_tail_block, worker.keep_tail_block), (expected, expected),
+                    "{tier:?} video={video_rows} audio={audio_rows} valid={valid} supplied={supplied}"
+                );
+            }
+        }
+    }
+
     fn four_step_request() -> SampleRequest {
         SampleRequest {
             steps: 4, video_rows: 2, audio_rows: 1, text_rows: 1,
@@ -1780,15 +1857,20 @@ mod tests {
 
     const SMALL_MODALITY: [u8; 4] = [MOD_VIDEO, MOD_AUDIO, MOD_TEXT, MOD_TEXT];
 
-    fn admission(req: &SampleRequest, x: &[f32], text: &[f32], coords: &[f32], modality: &[u8]) -> Result<SampleInput, String> {
+    fn job_wire(req: &SampleRequest, x: &[f32], text: &[f32], coords: &[f32], modality: &[u8]) -> Vec<u8> {
         let mut frames = Vec::new();
         write_msg(&mut frames, &serde_json::to_vec(req).unwrap()).unwrap();
         for tensor in [x, text, coords] {
             write_msg(&mut frames, f32_to_bytes(tensor)).unwrap();
         }
         write_msg(&mut frames, modality).unwrap();
+        frames
+    }
+
+    fn admission(req: &SampleRequest, x: &[f32], text: &[f32], coords: &[f32], modality: &[u8]) -> Result<SampleInput, String> {
+        let frames = job_wire(req, x, text, coords, modality);
         read_client_job(&mut client_frames(frames.as_slice(), req.total_rows), 4, req.total_rows, AttentionTier::Exact)
-            .map(|(_, _, input)| input)
+            .map(|job| job.input)
     }
 
     fn admit_modalities(req: &SampleRequest, modality: &[u8]) -> Result<SampleInput, String> {
