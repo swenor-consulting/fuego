@@ -1406,6 +1406,50 @@ __global__ void __launch_bounds__(256) ds_mhc_post_combine_and_pre_norm_kernel(
     }
 }
 
+// Lanes 8..23 each hold one matrix element. Sum in row/column order
+// to keep the ordinary finish's FP32 association.
+static constexpr unsigned DS_MHC_MATRIX_LANES = 0x00FFFF00u;
+
+static __device__ __forceinline__ float ds_mhc_sinkhorn_sum4(float x, int first, int step) {
+    float a = __shfl_sync(DS_MHC_MATRIX_LANES, x, first);
+    float b = __shfl_sync(DS_MHC_MATRIX_LANES, x, first + step);
+    float c = __shfl_sync(DS_MHC_MATRIX_LANES, x, first + 2 * step);
+    float d = __shfl_sync(DS_MHC_MATRIX_LANES, x, first + 3 * step);
+    return a + b + c + d;
+}
+
+static __device__ __forceinline__ void ds_mhc_sinkhorn_finish(
+    float dot, float inv_rms, const float* hc_scale, const float* hc_base,
+    float* out_pre, float* out_post, float* out_comb, int sinkhorn_iters, float hc_eps
+) {
+    int lane = threadIdx.x;
+    if (lane >= 24) return;
+    float sc = hc_scale[lane < 4 ? 0 : (lane < 8 ? 1 : 2)];
+    float v = dot * inv_rms * sc + hc_base[lane];
+    if (lane < 4) {
+        out_pre[lane] = (1.0f / (1.0f + expf(-v))) + hc_eps;
+    } else if (lane < 8) {
+        out_post[lane - 4] = 2.0f / (1.0f + expf(-v));
+    } else {
+        int row = lane & ~3;
+        int col = 8 + (lane & 3);
+        float rmax = __shfl_sync(DS_MHC_MATRIX_LANES, v, row);
+        #pragma unroll
+        for (int k = 1; k < 4; ++k) {
+            rmax = fmaxf(rmax, __shfl_sync(DS_MHC_MATRIX_LANES, v, row + k));
+        }
+        // Stable row softmax plus epsilon, then a column pass before the pairs.
+        float x = expf(v - rmax);
+        x = x / ds_mhc_sinkhorn_sum4(x, row, 1) + hc_eps;
+        x /= ds_mhc_sinkhorn_sum4(x, col, 4) + hc_eps;
+        for (int it = 1; it < sinkhorn_iters; ++it) {
+            x /= ds_mhc_sinkhorn_sum4(x, row, 1) + hc_eps;
+            x /= ds_mhc_sinkhorn_sum4(x, col, 4) + hc_eps;
+        }
+        out_comb[lane - 8] = x;
+    }
+}
+
 __global__ void __launch_bounds__(32) ds_mhc_sinkhorn_finish_split_kernel(
     const float* __restrict__ raw24,        // [T, 24]
     const float* __restrict__ inv_rms_hc,   // [T]
@@ -1417,39 +1461,13 @@ __global__ void __launch_bounds__(32) ds_mhc_sinkhorn_finish_split_kernel(
     int T, int sinkhorn_iters, float hc_eps
 ) {
     int t = blockIdx.x;
-    if (t >= T) return;
     int lane = threadIdx.x;
-    float inv_rms = inv_rms_hc[t];
-    float v = 0.0f;
-    if (lane < 24) {
-        float sc = (lane < 4) ? hc_scale[0] : ((lane < 8) ? hc_scale[1] : hc_scale[2]);
-        v = raw24[(size_t)t * 24 + lane] * inv_rms * sc + hc_base[lane];
-    }
-    if (lane < 4) {
-        out_pre[t * 4 + lane] = 1.0f / (1.0f + expf(-v));
-    } else if (lane < 8) {
-        out_post[t * 4 + (lane - 4)] = 2.0f / (1.0f + expf(-v));
-    }
-    __shared__ float mat[16];
-    if (lane >= 8 && lane < 24) {
-        mat[lane - 8] = expf(v);
-    }
-    __syncthreads();
-    if (lane < 16) {
-        int r = lane >> 2, c = lane & 3;
-        float x = mat[lane];
-        for (int it = 0; it < sinkhorn_iters; ++it) {
-            float rs = mat[r * 4 + 0] + mat[r * 4 + 1] + mat[r * 4 + 2] + mat[r * 4 + 3];
-            x = x / (rs + hc_eps);
-            mat[lane] = x;
-            __syncwarp();
-            float cs = mat[0 * 4 + c] + mat[1 * 4 + c] + mat[2 * 4 + c] + mat[3 * 4 + c];
-            x = x / (cs + hc_eps);
-            mat[lane] = x;
-            __syncwarp();
-        }
-        out_comb[t * 16 + lane] = x;
-    }
+    if (t >= T || lane >= 24) return;
+    ds_mhc_sinkhorn_finish(
+        raw24[(size_t)t * 24 + lane], inv_rms_hc[t], hc_scale, hc_base,
+        out_pre + (size_t)t * 4, out_post + (size_t)t * 4, out_comb + (size_t)t * 16,
+        sinkhorn_iters, hc_eps
+    );
 }
 
 __global__ void __launch_bounds__(256) ds_mhc_pack_inv_rms_and_pre_norm_kernel(
@@ -1902,57 +1920,24 @@ __global__ void __launch_bounds__(32) ds_mhc_sinkhorn_finish_kernel(
     int T, int sinkhorn_iters, float hc_eps, int hc_dim, float norm_eps, int is_sumsq
 ) {
     int t = blockIdx.x;
-    if (t >= T || threadIdx.x != 0) return;
-    float rm[25];
-    if (is_sumsq) {
-        const float* p0 = raw_mix_in + (size_t)(t * 4 + 0) * 25;
-        const float* p1 = raw_mix_in + (size_t)(t * 4 + 1) * 25;
-        const float* p2 = raw_mix_in + (size_t)(t * 4 + 2) * 25;
-        const float* p3 = raw_mix_in + (size_t)(t * 4 + 3) * 25;
-        #pragma unroll
-        for (int i = 0; i < 25; ++i) rm[i] = (p0[i] + p1[i]) + (p2[i] + p3[i]);
-    } else {
-        const float* p0 = raw_mix_in + (size_t)t * 25;
-        #pragma unroll
-        for (int i = 0; i < 25; ++i) rm[i] = p0[i];
-    }
-    float inv_rms = is_sumsq ? rsqrtf(rm[24] / (float)hc_dim + norm_eps) : rm[24];
-    float sc0 = hc_scale[0], sc1 = hc_scale[1], sc2 = hc_scale[2];
-    for (int j = 0; j < 4; ++j) {
-        float v0 = rm[j] * inv_rms * sc0 + hc_base[j];
-        out_pre[t * 4 + j] = (1.0f / (1.0f + expf(-v0))) + hc_eps;
-        float v1 = rm[4 + j] * inv_rms * sc1 + hc_base[4 + j];
-        out_post[t * 4 + j] = 2.0f / (1.0f + expf(-v1));
-    }
-    float c[4][4];
-    for (int j = 0; j < 4; ++j) {
-        float rmax = -1e30f;
-        for (int k = 0; k < 4; ++k) {
-            float v = rm[8 + j * 4 + k] * inv_rms * sc2 + hc_base[8 + j * 4 + k];
-            c[j][k] = v;
-            rmax = fmaxf(rmax, v);
-        }
-        float rsum = 0.0f;
-        for (int k = 0; k < 4; ++k) { c[j][k] = expf(c[j][k] - rmax); rsum += c[j][k]; }
-        for (int k = 0; k < 4; ++k) c[j][k] = c[j][k] / rsum + hc_eps;
-    }
-    for (int k = 0; k < 4; ++k) {
-        float csum = c[0][k] + c[1][k] + c[2][k] + c[3][k] + hc_eps;
-        for (int j = 0; j < 4; ++j) c[j][k] /= csum;
-    }
-    for (int it = 0; it < sinkhorn_iters - 1; ++it) {
-        for (int j = 0; j < 4; ++j) {
-            float rsum = c[j][0] + c[j][1] + c[j][2] + c[j][3] + hc_eps;
-            for (int k = 0; k < 4; ++k) c[j][k] /= rsum;
-        }
-        for (int k = 0; k < 4; ++k) {
-            float csum = c[0][k] + c[1][k] + c[2][k] + c[3][k] + hc_eps;
-            for (int j = 0; j < 4; ++j) c[j][k] /= csum;
+    if (t >= T) return;
+    int lane = threadIdx.x;
+    float v = 0.0f;
+    if (lane <= 24) {
+        if (is_sumsq) {
+            const float* p = raw_mix_in + (size_t)t * 4 * 25 + lane;
+            v = (p[0] + p[25]) + (p[50] + p[75]);
+            if (lane == 24) v = rsqrtf(v / (float)hc_dim + norm_eps);
+        } else {
+            v = raw_mix_in[(size_t)t * 25 + lane];
         }
     }
-    for (int j = 0; j < 4; ++j)
-        for (int k = 0; k < 4; ++k)
-            out_comb[t * 16 + j * 4 + k] = c[j][k];
+    float inv_rms = __shfl_sync(0xFFFFFFFFu, v, 24);
+    ds_mhc_sinkhorn_finish(
+        v, inv_rms, hc_scale, hc_base,
+        out_pre + (size_t)t * 4, out_post + (size_t)t * 4, out_comb + (size_t)t * 16,
+        sinkhorn_iters, hc_eps
+    );
 }
 
 // Step 3b: Fused hc_pre (4 lanes -> 1 lane) + RMSNorm (eps=1e-20), optionally writing FP16 alongside BF16!
