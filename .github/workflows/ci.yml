@@ -69,7 +69,9 @@ jobs:
           python3 -m unittest bench/results/test_validate.py bench/results/test_protocol_table.py bench/results/test_eval_broad.py -v
 
       - name: Test the Spark gate's scope and verdict rules
-        run: python3 -m unittest scripts/test_ci_gate.py
+        run: |
+          python3 -m unittest scripts/test_ci_gate.py
+          python3 crates/kernels/tests/ds_rank_reduce_cpu.py
 
       - name: Test the DeepSeek HTTP contract harness
         run: python3 -m unittest bench.test_engine_contract_harness

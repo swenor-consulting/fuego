@@ -14,6 +14,7 @@
 
 use crate::arch::{DeepSeekV41TextConfig, Ds1214TpLayout};
 use crate::deepseek_checkpoint;
+use crate::deepseek_graph_cache::{SplitGraphCache, WireFormat};
 pub use crate::deepseek_checkpoint::DeepSeekCheckpoint;
 use crate::engram::{EngramCheckpoint, EngramHashState, EngramNvmeTable, ENGRAM_REPAIR};
 use crate::safetensors::SafetensorsStore;
@@ -1260,8 +1261,9 @@ pub struct DeepSeekV41Runner {
     pub profile_enabled: bool,
     pub prof_calls: usize,
     pub prof_us: [f64; 12], // 0:mhc_a 1:qkv 2:comp 3:idx 4:mla 5:wo 6:rdma_a 7:mhc_f 8:moe 9:shared 10:rdma_f 11:other
-    pub attn_graphs: Vec<Vec<Option<CudaGraphExec>>>,      // [t_idx 0..16][layer_idx] for ALL T=1..16!
-    pub ffn_graphs: Vec<Vec<Option<CudaGraphExec>>>,       // [t_idx 0..16][layer_idx] for ALL T=1..16!
+    // [row count - 1][layer], each with a separate BF16 and FP8 capture.
+    attn_graphs: Vec<Vec<SplitGraphCache<CudaGraphExec>>>,
+    ffn_graphs: Vec<Vec<SplitGraphCache<CudaGraphExec>>>,
     pub super_graphs: Vec<[Option<CudaGraphExec>; 4]>,      // [t_idx 0..16][seg 0..4]: Zero-Sync C2C Super-Graphs (34L in 4 launches!)
     pub ffn_warmed: [bool; 16],
 }
@@ -1686,8 +1688,8 @@ impl DeepSeekV41Runner {
             profile_enabled: std::env::var("FUEGO_DS_PROFILE").map(|v| v == "1").unwrap_or(false),
             prof_calls: 0,
             prof_us: [0.0; 12],
-            attn_graphs: (0..16).map(|_| vec![None; layer_ids.len()]).collect(),
-            ffn_graphs: (0..16).map(|_| vec![None; layer_ids.len()]).collect(),
+            attn_graphs: (0..16).map(|_| vec![SplitGraphCache::EMPTY; layer_ids.len()]).collect(),
+            ffn_graphs: (0..16).map(|_| vec![SplitGraphCache::EMPTY; layer_ids.len()]).collect(),
             super_graphs: (0..16).map(|_| [None; 4]).collect(),
             ffn_warmed: [false; 16],
         }, dspark))
@@ -1837,12 +1839,12 @@ impl DeepSeekV41Runner {
             && start_pos > 0
             && t_slot.map(|ts| self.ffn_warmed[ts]).unwrap_or(false);
 
-        let use_c1_fp8 = use_c1_rdma_fp8(t);
+        let graph_wire = WireFormat::from_fp8(use_c1_rdma_fp8(t));
         let mut attn_staged_in_graph = false;
         let mut indexer_reduced = false;
         if use_attn_graph {
             let ts = t_slot.unwrap();
-            let existing_a = self.attn_graphs[ts][idx];
+            let existing_a = self.attn_graphs[ts][idx].get(graph_wire);
             if let Some(exec) = existing_a {
                 unsafe {
                     assert_eq!(spark_cuda_graph_launch(exec, stream), 0);
@@ -1931,28 +1933,12 @@ impl DeepSeekV41Runner {
                         t, self.layout.n_o_groups_local, self.cfg.o_lora_rank, group_in, true, stream,
                     );
                     layer.wo_b.gemm_f16in(self.scratch.wo_a_out.ptr, self.scratch.sub_out.ptr, t, stream);
-                    if use_c1_fp8 {
-                        crate::tp::uma_stage_2hop_fp8_async(
-                            self.rdma.as_ref().unwrap(),
-                            self.scratch.sub_out.ptr,
-                            0,
-                            (t * h_dim) as i32,
-                            stream,
-                        );
-                    } else {
-                        crate::tp::uma_stage_2hop_async(
-                            self.rdma.as_ref().unwrap(),
-                            self.scratch.sub_out.ptr,
-                            0,
-                            (t * h_dim) as i32,
-                            stream,
-                        );
-                    }
+                    graph_wire.stage(self.rdma.as_ref().unwrap(), self.scratch.sub_out.ptr, 0, (t * h_dim) as i32, stream);
                     let mut exec: CudaGraphExec = std::ptr::null_mut();
                     assert_eq!(spark_cuda_graph_end_instantiate(stream, &mut exec), 0);
                     assert_eq!(spark_cuda_graph_launch(exec, stream), 0);
                     spark_cuda_stream_sync(stream);
-                    self.attn_graphs[ts][idx] = Some(exec);
+                    self.attn_graphs[ts][idx].insert(graph_wire, exec);
                 }
             }
             attn_staged_in_graph = true;
@@ -2959,32 +2945,20 @@ impl DeepSeekV41Runner {
                 // Post-combine is fused into the L2-tiled FFN mHC pass right below!
                 attn_post_deferred = true;
             } else {
+            // If either split graph owns this transition, its format also
+            // determines how eager attention stages the graph's input.
+            let attn_wire = if attn_staged_in_graph || use_ffn_graph {
+                graph_wire
+            } else {
+                WireFormat::from_fp8(use_mid_fp8 || (graph_wire.is_fp8() && t <= 12))
+            };
             let sources = if attn_staged_in_graph {
                 unsafe { crate::tp::launch_l2_prefetch_4(&pf_ffn, self.pf_stream); }
-                if use_c1_fp8 {
-                    crate::tp::uma_exchange_4_fp8(self.rdma.as_mut().unwrap(), 0, t * h_dim)
-                } else {
-                    crate::tp::uma_exchange_4_bf16(self.rdma.as_mut().unwrap(), 0, t * h_dim, self.scratch.sub_out.ptr)
-                }
-            } else if use_mid_fp8 || (use_c1_fp8 && t <= 12) {
-                crate::tp::uma_allreduce_4_exchange_fp8_pf(
-                    self.rdma.as_mut().unwrap(),
-                    self.scratch.sub_out.ptr,
-                    0,
-                    t * h_dim,
-                    stream,
-                    self.pf_stream,
-                    &pf_ffn,
-                )
+                attn_wire.exchange(self.rdma.as_mut().unwrap(), self.scratch.sub_out.ptr, 0, t * h_dim)
             } else {
-                crate::tp::uma_allreduce_4_exchange_pf(
-                    self.rdma.as_mut().unwrap(),
-                    self.scratch.sub_out.ptr,
-                    0,
-                    t * h_dim,
-                    stream,
-                    self.pf_stream,
-                    &pf_ffn,
+                attn_wire.exchange_prefetched(
+                    self.rdma.as_mut().unwrap(), self.scratch.sub_out.ptr, 0, t * h_dim,
+                    stream, self.pf_stream, &pf_ffn,
                 )
             };
             // Prepare next-layer immediate Attn weights during FFN RDMA!
@@ -3004,7 +2978,7 @@ impl DeepSeekV41Runner {
             };
             if use_ffn_graph {
                 let ts = t_slot.unwrap();
-                let existing = self.ffn_graphs[ts][idx];
+                let existing = self.ffn_graphs[ts][idx].get(graph_wire);
                 if let Some(exec) = existing {
                     unsafe {
                         assert_eq!(spark_cuda_graph_launch(exec, stream), 0);
@@ -3014,7 +2988,7 @@ impl DeepSeekV41Runner {
                     unsafe {
                         assert_eq!(spark_cuda_graph_begin(stream), 0);
                         let layer = &self.layers[idx];
-                        if use_c1_fp8 {
+                        if graph_wire.is_fp8() {
                             fuego_launch_ds_mhc_post_combine_tp4_fp8(
                                 sources[0], sources[1], sources[2], sources[3],
                                 self.scratch.h_stream.ptr,
@@ -3088,33 +3062,17 @@ impl DeepSeekV41Runner {
                             self.scratch.sub_out.ptr,
                             t, h_dim, self.layout.inter_local, self.cfg.swiglu_limit, true, stream,
                         );
-                        if use_c1_fp8 {
-                            crate::tp::uma_stage_2hop_fp8_async(
-                                self.rdma.as_ref().unwrap(),
-                                self.scratch.sub_out.ptr,
-                                2,
-                                (t * h_dim) as i32,
-                                stream,
-                            );
-                        } else {
-                            crate::tp::uma_stage_2hop_async(
-                                self.rdma.as_ref().unwrap(),
-                                self.scratch.sub_out.ptr,
-                                2,
-                                (t * h_dim) as i32,
-                                stream,
-                            );
-                        }
+                        graph_wire.stage(self.rdma.as_ref().unwrap(), self.scratch.sub_out.ptr, 2, (t * h_dim) as i32, stream);
                         let mut exec: CudaGraphExec = std::ptr::null_mut();
                         assert_eq!(spark_cuda_graph_end_instantiate(stream, &mut exec), 0);
                         assert_eq!(spark_cuda_graph_launch(exec, stream), 0);
                         spark_cuda_stream_sync(stream);
-                        self.ffn_graphs[ts][idx] = Some(exec);
+                        self.ffn_graphs[ts][idx].insert(graph_wire, exec);
                     }
                 }
                 unsafe { crate::tp::launch_l2_prefetch_4(&pf_next, self.pf_stream); }
-                if use_c1_fp8 {
-                    let ffn_sources = crate::tp::uma_exchange_4_fp8(self.rdma.as_mut().unwrap(), 2, t * h_dim);
+                let ffn_sources = graph_wire.exchange(self.rdma.as_mut().unwrap(), self.scratch.sub_out.ptr, 2, t * h_dim);
+                if graph_wire.is_fp8() {
                     unsafe {
                         fuego_launch_ds_mhc_post_combine_tp4_fp8(
                             ffn_sources[0], ffn_sources[1], ffn_sources[2], ffn_sources[3],
@@ -3126,7 +3084,6 @@ impl DeepSeekV41Runner {
                         );
                     }
                 } else {
-                    let ffn_sources = crate::tp::uma_exchange_4_bf16(self.rdma.as_mut().unwrap(), 2, t * h_dim, self.scratch.sub_out.ptr);
                     unsafe {
                         fuego_launch_ds_mhc_post_combine_tp4(
                             ffn_sources[0], ffn_sources[1], ffn_sources[2], ffn_sources[3],
@@ -3141,7 +3098,7 @@ impl DeepSeekV41Runner {
                 return false;
             }
             unsafe {
-                if use_mid_fp8 || (use_c1_fp8 && t <= 12) {
+                if attn_wire.is_fp8() {
                     fuego_launch_ds_mhc_post_combine_tp4_fp8(
                         sources[0], sources[1], sources[2], sources[3],
                         self.scratch.h_stream.ptr,
@@ -3349,7 +3306,7 @@ impl DeepSeekV41Runner {
                     );
                 }
             } else if use_mid_fp8_ffn {
-                let sources = crate::tp::uma_allreduce_4_exchange_fp8_pf(
+                let sources = WireFormat::Fp8.exchange_prefetched(
                     self.rdma.as_mut().unwrap(),
                     self.scratch.sub_out.ptr,
                     2,
@@ -5843,6 +5800,7 @@ impl DeepSeekV41Runner {
                 }
             }
 
+            let graph_wire = WireFormat::Bf16;
             // 5. Attn RDMA + Batched MoE FFN + FFN RDMA (reusing ffn_graphs[b-1] when b <= 12!)
             let use_ffn_graph = !self.profile_enabled && self.layout.tp_size == 4 && self.rdma.is_some() && b <= 12 && self.ffn_warmed[b - 1];
             if self.layout.tp_size == 4 && self.rdma.is_some() {
@@ -5850,7 +5808,7 @@ impl DeepSeekV41Runner {
                     let l = &self.layers[idx];
                     [(l.hc_ffn_fn.ptr as *const c_void, l.hc_ffn_fn.bytes), (l.gate_w.ptr as *const c_void, l.gate_w.bytes)]
                 };
-                let sources = crate::tp::uma_allreduce_4_exchange_pf(
+                let sources = graph_wire.exchange_prefetched(
                     self.rdma.as_mut().unwrap(), self.scratch.sub_out.ptr, 0, b * h_dim, stream, self.pf_stream, &pf_ffn,
                 );
                 let pf_next: Vec<(*const c_void, usize)> = if idx + 1 < n_layers {
@@ -5862,7 +5820,7 @@ impl DeepSeekV41Runner {
                 };
                 if use_ffn_graph {
                     let ts = b - 1;
-                    if let Some(exec) = self.ffn_graphs[ts][idx] {
+                    if let Some(exec) = self.ffn_graphs[ts][idx].get(graph_wire) {
                         unsafe {
                             assert_eq!(spark_cuda_graph_launch(exec, stream), 0);
                             spark_cuda_stream_sync(stream);
@@ -5904,16 +5862,16 @@ impl DeepSeekV41Runner {
                                 self.scratch.moe_mid.ptr, self.scratch.sh_gate.ptr, self.scratch.sub_out.ptr,
                                 b, h_dim, self.layout.inter_local, self.cfg.swiglu_limit, true, stream,
                             );
-                            crate::tp::uma_stage_2hop_async(self.rdma.as_ref().unwrap(), self.scratch.sub_out.ptr, 2, (b * h_dim) as i32, stream);
+                            graph_wire.stage(self.rdma.as_ref().unwrap(), self.scratch.sub_out.ptr, 2, (b * h_dim) as i32, stream);
                             let mut exec: CudaGraphExec = std::ptr::null_mut();
                             assert_eq!(spark_cuda_graph_end_instantiate(stream, &mut exec), 0);
                             assert_eq!(spark_cuda_graph_launch(exec, stream), 0);
                             spark_cuda_stream_sync(stream);
-                            self.ffn_graphs[ts][idx] = Some(exec);
+                            self.ffn_graphs[ts][idx].insert(graph_wire, exec);
                         }
                     }
                     unsafe { crate::tp::launch_l2_prefetch_4(&pf_next, self.pf_stream); }
-                    let ffn_sources = crate::tp::uma_exchange_4_bf16(self.rdma.as_mut().unwrap(), 2, b * h_dim, self.scratch.sub_out.ptr);
+                    let ffn_sources = graph_wire.exchange(self.rdma.as_mut().unwrap(), self.scratch.sub_out.ptr, 2, b * h_dim);
                     unsafe {
                         fuego_launch_ds_mhc_post_combine_tp4(
                             ffn_sources[0], ffn_sources[1], ffn_sources[2], ffn_sources[3], self.scratch.h_stream_alt.ptr,
@@ -6576,11 +6534,13 @@ impl DeepSeekV41Runner {
                 && t <= 8
                 && self.ffn_warmed[t - 1];
             if use_varlen_ffn_graph {
+                let graph_wire = WireFormat::Bf16;
                 let ts = t - 1;
-                let sources = crate::tp::uma_allreduce_4_exchange(
+                let sources = graph_wire.exchange_prefetched(
                     self.rdma.as_mut().unwrap(), self.scratch.sub_out.ptr, 0, t * h_dim, stream,
+                    std::ptr::null_mut(), &[],
                 );
-                if let Some(exec) = self.ffn_graphs[ts][idx] {
+                if let Some(exec) = self.ffn_graphs[ts][idx].get(graph_wire) {
                     unsafe {
                         assert_eq!(spark_cuda_graph_launch(exec, stream), 0);
                         spark_cuda_stream_sync(stream);
@@ -6622,15 +6582,15 @@ impl DeepSeekV41Runner {
                             self.scratch.moe_mid.ptr, self.scratch.sh_gate.ptr, self.scratch.sub_out.ptr,
                             t, h_dim, self.layout.inter_local, self.cfg.swiglu_limit, true, stream,
                         );
-                        crate::tp::uma_stage_2hop_async(self.rdma.as_ref().unwrap(), self.scratch.sub_out.ptr, 2, (t * h_dim) as i32, stream);
+                        graph_wire.stage(self.rdma.as_ref().unwrap(), self.scratch.sub_out.ptr, 2, (t * h_dim) as i32, stream);
                         let mut exec: CudaGraphExec = std::ptr::null_mut();
                         assert_eq!(spark_cuda_graph_end_instantiate(stream, &mut exec), 0);
                         assert_eq!(spark_cuda_graph_launch(exec, stream), 0);
                         spark_cuda_stream_sync(stream);
-                        self.ffn_graphs[ts][idx] = Some(exec);
+                        self.ffn_graphs[ts][idx].insert(graph_wire, exec);
                     }
                 }
-                let ffn_sources = crate::tp::uma_exchange_4_bf16(self.rdma.as_mut().unwrap(), 2, t * h_dim, self.scratch.sub_out.ptr);
+                let ffn_sources = graph_wire.exchange(self.rdma.as_mut().unwrap(), self.scratch.sub_out.ptr, 2, t * h_dim);
                 unsafe {
                     fuego_launch_ds_mhc_post_combine_tp4(
                         ffn_sources[0], ffn_sources[1], ffn_sources[2], ffn_sources[3], self.scratch.h_stream_alt.ptr,

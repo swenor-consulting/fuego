@@ -8,6 +8,8 @@
 
 use std::ffi::c_void;
 
+use crate::deepseek_graph_cache::WireFormat;
+
 use fuego_kernels::{
     fuego_launch_ds_bf16_add4_inplace, fuego_launch_ds_bf16_add_inplace,
     fuego_launch_ds_bf16_to_wire_fp4,
@@ -91,6 +93,40 @@ pub unsafe fn uma_stage_2hop_async(
 
 type Tp4Sources = [*const c_void; 4];
 type Tp4Peers = (*const c_void, *const c_void, *const c_void);
+
+impl WireFormat {
+    pub(crate) unsafe fn stage(
+        self, grp: &RdmaGroup, src: *const c_void, slot: usize, n_elems: i32, stream: CudaStream,
+    ) {
+        unsafe {
+            match self {
+                Self::Bf16 => uma_stage_2hop_async(grp, src, slot, n_elems, stream),
+                Self::Fp8 => uma_stage_2hop_fp8_async(grp, src, slot, n_elems, stream),
+            }
+        }
+    }
+
+    pub(crate) fn exchange(
+        self, grp: &mut RdmaGroup, src: *const c_void, slot: usize, n_elems: usize,
+    ) -> Tp4Sources {
+        match self {
+            Self::Bf16 => uma_exchange_4_bf16(grp, slot, n_elems, src),
+            Self::Fp8 => uma_exchange_4_fp8(grp, slot, n_elems),
+        }
+    }
+
+    pub(crate) fn exchange_prefetched(
+        self, grp: &mut RdmaGroup, src: *const c_void, slot: usize, n_elems: usize,
+        stream: CudaStream, pf_stream: CudaStream, weights: &[(*const c_void, usize)],
+    ) -> Tp4Sources {
+        unsafe {
+            self.stage(grp, src, slot, i32::try_from(n_elems).expect("exchange element count"), stream);
+            spark_cuda_stream_sync(stream);
+            launch_l2_prefetch_4(weights, pf_stream);
+        }
+        self.exchange(grp, src, slot, n_elems)
+    }
+}
 
 #[inline]
 fn rank_sources(rank: usize, one_hop: bool, local: *const c_void, (a, b, c): Tp4Peers) -> Tp4Sources {
@@ -178,25 +214,6 @@ pub fn uma_exchange_4_bf16(
     rank_sources(grp.rank, one_hop, local, peers)
 }
 
-/// Stage FP8-wire `src_gpu`, sync `stream`, fire L2 prefetch on `pf_stream`, and execute FP8 exchange.
-#[inline]
-pub fn uma_allreduce_4_exchange_fp8_pf(
-    grp: &mut RdmaGroup,
-    src_gpu: *const c_void,
-    slot: usize,
-    n_elems: usize,
-    stream: CudaStream,
-    pf_stream: CudaStream,
-    pf_weights: &[(*const c_void, usize)],
-) -> Tp4Sources {
-    unsafe {
-        uma_stage_2hop_fp8_async(grp, src_gpu, slot, i32::try_from(n_elems).expect("FP8 exchange element count"), stream);
-        spark_cuda_stream_sync(stream);
-        launch_l2_prefetch_4(pf_weights, pf_stream);
-    }
-    uma_exchange_4_fp8(grp, slot, n_elems)
-}
-
 /// Fire non-blocking throttled Blackwell `prefetch.global.L2` for up to 4 weight tensors on `pf_stream`
 /// (capped to ~4 MB so prefetch completes inside the ~18-30 us RDMA window with zero NIC contention!).
 #[inline]
@@ -228,12 +245,7 @@ pub fn uma_allreduce_4_exchange_pf(
     pf_stream: CudaStream,
     pf_weights: &[(*const c_void, usize)],
 ) -> Tp4Sources {
-    unsafe {
-        uma_stage_2hop_async(grp, src_gpu, slot, i32::try_from(n_elems).expect("BF16 exchange element count"), stream);
-        spark_cuda_stream_sync(stream);
-        launch_l2_prefetch_4(pf_weights, pf_stream);
-    }
-    uma_exchange_4_bf16(grp, slot, n_elems, src_gpu)
+    WireFormat::Bf16.exchange_prefetched(grp, src_gpu, slot, n_elems, stream, pf_stream, pf_weights)
 }
 
 /// Stage and exchange `src_gpu`, returning GPU-readable pointers in rank order.
