@@ -767,6 +767,9 @@ class FakeServer(BaseHTTPRequestHandler):
                 accepted_width = 4
             mode = "bdspark" if model == self.deep_model else "dflash2-batch"
             suffix = f"{mode}{actual_width}a{accepted_width}"
+        if (scenario == "chat-tp1" or (scenario == "solo-chat-tp1" and spec and forced and width == 1)
+                or (scenario == "batch-chat-tp1" and forced and width > 1)):
+            setup = "tp1"
         mismatch = ((scenario == "late-repeat" and n == 1)
                     or (scenario == "spec-only" and forced and spec and width == 1)
                     or (scenario == "c4-only" and width == 4))
@@ -1081,6 +1084,7 @@ def read_sse_stream(raw_lines, **options):
         self.assertEqual(receipt["engine_contract_suite"], "passed (15/15)")
         parity = receipt["exact_ar_parity"]
         self.assertIn("passed (C=1 contexts", parity)
+        self.assertIn("one draft request per prompt (tp1-dflash2)", parity)
         self.assertIn("decode boundaries 2048; shared prefill chunk 1024; draft-history prefill cutoff 2048", parity)
         self.assertIn("C=2 measured, not required: 4 of 4 texts equal; C=4 measured, not required: 4 of 4 texts equal",
                       parity)
@@ -1089,6 +1093,58 @@ def read_sse_stream(raw_lines, **options):
         self.assertIn("quality sentinel, 24 short tasks: alone 24/24, four at a time 24/24", parity)
         self.assertIn("passed (head against base, 5 workloads", receipt["decode_speed_check"])
         self.assertNotIn("max_drop_pct", receipt)
+
+    def test_parity_accepts_real_speculative_mode_tags_on_higher_tiers(self):
+        self.change()
+        # Literal mode tags from the published muse2 and deep4-switch SSE speed artifacts.
+        for profile, tp_size, deep, mode in (("muse2", 2, False, "tp2-dflash2"),
+                                            ("deep4-switch", 4, True, "ds1214-tp4-switch-dspark")):
+            with self.subTest(profile=profile):
+                code, out, receipt = self.run_gate(*self.serve(tp_size=tp_size, deep=deep), "--profile", profile,
+                                                   *self.speed(tp_size=tp_size, deep=deep))
+                self.assertEqual((code, receipt["verified_profiles"]), (0, [profile]), out)
+                self.assertIn(f"one draft request per prompt ({mode})", receipt["exact_ar_parity"])
+
+    def test_tp2_parity_refuses_wrong_ranks_in_each_witness(self):
+        self.change()
+        for scenario, seen in (("chat-tp1", "tp1-ar"), ("solo-chat-tp1", "tp1-dflash2"),
+                               ("batch-chat-tp1", "tp1-dflash2-batch2a2")):
+            with self.subTest(scenario=scenario):
+                code, out, receipt = self.run_gate(*self.serve(tp_size=2, scenario=scenario),
+                                                   "--profile", "muse2", *self.speed(tp_size=2))
+                self.assertEqual((code, receipt["verified_profiles"]), (1, []), out)
+                self.assertTrue(receipt["decode_speed_check"].startswith("passed"), out)
+                self.assertIn(f"expected setup tp2, observed {seen}", receipt["exact_ar_parity"])
+
+    def test_speed_thinking_options_can_expand_only_on_head(self):
+        self.change()
+
+        def new_live_options(server, health):
+            health["supported_reasoning_efforts"].append("auto")
+            health["default_reasoning_effort"] = "auto"
+            return True
+
+        for mismatch, expected in ((None, None), ("base", "base speed session must report supported Thinking Off"),
+                                   ("head", "head speed session supported_reasoning_efforts")):
+            with self.subTest(mismatch=mismatch):
+                speed = self.speed()
+                path = Path(speed[1])
+                data = json.loads(path.read_text(encoding="utf-8"))
+                for session in data["sessions"]:
+                    if session["build"] == "head":
+                        session["default_reasoning_effort"] = "auto"
+                        if mismatch != "head":
+                            session["supported_reasoning_efforts"].append("auto")
+                        else:
+                            session["supported_reasoning_efforts"] = ["none", "auto"]
+                    if session["build"] == "base" and mismatch == "base":
+                        session["supported_reasoning_efforts"].remove("none")
+                path.write_text(json.dumps(data), encoding="utf-8")
+                code, out, receipt = self.run_gate(*self.serve(health_override=new_live_options),
+                                                   "--profile", "muse1", *speed)
+                self.assertEqual((code, receipt["verified_profiles"]), (1, []) if expected else (0, ["muse1"]), out)
+                if expected:
+                    self.assertIn(expected, out)
 
     def test_repeat_ar_that_differs_late_fails_at_its_context(self):
         self.change()
@@ -1268,7 +1324,11 @@ def read_sse_stream(raw_lines, **options):
                 code, out, receipt = self.run_gate(*url, "--profile", "deep4-switch", *self.speed(deep=True))
                 self.assertEqual((code, receipt["overall_status"], receipt["verified_profiles"]),
                                  (1, "INCOMPLETE", []), out)
-                self.assertTrue(receipt["exact_ar_parity"].startswith("passed"), out)
+                if change == "ring":
+                    self.assertIn("expected setup ds1214-tp4-switch, observed ds1214-tp4-ring-ar",
+                                  receipt["exact_ar_parity"])
+                else:
+                    self.assertTrue(receipt["exact_ar_parity"].startswith("passed"), out)
                 self.assertIn(expected, receipt["live_server_identity"])
 
     def test_omitting_topology_cannot_accept_a_live_or_measured_topology(self):

@@ -131,7 +131,9 @@ def accepted_draft(result):
 def checked(result, setup, budget, *, spec, batch=False, force_length=True, allow_empty=False):
     t = result["timings"]
     mode = t["mode"]
-    suffix = mode[len(setup) + 1:] if mode_setup(mode) == setup else "unknown"
+    if mode_setup(mode) != setup:
+        raise GateError(f"expected setup {setup}, observed {mode}")
+    suffix = mode[len(setup) + 1:]
     if not spec:
         right_path = suffix == "ar"
     elif setup.startswith("ds1214-"):
@@ -366,19 +368,20 @@ def quality_sentinel(url, model, setup, cutoff):
     return ok, detail + misses
 
 
-def run(url, model):
+def run(url, model, expected_mode):
     start = time.monotonic()
     family = model_family(model)
+    setup = mode_setup(expected_mode)
+    if setup is None or setup.startswith("ds1214-") != (family == "deepseek"):
+        raise GateError(f"expected decode mode {expected_mode!r} does not match the served model family")
     cases, boundaries, muse_chunk = plan(url, family)
     coverage, single, plain = [], [], []
-    setup = None
     for i, case in enumerate(cases, 1):
         ar, repeat, spec = [generate(url, model, case, draft) for draft in (False, False, True)]
-        setup = setup or mode_setup(ar["timings"]["mode"])
-        if setup is None or setup.startswith("ds1214-") != (family == "deepseek"):
-            raise GateError("decode mode does not match the served model family")
         for result, draft in ((ar, False), (repeat, False), (spec, True)):
-            checked(result, setup, case[1], spec=draft)
+            mode = checked(result, setup, case[1], spec=draft)
+            if draft and mode != expected_mode:
+                raise GateError(f"expected speculative mode {expected_mode}, observed {mode}")
         begin = ar["prompt_tokens"]
         coverage.append((begin, begin + ar["timings"]["completion_tokens"] - 1))
         for name, result in (("repeat AR", repeat), ("spec vs AR", spec)):
@@ -396,7 +399,7 @@ def run(url, model):
         summary += f"; shared prefill chunk {muse_chunk}; draft-history prefill cutoff {boundaries[-1]}"
         if min(inputs) > muse_chunk or max(inputs) <= boundaries[-1]:
             single.append("did not exercise short and chunked prefill plus clipped draft history")
-    summary += f"; {len(cases)} prompts, two plain requests and one draft request per prompt"
+    summary += f"; {len(cases)} prompts, two plain requests and one draft request per prompt ({expected_mode})"
     if single:
         summary += "; " + "; ".join(single)
     solo_end = time.monotonic()
@@ -420,7 +423,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--url", required=True)
     p.add_argument("--model", required=True)
-    p.add_argument("--quality-only", action="store_true", help="run the sentinel alone, not the full gate")
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--expected-mode", help="selected profile's speculative decode mode for full parity")
+    mode.add_argument("--quality-only", action="store_true", help="run the sentinel alone, not the full gate")
     a = p.parse_args()
     try:
         if a.quality_only:
@@ -428,7 +433,7 @@ def main():
             ok, detail = quality_sentinel(a.url, a.model, None, max(boundaries))
             status = "passed" if ok else "failed"
         else:
-            status, detail = run(a.url, a.model)
+            status, detail = run(a.url, a.model, a.expected_mode)
     except (GateError, RuntimeError, OSError, TypeError, KeyError, ValueError) as exc:
         status, detail = "failed", f"could not complete comparison: {exc}"
     print("quality" if a.quality_only else "parity", status, " ".join(detail.split()), sep="\t", flush=True)

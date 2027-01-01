@@ -472,10 +472,14 @@ def main():
                 profiles = scope["profile_definitions"]
                 for s in sessions:
                     source = f"{s['build']} speed session"
-                    check_server(a.profile, profiles, s, source=source)
+                    is_head = s["build"] == "head"
+                    check_server(a.profile, profiles, s, source=source, require_default=is_head)
                     if "topology" not in s:
                         raise GateError(f"{source} did not record topology; make a new speed receipt")
-                    for key in ("max_model_len", "default_reasoning_effort", "supported_reasoning_efforts", *OPTIONAL_SERVER_FIELDS):
+                    keys = ("max_model_len",)
+                    if is_head:
+                        keys += ("default_reasoning_effort", "supported_reasoning_efforts", *OPTIONAL_SERVER_FIELDS)
+                    for key in keys:
                         if (key in s) != (key in live) or type(s.get(key)) is not type(live.get(key)) or s.get(key) != live.get(key):
                             raise GateError(f"{source} {key} {s.get(key)!r} differs from live /health {live.get(key)!r}")
                 mode = profiles[a.profile].get("decode_mode")

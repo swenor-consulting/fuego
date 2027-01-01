@@ -536,7 +536,7 @@ def server_observation(health):
             **{key: health[key] for key in OPTIONAL_SERVER_FIELDS if key in health}}
 
 
-def check_server(profile, profiles, health, *, source="/health"):
+def check_server(profile, profiles, health, *, source="/health", require_default=True):
     if not profile:
         return None
     check_profile(profile, profiles)
@@ -555,8 +555,10 @@ def check_server(profile, profiles, health, *, source="/health"):
     if type(context) is not int or context <= 0:
         raise GateError(f"{source} must report a positive max_model_len, got {context!r}")
     efforts = health.get("supported_reasoning_efforts")
-    if not isinstance(efforts, list) or "none" not in efforts or health.get("default_reasoning_effort") not in efforts:
-        raise GateError(f"{source} must report supported Thinking Off and a valid default reasoning effort")
+    if not isinstance(efforts, list) or "none" not in efforts:
+        raise GateError(f"{source} must report supported Thinking Off")
+    if require_default and health.get("default_reasoning_effort") not in efforts:
+        raise GateError(f"{source} must report a valid default reasoning effort")
     return topology
 
 
@@ -577,7 +579,7 @@ def get_json(url, path):
 
 
 def preflight(scope, url, profile, skip_regression, max_drop_pct, server_out, recheck=False):
-    """Return the served model id and write the observed profile inputs."""
+    """Return the served model ID and expected decode mode; write observed identity."""
     if not (math.isfinite(max_drop_pct) and max_drop_pct >= 0):
         raise GateError("--max-drop-pct must be a finite number >= 0")
     profiles = scope["profile_definitions"]
@@ -606,7 +608,7 @@ def preflight(scope, url, profile, skip_regression, max_drop_pct, server_out, re
             raise GateError(f"live /health changed during the gate: {', '.join(changed)}")
     else:
         Path(server_out).write_text(json.dumps(served), encoding="utf-8")
-    return model
+    return model, profiles[profile]["decode_mode"] if model and profile else ""
 
 
 def verdict(required, gates, served, dirty, *, primary):
@@ -725,7 +727,8 @@ def main():
             print(json.dumps(result))
             return 0 if result["status"] == "VALID" else 1
         elif a.cmd == "preflight":
-            print(preflight(json.loads(a.scope), a.url, a.profile, a.skip_regression, a.max_drop_pct, a.server_out, a.recheck))
+            print(*preflight(json.loads(a.scope), a.url, a.profile, a.skip_regression, a.max_drop_pct,
+                             a.server_out, a.recheck), sep="\t")
         else:
             return report(a)
     except GateError as e:

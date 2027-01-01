@@ -119,7 +119,8 @@ fi
 echo "Scope: $SCOPE_JSON"
 PREFLIGHT=(--scope "$SCOPE_JSON" --url "$URL" --profile "$PROFILE" --max-drop-pct "$MAX_DROP_PCT" --server-out "$WORK/server.json")
 if [[ "$RUN_REGRESSION" -eq 0 ]]; then PREFLIGHT+=(--skip-regression); fi
-MODEL_ID="$(python3 scripts/ci_gate.py preflight "${PREFLIGHT[@]}")"
+LIVE_PROFILE="$(python3 scripts/ci_gate.py preflight "${PREFLIGHT[@]}")"
+IFS=$'\t' read -r MODEL_ID EXPECTED_MODE <<< "$LIVE_PROFILE"
 rm -f "$PROOF_OUT"
 
 echo "=== [CI Gate 1: Unit Tests & Registry Validation] ==="
@@ -157,7 +158,8 @@ if [[ -n "$URL" ]]; then
 
     if [[ "$RUN_REGRESSION" -eq 1 ]]; then
         echo "=== [CI Gate 3: Long Solo Parity, Concurrent Quality & Decode Speed] ==="
-        if ! python3 scripts/spark_parity.py --url "$URL" --model "$MODEL_ID" > "$WORK/regression.tsv"; then
+        if ! python3 scripts/spark_parity.py --url "$URL" --model "$MODEL_ID" \
+            --expected-mode "$EXPECTED_MODE" > "$WORK/regression.tsv"; then
             grep -q $'^parity\tfailed\t' "$WORK/regression.tsv" || record parity failed "check stopped with an error, see log"
         fi
         if [[ -z "$SPEED_FILE" ]]; then

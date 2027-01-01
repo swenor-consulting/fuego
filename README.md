@@ -32,7 +32,7 @@ The measured setups used context limits of 36,864 tokens with Thinking Off for M
 
 For one user with DeepSeek Thinking On, the first visible text took about 30 s in new conversations: the medians of three trials each at 1K, 8K and 32K were 30.2, 28.5 and 34.5 s, versus 0.43, 2.09 and 8.96 s with Thinking Off. Individual waits varied widely, and follow-ups took longer with Thinking On; mean FIRE solve time was 6.71 s off and 44.38 s on.
 
-One-user speed is the mean across the five decode workloads in the [results registry](bench/results/v1.json). To replace a recommendation, measure the candidate's quality and speed on that Spark count using the [published protocols](bench/TESTING_PROTOCOL.md), publish its own proof, and change only that tier's entry.
+One-user speed is the mean across the five decode workloads in the [results registry](bench/results/v1.json). To replace a recommendation, measure the candidate's quality and speed on that Spark count using the [published protocols](bench/TESTING_PROTOCOL.md) and follow the [two-pull-request tier procedure](CONTRIBUTING.md#4-spark-hardware--sparkmodelbench-ci-gate).
 
 In the historical four-Spark comparison, DeepSeek 1214 scored higher on FIRE than Muse (164/240 off on 2026-12-26) at similar one-user speed (88.01 tok/s for Muse). In the Thinking Off **128-token probe**, Muse reached 161.02 tok/s in aggregate at four concurrent requests versus 117.63 for DeepSeek 1214 on the switch, and reached 340.11 tok/s at 16. The 1214 probe stopped at four; the older 1017 runs above four used different weights. Muse TP4 results remain in the registry.
 
