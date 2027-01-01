@@ -4,7 +4,7 @@
 
 use crate::{
     config::{is_moe_layer, ShardPlan, NUM_LAYERS},
-    cuda_ffi::{cudaFree, cudaMalloc, cudaMemcpy, CUDA_MEMCPY_H2D},
+    cuda_ffi::{cuda_alloc_error, cudaFree, cudaMalloc, cudaMemcpy, CUDA_MEMCPY_H2D},
     pack::RankPackManifest,
 };
 use std::{
@@ -164,8 +164,8 @@ impl CheckedRankPack {
             let rc = unsafe { cudaMalloc(&mut dptr, nbytes.max(16)) };
             if rc != 0 {
                 return Err(format!(
-                    "cudaMalloc({nbytes}) failed for {} (rc={rc}, loaded so far {:.2} GB)",
-                    entry.name,
+                    "{} (loaded so far {:.2} GB)",
+                    cuda_alloc_error(nbytes, rc),
                     total_bytes as f64 / 1e9
                 ));
             }

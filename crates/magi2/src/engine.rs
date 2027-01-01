@@ -483,25 +483,29 @@ impl Magi2Engine {
                 );
             }
             if kernel == ProjectionKernel::Fp8 {
-                return check(
-                    unsafe {
-                        magi2_fp8_w4_gemm_nt(
-                            x_ptr,
-                            w_ptr,
-                            s_ptr,
-                            self.ws.w_unpack_bf16.ptr,
-                            self.ws.moe_head_f32.ptr.cast(),
-                            self.ws.x_wide_slab_f32.ptr,
-                            y_ptr,
-                            r_cnt as i32,
-                            out_per_mod as i32,
-                            k as i32,
-                            if accum { 1 } else { 0 },
-                            ptr::null_mut(),
-                        )
-                    },
-                    "cublasLt fp8 w4 gemm",
-                );
+                let rc = unsafe {
+                    magi2_fp8_w4_gemm_nt(
+                        x_ptr,
+                        w_ptr,
+                        s_ptr,
+                        self.ws.w_unpack_bf16.ptr,
+                        self.ws.moe_head_f32.ptr.cast(),
+                        self.ws.x_wide_slab_f32.ptr,
+                        y_ptr,
+                        r_cnt as i32,
+                        out_per_mod as i32,
+                        k as i32,
+                        if accum { 1 } else { 0 },
+                        ptr::null_mut(),
+                    )
+                };
+                // The native wrapper returns negated cuBLAS status codes, including
+                // CUBLAS_STATUS_ALLOC_FAILED for its cudaMalloc workspace.
+                const CUBLAS_ALLOC_FAILED: i32 = -3;
+                if rc == CUBLAS_ALLOC_FAILED {
+                    return Err(format!("cublasLt fp8 w4 gemm failed rc={rc}; {}", gpu_memory_hint()));
+                }
+                return check(rc, "cublasLt fp8 w4 gemm");
             }
             check(
                 unsafe {
