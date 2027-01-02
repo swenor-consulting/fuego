@@ -2,6 +2,7 @@ use crate::{
     bundle::{self, Recipe, TENSOR_COUNT, WIDTH},
     case::Case,
     fixture::MAX_ROWS,
+    layout::{MAX_TIME_LEVELS, MOD_KINDS},
     metrics::{difference, original_differences, Difference},
 };
 use fuego_bundle::{Dtype, MemoryBudget, Upload, STAGING_BYTES};
@@ -13,8 +14,11 @@ use std::{ffi::c_void, path::Path, ptr};
 
 const ROPE_PAIRS: usize = 48;
 
+mod front;
+pub use front::{Front, FrontData, FrontRows, PackedFront};
+
 extern "C" {
-    fn h3_workspace_bytes(rows: i32) -> usize;
+    fn h3_workspace_bytes(rows: i32, levels: i32) -> usize;
     fn fuego_cublaslt_workspace_bytes() -> usize;
     fn h3_attention_create(plan: *mut *mut c_void, rows: i32, kind: AttentionKind) -> i32;
     fn h3_attention_destroy(plan: *mut c_void);
@@ -33,6 +37,7 @@ extern "C" {
         plan: *const c_void,
         weights: *const *mut c_void,
         fl2va: i32,
+        levels: i32,
         input: *mut c_void,
         time: *mut c_void,
         tags: *mut c_void,
@@ -81,7 +86,7 @@ pub struct Input<'a> {
     pub tags: &'a [u8],
     pub rope: &'a [u8],
     pub time: f32,
-    pub levels: [f32; 2],
+    pub levels: &'a [f32],
 }
 impl Input<'_> {
     fn check(&self, recipe: Recipe) -> Result<usize, String> {
@@ -95,11 +100,15 @@ impl Input<'_> {
         }
         if self.hidden.len() != rows * WIDTH * 2
             || self.rope.len() != rows * ROPE_PAIRS * 4
-            || self.modulation.len() != 2 * dim * bytes
+            || !(1..=MAX_TIME_LEVELS).contains(&self.levels.len())
+            || self.modulation.len() != self.levels.len() * dim * bytes
         {
             return Err("invalid H3 packed input lengths".into());
         }
-        if self.tags.iter().any(|&tag| tag >= 6)
+        if self
+            .tags
+            .iter()
+            .any(|&tag| usize::from(tag) >= self.levels.len() * MOD_KINDS)
             || !self.time.is_finite()
             || self.levels.iter().any(|x| !x.is_finite())
         {
@@ -192,6 +201,7 @@ impl Drop for AttentionPlan {
 struct DeviceSequence {
     attention: AttentionPlan,
     recipe: Recipe,
+    levels: i32,
     slots: [CudaWeight; 2],
     modulation: CudaWeight,
     tags: CudaWeight,
@@ -210,6 +220,7 @@ impl DeviceSequence {
         Ok(Self {
             attention: AttentionPlan::new(rows, AttentionKind::Bf16Values)?,
             recipe,
+            levels: input.levels.len() as i32,
             slots: [
                 upload(backend, input.hidden)?,
                 backend.allocate(input.hidden.len())?,
@@ -229,6 +240,7 @@ impl DeviceSequence {
                     self.attention.0,
                     weights.as_ptr(),
                     i32::from(self.recipe == Recipe::Fl2va),
+                    self.levels,
                     self.slots[source].as_device_ptr(),
                     self.modulation.as_device_ptr(),
                     self.tags.as_device_ptr(),
@@ -304,7 +316,7 @@ impl Job<'_> {
             in_bytes + self.input.modulation.len() + self.input.tags.len() + self.input.rope.len();
         // The layout includes the score GEMM workspace; the shared projection
         // workspace is separate and remains live alongside it.
-        let work_bytes = unsafe { h3_workspace_bytes(rows as i32) };
+        let work_bytes = unsafe { h3_workspace_bytes(rows as i32, self.input.levels.len() as i32) };
         let shared_bytes = unsafe { fuego_cublaslt_workspace_bytes() };
         let device_run_bytes = fixture_bytes + in_bytes + work_bytes + shared_bytes;
         // Two decoded references, the decoded block input and output, and a

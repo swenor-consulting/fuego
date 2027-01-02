@@ -2,18 +2,50 @@
 use crate::{
     bundle::{load_prepared, prepare_block, require_merge_formula, Recipe, TENSOR_COUNT},
     case::{check_digest, lower_hex},
+    fixture::O_NONBLOCK,
 };
 use fuego_bundle::{MemoryBudget, PreparedBundle, Reservation, Upload, STAGING_BYTES};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
+    fs::OpenOptions,
     io::Read,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
 pub const BLOCKS: usize = 50;
 const MAX_INDEX_BYTES: u64 = 16 * 1024;
+// Linux UAPI: arch/arm64/include/uapi/asm/fcntl.h overrides asm-generic/fcntl.h.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(not(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))))]
+compile_error!("H3 index opening requires Linux aarch64 or x86_64 open flags");
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const _: () = assert!(O_NOFOLLOW == 0o100000); // Linux arm64 fcntl.h: 0100000
+
+pub(crate) fn read_index(root: &Path, name: &str) -> Result<Vec<u8>, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK | O_NOFOLLOW)
+        .open(root.join(name))
+        .map_err(|e| format!("H3 {name}: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("H3 {name}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("H3 {name}: expected a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_INDEX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("H3 {name}: {e}"))?;
+    if bytes.len() as u64 > MAX_INDEX_BYTES {
+        return Err(format!("H3 {name} exceeds 16 KiB"));
+    }
+    Ok(bytes)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,21 +116,9 @@ impl Stack {
     /// Validate every block index and component size before any weight upload.
     /// Full file hashes are checked during `verify` or `load`, not preflight.
     pub fn open(root: &Path, sha256: &str) -> Result<Self, String> {
-        let mut bytes = Vec::new();
-        let index_path = root.join("stack.json");
-        let meta = fs::symlink_metadata(&index_path).map_err(|e| format!("H3 stack.json: {e}"))?;
-        if !meta.is_file() {
-            return Err("H3 stack.json: expected a regular file".into());
-        }
-        File::open(index_path)
-            .and_then(|f| f.take(MAX_INDEX_BYTES + 1).read_to_end(&mut bytes))
-            .map_err(|e| format!("H3 stack.json: {e}"))?;
-        if bytes.len() as u64 > MAX_INDEX_BYTES {
-            return Err("H3 stack.json exceeds 16 KiB".into());
-        }
         let mut stack = Self {
             root: root.into(),
-            index: Index::parse(&bytes, sha256)?,
+            index: Index::parse(&read_index(root, "stack.json")?, sha256)?,
             resident_bytes: 0,
         };
         for pin in &stack.index.blocks {
@@ -120,6 +140,12 @@ impl Stack {
 
     pub fn resident_bytes(&self) -> u64 {
         self.resident_bytes
+    }
+
+    pub(crate) fn matches_identity(&self, repository: &str, revision: &str, adapter: &str) -> bool {
+        self.index.upstream_repository == repository
+            && self.index.upstream_revision == revision
+            && self.index.adapter_sha256 == adapter
     }
 
     pub fn reservation(&self, run_bytes: u64) -> Result<Reservation, String> {
@@ -205,7 +231,7 @@ fn checked_add(a: u64, b: u64) -> Result<u64, String> {
         .ok_or_else(|| "H3 stack memory reservation overflow".into())
 }
 
-struct DigestSink;
+pub(crate) struct DigestSink;
 impl Upload for DigestSink {
     type Staging = Vec<u8>;
     type Weight = ();
