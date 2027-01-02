@@ -5151,7 +5151,11 @@ impl DeepSeekV41Runner {
 
     /// Compute exact full-vocabulary teacher-forced prompt logprobs for `next_target_ids`
     /// predicted by positions `0..next_target_ids.len()` in `self.scratch.x_norm` (after `forward_tokens_gpu`).
-    pub fn prompt_logprobs_for_slice(&mut self, next_target_ids: &[u32]) -> Result<Vec<f64>, String> {
+    pub fn prompt_logprobs_for_slice(
+        &mut self,
+        next_target_ids: &[u32],
+        followed_by_nucleus: bool,
+    ) -> Result<Vec<f64>, String> {
         let total = next_target_ids.len();
         if total == 0 {
             return Ok(Vec::new());
@@ -5210,7 +5214,12 @@ impl DeepSeekV41Runner {
 
         let gathered = if world > 1 {
             let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
-            rdma.allgather_topk_batch_f32(&local_stats, 3)
+            let gathered = rdma.allgather_topk_batch_f32(&local_stats, 3);
+            // The nucleus summary immediately reuses the prompt stats slot.
+            if followed_by_nucleus {
+                rdma.exchange_reuse_credits();
+            }
+            gathered
         } else {
             local_stats
         };
@@ -5288,6 +5297,9 @@ impl DeepSeekV41Runner {
                 .collect();
             let all_cands = if world > 1 {
                 let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
+                // All ranks saw the same summaries and take the same fallbacks.
+                // Only a fallback reuses the summary or previous fallback slot.
+                rdma.exchange_reuse_credits();
                 rdma.allgather_topk_batch_f32(&local_all, 3)
             } else {
                 local_all
@@ -7686,6 +7698,19 @@ impl DSparkDrafter {
 
     const MAX_DRAFT_LEN: usize = 7;
 
+    fn broadcast_draft_confidence(grp: &mut RdmaGroup, raw: &mut [u8]) {
+        if crate::tp::use_switch_1hop_uma(grp) {
+            grp.broadcast_bytes_1hop(0, raw, 5);
+        } else {
+            if grp.world_size == 4 {
+                // The last draft argmax can still be read from relay slots 5/6.
+                grp.exchange_reuse_credits();
+            }
+            grp.broadcast_bytes(0, raw, 5);
+        }
+        let _ = grp.allreduce_argmax_f32(0, 0.0, 6);
+    }
+
     /// Deferred single-`main_proj` linear DSpark draft step.
     #[allow(clippy::too_many_arguments)]
     pub fn draft_block_deferred(
@@ -7807,8 +7832,7 @@ impl DSparkDrafter {
                     raw[i * 4..(i + 1) * 4].copy_from_slice(&c.to_le_bytes());
                 }
             }
-            if crate::tp::use_switch_1hop_uma(grp) { grp.broadcast_bytes_1hop(0, &mut raw, 5); } else { grp.broadcast_bytes(0, &mut raw, 5); }
-            let _ = grp.allreduce_argmax_f32(0, 0.0, 6);
+            Self::broadcast_draft_confidence(grp, &mut raw);
             for (i, c) in out_confs.iter_mut().enumerate() {
                 *c = f32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
             }
@@ -8250,8 +8274,7 @@ impl DSparkDrafter {
                     }
                 }
             }
-            if crate::tp::use_switch_1hop_uma(grp) { grp.broadcast_bytes_1hop(0, &mut raw, 5); } else { grp.broadcast_bytes(0, &mut raw, 5); }
-            let _ = grp.allreduce_argmax_f32(0, 0.0, 6);
+            Self::broadcast_draft_confidence(grp, &mut raw);
             for i in 0..b {
                 for j in 0..bs {
                     let idx = (i * bs + j) * 4;

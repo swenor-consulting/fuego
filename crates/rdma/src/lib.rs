@@ -3,6 +3,7 @@
 //! Supports zero-copy UMA GPU registration on NVIDIA GB10 (DGX Spark).
 
 use std::ffi::{c_char, c_void, CString};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Topology {
@@ -92,6 +93,7 @@ pub struct RdmaPeer {
     raw: *mut SparkRdmaPeerRaw,
     pub seq: u64,
     pub max_payload: usize,
+    mailbox: Option<(usize, u64)>,
 }
 
 unsafe impl Send for RdmaPeer {}
@@ -138,6 +140,7 @@ impl RdmaPeer {
             raw,
             seq: 1,
             max_payload: max_payload_bytes,
+            mailbox: None,
         })
     }
 
@@ -176,6 +179,60 @@ impl RdmaPeer {
         self.seq += 1;
         self.write_slot(slot, payload_bytes, s);
         self.wait_slot(slot, payload_bytes, s);
+    }
+
+    /// Send through a dedicated mailbox. The peer must publish the same sequence
+    /// as a flag-only reverse write, after observing arrival and copying the payload.
+    /// Wait before granting TX access, not after posting a command.
+    pub fn write_mailbox(
+        &mut self,
+        slot: usize,
+        bytes: usize,
+        seq: u64,
+        deadline: Instant,
+        fill: impl FnOnce(*mut c_void),
+    ) -> Result<(), u64> {
+        if let Some((previous_slot, pending)) = self
+            .mailbox
+            .filter(|&(slot, seq)| !self.poll_slot(slot, false, seq))
+        {
+            let spin_until = (Instant::now() + Duration::from_micros(50)).min(deadline);
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(pending);
+                }
+                if now < spin_until {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::sleep(Duration::from_micros(100).min(deadline - now));
+                }
+                if self.poll_slot(previous_slot, false, pending) {
+                    break;
+                }
+            }
+        }
+        fill(self.tx_slot(slot, bytes));
+        self.write_slot(slot, bytes, seq);
+        self.mailbox = Some((slot, seq));
+        Ok(())
+    }
+
+    /// Release slots in a two-rank exchange after the local payload reads finish.
+    pub fn exchange_reuse_credits(&mut self) {
+        let seq = self.seq;
+        self.seq += 1;
+        self.signal_reuse(seq);
+        self.wait_reuse(seq);
+    }
+
+    fn signal_reuse(&self, seq: u64) {
+        let rc = unsafe { fuego_rdma_peer_signal_reuse(self.raw, seq) };
+        assert_eq!(rc, 0, "RDMA slot reuse signal failed rc={rc}");
+    }
+
+    fn wait_reuse(&self, seq: u64) {
+        unsafe { fuego_rdma_peer_wait_reuse(self.raw, seq) };
     }
 
     #[inline]
@@ -230,7 +287,7 @@ mod slot_tests {
 
     #[test]
     fn rejects_payloads_outside_the_slot_before_touching_transport() {
-        let peer = RdmaPeer { raw: null_mut(), seq: 1, max_payload: 64 };
+        let peer = RdmaPeer { raw: null_mut(), seq: 1, max_payload: 64, mailbox: None };
         peer.check_slot_payload(0, 0, 64);
         peer.check_slot_payload(0, 63, 1);
         assert!(catch_unwind(|| peer.tx_slot(0, 65)).is_err());
@@ -795,11 +852,10 @@ impl RdmaGroup {
         let seq = self.seq;
         self.seq += 1;
         for peer in self.peers.iter().flatten() {
-            let rc = unsafe { fuego_rdma_peer_signal_reuse(peer.raw, seq) };
-            assert_eq!(rc, 0, "RDMA slot reuse signal failed rc={rc}");
+            peer.signal_reuse(seq);
         }
         for peer in self.peers.iter().flatten() {
-            unsafe { fuego_rdma_peer_wait_reuse(peer.raw, seq) };
+            peer.wait_reuse(seq);
         }
     }
 
@@ -884,7 +940,8 @@ impl RdmaGroup {
         (rx_left, rx_right, rx_opp)
     }
 
-    /// Broadcast `buf` from `root_rank` to all other ranks (works on Switch & DirectRing via 2-hop relay!).
+    /// Broadcast `buf` from `root_rank` to all other ranks.
+    /// For a four-rank relay, wait for the receivers to copy each payload before its slot can be reused.
     pub fn broadcast_bytes(&mut self, root_rank: usize, buf: &mut [u8], slot: usize) {
         let bytes = buf.len();
         if bytes == 0 || self.world_size <= 1 {
@@ -933,6 +990,11 @@ impl RdmaGroup {
                     std::ptr::copy_nonoverlapping(p_right.rx_slot(slot2) as *const u8, buf.as_mut_ptr(), bytes);
                 }
             }
+            // Posting a write does not release its TX buffer, and even an
+            // inline write cannot release the receiver's RX slot. A sideband
+            // credit follows the receiver's copy. One exchange covers every
+            // payload edge, including the relay's direct edge to the opposite rank.
+            self.exchange_reuse_credits();
             return;
         }
         let s = self.seq;

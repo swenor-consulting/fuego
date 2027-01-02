@@ -1977,6 +1977,12 @@ impl MuseGlimmerRunner {
                 .enumerate()
                 .map(|(i, &v)| ((vstart + i) as u32, v))
                 .collect();
+            // Only a fallback reuses the summary or previous fallback slot.
+            if self.tp_size == 2 {
+                self.rdma.as_mut().unwrap().exchange_reuse_credits();
+            } else if self.tp_size > 2 {
+                self.rdma_group.as_mut().unwrap().exchange_reuse_credits();
+            }
             let all_cands = self.allgather_pairs_tp(&local_all);
             results[pos] = crate::deepseek_v41::DeepSeekV41Runner::exact_nucleus_from_full_logits(
                 &all_cands, temperature, top_p,

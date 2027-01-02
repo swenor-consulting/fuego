@@ -1,5 +1,6 @@
 mod cli;
 mod ds_server;
+mod muse_control;
 mod saguaro;
 mod server;
 
@@ -13,100 +14,7 @@ use fuego_rdma::{RdmaGroup, RdmaPeer, Topology};
 use fuego_spec::DraftTree;
 use std::time::Instant;
 
-type TpTokens = [u32; 2048];
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct TpCtrl {
-    pub cmd: u32,
-    pub count: u32,
-    pub prefix_len: i32,
-    pub capture_dflash: u32,
-    pub segs: [[u32; 4]; 16],
-    pub tokens: TpTokens,
-}
-
-impl TpCtrl {
-    pub const MAX_PROMPT_TOKENS: usize =
-        std::mem::size_of::<TpTokens>() / std::mem::size_of::<u32>();
-}
-
-impl TpCtrl {
-    #[inline]
-    pub fn new(cmd: u32, count: u32, prefix_len: i32, capture_dflash: u32) -> Self {
-        Self {
-            cmd,
-            count,
-            prefix_len,
-            capture_dflash,
-            segs: [[0; 4]; 16],
-            tokens: [0; 2048],
-        }
-    }
-}
-
-fn wait_slot_idle_sleep(peer: &RdmaPeer, slot: usize, payload_bytes: usize, seq: u64) {
-    let striped = payload_bytes >= 32768;
-    let t0 = Instant::now();
-    loop {
-        if peer.poll_slot(slot, striped, seq) {
-            return;
-        }
-        if t0.elapsed().as_millis() >= 5 {
-            std::thread::sleep(std::time::Duration::from_micros(500));
-        } else {
-            std::hint::spin_loop();
-        }
-    }
-}
-
-pub fn send_ctrl(peer: &mut RdmaPeer, ctrl: &TpCtrl) {
-    let bytes = std::mem::size_of::<TpCtrl>();
-    let s = peer.seq;
-    peer.seq += 1;
-    unsafe {
-        std::ptr::copy_nonoverlapping(ctrl as *const TpCtrl as *const u8, peer.tx_slot(3, bytes) as *mut u8, bytes);
-    }
-    peer.write_slot(3, bytes, s);
-}
-
-pub fn recv_ctrl(peer: &mut RdmaPeer) -> TpCtrl {
-    let bytes = std::mem::size_of::<TpCtrl>();
-    let s = peer.seq;
-    peer.seq += 1;
-    wait_slot_idle_sleep(peer, 3, bytes, s);
-    let mut ctrl = TpCtrl::new(0, 0, 0, 0);
-    unsafe {
-        std::ptr::copy_nonoverlapping(peer.rx_slot(3) as *const u8, &mut ctrl as *mut TpCtrl as *mut u8, bytes);
-    }
-    ctrl
-}
-
-pub fn send_ctrl_group(grp: &mut RdmaGroup, ctrl: &TpCtrl) {
-    let bytes = std::mem::size_of::<TpCtrl>();
-    let s = grp.seq;
-    grp.seq += 1;
-    for r in 1..grp.world_size {
-        let p = grp.peers[r].as_ref().unwrap();
-        unsafe {
-            std::ptr::copy_nonoverlapping(ctrl as *const TpCtrl as *const u8, p.tx_slot(3, bytes) as *mut u8, bytes);
-        }
-        p.write_slot(3, bytes, s);
-    }
-}
-
-pub fn recv_ctrl_group(grp: &mut RdmaGroup) -> TpCtrl {
-    let bytes = std::mem::size_of::<TpCtrl>();
-    let s = grp.seq;
-    grp.seq += 1;
-    let p0 = grp.peers[0].as_ref().unwrap();
-    wait_slot_idle_sleep(p0, 3, bytes, s);
-    let mut ctrl = TpCtrl::new(0, 0, 0, 0);
-    unsafe {
-        std::ptr::copy_nonoverlapping(p0.rx_slot(3) as *const u8, &mut ctrl as *mut TpCtrl as *mut u8, bytes);
-    }
-    ctrl
-}
+use muse_control::{recv_ctrl, recv_ctrl_group, send_ctrl, send_ctrl_group, TpCtrl};
 
 pub fn send_ctrl_target(target: &mut MuseGlimmerRunner, ctrl: &TpCtrl) {
     if target.tp_size == 2 {
