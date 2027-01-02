@@ -971,9 +971,10 @@ impl PrefixCache {
         self.salt = salt;
     }
 
-    fn invalidate(&mut self) {
+    fn discard_decode(&mut self) {
+        // The prompt-end image was completed before decode. A stopped
+        // answer must not publish the later live ring as a reusable prefix.
         self.live.clear();
-        self.snapshot.clear();
     }
 }
 
@@ -2178,7 +2179,7 @@ fn run_ds1214_worker_loop(
                 }
                 // Keep exact materialized prefix cached for instant multi-turn TTFT!
                 // Note: kv_len tokens are materialized in both backbone & DSpark KV caches.
-                if rank == 0 {
+                if rank == 0 && !cancelled {
                     prefix.live.extend_from_slice(&full_seq[..full_seq.len().min(kv_len)]);
                 }
             } else {
@@ -2260,10 +2261,10 @@ fn run_ds1214_worker_loop(
                 reply_tx.is_some_and(|tx| tx.send(gen_out).is_ok())
             };
             if !delivered {
-                prefix.invalidate();
+                prefix.discard_decode();
             }
         } else if rank == 0 {
-            prefix.invalidate();
+            prefix.discard_decode();
             eprintln!("[fuego] cancelled DeepSeek request");
         }
     }
@@ -3239,6 +3240,36 @@ mod tests {
         }
         let rotated = followups.each_ref().map(|prompt| request(&mut archive, &mut prefix, prompt));
         assert_eq!(rotated, isolated);
+    }
+
+    #[test]
+    fn ds_stopped_answer_can_reuse_only_the_prompt_end() {
+        for capacity in [0, 3] {
+            let prompt = vec![42; 20_000];
+            let mut prefix = PrefixCache {
+                live: prompt.clone(),
+                snapshot: prompt.clone(),
+                salt: None,
+            };
+            prefix.live.extend([43; 500]);
+            let mut continue_prompt = prompt;
+            continue_prompt.extend([44; 64]);
+            let mut archive = PrefixArchive::new(capacity);
+            prefix.discard_decode();
+
+            let (reuse, plan) = archive.plan(&prefix, &continue_prompt, 256, true, None, false);
+            assert_eq!(reuse, (20_000, true), "archive capacity {capacity}");
+            assert!(!plan.active());
+            assert!(prefix.live.is_empty(), "cancelled decode was published as live KV");
+
+            if capacity != 0 {
+                let (_, switch) = archive.plan(&prefix, &[55; 65], 256, true, None, false);
+                assert_eq!(switch.tokens, 20_000, "only the completed prompt may be parked");
+                archive.apply(&mut prefix, switch, true);
+                let (reuse, _) = archive.plan(&prefix, &continue_prompt, 256, true, None, false);
+                assert_eq!(reuse, (20_000, true), "parked stopped prompt lost its certified cut");
+            }
+        }
     }
 
     #[test]

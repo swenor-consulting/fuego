@@ -324,7 +324,7 @@ mod tests {
         let (batch_reuse, batch_switch) = archive.plan(&live, &[0], 256, false, None, true);
         assert_eq!(batch_reuse, (0, false));
         assert!(!batch_switch.active());
-        live.invalidate();
+        live.snapshot.clear();
 
         for (token, salt, expected) in [(7, "a", 0), (7, "b", 128), (8, "a", 128), (9, "a", 0)] {
             let ((offset, _), _) = archive.plan(&live, &[token; 257], 256, true, Some(salt), false);
@@ -333,14 +333,10 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_save_and_cancelled_live_state_do_not_become_candidates() {
+    fn incomplete_save_does_not_become_a_candidate() {
         let mut archive = PrefixArchive::new(2);
         park(&mut archive, snapshot(7, 128, "a"), false);
-        let mut cancelled = snapshot(8, 128, "a");
-        cancelled.live = vec![8; 128];
-        cancelled.invalidate();
-
-        let (reuse, switch) = archive.plan(&cancelled, &[7; 257], 256, true, Some("a"), false);
+        let (reuse, switch) = archive.plan(&PrefixCache::default(), &[7; 257], 256, true, Some("a"), false);
         assert_eq!(reuse, (0, false));
         assert!(!switch.active());
     }
