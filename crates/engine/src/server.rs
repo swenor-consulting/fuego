@@ -618,20 +618,23 @@ pub struct GenerateOut {
     pub timings: Timings,
 }
 
+pub(crate) struct MuseCacheKey {
+    tokens: Vec<u32>,
+    salt: Option<String>,
+}
+
 pub struct EngineWorker {
     pub target: MuseGlimmerRunner,
     pub drafter: Option<DFlash2Runner>,
     pub full_lm_head: Option<Nvfp4Linear>,
     pub saguaro: Option<SaguaroClient>,
     pub rng_state: u64,
-    /// Token IDs materialized in the target KV cache. The drafter tracks its own residency.
-    pub cached_tokens: Vec<u32>,
+    /// Solo slot-0 token IDs and salt, shared with the batch record without copying.
+    pub(crate) cached_tokens: Option<std::sync::Arc<MuseCacheKey>>,
     /// None for fast reuse. Exact reuse tracks the contiguous canonical prefill rows in slot 0.
     pub canonical_prefill_end: Option<usize>,
     /// Longest sequence written to slot 0 since its last prefill from position 0.
     pub kv_high_water: usize,
-    /// `cache_salt` of the request that produced `cached_tokens`.
-    pub cached_salt: Option<String>,
 }
 
 unsafe impl Send for EngineWorker {}
@@ -646,12 +649,13 @@ impl EngineWorker {
     }
 
     fn compute_prefix_reuse(&self, prompt: &[u32], cache_salt: &Option<String>) -> usize {
-        if *cache_salt != self.cached_salt
+        let Some(key) = &self.cached_tokens else { return 0 };
+        if *cache_salt != key.salt
             || (self.canonical_prefill_end.is_some() && muse_prefill_chunk(self.target.max_t) != CANONICAL_MUSE_CHUNK)
         {
             return 0;
         }
-        prefix_reuse_len(&self.cached_tokens, self.kv_high_water, prompt, self.canonical_prefill_end)
+        prefix_reuse_len(&key.tokens, self.kv_high_water, prompt, self.canonical_prefill_end)
     }
 
     fn start_slot0_prefill(&mut self, reuse_len: usize) {
@@ -664,8 +668,7 @@ impl EngineWorker {
     /// one whose later tokens still occupy the ring, so the high-water mark only drops on a full prefill.
     fn set_cached_sequence(&mut self, seq: Vec<u32>, reused: usize, cache_salt: Option<String>) {
         self.kv_high_water = if reused == 0 { seq.len() } else { self.kv_high_water.max(seq.len()) };
-        self.cached_tokens = seq;
-        self.cached_salt = cache_salt;
+        self.cached_tokens = Some(std::sync::Arc::new(MuseCacheKey { tokens: seq, salt: cache_salt }));
     }
 
     fn emit_tok(stream_tx: &Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>, tok: u32) {
@@ -703,6 +706,7 @@ impl EngineWorker {
     }
 
     pub fn compute_prompt_logprobs(&mut self, prompt_ids: &[u32]) -> (Vec<Option<f64>>, u32, f64) {
+        self.cached_tokens = None;
         let n = prompt_ids.len();
         let tp0 = Instant::now();
         let mut lps: Vec<Option<f64>> = Vec::with_capacity(n);
@@ -735,7 +739,6 @@ impl EngineWorker {
             }
             off = end;
         }
-        self.cached_tokens.clear();
         let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
         (lps, first_tok, prefill_ms)
     }
@@ -777,6 +780,7 @@ impl EngineWorker {
         } else {
             0
         };
+        self.cached_tokens = None;
         self.start_slot0_prefill(reuse_len);
         let suffix = &prompt[reuse_len..];
 
@@ -823,10 +827,7 @@ impl EngineWorker {
                         request_abandoned(stream_tx, reply_tx),
                         round_end,
                     ) {
-                        RoundAction::Cancel => {
-                            self.cached_tokens.clear();
-                            return None;
-                        }
+                        RoundAction::Cancel => return None,
                         RoundAction::Finish => {
                             finish_reason = round_end.unwrap().to_string();
                             break;
@@ -838,11 +839,8 @@ impl EngineWorker {
             if stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
                 || reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
             {
-                self.cached_tokens.clear();
                 return None;
             }
-            // Invalidate cache after AR (drafter KV wasn't updated) so next spec turn refreshes cleanly
-            self.cached_tokens.clear();
             let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
             let tps = if decode_ms > 0.0 { out.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
             return Some(GenerateOut {
@@ -2771,8 +2769,7 @@ impl MuseSlot {
 }
 
 struct MuseSlotPrefix {
-    tokens: Vec<u32>,
-    salt: Option<String>,
+    key: std::sync::Arc<MuseCacheKey>,
     /// Exclusive highest target write. The target's valid SWA rows start at high_water - ring capacity.
     high_water: usize,
     draft_rows: std::ops::Range<usize>,
@@ -2781,11 +2778,11 @@ struct MuseSlotPrefix {
 
 impl MuseSlotPrefix {
     fn reuse_len(&self, prompt: &[u32], salt: Option<&str>) -> usize {
-        if self.salt.as_deref() != salt {
+        if self.key.salt.as_deref() != salt {
             return 0;
         }
-        let limit = prompt.len().saturating_sub(1).min(self.tokens.len());
-        let common = self.tokens[..limit].iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let limit = prompt.len().saturating_sub(1).min(self.key.tokens.len());
+        let common = self.key.tokens[..limit].iter().zip(prompt).take_while(|(a, b)| a == b).count();
         let swa_start = self.high_water.saturating_sub(SWA_RING_CAP);
         let draft_start = muse_draft_start(prompt.len());
         if common < 32 || common.saturating_sub(MUSE_SWA_WINDOW) < swa_start
@@ -2822,6 +2819,37 @@ fn select_muse_batch_slot(slots: &[MuseSlot], prompt: &[u32], salt: Option<&str>
     best.or_else(|| empty.or_else(|| oldest.map(|(slot, _)| slot)).map(|slot| (slot, 0)))
 }
 
+fn select_muse_scheduled_slot(
+    slots: &[MuseSlot], prompt: &[u32], salt: Option<&str>, solo_reuse: Option<usize>, exact: bool,
+) -> Option<(usize, usize, bool)> {
+    if let Some(solo) = solo_reuse {
+        if !exact {
+            if let Some((slot, reuse)) = select_muse_batch_slot(slots, prompt, salt) {
+                if reuse > solo {
+                    return Some((slot, reuse, false));
+                }
+            }
+        }
+        Some((0, solo, true))
+    } else {
+        select_muse_batch_slot(slots, prompt, salt).map(|(slot, reuse)| (slot, reuse, false))
+    }
+}
+
+fn publish_muse_solo_prefix(
+    slot: &mut MuseSlot, key: Option<&std::sync::Arc<MuseCacheKey>>, high_water: usize,
+    draft_rows: std::ops::Range<usize>, exact: bool,
+) {
+    if let Some(key) = key.filter(|_| !exact) {
+        *slot = MuseSlot::Retained(MuseSlotPrefix {
+            key: key.clone(),
+            high_water,
+            draft_rows,
+            idle_since: Instant::now(),
+        });
+    }
+}
+
 fn release_muse_batch_slot(
     slots: &mut [MuseSlot],
     seq: &mut ActiveSeq,
@@ -2831,8 +2859,10 @@ fn release_muse_batch_slot(
     // All target and draft writes are ordered on the inference stream before this slot can be reused.
     slots[seq.slot_id] = if !exact && !seq.solo && !seq.is_abandoned() && seq.committed_seq.len() == seq.kv_len {
         MuseSlot::Retained(MuseSlotPrefix {
-            tokens: std::mem::take(&mut seq.committed_seq),
-            salt: seq.cache_salt.take(),
+            key: std::sync::Arc::new(MuseCacheKey {
+                tokens: std::mem::take(&mut seq.committed_seq),
+                salt: seq.cache_salt.take(),
+            }),
             high_water: seq.high_water,
             draft_rows,
             idle_since: Instant::now(),
@@ -2913,6 +2943,13 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     &job.stream_tx,
                     &job.reply_tx,
                 ) {
+                    if let Some(drafter) = worker.drafter.as_ref() {
+                        // Exclusive generation's legacy high-water ledger tracks committed rows.
+                        publish_muse_solo_prefix(
+                            &mut slots[0], worker.cached_tokens.as_ref(), worker.kv_high_water + MUSE_VERIFY_WIDTH,
+                            drafter.context_rows(0), exact,
+                        );
+                    }
                     if let Some(stx) = job.stream_tx {
                         let _ = stx.send(StreamItem::Done(out));
                     } else if let Some(rtx) = job.reply_tx {
@@ -2942,12 +2979,10 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                         .len()
                         .min(worker.target.max_seq.saturating_sub(job.max_tokens + 32));
                     let prompt = &job.prompt_ids[..prompt_len];
-                    let selected = if solo {
-                        Some((0, worker.compute_prefix_reuse(prompt, &job.cache_salt)))
-                    } else {
-                        select_muse_batch_slot(&slots, prompt, job.cache_salt.as_deref())
-                    };
-                    let Some((slot_id, reuse_len)) = selected else {
+                    let solo_reuse = solo.then(|| worker.compute_prefix_reuse(prompt, &job.cache_salt));
+                    let Some((slot_id, reuse_len, solo)) = select_muse_scheduled_slot(
+                        &slots, prompt, job.cache_salt.as_deref(), solo_reuse, exact,
+                    ) else {
                         pending.push_back(job);
                         continue;
                     };
@@ -2970,7 +3005,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     // finishes during prefill never writes a new value, so a stale one would let a later
                     // prompt reuse another request's KV.
                     if slot_id == 0 {
-                        worker.cached_tokens.clear();
+                        worker.cached_tokens = None;
                         worker.start_slot0_prefill(reuse_len);
                     }
                     let drafter = worker.drafter.as_mut().unwrap();
@@ -3213,7 +3248,14 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     );
                 }
                 let draft_rows = worker.drafter.as_ref().unwrap().context_rows(0);
-                release_muse_batch_slot(&mut slots, &mut done_seq, draft_rows, exact);
+                if done_seq.solo && !done_seq.is_abandoned() {
+                    slots[0] = MuseSlot::Empty;
+                    publish_muse_solo_prefix(
+                        &mut slots[0], worker.cached_tokens.as_ref(), done_seq.high_water, draft_rows, exact,
+                    );
+                } else {
+                    release_muse_batch_slot(&mut slots, &mut done_seq, draft_rows, exact);
+                }
                 done_seq.finish(worker.target.tp_size, "dflash2");
             }
             continue;
@@ -3650,6 +3692,14 @@ mod tests {
             release_muse_batch_slot(&mut slots, &mut seq, 5952..8001, false);
         }
 
+        let mut alone = first[2].clone();
+        alone.push(20);
+        alone.extend([22; 500]);
+        assert_eq!(select_muse_scheduled_slot(&slots, &alone, None, Some(0), false), Some((2, 8001, false)));
+        assert_eq!(select_muse_scheduled_slot(&slots, &alone, None, Some(8001), false), Some((0, 8001, true)));
+        assert_eq!(select_muse_scheduled_slot(&slots, &alone, None, Some(0), true), Some((0, 0, true)));
+        assert_eq!(select_muse_scheduled_slot(&slots, &alone, Some("other"), Some(0), false), Some((0, 0, true)));
+
         let mut assignments = Vec::new();
         for agent in [2, 0, 3, 1] {
             let mut prompt = first[agent].clone();
@@ -3665,11 +3715,35 @@ mod tests {
     fn retained_muse_prefix(tokens: Vec<u32>, salt: Option<&str>, draft_rows: std::ops::Range<usize>) -> MuseSlot {
         MuseSlot::Retained(MuseSlotPrefix {
             high_water: tokens.len(),
-            tokens,
-            salt: salt.map(str::to_owned),
+            key: std::sync::Arc::new(MuseCacheKey { tokens, salt: salt.map(str::to_owned) }),
             draft_rows,
             idle_since: Instant::now(),
         })
+    }
+
+    #[test]
+    fn muse_solo_prefix_survives_newcomers_to_rematch_its_owner_in_a_batch() {
+        let key = std::sync::Arc::new(MuseCacheKey { tokens: vec![11; 8001], salt: Some("solo".into()) });
+        let mut returning = key.tokens.clone();
+        returning.extend([22; 500]);
+        for exact in [false, true] {
+            let mut slots = [MuseSlot::Empty, MuseSlot::Empty, MuseSlot::Empty, MuseSlot::Empty];
+            publish_muse_solo_prefix(&mut slots[0], Some(&key), 8008, 5952..8001, exact);
+            if exact {
+                assert_eq!(select_muse_scheduled_slot(&slots, &returning, Some("solo"), None, exact), Some((0, 0, false)));
+                continue;
+            }
+            for expected in [1, 2, 3] {
+                let (slot, offset, solo) = select_muse_scheduled_slot(
+                    &slots, &returning, Some("other"), None, exact,
+                ).unwrap();
+                assert_eq!((slot, offset, solo), (expected, 0, false));
+                slots[slot].reserve(offset);
+            }
+            assert_eq!(select_muse_scheduled_slot(&slots, &returning, Some("solo"), None, exact), Some((0, 8001, false)));
+            assert_eq!(slots[0].reserve(8001), 8008);
+            assert_eq!(select_muse_scheduled_slot(&slots, &returning, Some("solo"), None, exact), None);
+        }
     }
 
     #[test]

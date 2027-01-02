@@ -1364,10 +1364,9 @@ fn run_serve(
         full_lm_head,
         saguaro,
         rng_state: 0x1234_5678_9ABC_DEF0,
-        cached_tokens: Vec::new(),
+        cached_tokens: None,
         canonical_prefill_end: exact_reuse.then_some(0),
         kv_high_water: 0,
-        cached_salt: None,
     };
     let tok_path = format!("{}/tokenizer.json", model_dir);
     run_http_server(worker, &tok_path, http_bind);
