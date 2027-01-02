@@ -115,6 +115,20 @@ fn exact_reuse_is_opt_in_for_muse_serve_only() {
 }
 
 #[test]
+fn shared_prefix_cache_is_an_explicit_muse_serve_choice() {
+    starts(&["serve"], |cfg| assert!(!cfg.share_prefix_cache));
+    starts(&["serve", "--share-prefix-cache", "--exact-reuse"], |cfg| {
+        assert!(cfg.share_prefix_cache && cfg.exact_reuse);
+    });
+    rejected_with(&["serve-ds1214", "--share-prefix-cache"], |_| None, "\"--share-prefix-cache\"");
+    rejected_with(&["serve", "--share-prefix-cache=false"], |_| None, "\"--share-prefix-cache\"");
+    let (status, out, err) = invoke(&["serve", "--help"], |_| None, no_start);
+    assert_eq!(status, 0);
+    assert!(err.is_empty());
+    assert!(out.contains("anyone who can reach the server may learn whether another caller sent a matching prefix"));
+}
+
+#[test]
 fn exact_reuse_rejects_saguaro_before_startup() {
     for args in [
         &["serve", "--exact-reuse", "--saguaro-addr", "127.0.0.1"][..],

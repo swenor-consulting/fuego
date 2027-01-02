@@ -6,7 +6,7 @@
 
 use crate::saguaro::SaguaroClient;
 use crate::{muse_prefill_chunk, send_batch_ctrl, send_ctrl_target, tp_prefill_batch_chunks, tp_prefill_slot_with_dflash, TpCtrl, CANONICAL_MUSE_CHUNK};
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -18,7 +18,6 @@ use fuego_model::muse::{MuseGlimmerRunner, Nvfp4Linear, SWA_RING_CAP};
 use fuego_spec::scheduler::{plan_spec_step, ActiveSeqMeta, AgentPriority};
 use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::net::SocketAddr;
 use std::sync::mpsc;
 use std::time::Instant;
 use tokenizers::Tokenizer;
@@ -1303,6 +1302,7 @@ struct AppState {
     vocab_size: usize,
     prefill_chunk_tokens: usize,
     exact_reuse: bool,
+    share_prefix_cache: bool,
 }
 
 /// An explicit `reasoning_effort` wins over the `thinking`/`enable_thinking` template switches.
@@ -2094,6 +2094,7 @@ async fn handle_health(State(st): State<AppState>) -> Json<serde_json::Value> {
         "saguaro": st.has_saguaro,
         "prefill_chunk_tokens": st.prefill_chunk_tokens,
         "exact_reuse": st.exact_reuse,
+        "share_prefix_cache": st.share_prefix_cache,
         "draft_history_tokens": DRAFT_HISTORY_TOKENS,
         "features": ["sse_stream", "prefix_kv_cache", "tool_calls", "nvfp4_global_kv", "swa_ring_64k", "specsched_batching", "reasoning_telemetry"]
     }))
@@ -2162,18 +2163,8 @@ fn invalid_tool_choice_response(message: &str) -> Response {
     (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
-fn muse_cache_scope(peer: SocketAddr, salt: Option<&str>) -> String {
-    let ip = peer.ip().to_canonical();
-    // The address cannot contain '|'; the tag distinguishes an explicit empty salt from omission.
-    match salt {
-        Some(salt) => format!("{ip}|s{salt}"),
-        None => format!("{ip}|"),
-    }
-}
-
 async fn handle_chat(
     State(st): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(req): Json<ChatCompletionReq<OrderedJson>>,
 ) -> Response {
     if req.max_tokens == 0 {
@@ -2207,7 +2198,7 @@ async fn handle_chat(
         _ => req.max_tokens,
     };
 
-    let cache_salt = Some(muse_cache_scope(peer, req.cache_salt.as_deref()));
+    let cache_salt = req.cache_salt;
     let priority = req.priority.as_deref().map(AgentPriority::parse_str).unwrap_or(AgentPriority::Normal);
     let fifo_only = req.scheduler.as_deref().map(|s| s.eq_ignore_ascii_case("fifo")).unwrap_or(false);
 
@@ -2343,7 +2334,6 @@ async fn handle_chat(
 
 async fn handle_completions(
     State(st): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(req): Json<CompletionReq>,
 ) -> Response {
     let model_name = req.model.unwrap_or_else(|| "muse-glimmer-1.5-30b-nvfp4".into());
@@ -2451,7 +2441,7 @@ async fn handle_completions(
         .into_response();
     }
 
-    let cache_salt = Some(muse_cache_scope(peer, req.cache_salt.as_deref()));
+    let cache_salt = req.cache_salt;
     let fifo_only = req.scheduler.as_deref().map(|s| s.eq_ignore_ascii_case("fifo")).unwrap_or(false);
 
     if req.stream {
@@ -2819,14 +2809,14 @@ fn muse_draft_start(prompt_len: usize) -> usize {
     prompt_len.saturating_sub(DRAFT_HISTORY_TOKENS)
 }
 
-fn select_muse_batch_slot(slots: &[MuseSlot], prompt: &[u32], salt: Option<&str>) -> Option<(usize, usize)> {
+fn select_muse_batch_slot(slots: &[MuseSlot], lookup: Option<(&[u32], Option<&str>)>) -> Option<(usize, usize)> {
     let (mut best, mut empty, mut oldest) = (None, None, None);
     for (slot, state) in slots.iter().enumerate() {
         match state {
             MuseSlot::Busy => {}
             MuseSlot::Empty => { empty.get_or_insert(slot); }
             MuseSlot::Retained(prefix) => {
-                let reuse = prefix.reuse_len(prompt, salt);
+                let reuse = lookup.map_or(0, |(prompt, salt)| prefix.reuse_len(prompt, salt));
                 if reuse != 0 && best.is_none_or(|(_, len)| reuse > len) {
                     best = Some((slot, reuse));
                 }
@@ -2839,12 +2829,25 @@ fn select_muse_batch_slot(slots: &[MuseSlot], prompt: &[u32], salt: Option<&str>
     best.or_else(|| empty.or_else(|| oldest.map(|(slot, _)| slot)).map(|slot| (slot, 0)))
 }
 
+#[derive(Clone, Copy)]
+struct MuseCachePolicy {
+    exact: bool,
+    share_prefix_cache: bool,
+}
+
+impl MuseCachePolicy {
+    fn retains_across_slots(self, salt: Option<&str>) -> bool {
+        !self.exact && (self.share_prefix_cache || salt.is_some())
+    }
+}
+
 fn select_muse_scheduled_slot(
-    slots: &[MuseSlot], prompt: &[u32], salt: Option<&str>, solo_reuse: Option<usize>, exact: bool,
+    slots: &[MuseSlot], prompt: &[u32], salt: Option<&str>, solo_reuse: Option<usize>, policy: MuseCachePolicy,
 ) -> Option<(usize, usize, bool)> {
+    let lookup = policy.retains_across_slots(salt).then_some((prompt, salt));
     if let Some(solo) = solo_reuse {
-        if !exact {
-            if let Some((slot, reuse)) = select_muse_batch_slot(slots, prompt, salt) {
+        if lookup.is_some() {
+            if let Some((slot, reuse)) = select_muse_batch_slot(slots, lookup) {
                 if reuse > solo {
                     return Some((slot, reuse, false));
                 }
@@ -2852,15 +2855,21 @@ fn select_muse_scheduled_slot(
         }
         Some((0, solo, true))
     } else {
-        select_muse_batch_slot(slots, prompt, salt).map(|(slot, reuse)| (slot, reuse, false))
+        select_muse_batch_slot(slots, lookup).map(|(slot, reuse)| (slot, reuse, false))
+    }
+}
+
+fn withdraw_muse_slot0_key(key: &mut Option<std::sync::Arc<MuseCacheKey>>, slot: usize, solo: bool) {
+    if slot == 0 || (!solo && key.as_ref().is_some_and(|key| key.salt.is_none())) {
+        *key = None;
     }
 }
 
 fn publish_muse_solo_prefix(
     slot: &mut MuseSlot, key: Option<&std::sync::Arc<MuseCacheKey>>, high_water: usize,
-    draft_rows: std::ops::Range<usize>, exact: bool,
+    draft_rows: std::ops::Range<usize>, policy: MuseCachePolicy,
 ) {
-    if let Some(key) = key.filter(|_| !exact) {
+    if let Some(key) = key.filter(|key| policy.retains_across_slots(key.salt.as_deref())) {
         *slot = MuseSlot::Retained(MuseSlotPrefix {
             key: key.clone(),
             high_water,
@@ -2874,10 +2883,12 @@ fn release_muse_batch_slot(
     slots: &mut [MuseSlot],
     seq: &mut ActiveSeq,
     draft_rows: std::ops::Range<usize>,
-    exact: bool,
+    policy: MuseCachePolicy,
 ) {
     // All target and draft writes are ordered on the inference stream before this slot can be reused.
-    slots[seq.slot_id] = if !exact && !seq.solo && !seq.is_abandoned() && seq.committed_seq.len() == seq.kv_len {
+    slots[seq.slot_id] = if policy.retains_across_slots(seq.cache_salt.as_deref())
+        && !seq.solo && !seq.is_abandoned() && seq.committed_seq.len() == seq.kv_len
+    {
         MuseSlot::Retained(MuseSlotPrefix {
             key: std::sync::Arc::new(MuseCacheKey {
                 tokens: std::mem::take(&mut seq.committed_seq),
@@ -2892,7 +2903,7 @@ fn release_muse_batch_slot(
     };
 }
 
-fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<GenerateJob>) {
+fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<GenerateJob>, share_prefix_cache: bool) {
     let max_slots = worker.target.n_slots.min(16);
     let chunk_budget = muse_prefill_chunk(worker.target.max_t);
     let interleave_prefill = std::env::var("FUEGO_MUSE_INTERLEAVE_PREFILL")
@@ -2902,7 +2913,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
     let mut prefilling: Vec<PrefillingSeq> = Vec::new();
     let mut active: Vec<ActiveSeq> = Vec::new();
     let mut slots: Vec<_> = (0..max_slots).map(|_| MuseSlot::Empty).collect();
-    let exact = worker.canonical_prefill_end.is_some();
+    let policy = MuseCachePolicy { exact: worker.canonical_prefill_end.is_some(), share_prefix_cache };
 
     loop {
         if active.is_empty() && prefilling.is_empty() && pending.is_empty() {
@@ -2967,7 +2978,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                         // Exclusive generation's legacy high-water ledger tracks committed rows.
                         publish_muse_solo_prefix(
                             &mut slots[0], worker.cached_tokens.as_ref(), worker.kv_high_water + MUSE_VERIFY_WIDTH,
-                            drafter.context_rows(0), exact,
+                            drafter.context_rows(0), policy,
                         );
                     }
                     if let Some(stx) = job.stream_tx {
@@ -3001,7 +3012,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     let prompt = &job.prompt_ids[..prompt_len];
                     let solo_reuse = solo.then(|| worker.compute_prefix_reuse(prompt, &job.cache_salt));
                     let Some((slot_id, reuse_len, solo)) = select_muse_scheduled_slot(
-                        &slots, prompt, job.cache_salt.as_deref(), solo_reuse, exact,
+                        &slots, prompt, job.cache_salt.as_deref(), solo_reuse, policy,
                     ) else {
                         pending.push_back(job);
                         continue;
@@ -3021,11 +3032,10 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                             seq.solo = false;
                         }
                     }
-                    // `cached_tokens` describes slot 0's KV, which this prefill overwrites. A request that
-                    // finishes during prefill never writes a new value, so a stale one would let a later
-                    // prompt reuse another request's KV.
+                    // Withdraw the slot-0 key before overwrite; legacy unsalted keys also expire on
+                    // batch admission even when the new request writes to another slot.
+                    withdraw_muse_slot0_key(&mut worker.cached_tokens, slot_id, solo);
                     if slot_id == 0 {
-                        worker.cached_tokens = None;
                         worker.start_slot0_prefill(reuse_len);
                     }
                     let drafter = worker.drafter.as_mut().unwrap();
@@ -3195,7 +3205,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     seq.apply_first_token();
                     if seq.done {
                         let draft_rows = drafter.context_rows(seq.slot_id);
-                        release_muse_batch_slot(&mut slots, &mut seq, draft_rows, exact);
+                        release_muse_batch_slot(&mut slots, &mut seq, draft_rows, policy);
                         seq.finish(worker.target.tp_size, "specsched");
                     } else {
                         active.push(seq);
@@ -3271,10 +3281,10 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 if done_seq.solo && !done_seq.is_abandoned() {
                     slots[0] = MuseSlot::Empty;
                     publish_muse_solo_prefix(
-                        &mut slots[0], worker.cached_tokens.as_ref(), done_seq.high_water, draft_rows, exact,
+                        &mut slots[0], worker.cached_tokens.as_ref(), done_seq.high_water, draft_rows, policy,
                     );
                 } else {
-                    release_muse_batch_slot(&mut slots, &mut done_seq, draft_rows, exact);
+                    release_muse_batch_slot(&mut slots, &mut done_seq, draft_rows, policy);
                 }
                 done_seq.finish(worker.target.tp_size, "dflash2");
             }
@@ -3423,7 +3433,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 if active[i].done {
                     let mut done_seq = active.remove(i);
                     let draft_rows = worker.drafter.as_ref().unwrap().context_rows(done_seq.slot_id);
-                    release_muse_batch_slot(&mut slots, &mut done_seq, draft_rows, exact);
+                    release_muse_batch_slot(&mut slots, &mut done_seq, draft_rows, policy);
                     done_seq.finish(worker.target.tp_size, "dflash2-batch");
                 } else {
                     i += 1;
@@ -3554,7 +3564,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
             if active[i].done {
                 let mut done_seq = active.remove(i);
                 let draft_rows = worker.drafter.as_ref().unwrap().context_rows(done_seq.slot_id);
-                release_muse_batch_slot(&mut slots, &mut done_seq, draft_rows, exact);
+                release_muse_batch_slot(&mut slots, &mut done_seq, draft_rows, policy);
                 done_seq.finish(worker.target.tp_size, "specsched-batch");
             } else {
                 i += 1;
@@ -3567,6 +3577,7 @@ pub fn run_http_server(
     worker: EngineWorker,
     tokenizer_path: &str,
     http_bind: &str,
+    share_prefix_cache: bool,
 ) {
     let tokenizer = std::sync::Arc::new(Tokenizer::from_file(tokenizer_path).expect("load tokenizer.json"));
     let tp_size = worker.target.tp_size;
@@ -3578,7 +3589,7 @@ pub fn run_http_server(
 
     let (tx, rx) = mpsc::channel::<GenerateJob>();
     std::thread::spawn(move || {
-        run_specsched_worker_loop(worker, rx);
+        run_specsched_worker_loop(worker, rx, share_prefix_cache);
     });
 
     let state = AppState {
@@ -3590,6 +3601,7 @@ pub fn run_http_server(
         vocab_size,
         prefill_chunk_tokens,
         exact_reuse,
+        share_prefix_cache,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -3598,14 +3610,6 @@ pub fn run_http_server(
         .expect("tokio rt");
 
     rt.block_on(async move {
-        let app = Router::new()
-            .route("/health", get(handle_health))
-            .route("/v1/models", get(handle_models))
-            .route("/v1/chat/completions", post(handle_chat))
-            .route("/v1/completions", post(handle_completions))
-            .route("/tokenize", post(handle_tokenize))
-            .with_state(state);
-
         let listener = tokio::net::TcpListener::bind(http_bind)
             .await
             .expect("--http-bind: could not bind HTTP listener");
@@ -3617,9 +3621,19 @@ pub fn run_http_server(
         if let Some(warning) = warning {
             eprintln!("{warning}");
         }
-        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        axum::serve(listener, muse_router(state))
             .await.expect("axum serve");
     });
+}
+
+fn muse_router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(handle_health))
+        .route("/v1/models", get(handle_models))
+        .route("/v1/chat/completions", post(handle_chat))
+        .route("/v1/completions", post(handle_completions))
+        .route("/tokenize", post(handle_tokenize))
+        .with_state(state)
 }
 
 #[cfg(test)]
@@ -3642,6 +3656,10 @@ pub(crate) async fn terminal_completion(response: Response, stream: bool) -> ser
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SHARED: MuseCachePolicy = MuseCachePolicy { exact: false, share_prefix_cache: true };
+    const EXACT: MuseCachePolicy = MuseCachePolicy { exact: true, share_prefix_cache: true };
+    const PRIVATE: MuseCachePolicy = MuseCachePolicy { exact: false, share_prefix_cache: false };
 
     fn abandoned_muse_seq(slot_id: usize, stream: bool) -> ActiveSeq {
         let (stream_tx, reply_tx) = if stream {
@@ -3690,7 +3708,7 @@ mod tests {
         let first = [11, 12, 13, 14].map(|token| vec![token; 8_000]);
         let mut active = Vec::new();
         for prompt in &first {
-            let (slot, offset) = select_muse_batch_slot(&slots, prompt, None).unwrap();
+            let (slot, offset) = select_muse_batch_slot(&slots, Some((prompt, None))).unwrap();
             assert_eq!(offset, 0);
             slots[slot].reserve(offset);
             let mut seq = abandoned_muse_seq(slot, false);
@@ -3710,23 +3728,23 @@ mod tests {
                 seq.apply_plain_round(21, 32_768);
             }
             assert!(seq.done);
-            release_muse_batch_slot(&mut slots, &mut seq, 5952..8001, false);
+            release_muse_batch_slot(&mut slots, &mut seq, 5952..8001, SHARED);
         }
 
         let mut alone = first[2].clone();
         alone.push(20);
         alone.extend([22; 500]);
-        assert_eq!(select_muse_scheduled_slot(&slots, &alone, None, Some(0), false), Some((2, 8001, false)));
-        assert_eq!(select_muse_scheduled_slot(&slots, &alone, None, Some(8001), false), Some((0, 8001, true)));
-        assert_eq!(select_muse_scheduled_slot(&slots, &alone, None, Some(0), true), Some((0, 0, true)));
-        assert_eq!(select_muse_scheduled_slot(&slots, &alone, Some("other"), Some(0), false), Some((0, 0, true)));
+        assert_eq!(select_muse_scheduled_slot(&slots, &alone, None, Some(0), SHARED), Some((2, 8001, false)));
+        assert_eq!(select_muse_scheduled_slot(&slots, &alone, None, Some(8001), SHARED), Some((0, 8001, true)));
+        assert_eq!(select_muse_scheduled_slot(&slots, &alone, None, Some(0), EXACT), Some((0, 0, true)));
+        assert_eq!(select_muse_scheduled_slot(&slots, &alone, Some("other"), Some(0), SHARED), Some((0, 0, true)));
 
         let mut assignments = Vec::new();
         for agent in [2, 0, 3, 1] {
             let mut prompt = first[agent].clone();
             prompt.push(20);
             prompt.extend([22; 500]);
-            let (slot, offset) = select_muse_batch_slot(&slots, &prompt, None).unwrap();
+            let (slot, offset) = select_muse_batch_slot(&slots, Some((&prompt, None))).unwrap();
             slots[slot].reserve(offset);
             assignments.push((slot, offset));
         }
@@ -3747,24 +3765,43 @@ mod tests {
         let key = std::sync::Arc::new(MuseCacheKey { tokens: vec![11; 8001], salt: Some("solo".into()) });
         let mut returning = key.tokens.clone();
         returning.extend([22; 500]);
-        for exact in [false, true] {
+        for policy in [PRIVATE, SHARED, EXACT] {
             let mut slots = [MuseSlot::Empty, MuseSlot::Empty, MuseSlot::Empty, MuseSlot::Empty];
-            publish_muse_solo_prefix(&mut slots[0], Some(&key), 8008, 5952..8001, exact);
-            if exact {
-                assert_eq!(select_muse_scheduled_slot(&slots, &returning, Some("solo"), None, exact), Some((0, 0, false)));
+            let mut legacy_key = Some(key.clone());
+            publish_muse_solo_prefix(&mut slots[0], legacy_key.as_ref(), 8008, 5952..8001, policy);
+            if policy.exact {
+                assert_eq!(select_muse_scheduled_slot(&slots, &returning, Some("solo"), None, policy), Some((0, 0, false)));
                 continue;
             }
             for expected in [1, 2, 3] {
                 let (slot, offset, solo) = select_muse_scheduled_slot(
-                    &slots, &returning, Some("other"), None, exact,
+                    &slots, &returning, None, None, policy,
                 ).unwrap();
                 assert_eq!((slot, offset, solo), (expected, 0, false));
                 slots[slot].reserve(offset);
+                withdraw_muse_slot0_key(&mut legacy_key, slot, solo);
             }
-            assert_eq!(select_muse_scheduled_slot(&slots, &returning, Some("solo"), None, exact), Some((0, 8001, false)));
-            assert_eq!(slots[0].reserve(8001), 8008);
-            assert_eq!(select_muse_scheduled_slot(&slots, &returning, Some("solo"), None, exact), None);
+            assert_eq!(legacy_key.as_ref().and_then(|key| key.salt.as_deref()), Some("solo"));
+            assert_eq!(select_muse_scheduled_slot(&slots, &returning, Some("solo"), None, policy), Some((0, 8001, false)));
+            let (slot, offset, solo) = select_muse_scheduled_slot(&slots, &returning, None, None, policy).unwrap();
+            assert_eq!((slot, offset, solo), (0, 0, false));
+            slots[slot].reserve(offset);
+            withdraw_muse_slot0_key(&mut legacy_key, slot, solo);
+            assert!(legacy_key.is_none());
+            assert_eq!(select_muse_scheduled_slot(&slots, &returning, Some("solo"), None, policy), None);
         }
+    }
+
+    #[test]
+    fn muse_unsalted_solo_history_expires_on_batch_admission_in_another_slot() {
+        let prompt = [11; 65];
+        let mut key = Some(std::sync::Arc::new(MuseCacheKey { tokens: vec![11; 64], salt: None }));
+        let mut slots = [MuseSlot::Empty, MuseSlot::Empty];
+        publish_muse_solo_prefix(&mut slots[0], key.as_ref(), 64, 0..64, PRIVATE);
+        assert_eq!(select_muse_scheduled_slot(&slots, &prompt, None, Some(64), PRIVATE), Some((0, 64, true)));
+        assert_eq!(select_muse_scheduled_slot(&slots, &prompt, None, None, PRIVATE), Some((0, 0, false)));
+        withdraw_muse_slot0_key(&mut key, 1, false);
+        assert!(key.is_none());
     }
 
     #[test]
@@ -3783,8 +3820,8 @@ mod tests {
         assert!(seq.done);
         let mut next = seq.committed_seq.clone();
         next.extend([22, 23]);
-        release_muse_batch_slot(&mut slots, &mut seq, 0..64, false);
-        assert_eq!(select_muse_batch_slot(&slots, &next, None), Some((0, 64)));
+        release_muse_batch_slot(&mut slots, &mut seq, 0..64, SHARED);
+        assert_eq!(select_muse_batch_slot(&slots, Some((&next, None))), Some((0, 64)));
     }
 
     #[test]
@@ -3800,18 +3837,18 @@ mod tests {
             seq.high_water = 4090;
             seq.committed_seq = vec![11; 4090];
             seq.apply_speculative_round(&[20; 16][..width], 1, 21, 32_768);
-            release_muse_batch_slot(&mut slots, &mut seq, 0..4091, false);
-            assert_eq!(select_muse_batch_slot(&slots, &prompt, None), Some((0, expected)));
+            release_muse_batch_slot(&mut slots, &mut seq, 0..4091, SHARED);
+            assert_eq!(select_muse_batch_slot(&slots, Some((&prompt, None))), Some((0, expected)));
 
             // A legal, shorter rewind writes no higher position. A later lookup must still
             // reject the old window when the original verification wrote past the ring.
-            let (_, reuse) = select_muse_batch_slot(&slots, &[11; 2101], None).unwrap();
+            let (_, reuse) = select_muse_batch_slot(&slots, Some((&[11; 2101], None))).unwrap();
             assert_eq!(reuse, 2100);
             seq.high_water = slots[0].reserve(reuse);
             seq.committed_seq = vec![11; 2101];
             seq.kv_len = 2101;
-            release_muse_batch_slot(&mut slots, &mut seq, 0..2101, false);
-            assert_eq!(select_muse_batch_slot(&slots, &prompt, None), Some((0, expected)));
+            release_muse_batch_slot(&mut slots, &mut seq, 0..2101, SHARED);
+            assert_eq!(select_muse_batch_slot(&slots, Some((&prompt, None))), Some((0, expected)));
         }
     }
 
@@ -3824,9 +3861,9 @@ mod tests {
             retained_muse_prefix(vec![11; 3000], None, 1000..2999),
             retained_muse_prefix(vec![11; 2990], None, 1000..2990),
         ];
-        assert_eq!(select_muse_batch_slot(&slots, &prompt, None), Some((2, 2990)));
+        assert_eq!(select_muse_batch_slot(&slots, Some((&prompt, None))), Some((2, 2990)));
         assert_eq!(slots[2].reserve(2990), 2990);
-        assert_eq!(select_muse_batch_slot(&slots, &prompt, None), Some((0, 0)));
+        assert_eq!(select_muse_batch_slot(&slots, Some((&prompt, None))), Some((0, 0)));
     }
 
     #[test]
@@ -3843,11 +3880,11 @@ mod tests {
             MuseSlot::Empty,
             old,
         ];
-        assert_eq!(select_muse_batch_slot(&slots, &prompt, None), Some((0, 64)));
-        assert_eq!(select_muse_batch_slot(&slots, &prompt, Some("old")), Some((3, 64)));
-        assert_eq!(select_muse_batch_slot(&slots, &prompt, Some("other")), Some((2, 0)));
+        assert_eq!(select_muse_batch_slot(&slots, Some((&prompt, None))), Some((0, 64)));
+        assert_eq!(select_muse_batch_slot(&slots, Some((&prompt, Some("old")))), Some((3, 64)));
+        assert_eq!(select_muse_batch_slot(&slots, Some((&prompt, Some("other")))), Some((2, 0)));
         slots[2].reserve(0);
-        assert_eq!(select_muse_batch_slot(&slots, &prompt, Some("other")), Some((3, 0)));
+        assert_eq!(select_muse_batch_slot(&slots, Some((&prompt, Some("other")))), Some((3, 0)));
     }
 
     #[test]
@@ -3859,7 +3896,7 @@ mod tests {
         ];
         slots[0].reserve(64);
         slots[1].reserve(64);
-        assert_eq!(select_muse_batch_slot(&slots, &prompt, None), None);
+        assert_eq!(select_muse_batch_slot(&slots, Some((&prompt, None))), None);
         let mut partial = vec![PrefillingSeq {
             slot_id: 0, solo: false, high_water: 64, priority: AgentPriority::Normal,
             use_spec: true, ignore_eos: false, cache_salt: None, prompt: prompt.to_vec(),
@@ -3867,24 +3904,24 @@ mod tests {
             stream_tx: None, reply_tx: abandoned_muse_seq(0, false).reply_tx,
         }];
         assert_eq!(remove_abandoned_prefilling_muse(&mut partial, &mut slots), 1);
-        assert_eq!(select_muse_batch_slot(&slots, &prompt, None), Some((0, 0)));
+        assert_eq!(select_muse_batch_slot(&slots, Some((&prompt, None))), Some((0, 0)));
 
         let mut complete = abandoned_muse_seq(1, false);
         complete.committed_seq = vec![11; 64];
         complete.kv_len = 64;
         complete.high_water = 64;
-        release_muse_batch_slot(&mut slots, &mut complete, 0..64, false);
-        assert_eq!(select_muse_batch_slot(&slots, &prompt, None), Some((0, 0)));
+        release_muse_batch_slot(&mut slots, &mut complete, 0..64, SHARED);
+        assert_eq!(select_muse_batch_slot(&slots, Some((&prompt, None))), Some((0, 0)));
 
         slots[1].reserve(0);
         complete.reply_tx = None;
-        release_muse_batch_slot(&mut slots, &mut complete, 0..64, true);
-        assert_eq!(select_muse_batch_slot(&slots, &prompt, None), Some((0, 0)));
+        release_muse_batch_slot(&mut slots, &mut complete, 0..64, EXACT);
+        assert_eq!(select_muse_batch_slot(&slots, Some((&prompt, None))), Some((0, 0)));
 
         slots[1].reserve(0);
         complete.kv_len += 1;
-        release_muse_batch_slot(&mut slots, &mut complete, 0..64, false);
-        assert_eq!(select_muse_batch_slot(&slots, &prompt, None), Some((0, 0)));
+        release_muse_batch_slot(&mut slots, &mut complete, 0..64, SHARED);
+        assert_eq!(select_muse_batch_slot(&slots, Some((&prompt, None))), Some((0, 0)));
     }
 
     #[test]
@@ -4018,7 +4055,7 @@ mod tests {
         let (job_tx, job_rx) = mpsc::channel::<GenerateJob>();
         let state = AppState {
             job_tx, tokenizer: Tokenizer::new(model).into(),
-            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512, exact_reuse: false,
+            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512, exact_reuse: false, share_prefix_cache: false,
         };
         let worker = std::thread::spawn(move || {
             for job in job_rx {
@@ -4048,10 +4085,9 @@ mod tests {
             let completion = serde_json::from_value(serde_json::json!({
                 "prompt": [30], "stream": stream, "max_tokens": 2
             })).unwrap();
-            let peer = ConnectInfo("127.0.0.1:9000".parse().unwrap());
             for response in [
-                handle_chat(State(state.clone()), peer, Json(chat)).await,
-                handle_completions(State(state.clone()), peer, Json(completion)).await,
+                handle_chat(State(state.clone()), Json(chat)).await,
+                handle_completions(State(state.clone()), Json(completion)).await,
             ] {
                 let terminal = terminal_completion(response, stream).await;
                 assert_eq!(terminal["choices"][0]["finish_reason"], "length");
@@ -4062,95 +4098,8 @@ mod tests {
         worker.join().unwrap();
     }
 
-    #[tokio::test]
-    async fn muse_http_cache_reuse_is_scoped_to_peer_ip_and_salt() {
-        let model = tokenizers::models::wordlevel::WordLevel::builder()
-            .vocab([("[UNK]".into(), 0), ("answer".into(), 30)].into_iter().collect())
-            .unk_token("[UNK]".into()).build().unwrap();
-        let mut tokenizer = Tokenizer::new(model);
-        tokenizer.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
-        let (job_tx, job_rx) = mpsc::channel::<GenerateJob>();
-        let state = AppState {
-            job_tx, tokenizer: tokenizer.into(),
-            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512, exact_reuse: false,
-        };
-        let worker = std::thread::spawn(move || {
-            // Exercise the real slot lookup and HTTP reporting without GPU inference.
-            let mut slots = [MuseSlot::Empty, MuseSlot::Empty];
-            for job in job_rx {
-                let (_, cached) = select_muse_batch_slot(&slots, &job.prompt_ids, job.cache_salt.as_deref()).unwrap();
-                let len = job.prompt_ids.len();
-                slots[1] = MuseSlot::Retained(MuseSlotPrefix {
-                    key: std::sync::Arc::new(MuseCacheKey { tokens: job.prompt_ids, salt: job.cache_salt }),
-                    high_water: len, draft_rows: 0..len, idle_since: Instant::now(),
-                });
-                let out = GenerateOut {
-                    token_ids: vec![30],
-                    finish_reason: "length".into(),
-                    timings: Timings {
-                        prompt_tokens: len, cached_prefix_tokens: cached, completion_tokens: 1,
-                        prefill_ms: 4.0, decode_ms: 10.0, tok_per_sec: 100.0, rounds: 1,
-                        avg_tok_per_round: 1.0, draft_ms_avg: 0.0, verify_ms_avg: 1.0,
-                        saguaro_hits: 0, saguaro_misses: 0, mode: "tp1-dflash2".into(),
-                    },
-                };
-                if let Some(tx) = job.stream_tx {
-                    tx.send(StreamItem::Done(out)).unwrap();
-                } else {
-                    job.reply_tx.unwrap().send(out).map_err(|_| ()).unwrap();
-                }
-            }
-        });
-
-        let send = |chat: bool, stream: bool, peer: &str, salt: Option<&str>| {
-            let state = state.clone();
-            let peer = ConnectInfo(peer.parse().unwrap());
-            let mut body = if chat {
-                serde_json::json!({
-                    "messages": [{"role": "user", "content": "synthetic history ".repeat(48)}],
-                    "reasoning_effort": "none",
-                })
-            } else {
-                serde_json::json!({ "prompt": vec![30; 64] })
-            };
-            body["stream"] = stream.into();
-            body["max_tokens"] = 1.into();
-            if let Some(salt) = salt {
-                body["cache_salt"] = salt.into();
-            }
-            async move {
-                let resp = if chat {
-                    handle_chat(State(state), peer, Json(serde_json::from_value(body).unwrap())).await
-                } else {
-                    handle_completions(State(state), peer, Json(serde_json::from_value(body).unwrap())).await
-                };
-                terminal_completion(resp, stream).await
-            }
-        };
-
-        for chat in [false, true] {
-            for stream in [false, true] {
-                for (probe_ip, prime_salt, probe_salt, hit) in [
-                    ("127.0.0.2:9001", None, None, false),
-                    ("127.0.0.1:9001", None, None, true),
-                    ("[::ffff:127.0.0.1]:9001", None, None, true),
-                    ("127.0.0.2:9001", Some("shared"), Some("shared"), false),
-                    ("127.0.0.2:9001", None, Some("127.0.0.1"), false),
-                    ("127.0.0.1:9001", Some("127.0.0.1"), Some("127.0.0.1"), true),
-                    ("127.0.0.1:9001", None, Some(""), false),
-                    ("127.0.0.1:9001", Some(""), Some(""), true),
-                ] {
-                    send(chat, stream, "127.0.0.1:9000", prime_salt).await;
-                    let reply = send(chat, stream, probe_ip, probe_salt).await;
-                    let expected = if hit { reply["usage"]["prompt_tokens"].as_u64().unwrap() - 1 } else { 0 };
-                    let case = (chat, stream, probe_ip, prime_salt, probe_salt);
-                    assert_eq!(reply["usage"]["prompt_tokens_details"]["cached_tokens"], expected, "{case:?}");
-                    assert_eq!(reply["timings"]["cached_prefix_tokens"], expected, "{case:?}");
-                }
-            }
-        }
-        drop(state);
-        worker.join().unwrap();
+    mod cache_http {
+        include!("server_cache_http_tests.rs");
     }
 
     #[tokio::test]
@@ -4161,7 +4110,7 @@ mod tests {
         let (job_tx, job_rx) = mpsc::channel::<GenerateJob>();
         let state = AppState {
             job_tx, tokenizer: Tokenizer::new(model).into(),
-            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512, exact_reuse: false,
+            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512, exact_reuse: false, share_prefix_cache: false,
         };
         let worker = std::thread::spawn(move || {
             for job in job_rx {
@@ -4189,9 +4138,8 @@ mod tests {
         let completion = serde_json::from_value(serde_json::json!({
             "prompt": [30], "stream": true, "max_tokens": 2
         })).unwrap();
-        let peer = ConnectInfo("127.0.0.1:9000".parse().unwrap());
-        let chat = handle_chat(State(state.clone()), peer, Json(chat)).await;
-        let raw = handle_completions(State(state.clone()), peer, Json(completion)).await;
+        let chat = handle_chat(State(state.clone()), Json(chat)).await;
+        let raw = handle_completions(State(state.clone()), Json(completion)).await;
         for (response, fixture) in [
             (chat, &include_bytes!("../../../scripts/fixtures/muse_chat.sse")[..]),
             (raw, &include_bytes!("../../../scripts/fixtures/muse_raw.sse")[..]),

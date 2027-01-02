@@ -126,6 +126,7 @@ pub(crate) struct Config<'a> {
     pub use_dspark: bool,
     pub use_engram: bool,
     pub exact_reuse: bool,
+    pub share_prefix_cache: bool,
     pub n_gen: usize,
     pub tp_size: usize,
     pub rank: usize,
@@ -162,6 +163,7 @@ impl Config<'_> {
             use_dspark: true,
             use_engram: true,
             exact_reuse: false,
+            share_prefix_cache: false,
             n_gen: 128,
             tp_size: 1,
             rank: 0,
@@ -269,6 +271,8 @@ options! {
         |c, v| { c.tp_size = bounded(v, 1..=4, "expected a size from 1 to 4")?; Ok(()) }, "{}", |c| c.tp_size;
     &["--exact-reuse"], None, Serve.bit(), ExactReuse, "Exact reuse: match a fresh read for one greedy Muse request at a time by reusing only whole 1024-token chunks written on their own. Conversations without a full matching chunk are read again. Other prefill chunk sizes disable reuse; concurrent answers can differ. Cannot be used with --saguaro-addr",
         |c, _| { c.exact_reuse = true; Ok(()) }, "{}", |c| if c.exact_reuse { "exact reuse" } else { "fast reuse" };
+    &["--share-prefix-cache"], None, Serve.bit(), None, "Allow unsalted Muse requests to reuse prefixes across slots; anyone who can reach the server may learn whether another caller sent a matching prefix",
+        |c, _| { c.share_prefix_cache = true; Ok(()) }, "{}", |c| c.share_prefix_cache;
     &["--rank"], Some("N"), RANK, None, "Zero-based rank",
         |c, v| { c.rank = bounded(v, 0..c.mode.ranked(), "rank is outside this mode's rank count")?; Ok(()) }, "{}", |c| c.rank;
     &["--max-seq"], Some("N"), SEQ, None, "Maximum sequence length",
