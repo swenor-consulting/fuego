@@ -85,9 +85,12 @@ bundle is rejected for nonfinite values, original BF16 output relative L2 or
 peak-relative largest error above 5%, or original BF16 update relative L2
 above 10%. The sixth line is the parity verdict (`1` pass or `0` fail) and
 accounted peak buffer bytes, including the fixture and the separate BF16
-projection workspace. Admission charges these buffers before uploading
-weights; the count excludes OS and CUDA context overhead. If timed, the
-seventh line is median, min and max device milliseconds, run count and warmup count.
+projection workspace. There is no score workspace. Projection slabs of up
+to 4,096 rows need more scratch, so total peak memory can be higher than
+with the former tiled block at long sequence lengths. Admission charges
+these buffers before uploading weights; the count excludes OS and CUDA
+context overhead. If timed, the seventh line is median, min and max device
+milliseconds, run count and warmup count.
 Exit 1 is a parity failure; exit 2 is an input or runtime error (stderr). Keep these
 results private; Fuego's testing protocol does not yet cover media benchmarks.
 
@@ -100,9 +103,10 @@ cargo test --locked --release -p fuego-h3 --features cuda \
   synthetic_block_matches_scalar_oracle -- --ignored --nocapture
 ```
 
-The test allocates one model-sized synthetic block at a time, compares both
-recipes to the scalar FP64 implementation at 529 rows, and prints elapsed time
-for each recipe including synthetic weight creation and upload.
+The test allocates one model-sized synthetic block at a time and compares both
+recipes to the scalar FP64 implementation at 4,161 rows. It checks the entire
+block and the 65-row tail separately. Reported time includes synthetic weight
+creation and upload.
 
 The attention-only CUDA tests compare fused attention and both tiled references
 with the dense witness on identical BF16-exact operands. At 4,097 and 55,730 rows

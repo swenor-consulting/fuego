@@ -4,8 +4,8 @@ use crate::block::{reference, silu, Geometry, Matrix, Weights};
 use crate::bundle::{AFFINE, FF, HEADS, HEAD_DIM, QKV};
 use std::time::Instant;
 
-const FIRST_SLAB: usize = 512;
-const ROWS: usize = FIRST_SLAB + 17;
+const FIRST_SLAB: usize = 4096;
+const ROWS: usize = FIRST_SLAB + 65;
 const PATTERNS: usize = 18;
 type Entry = (usize, usize, f64);
 

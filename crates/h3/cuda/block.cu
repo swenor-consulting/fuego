@@ -14,7 +14,7 @@ extern "C" int fuego_cublaslt_bf16_gemm(const void*, const void*, float*, void*,
 namespace h3 {
 constexpr int width = 5376, qkv = heads * head_dim, ff = 14336;
 constexpr int affine = 3 * 6 * width, dense_time = 2688, rope = 48;
-constexpr int slab = 512;
+constexpr int slab = 4096;
 constexpr float epsilon = 1.0e-5f;
 
 struct BlockWeights {
