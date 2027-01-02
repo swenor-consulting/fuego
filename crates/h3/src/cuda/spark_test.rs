@@ -320,22 +320,28 @@ fn attention_operand(
     upload(backend, &bytes).unwrap()
 }
 
+#[derive(Clone, Copy, Debug)]
+enum AttentionCheck {
+    Reference(AttentionKind),
+    #[cfg(feature = "attention-diagnostic")]
+    Fused(diagnostic::Variant),
+}
+
 fn run_attention(
     rows: usize,
-    kind: AttentionKind,
+    path: AttentionCheck,
     sample: impl Fn(usize, usize, usize, usize, usize) -> f32 + Copy,
 ) -> CudaWeight {
-    let plan = AttentionPlan::new(rows, kind).unwrap();
     let mut backend = CudaUpload;
     // The test operands are BF16-exact before they reach either GEMM.
-    let witness = kind == AttentionKind::DenseWitness;
+    let witness = matches!(path, AttentionCheck::Reference(AttentionKind::DenseWitness));
     let q = attention_operand(&mut backend, rows, 0, witness, sample);
     let k = attention_operand(&mut backend, rows, 1, witness, sample);
     let v = attention_operand(
         &mut backend,
         rows,
         2,
-        kind == AttentionKind::Fp32Values,
+        matches!(path, AttentionCheck::Reference(AttentionKind::Fp32Values)),
         sample,
     );
     let output_bytes = rows * QKV * 2;
@@ -347,24 +353,39 @@ fn run_attention(
         "H3 attention witness clear",
     )
     .unwrap();
-    let work = backend
-        .allocate(unsafe { h3_attention_workspace_bytes(plan.0) })
-        .unwrap();
-    check(
-        unsafe {
-            h3_attention(
-                plan.0,
-                q.as_device_ptr(),
-                k.as_device_ptr(),
-                v.as_device_ptr(),
-                out.as_device_ptr(),
-                work.as_device_ptr(),
+    let inputs = [q.as_device_ptr(), k.as_device_ptr(), v.as_device_ptr()];
+    match path {
+        AttentionCheck::Reference(kind) => {
+            let plan = AttentionPlan::new(rows, kind).unwrap();
+            let work = backend
+                .allocate(unsafe { h3_attention_workspace_bytes(plan.0) })
+                .unwrap();
+            check(
+                unsafe {
+                    h3_attention(
+                        plan.0,
+                        inputs[0],
+                        inputs[1],
+                        inputs[2],
+                        out.as_device_ptr(),
+                        work.as_device_ptr(),
+                    )
+                },
+                "H3 attention witness forward",
             )
-        },
-        "H3 attention witness forward",
-    )
-    .unwrap();
-    check(unsafe { spark_cuda_sync() }, "H3 attention witness sync").unwrap();
+            .unwrap();
+            check(unsafe { spark_cuda_sync() }, "H3 attention witness sync").unwrap();
+        }
+        #[cfg(feature = "attention-diagnostic")]
+        AttentionCheck::Fused(variant) => {
+            variant.launch(rows, inputs, out.as_device_ptr()).unwrap();
+            check(
+                unsafe { spark_cuda_sync() },
+                "H3 fused attention witness sync",
+            )
+            .unwrap();
+        }
+    }
     out
 }
 
@@ -392,9 +413,13 @@ fn read_attention(out: &CudaWeight, offset: usize, count: usize) -> Vec<f32> {
 #[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
 fn attention_matches_dense_at_boundaries() {
     for rows in [
-        1, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096,
+        1, 65, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096,
     ] {
-        let dense = run_attention(rows, AttentionKind::DenseWitness, attention_sample);
+        let dense = run_attention(
+            rows,
+            AttentionCheck::Reference(AttentionKind::DenseWitness),
+            attention_sample,
+        );
         let expected = read_attention(&dense, 0, rows * QKV);
         drop(dense);
         for (kind, relative_limit) in attention_products() {
@@ -406,17 +431,22 @@ fn attention_matches_dense_at_boundaries() {
                 "{rows} rows, {kind:?}: tiled attention disagrees with dense FP32 scores: {delta:?}"
             );
         }
-        eprintln!("{rows} rows: both tiled paths vs dense attention PASS");
+        eprintln!("{rows} rows: all attention products vs dense attention PASS");
     }
     assert!(AttentionPlan::new(4097, AttentionKind::DenseWitness).is_err());
     check_attention_queries(4097);
 }
 
-fn attention_products() -> [(AttentionKind, f64); 2] {
-    [
-        (AttentionKind::Fp32Values, 0.004),
-        (AttentionKind::Bf16Values, 0.008),
-    ]
+fn bf16_products() -> impl Iterator<Item = (AttentionCheck, f64)> {
+    let stock = std::iter::once((AttentionCheck::Reference(AttentionKind::Bf16Values), 0.008));
+    #[cfg(feature = "attention-diagnostic")]
+    let stock = stock.chain(diagnostic::Variant::ALL.map(|v| (AttentionCheck::Fused(v), 0.008)));
+    stock
+}
+
+fn attention_products() -> impl Iterator<Item = (AttentionCheck, f64)> {
+    std::iter::once((AttentionCheck::Reference(AttentionKind::Fp32Values), 0.004))
+        .chain(bf16_products())
 }
 
 fn check_attention_queries(rows: usize) {
@@ -472,20 +502,22 @@ fn attention_matches_all_key_queries_at_full_length() {
 #[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
 fn attention_bf16_value_product_normalizes_its_rounded_probabilities() {
     let rows = 2049;
-    let out = run_attention(rows, AttentionKind::Bf16Values, |part, _, row, _, d| {
-        match (part, d, row) {
-            (2, _, _) | (0, 0, _) => 1.0,
-            // exp(-12.375/sqrt(128)) rounds downward enough that a
-            // denominator using unrounded numerators rounds below one.
-            (1, 0, 1..=2047) => -12.375,
-            _ => 0.0,
+    for (path, _) in bf16_products() {
+        let out = run_attention(rows, path, |part, _, row, _, d| {
+            match (part, d, row) {
+                (2, _, _) | (0, 0, _) => 1.0,
+                // exp(-12.375/sqrt(128)) rounds downward enough that a
+                // denominator using unrounded numerators rounds below one.
+                (1, 0, 1..=2047) => -12.375,
+                _ => 0.0,
+            }
+        });
+        for (query, head) in [(0, 0), (1024, 42), (rows - 1, HEADS - 1)] {
+            let value = read_attention(&out, query * QKV + head * HEAD_DIM, HEAD_DIM);
+            assert!(
+                value.iter().all(|&x| x == 1.0),
+                "{path:?}: constant V changed at query {query}, head {head}"
+            );
         }
-    });
-    for (query, head) in [(0, 0), (1024, 42), (rows - 1, HEADS - 1)] {
-        let value = read_attention(&out, query * QKV + head * HEAD_DIM, HEAD_DIM);
-        assert!(
-            value.iter().all(|&x| x == 1.0),
-            "constant V changed at query {query}, head {head}"
-        );
     }
 }

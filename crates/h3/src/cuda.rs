@@ -20,7 +20,7 @@ extern "C" {
     fn h3_attention_destroy(plan: *mut c_void);
     #[cfg(test)]
     fn h3_attention_workspace_bytes(plan: *const c_void) -> usize;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "attention-diagnostic"))]
     fn h3_attention(
         plan: *const c_void,
         q: *const c_void,
@@ -265,6 +265,11 @@ impl DeviceSequence {
         Ok(bf16_values(&raw).collect())
     }
 }
+
+#[cfg(feature = "attention-diagnostic")]
+mod diagnostic;
+#[cfg(feature = "attention-diagnostic")]
+pub use diagnostic::attention_diagnostic;
 
 mod stack_run;
 pub use stack_run::{Checkpoints, StackReport, StackRun};

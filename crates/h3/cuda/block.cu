@@ -9,6 +9,9 @@ extern "C" int fuego_cublaslt_bf16_gemm(const void*, const void*, float*, void*,
 #include <cmath>
 #include <new>
 #include "attention.cuh"
+#ifdef H3_ATTENTION_DIAGNOSTIC
+#include "attention_diagnostic.cuh"
+#endif
 
 namespace h3 {
 constexpr int width = 5376, qkv = heads * head_dim, ff = 14336;
@@ -225,12 +228,10 @@ extern "C" int h3_attention(const h3::AttentionPlan* plan, const void* q, const 
 
 namespace h3 {
 template<typename Project>
-int forward(const AttentionPlan* plan, const BlockWeights* w, int fl2va,
-            const bf16* input, const void* time, const unsigned char* tags,
-            const bf16* coeff, bf16* output, void* work, const Project& project) {
-    const auto& a = plan->shape;
+int prepare_attention(const AttentionShape& a, const BlockWeights* w, int fl2va,
+                      const bf16* input, const void* time, const unsigned char* tags,
+                      const bf16* coeff, const Layout& s, const Project& project) {
     const int rows = a.rows;
-    Layout s(work, a);
     if (fl2va) {
         fl2va_mod<<<(2 * affine + 255) / 256, 256>>>(s.mod, static_cast<const float*>(time),
                                                      static_cast<const __half*>(w->mod_weight),
@@ -248,6 +249,18 @@ int forward(const AttentionPlan* plan, const BlockWeights* w, int fl2va,
         pack_qkv<<<dim3(count, heads), head_dim>>>(s.q, s.k, s.v, s.projected,
                                                   w->norm_q, w->norm_k, coeff, start, a.padded);
     }
+    return 0;
+}
+
+template<typename Project>
+int forward(const AttentionPlan* plan, const BlockWeights* w, int fl2va,
+            const bf16* input, const void* time, const unsigned char* tags,
+            const bf16* coeff, bf16* output, void* work, const Project& project) {
+    const auto& a = plan->shape;
+    const int rows = a.rows;
+    Layout s(work, a);
+    if (int status = prepare_attention(a, w, fl2va, input, time, tags, coeff, s, project))
+        return status;
     if (int status = tiled_attention(*plan, s.q, s.k, s.v, s.attention_out,
                                      AttentionScratch(s.attention_work, a))) return status;
     for (int start = 0; start < rows; start += s.chunk) {
@@ -271,3 +284,29 @@ extern "C" int h3_forward(const h3::AttentionPlan* plan, const h3::BlockWeights*
                           const h3::bf16* coeff, h3::bf16* output, void* work) {
     return h3::forward(plan, w, fl2va, input, time, tags, coeff, output, work, h3::MergedProjection{*w});
 }
+
+#ifdef H3_ATTENTION_DIAGNOSTIC
+extern "C" int h3_diagnostic_prepare(const h3::AttentionPlan* plan, const h3::BlockWeights* w, int fl2va,
+                                     const h3::bf16* input, const void* time, const unsigned char* tags,
+                                     const h3::bf16* coeff, void* work, h3::bf16** packed) {
+    const auto& a = plan->shape;
+    const h3::Layout s(work, a);
+    if (int status = h3::prepare_attention(a, w, fl2va, input, time, tags, coeff, s, h3::MergedProjection{*w}))
+        return status;
+    packed[0] = s.q;
+    packed[1] = s.k;
+    packed[2] = s.v;
+    packed[3] = s.attention_out;
+    packed[4] = s.attention_work;
+    return cudaGetLastError();
+}
+
+extern "C" int h3_diagnostic_launch(int variant, int rows, const h3::bf16* q, const h3::bf16* k,
+                                     const h3::bf16* v, h3::bf16* out) {
+    return h3::diagnostic::launch(variant, rows, h3::padded_rows(rows), q, k, v, out);
+}
+
+extern "C" int h3_diagnostic_resources(int variant, int* info) {
+    return variant == 0 ? h3::diagnostic::resources<false>(info) : h3::diagnostic::resources<true>(info);
+}
+#endif
