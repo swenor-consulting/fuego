@@ -3149,6 +3149,36 @@ mod tests {
     }
 
     #[test]
+    fn ds_solo_prefix_reuses_four_rotating_histories_at_their_isolated_offsets() {
+        let histories = [11, 22, 33, 44].map(|agent| vec![agent; 20_000]);
+        let request = |prefix: &mut PrefixCache, prompt: &[u32]| {
+            let (offset, _) = prefix.take_even_prefix_reuse(prompt, 256, true, None);
+            prefix.snapshot = prompt.to_vec();
+            // The live ring has wrapped past the prompt; this turn needs the prompt-end image.
+            prefix.live = prompt.to_vec();
+            prefix.live.extend([100; 500]);
+            offset
+        };
+        let followups = histories.clone().map(|mut history| {
+            history.extend([101; 64]);
+            history
+        });
+        let isolated = std::array::from_fn::<_, 4, _>(|i| {
+            let mut prefix = PrefixCache::default();
+            assert_eq!(request(&mut prefix, &histories[i]), 0);
+            request(&mut prefix, &followups[i])
+        });
+        assert_eq!(isolated, [20_000; 4]);
+
+        let mut prefix = PrefixCache::default();
+        for history in &histories {
+            assert_eq!(request(&mut prefix, history), 0);
+        }
+        let rotated = followups.each_ref().map(|prompt| request(&mut prefix, prompt));
+        assert_eq!(rotated, isolated);
+    }
+
+    #[test]
     fn ds_live_prefix_is_consumed_before_prefill() {
         let prompt = [42; 65];
         for (allow_reuse, expected) in [(true, (64, false)), (false, (0, false))] {
