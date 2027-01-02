@@ -116,12 +116,14 @@ pub fn send_ctrl_target(target: &mut MuseGlimmerRunner, ctrl: &TpCtrl) {
     }
 }
 
+const CANONICAL_MUSE_CHUNK: usize = 1024;
+
 fn resolve_muse_prefill_chunk(configured: Option<&str>, max_t: usize) -> usize {
     // At 1024 tokens the 6656-wide BF16 activations fit in GB10's 24 MB L2.
     // Align full chunks for the scheduler's eight-token prefill tiles.
     configured
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(1024)
+        .unwrap_or(CANONICAL_MUSE_CHUNK)
         .clamp(64, max_t.min(2048))
         & !7
 }
@@ -143,8 +145,13 @@ fn muse_prefill_chunk_respects_l2_default_and_aligned_capacity() {
     assert_eq!(resolve_muse_prefill_chunk(Some("1"), 2048), 64);
 }
 
+fn muse_prefill_ranges(start: usize, end: usize, chunk: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    (start..end).step_by(chunk).map(move |pos| pos..(pos + chunk).min(end))
+}
+
 pub fn tp_prefill_slot_with_dflash<F: FnMut(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
     target: &mut MuseGlimmerRunner,
+    canonical_end: &mut Option<usize>,
     seq_slot: usize,
     tokens: &[u32],
     start_pos: usize,
@@ -158,16 +165,16 @@ pub fn tp_prefill_slot_with_dflash<F: FnMut(*const std::ffi::c_void, usize, usiz
     } else {
         total_len
     };
-    let mut off = 0usize;
     let mut last_tok = 0u32;
-    while off < total_len {
-        let end = (off + chunk_sz).min(total_len);
-        let slice = &tokens[off..end];
+    for range in muse_prefill_ranges(0, total_len, chunk_sz) {
+        let (off, end) = (range.start, range.end);
+        let slice = &tokens[range];
         let is_last = end == total_len;
         let need_dflash = dflash_window > 0 && end > dflash_start_off;
         let segs = [(seq_slot, start_pos + off, slice.len(), is_last)];
         let toks = tp_prefill_batch_chunks(
             target,
+            canonical_end,
             slice,
             &segs,
             need_dflash,
@@ -182,13 +189,13 @@ pub fn tp_prefill_slot_with_dflash<F: FnMut(*const std::ffi::c_void, usize, usiz
         if is_last {
             last_tok = toks[0];
         }
-        off = end;
     }
     last_tok
 }
 
 pub fn tp_prefill_batch_chunks<F: FnMut(*const std::ffi::c_void, usize, fuego_kernels::CudaStream)>(
     target: &mut MuseGlimmerRunner,
+    canonical_end: &mut Option<usize>,
     tokens: &[u32],
     segs: &[(usize, usize, usize, bool)],
     capture_dflash: bool,
@@ -208,7 +215,20 @@ pub fn tp_prefill_batch_chunks<F: FnMut(*const std::ffi::c_void, usize, fuego_ke
         }
         send_ctrl_target(target, &c);
     }
-    target.prefill_batch_chunks(tokens, segs, capture_dflash, on_dflash)
+    let next = target.prefill_batch_chunks(tokens, segs, capture_dflash, on_dflash);
+    if let Some(end) = canonical_end {
+        record_canonical_muse_prefill(end, segs);
+    }
+    next
+}
+
+fn record_canonical_muse_prefill(end: &mut usize, segs: &[(usize, usize, usize, bool)]) {
+    // Solo slot 0, full cold-size chunk, and no gap. Only prefill extends the certificate.
+    if let [(0, start, CANONICAL_MUSE_CHUNK, _)] = segs {
+        if *start == *end {
+            *end += CANONICAL_MUSE_CHUNK;
+        }
+    }
 }
 
 pub fn send_prefill_slot_ctrl(
@@ -1265,6 +1285,7 @@ fn run_serve(
     draft_dir: &str,
     tp_size: usize,
     max_seq: usize,
+    exact_reuse: bool,
     http_bind: &str,
     addr: &str,
     port: u16,
@@ -1344,6 +1365,7 @@ fn run_serve(
         saguaro,
         rng_state: 0x1234_5678_9ABC_DEF0,
         cached_tokens: Vec::new(),
+        canonical_prefill_end: exact_reuse.then_some(0),
         kv_high_water: 0,
         cached_salt: None,
     };
@@ -1908,7 +1930,7 @@ fn start(cfg: cli::Config<'_>) {
     // Enable zero-futex GPU spin-sync before any CUDA context initialization (-1.0 to -1.5 ms/step!)
     unsafe { let _ = fuego_kernels::spark_cuda_init_spin(); }
     let cli::Config {
-        mode, model_dir, draft_dir, prompt, layers, out_bin, topo, use_dspark, use_engram,
+        mode, model_dir, draft_dir, prompt, layers, out_bin, topo, use_dspark, use_engram, exact_reuse,
         n_gen, tp_size, rank, max_seq, http_bind, addr, port, dev0, gid0, dev1, gid1,
         sag_addr, sag_port, sag_dev0, sag_gid0, sag_dev1, sag_gid1,
     } = cfg;
@@ -1922,7 +1944,7 @@ fn start(cfg: cli::Config<'_>) {
         Tp3 => run_tp3(&model_dir, &draft_dir, rank, &prompt, n_gen, max_seq),
         Tp4 => run_tp4(&model_dir, &draft_dir, rank, &prompt, n_gen, max_seq),
         SaguaroWorker => run_saguaro_worker(&model_dir, &draft_dir, &addr, port, dev0, gid0, Some((dev1, gid1))),
-        Serve => run_serve(&model_dir, &draft_dir, tp_size, max_seq, http_bind.expect("Muse serves HTTP"), &addr, port, dev0, gid0, dev1, gid1, saguaro),
+        Serve => run_serve(&model_dir, &draft_dir, tp_size, max_seq, exact_reuse, http_bind.expect("Muse serves HTTP"), &addr, port, dev0, gid0, dev1, gid1, saguaro),
         RdmaTest3 => run_rdma_test3(rank),
         RdmaBench4 => run_rdma_bench4(rank, topo),
         DsParity => run_ds1214_parity(&model_dir, &layers, &prompt, out_bin),

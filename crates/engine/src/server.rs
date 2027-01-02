@@ -5,7 +5,7 @@
 //! - OpenAI function `tools` prompt injection + `tool_calls` response parsing
 
 use crate::saguaro::SaguaroClient;
-use crate::{muse_prefill_chunk, send_batch_ctrl, send_ctrl_target, tp_prefill_batch_chunks, tp_prefill_slot_with_dflash, TpCtrl};
+use crate::{muse_prefill_chunk, send_batch_ctrl, send_ctrl_target, tp_prefill_batch_chunks, tp_prefill_slot_with_dflash, TpCtrl, CANONICAL_MUSE_CHUNK};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -548,12 +548,18 @@ const DRAFT_HISTORY_TOKENS: usize = 2048;
 
 /// Number of leading `prompt` tokens whose KV in slot 0 can be reused. `cached` are the tokens that KV holds
 /// and `high_water` is the longest sequence written there since the last prefill from position 0.
-fn prefix_reuse_len(cached: &[u32], high_water: usize, prompt: &[u32]) -> usize {
+fn prefix_reuse_len(cached: &[u32], high_water: usize, prompt: &[u32], canonical_end: Option<usize>) -> usize {
     const SWA_WINDOW: usize = 2048;
     const DRAFT_BLOCK: usize = 16;
     // Always prefill at least the last prompt token.
     let lim = prompt.len().saturating_sub(1).min(cached.len());
-    let n = cached[..lim].iter().zip(prompt).take_while(|(a, b)| a == b).count();
+    let lim = canonical_end.map_or(lim, |end| lim.min(end));
+    let common = cached[..lim].iter().zip(prompt).take_while(|(a, b)| a == b).count();
+    let n = if canonical_end.is_some() {
+        common / CANONICAL_MUSE_CHUNK * CANONICAL_MUSE_CHUNK
+    } else {
+        common
+    };
     // Sliding-window layers keep only the last SWA_RING_CAP positions. The window before `n` is intact only
     // if nothing was written a full ring later, including rejected draft tokens after a sequence.
     let window_intact = high_water + DRAFT_BLOCK <= n.saturating_sub(SWA_WINDOW) + SWA_RING_CAP;
@@ -618,8 +624,10 @@ pub struct EngineWorker {
     pub full_lm_head: Option<Nvfp4Linear>,
     pub saguaro: Option<SaguaroClient>,
     pub rng_state: u64,
-    /// Prefix KV cache tracking: exact token IDs currently materialized in target & drafter KV caches!
+    /// Token IDs materialized in the target KV cache. The drafter tracks its own residency.
     pub cached_tokens: Vec<u32>,
+    /// None for fast reuse. Exact reuse tracks the contiguous canonical prefill rows in slot 0.
+    pub canonical_prefill_end: Option<usize>,
     /// Longest sequence written to slot 0 since its last prefill from position 0.
     pub kv_high_water: usize,
     /// `cache_salt` of the request that produced `cached_tokens`.
@@ -638,10 +646,18 @@ impl EngineWorker {
     }
 
     fn compute_prefix_reuse(&self, prompt: &[u32], cache_salt: &Option<String>) -> usize {
-        if *cache_salt != self.cached_salt {
+        if *cache_salt != self.cached_salt
+            || (self.canonical_prefill_end.is_some() && muse_prefill_chunk(self.target.max_t) != CANONICAL_MUSE_CHUNK)
+        {
             return 0;
         }
-        prefix_reuse_len(&self.cached_tokens, self.kv_high_water, prompt)
+        prefix_reuse_len(&self.cached_tokens, self.kv_high_water, prompt, self.canonical_prefill_end)
+    }
+
+    fn start_slot0_prefill(&mut self, reuse_len: usize) {
+        if let Some(end) = self.canonical_prefill_end.as_mut() {
+            *end = reuse_len;
+        }
     }
 
     /// Records the sequence now in slot 0. A request that reused a prefix may be shorter than an earlier
@@ -702,7 +718,7 @@ impl EngineWorker {
             let end = (off + chunk_sz).min(n);
             let slice = &prompt_ids[off..end];
             first_tok = tp_prefill_slot_with_dflash::<fn(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
-                &mut self.target, 0, slice, off, 0, None,
+                &mut self.target, &mut None, 0, slice, off, 0, None,
             );
             let m = if end < n { slice.len() } else { slice.len().saturating_sub(1) };
             if m > 0 {
@@ -761,13 +777,14 @@ impl EngineWorker {
         } else {
             0
         };
+        self.start_slot0_prefill(reuse_len);
         let suffix = &prompt[reuse_len..];
 
         // 1. Plain AR path (supports greedy AND exact full-vocab top_p sampling across TP1/TP2/TP4)
         if !use_spec || max_tokens <= 1 || self.drafter.is_none() {
             let tp0 = Instant::now();
             let mut cur = tp_prefill_slot_with_dflash::<fn(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
-                &mut self.target, 0, suffix, reuse_len, 0, None,
+                &mut self.target, &mut None, 0, suffix, reuse_len, 0, None,
             );
             if is_sampled {
                 let probs = self.sample_nucleus_tp(1, temperature, eff_top_p);
@@ -855,7 +872,7 @@ impl EngineWorker {
             let drafter = self.drafter.as_mut().unwrap();
             drafter.truncate_context(0, reuse_len);
             let _greedy_first = tp_prefill_slot_with_dflash(
-                &mut self.target, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
+                &mut self.target, &mut self.canonical_prefill_end, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
                 Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
                     drafter.ingest_context(d_feats, t, t, kv_off, st);
                 }),
@@ -988,7 +1005,7 @@ impl EngineWorker {
             let drafter = self.drafter.as_mut().unwrap();
             drafter.truncate_context(0, reuse_len);
             let first_tok = tp_prefill_slot_with_dflash(
-                &mut self.target, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
+                &mut self.target, &mut self.canonical_prefill_end, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
                 Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
                     drafter.ingest_context(d_feats, t, t, kv_off, st);
                 }),
@@ -1159,7 +1176,7 @@ impl EngineWorker {
         let drafter = self.drafter.as_mut().unwrap();
         drafter.truncate_context(0, reuse_len);
         let first_tok = tp_prefill_slot_with_dflash(
-            &mut self.target, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
+            &mut self.target, &mut self.canonical_prefill_end, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
             Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
                 drafter.ingest_context(d_feats, t, t, kv_off, st);
             }),
@@ -1286,6 +1303,7 @@ struct AppState {
     max_seq: usize,
     vocab_size: usize,
     prefill_chunk_tokens: usize,
+    exact_reuse: bool,
 }
 
 /// An explicit `reasoning_effort` wins over the `thinking`/`enable_thinking` template switches.
@@ -2076,6 +2094,7 @@ async fn handle_health(State(st): State<AppState>) -> Json<serde_json::Value> {
         "supported_reasoning_efforts": MUSE_SUPPORTED_REASONING_EFFORTS,
         "saguaro": st.has_saguaro,
         "prefill_chunk_tokens": st.prefill_chunk_tokens,
+        "exact_reuse": st.exact_reuse,
         "draft_history_tokens": DRAFT_HISTORY_TOKENS,
         "features": ["sse_stream", "prefix_kv_cache", "tool_calls", "nvfp4_global_kv", "swa_ring_64k", "specsched_batching", "reasoning_telemetry"]
     }))
@@ -2805,6 +2824,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     // prompt reuse another request's KV.
                     if slot_id == 0 {
                         worker.cached_tokens.clear();
+                        worker.start_slot0_prefill(reuse_len);
                     }
                     let drafter = worker.drafter.as_mut().unwrap();
                     drafter.truncate_context(slot_id, reuse_len);
@@ -2898,6 +2918,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 let drafter = worker.drafter.as_mut().unwrap();
                 let first_toks = tp_prefill_batch_chunks(
                     &mut worker.target,
+                    &mut worker.canonical_prefill_end,
                     &batch_tokens,
                     &segs,
                     any_dflash,
@@ -3358,6 +3379,7 @@ pub fn run_http_server(
     let max_seq = worker.target.max_seq;
     let vocab_size = worker.target.cfg.vocab_size;
     let prefill_chunk_tokens = muse_prefill_chunk(worker.target.max_t);
+    let exact_reuse = worker.canonical_prefill_end.is_some();
 
     let (tx, rx) = mpsc::channel::<GenerateJob>();
     std::thread::spawn(move || {
@@ -3372,6 +3394,7 @@ pub fn run_http_server(
         max_seq,
         vocab_size,
         prefill_chunk_tokens,
+        exact_reuse,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -3594,7 +3617,7 @@ mod tests {
         let (job_tx, job_rx) = mpsc::channel::<GenerateJob>();
         let state = AppState {
             job_tx, tokenizer: Tokenizer::new(model).into(),
-            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512,
+            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512, exact_reuse: false,
         };
         let worker = std::thread::spawn(move || {
             for job in job_rx {
@@ -3644,7 +3667,7 @@ mod tests {
         let (job_tx, job_rx) = mpsc::channel::<GenerateJob>();
         let state = AppState {
             job_tx, tokenizer: Tokenizer::new(model).into(),
-            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512,
+            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512, exact_reuse: false,
         };
         let worker = std::thread::spawn(move || {
             for job in job_rx {
@@ -3919,7 +3942,7 @@ mod tests {
         let cached: Vec<u32> = (0..5000).collect();
         let diverging_at = |n: usize| -> Vec<u32> { cached[..n].iter().copied().chain([u32::MAX; 8]).collect() };
         // Reuse for a prompt that shares `n` tokens with a cached sequence of `len` tokens.
-        let reuse = |len: usize, n: usize| prefix_reuse_len(&cached[..len], len, &diverging_at(n));
+        let reuse = |len: usize, n: usize| prefix_reuse_len(&cached[..len], len, &diverging_at(n), None);
 
         assert_eq!(reuse(5000, 5000), 5000);
         // Position 0 is overwritten by position 4096, so a short shared prefix is gone.
@@ -3931,13 +3954,49 @@ mod tests {
         assert_eq!(reuse(5000, 2967), 0);
 
         // The cached sequence shrank to 3250 tokens, but the ring still holds the end of a 5000-token one.
-        assert_eq!(prefix_reuse_len(&cached[..3250], 5000, &diverging_at(68)), 0);
-        assert_eq!(prefix_reuse_len(&cached[..3250], 5000, &diverging_at(3200)), 3200);
+        assert_eq!(prefix_reuse_len(&cached[..3250], 5000, &diverging_at(68), None), 0);
+        assert_eq!(prefix_reuse_len(&cached[..3250], 5000, &diverging_at(3200), None), 3200);
 
-        assert_eq!(prefix_reuse_len(&cached[..100], 100, &cached[..100]), 99);
+        assert_eq!(prefix_reuse_len(&cached[..100], 100, &cached[..100], None), 99);
         assert_eq!(reuse(100, 31), 0);
-        assert_eq!(prefix_reuse_len(&[], 0, &cached), 0);
-        assert_eq!(prefix_reuse_len(&cached, 5000, &[]), 0);
+        assert_eq!(prefix_reuse_len(&[], 0, &cached, None), 0);
+        assert_eq!(prefix_reuse_len(&cached, 5000, &[], None), 0);
+
+        let exact = |high, shared| prefix_reuse_len(&cached[..3250], high, &diverging_at(shared), Some(3072));
+        assert_eq!(exact(4080, 1024), 1024);
+        assert_eq!(exact(4081, 1024), 0);
+        assert_eq!(exact(5104, 3200), 3072);
+        assert_eq!(exact(5105, 3200), 0);
+        // The raw match at 3000 has sufficient history; the rounded boundary at 2048 does not.
+        assert_eq!(exact(5000, 3000), 0);
+    }
+
+    #[test]
+    fn exact_reuse_replays_cold_prefill_geometry_for_the_same_conversation() {
+        let mut canonical_end = 0;
+        crate::record_canonical_muse_prefill(&mut canonical_end, &[(1, 0, 1024, true)]);
+        crate::record_canonical_muse_prefill(&mut canonical_end, &[(0, 0, 1016, false), (1, 0, 8, true)]);
+        assert_eq!(canonical_end, 0);
+        crate::record_canonical_muse_prefill(&mut canonical_end, &[(0, 1024, 1024, false)]);
+        assert_eq!(canonical_end, 0);
+
+        // First turn prefills 3250 IDs and generates 170 more. Decode is not a producer.
+        let first: Vec<u32> = (0..3420).collect();
+        let second: Vec<u32> = (0..3640).collect();
+        let plan = |start, end| crate::muse_prefill_ranges(start, end, 1024);
+        for rows in plan(0, 3250) {
+            crate::record_canonical_muse_prefill(&mut canonical_end, &[(0, rows.start, rows.len(), rows.end == 3250)]);
+        }
+        let reuse = |end, prompt: &[u32]| prefix_reuse_len(&first, 3420, prompt, end);
+        let exact = reuse(Some(canonical_end), &second);
+        let fast = reuse(None, &second);
+        assert_eq!((exact, fast), (3072, 3420));
+        assert_eq!(reuse(Some(canonical_end), &second[..3072]), 2048);
+        let cold: Vec<_> = plan(0, second.len()).map(|r| (r.start, &second[r])).collect();
+        let restored: Vec<_> = plan(0, exact).map(|r| (r.start, &first[r])).collect();
+        let warm: Vec<_> = restored.into_iter().chain(plan(exact, second.len()).map(|r| (r.start, &second[r]))).collect();
+        assert_eq!(warm, cold);
+        assert_ne!(plan(fast, second.len()).next(), Some(3072..3640));
     }
 
     #[test]

@@ -125,6 +125,7 @@ pub(crate) struct Config<'a> {
     pub topo: &'a str,
     pub use_dspark: bool,
     pub use_engram: bool,
+    pub exact_reuse: bool,
     pub n_gen: usize,
     pub tp_size: usize,
     pub rank: usize,
@@ -160,6 +161,7 @@ impl Config<'_> {
             topo: "switch",
             use_dspark: true,
             use_engram: true,
+            exact_reuse: false,
             n_gen: 128,
             tp_size: 1,
             rank: 0,
@@ -263,6 +265,8 @@ options! {
         |c, v| { c.n_gen = bounded(v, 1.., "expected a positive token count")?; Ok(()) }, "{}", |c| c.n_gen;
     &["--tp"], Some("N"), Serve.bit(), None, "Muse tensor-parallel size (1–4)",
         |c, v| { c.tp_size = bounded(v, 1..=4, "expected a size from 1 to 4")?; Ok(()) }, "{}", |c| c.tp_size;
+    &["--exact-reuse"], None, Serve.bit(), None, "Exact reuse for a single greedy Muse request: reuse only whole solo-prefilled 1024-token chunks. Other chunk sizes disable reuse; concurrent answers can differ",
+        |c, _| { c.exact_reuse = true; Ok(()) }, "{}", |c| if c.exact_reuse { "exact reuse" } else { "fast reuse" };
     &["--rank"], Some("N"), RANK, None, "Zero-based rank",
         |c, v| { c.rank = bounded(v, 0..c.mode.ranked(), "rank is outside this mode's rank count")?; Ok(()) }, "{}", |c| c.rank;
     &["--max-seq"], Some("N"), SEQ, None, "Maximum sequence length",
