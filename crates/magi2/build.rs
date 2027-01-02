@@ -65,5 +65,6 @@ fn main() {
     println!("cargo:rustc-link-lib=dylib=cublas");
     println!("cargo:rustc-link-lib=dylib=cublasLt");
     println!("cargo:rustc-link-lib=dylib=cudart");
+    println!("cargo:rustc-link-lib=dylib:+verbatim=libcuda.so.1");
     println!("cargo:rustc-link-lib=dylib=stdc++");
 }

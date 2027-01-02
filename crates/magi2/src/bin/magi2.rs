@@ -356,6 +356,7 @@ fn cmd_time_block(args: &[String]) -> Result<(), String> {
 mod check_ring;
 mod check_stage;
 mod ring_probe;
+mod cuda_wait;
 
 fn cmd_bench_ring(args: &[String]) -> Result<(), String> {
     let (rank, device_credits) = match args {
@@ -494,6 +495,8 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let workers: Vec<SocketAddr> = workers.iter().enumerate().map(|(i, addr)| {
         addr.parse().map_err(|_| format!("rank {} control endpoint must be an IP address and port", i + 1))
     }).collect::<Result<_, _>>()?;
+    // Set the policy before this rank connects the ring or creates a CUDA context.
+    cuda_wait::configure()?;
     let pack = deployment_pack(&pack, &manifest, rank, world)?;
     let listener = TcpListener::bind(bind_addr).map_err(|e| format!("rank {rank}: cannot bind configured endpoint: {e}"))?;
     println!("[rank {rank}/{world} {modes}] Connecting 4-Ring dual-rail 200 GbE RoCEv2...");

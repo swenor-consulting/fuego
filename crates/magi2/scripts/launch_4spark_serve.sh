@@ -16,6 +16,11 @@ fi
 : "${MAGI2_BIN:?set MAGI2_BIN}" "${PACK_DIR:?set PACK_DIR}" "${LOG_DIR:?set LOG_DIR}"
 : "${RING_FILE:?set RING_FILE}" "${MAX_ROWS:?set MAX_ROWS}"
 : "${LAUNCH_DIAGNOSTICS_FILE:?set LAUNCH_DIAGNOSTICS_FILE}"
+cuda_wait=${FUEGO_MAGI2_CUDA_WAIT-auto}
+case "$cuda_wait" in
+  auto|blocking) ;;
+  *) printf 'FUEGO_MAGI2_CUDA_WAIT must be auto or blocking.\n' >&2; exit 2 ;;
+esac
 # Same all-mode cap as the daemon: one tile below Sol's limit keeps routed
 # hidden element counts below INT_MAX.
 if [[ ! $MAX_ROWS =~ ^[0-9]{1,6}$ ]] || (( 10#$MAX_ROWS < 4 || 10#$MAX_ROWS > 131008 || 10#$MAX_ROWS % 4 != 0 )); then
@@ -71,6 +76,7 @@ for rank in 1 2 3 0; do
       printf 'mkdir -p -- %q\n' "$LOG_DIR"
       printf 'log=$(mktemp -- %q)\n' "${LOG_DIR}/rank${rank}.XXXXXXXX"
       printf 'export FUEGO_MAGI2_RING=%q\n' "$RING_FILE"
+      printf 'export FUEGO_MAGI2_CUDA_WAIT=%q\n' "$cuda_wait"
       printf 'nohup'
       printf ' %q' "${args[@]}"
       printf ' </dev/null >"$log" 2>&1 &\nprintf "%%s\\n" "$!"\n'

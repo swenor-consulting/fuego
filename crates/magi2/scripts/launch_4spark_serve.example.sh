@@ -14,3 +14,5 @@ MAX_ROWS=65472
 ATTN_MODE=exact
 PROJECTION_MODE=exact
 EXPERT_MODE=exact
+# auto leaves CUDA's default scheduling unchanged; blocking opts in on all four ranks.
+FUEGO_MAGI2_CUDA_WAIT=auto
