@@ -1,0 +1,54 @@
+# Scope follows committed Cargo path dependencies (including build, dev and target).
+# The gate pins the shipped program; profiles cannot select another crate or package.
+# Data may add, only code may take away.
+
+[tiers."1"]
+status = "ready"
+setup = "Muse Glimmer 1.5 30B NVFP4 + DFlash-2"
+profile = "muse1"
+health = { model = "muse-glimmer-1.5-30b-nvfp4", tp_size = 1, saguaro = false }
+decode_mode = "tp1-dflash2"
+
+[tiers."2"]
+status = "ready"
+setup = "Muse Glimmer 1.5 30B NVFP4 + DFlash-2"
+profile = "muse2"
+health = { model = "muse-glimmer-1.5-30b-nvfp4", tp_size = 2, saguaro = false }
+decode_mode = "tp2-dflash2"
+# Muse has one dual-rail path; its server does not report topology.
+
+[tiers."4"]
+status = "ready"
+setup = "DeepSeek V4.1 Flash 1214 + DSpark (switch)"
+profile = "deep4-switch"
+health = { model = "deepseek-v4.1-flash", tp_size = 4, topology = "switch", engram = true, weights_checkpoint = { release = "DeepSeek-V4.1-Flash-1214", index_sha256 = "defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e", attested_commit = "1589ebaad349c28fa53ee02584ff0b48c1728522" } }
+decode_mode = "ds1214-tp4-switch-dspark"
+# DeepSeek does not report Saguaro: it has no such path.
+
+[tiers."8"]
+status = "open"
+
+# Auxiliary entries register definitions, not proof that the setups run.
+# Accompanying behavior changes still need Spark evidence; promotion needs both receipts.
+# The Muse TP4 server has a single switch path; report topology before adding a choice.
+[auxiliary_profiles.muse4]
+setup = "Muse Glimmer 1.5 30B NVFP4 + DFlash-2"
+health = { model = "muse-glimmer-1.5-30b-nvfp4", tp_size = 4, saguaro = false }
+decode_mode = "tp4-dflash2"
+
+[auxiliary_profiles.deep4-ring]
+setup = "DeepSeek V4.1 Flash 1214 + DSpark (ring)"
+health = { model = "deepseek-v4.1-flash", tp_size = 4, topology = "ring", engram = true, weights_checkpoint = { release = "DeepSeek-V4.1-Flash-1214", index_sha256 = "defec104573adef334cdd62afa003f4b939dbfdd5b027c1b429b040a6972e05e", attested_commit = "1589ebaad349c28fa53ee02584ff0b48c1728522" } }
+decode_mode = "ds1214-tp4-ring-dspark"
+
+[crate_proofs.h3]
+crate = "crates/h3"
+proof = ".github/spark-proofs/h3.md"
+
+[crate_proofs.drama3]
+crate = "crates/drama3"
+proof = ".github/spark-proofs/drama3.md"
+
+[crate_proofs.magi2]
+crate = "crates/magi2"
+proof = ".github/spark-proofs/magi2.md"

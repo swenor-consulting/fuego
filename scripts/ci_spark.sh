@@ -14,13 +14,15 @@
 #
 # Usage:
 #   ./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile muse1 --speed-file /tmp/fuego_speed.json
-#   ./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile deep4-switch --speed-file /tmp/fuego_speed.json --sparkmodelbench
+#   ./scripts/ci_spark.sh --url http://127.0.0.1:18080 --profile deep4-switch --speed-file /tmp/fuego_speed.json \
+#       --sparkmodelbench --smb-dir /path/to/approved/sparkmodelbench --smb-metadata /path/to/metadata.json
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 URL=""
 PROFILE=""
 SPEED_FILE=""
+SPEED_OPTIONS=()
 BASE_REF="origin/main"
 MAX_DROP_PCT="2.0"
 ALLOW_DIRTY=0
@@ -40,6 +42,7 @@ while [[ $# -gt 0 ]]; do
         --profile) PROFILE="$2"; shift 2 ;;
         --base) BASE_REF="$2"; shift 2 ;;
         --speed-file) SPEED_FILE="$2"; shift 2 ;;
+        --identical-programs-verified) SPEED_OPTIONS=(--identical-programs-verified); shift ;;
         --max-drop-pct) MAX_DROP_PCT="$2"; shift 2 ;;
         --allow-dirty) ALLOW_DIRTY=1; shift ;;
         --skip-cargo) RUN_CARGO=0; shift ;;
@@ -55,11 +58,99 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ "$RUN_SMB" -eq 1 && -z "$URL" ]]; then
-    echo "ERROR: --sparkmodelbench requires --url http://<host>:<port>" >&2
-    exit 2
+WORK="$(mktemp -d)"
+trap 'rm -rf -- "$WORK"' EXIT
+
+smb_git() {
+    GIT_ALLOW_PROTOCOL=file GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git --no-replace-objects "$@"
+}
+
+smb_clone() {
+    local source="$1" dest="$2" commit="$3"
+    if [[ "$(smb_git -C "$source" rev-parse --show-toplevel 2>/dev/null)" != "$source" ]] \
+        || ! smb_git clone --quiet --no-checkout --no-local --no-recurse-submodules --template= -- "$source" "$dest" \
+        || ! smb_git -C "$dest" -c core.hooksPath=/dev/null checkout --quiet --detach "$commit"; then
+        echo "ERROR: can't stage SparkModelBench checkout $source at $commit; prepare the pinned checkout locally" >&2
+        exit 2
+    fi
+}
+
+if [[ "$RUN_SMB" -eq 1 ]]; then
+    python3 -I - "$SMB_METADATA" <<'PY' || exit 2
+import json
+import sys
+from pathlib import Path
+
+required = ("hardware", "topology", "model", "model_revision", "quantisation",
+            "kv_cache_dtype", "serving_engine", "context_limit", "competing_traffic")
+
+def refuse(reason):
+    sys.exit(f"ERROR: {reason}. Required JSON fields: {', '.join(required)}")
+
+if not sys.argv[1]:
+    refuse("--sparkmodelbench requires --smb-metadata FILE")
+path = Path(sys.argv[1])
+if not path.is_file():
+    refuse("--smb-metadata must name an existing file")
+try:
+    metadata = json.loads(path.read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    refuse("--smb-metadata must be readable, valid JSON")
+if not isinstance(metadata, dict):
+    refuse("--smb-metadata must contain a JSON object")
+if missing := [key for key in required if key not in metadata]:
+    refuse(f"--smb-metadata is missing: {', '.join(missing)}")
+PY
+    if [[ -z "$URL" ]]; then
+        echo "ERROR: --sparkmodelbench requires --url http://<host>:<port>" >&2
+        exit 2
+    fi
+    SMB_METADATA="$(realpath -e -- "$SMB_METADATA")" || exit 2
+    if ! SMB_ROOT="$(realpath -e -- "$SMB_DIR")" \
+        || [[ "$(smb_git -C "$SMB_ROOT" rev-parse --show-toplevel 2>/dev/null)" != "$SMB_ROOT" ]] \
+        || ! SMB_COMMIT="$(smb_git -C "$SMB_ROOT" rev-parse --verify 'HEAD^{commit}')"; then
+        echo "ERROR: --smb-dir must be an existing SparkModelBench checkout with run.py" >&2
+        exit 2
+    fi
+    SMB_DIR="$SMB_ROOT"
+    SMB_DEST="$(realpath -m -- "$SMB_OUT")" || exit 2
+    if [[ -z "$SMB_OUT" || "$SMB_DIR/" == "${SMB_DEST%/}/"* || "$SMB_DEST/" == "$SMB_DIR/"* ||
+          "$REPO/" == "${SMB_DEST%/}/"* ||
+          "$SMB_METADATA" == "${SMB_DEST%/}/"* || "$SMB_METADATA" == "$SMB_DEST" ]]; then
+        echo "ERROR: --smb-out must not overwrite either checkout or the metadata" >&2
+        exit 2
+    fi
+    if [[ -e "$SMB_OUT" || -L "$SMB_OUT" ]]; then
+        echo "ERROR: --smb-out must be a new path (does not exist)" >&2
+        exit 2
+    fi
+    SMB_OUT="$SMB_DEST"
+    SMB_WORK="$(realpath -e -- "$WORK")"
+    if [[ "$SMB_WORK/" == "$SMB_DIR/"* || "$SMB_WORK/" == "$REPO/"* ]]; then
+        echo "ERROR: TMPDIR must be outside both checkouts" >&2
+        exit 2
+    fi
+    SMB_CLONE="$SMB_WORK/sparkmodelbench"
+    smb_clone "$SMB_DIR" "$SMB_CLONE" "$SMB_COMMIT"
+    if [[ ! -f "$SMB_CLONE/run.py" || -L "$SMB_CLONE/run.py" ]]; then
+        echo "ERROR: committed SparkModelBench run.py is missing or not a regular file" >&2
+        exit 2
+    fi
+    smb_git -C "$SMB_CLONE" ls-tree -rz HEAD > "$WORK/smb-tree" || exit 2
+    while IFS= read -r -d '' entry; do
+        [[ "$entry" == "160000 commit "* ]] || continue
+        path="${entry#*$'\t'}"
+        pin="${entry%%$'\t'*}"
+        smb_clone "$SMB_DIR/$path" "$SMB_CLONE/$path" "${pin##* }"
+    done < "$WORK/smb-tree"
+    SMB_COMMIT="$(smb_git -C "$SMB_CLONE" rev-parse --verify HEAD)" || exit 2
+    echo "SparkModelBench checkout: $SMB_COMMIT"
 fi
 
+if [[ "${#SPEED_OPTIONS[@]}" -ne 0 && ( "$RUN_REGRESSION" -eq 0 || -z "$URL" || -z "$SPEED_FILE" ) ]]; then
+    echo "ERROR: --identical-programs-verified requires the live speed check (--url and --speed-file)" >&2
+    exit 2
+fi
 if [[ -n "$SPEED_FILE" && ! -f "$SPEED_FILE" ]]; then
     echo "ERROR: --speed-file $SPEED_FILE not found; measure it with scripts/spark_speed.py" >&2
     exit 2
@@ -80,19 +171,45 @@ if [[ "$GIT_DIRTY" -ne 0 && "$ALLOW_DIRTY" -eq 0 ]]; then
     exit 2
 fi
 
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
 GATES="$WORK/gates.tsv"
 : > "$GATES"
 # record GATE passed|failed DETAIL: a gate without a record counts as not run.
 record() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$GATES"; }
 
 echo "=== [CI Gate 0: Diff Scope & Required Cross-Model Proofs] ==="
-SCOPE_JSON="$(python3 scripts/ci_gate.py scope --base "$BASE_REF")"
+if ! BASE_COMMIT="$(git --no-replace-objects rev-parse --verify --end-of-options "${BASE_REF}^{commit}")"; then
+    echo "base ref '$BASE_REF' not found" >&2
+    exit 2
+fi
+BASE_POLICY="$(git --no-replace-objects ls-tree --full-tree "$BASE_COMMIT" -- spark-tiers.toml)" || exit 2
+SCOPE_GATE="scripts/ci_gate.py"
+if [[ -n "$BASE_POLICY" ]]; then
+    SCOPE_GATE="$WORK/ci_gate.py"
+    if ! git --no-replace-objects show "${BASE_COMMIT}:scripts/ci_gate.py" > "$SCOPE_GATE"; then
+        echo "cannot extract the trusted scope gate at $BASE_COMMIT" >&2
+        exit 2
+    fi
+else
+    SHALLOW="$(git --no-replace-objects rev-parse --is-shallow-repository)" || exit 2
+    POLICY_HISTORY="$(git --no-replace-objects rev-list -1 --full-history "$BASE_COMMIT" -- spark-tiers.toml)" || exit 2
+    if [[ "$SHALLOW" != false || -n "$POLICY_HISTORY" ]]; then
+        echo "spark-tiers.toml missing on the trusted base after installation, or its history is incomplete" >&2
+        exit 2
+    fi
+fi
+SCOPE_JSON="$(python3 -I "$SCOPE_GATE" scope --base "$BASE_COMMIT")" || exit 2
+if [[ -z "$BASE_POLICY" ]]; then
+    # Output check only; maintainers independently check the fixed profiles, definitions and legacy requirements.
+    if ! python3 -I -c 'import json, sys; sys.exit(json.load(sys.stdin)["required_profiles"] != ["muse1", "muse2", "deep4-switch"])' <<< "$SCOPE_JSON"; then
+        echo "first installation requires exactly muse1, muse2, deep4-switch" >&2
+        exit 2
+    fi
+fi
 echo "Scope: $SCOPE_JSON"
-PREFLIGHT=(--scope "$SCOPE_JSON" --url "$URL" --profile "$PROFILE" --max-drop-pct "$MAX_DROP_PCT")
+PREFLIGHT=(--scope "$SCOPE_JSON" --url "$URL" --profile "$PROFILE" --max-drop-pct "$MAX_DROP_PCT" --server-out "$WORK/server.json")
 if [[ "$RUN_REGRESSION" -eq 0 ]]; then PREFLIGHT+=(--skip-regression); fi
-MODEL_ID="$(python3 scripts/ci_gate.py preflight "${PREFLIGHT[@]}")"
+LIVE_PROFILE="$(python3 scripts/ci_gate.py preflight "${PREFLIGHT[@]}")"
+IFS=$'\t' read -r MODEL_ID EXPECTED_MODE <<< "$LIVE_PROFILE"
 rm -f "$PROOF_OUT"
 
 echo "=== [CI Gate 1: Unit Tests & Registry Validation] ==="
@@ -130,13 +247,15 @@ if [[ -n "$URL" ]]; then
 
     if [[ "$RUN_REGRESSION" -eq 1 ]]; then
         echo "=== [CI Gate 3: Long Solo Parity, Concurrent Quality & Decode Speed] ==="
-        if ! python3 scripts/spark_parity.py --url "$URL" --model "$MODEL_ID" > "$WORK/regression.tsv"; then
+        if ! python3 scripts/spark_parity.py --url "$URL" --model "$MODEL_ID" \
+            --expected-mode "$EXPECTED_MODE" > "$WORK/regression.tsv"; then
             grep -q $'^parity\tfailed\t' "$WORK/regression.tsv" || record parity failed "check stopped with an error, see log"
         fi
         if [[ -z "$SPEED_FILE" ]]; then
             echo "WARN: no --speed-file; the speed of this build is not proven." >&2
         elif ! python3 scripts/spark_speed.py compare --file "$SPEED_FILE" --max-drop-pct "$MAX_DROP_PCT" \
-            --scope "$SCOPE_JSON" --commit "$GIT_SHA" --profile "$PROFILE" >> "$WORK/regression.tsv"; then
+            --scope "$SCOPE_JSON" --commit "$GIT_SHA" --profile "$PROFILE" --server-file "$WORK/server.json" \
+            "${SPEED_OPTIONS[@]}" >> "$WORK/regression.tsv"; then
             record speed failed "check stopped with an error, see log"
         fi
         tee -a "$GATES" < "$WORK/regression.tsv"
@@ -145,41 +264,32 @@ fi
 
 if [[ "$RUN_SMB" -eq 1 ]]; then
     echo "=== [CI Gate 4: SparkModelBench Protocol 4 ($SMB_LANES)] ==="
-    if [[ ! -d "$SMB_DIR/.git" ]]; then
-        git clone --depth 1 --recurse-submodules https://github.com/Enntity/sparkmodelbench.git "$SMB_DIR" || true
-    else
-        git -C "$SMB_DIR" pull --ff-only || true
-        git -C "$SMB_DIR" submodule update --init --recursive || true
-    fi
-    if [[ -z "$SMB_METADATA" ]]; then
-        SMB_METADATA="/tmp/fuego_smb_meta.json"
-        cat > "$SMB_METADATA" <<META
-{
-  "name": "NVIDIA DGX Spark (Fuego CI)",
-  "hardware": "NVIDIA DGX Spark (GB10, 128 GB unified)",
-  "engine": "Fuego ${GIT_SHA:0:7}"
-}
-META
-    fi
-    rm -rf "$SMB_OUT"
     # shellcheck disable=SC2086
-    if python3 "$SMB_DIR/run.py" \
+    if (cd "$SMB_CLONE" && python3 -E -B "$SMB_CLONE/run.py" \
         --base-url "$URL" \
         --model "$MODEL_ID" \
         --metadata "$SMB_METADATA" \
         --lanes $SMB_LANES \
         --effort "$SMB_EFFORT" \
-        --out "$SMB_OUT"; then
-        record sparkmodelbench passed "runner completed: $SMB_LANES"
+        --out "$SMB_OUT"); then
+        record sparkmodelbench passed "runner completed: $SMB_LANES; commit $SMB_COMMIT"
         if [[ " $SMB_LANES " == *" needles "* ]]; then
             record needles measured "no base comparison or quality threshold"
         fi
         echo "SparkModelBench run saved to $SMB_OUT"
     else
-        record sparkmodelbench failed "$SMB_LANES"
+        record sparkmodelbench failed "$SMB_LANES; commit $SMB_COMMIT"
     fi
 fi
 
-python3 scripts/ci_gate.py report --out "$PROOF_OUT" --gates "$GATES" --scope "$SCOPE_JSON" \
+if [[ -n "$URL" ]]; then
+    if IDENTITY_DETAIL="$(python3 scripts/ci_gate.py preflight "${PREFLIGHT[@]}" --recheck 2>&1)"; then
+        record identity passed "live /health unchanged"
+    else
+        record identity failed "$IDENTITY_DETAIL"
+    fi
+fi
+
+python3 scripts/ci_gate.py report --out "$PROOF_OUT" --gates "$GATES" --scope "$SCOPE_JSON" --server-file "$WORK/server.json" \
     --commit "$GIT_SHA" --dirty "$GIT_DIRTY" --arch "$ARCH" --gpu "$GPU_INFO" --cuda "$NVCC_VER" \
     --timestamp "$TIMESTAMP_UTC" --model "$MODEL_ID" --profile "$PROFILE" --max-drop-pct "$MAX_DROP_PCT"
