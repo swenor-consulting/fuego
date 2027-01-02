@@ -413,8 +413,13 @@ impl Magi2Engine {
         modes: ExecutionModes,
     ) -> Result<Self, String> {
         validate_row_count(max_total_rows, weights.plan.world_size, "max_rows")?;
-        if modes.experts == ExpertTier::Exact && weights.layers.iter().any(|l| is_moe_layer(l.layer_idx)) {
-            check(unsafe { magi2_snap1_init_experts() }, "opt in to W4A16 shared memory")?;
+        if modes.experts == ExpertTier::Exact
+            && weights.layers.iter().any(|l| is_moe_layer(l.layer_idx))
+        {
+            check(
+                unsafe { magi2_snap1_init_experts() },
+                "initialize W4A16 shared memory and require two resident blocks per SM",
+            )?;
         }
         let ws = EngineWorkspace::alloc(max_total_rows, weights.plan, modes.experts)?;
         Ok(Self {
@@ -483,25 +488,29 @@ impl Magi2Engine {
                 );
             }
             if kernel == ProjectionKernel::Fp8 {
-                return check(
-                    unsafe {
-                        magi2_fp8_w4_gemm_nt(
-                            x_ptr,
-                            w_ptr,
-                            s_ptr,
-                            self.ws.w_unpack_bf16.ptr,
-                            self.ws.moe_head_f32.ptr.cast(),
-                            self.ws.x_wide_slab_f32.ptr,
-                            y_ptr,
-                            r_cnt as i32,
-                            out_per_mod as i32,
-                            k as i32,
-                            if accum { 1 } else { 0 },
-                            ptr::null_mut(),
-                        )
-                    },
-                    "cublasLt fp8 w4 gemm",
-                );
+                let rc = unsafe {
+                    magi2_fp8_w4_gemm_nt(
+                        x_ptr,
+                        w_ptr,
+                        s_ptr,
+                        self.ws.w_unpack_bf16.ptr,
+                        self.ws.moe_head_f32.ptr.cast(),
+                        self.ws.x_wide_slab_f32.ptr,
+                        y_ptr,
+                        r_cnt as i32,
+                        out_per_mod as i32,
+                        k as i32,
+                        if accum { 1 } else { 0 },
+                        ptr::null_mut(),
+                    )
+                };
+                if rc > 0 {
+                    return Err(cuda_alloc_error(
+                        format_args!("cudaMalloc(cuBLASLt FP8 workspace)"),
+                        rc,
+                    ));
+                }
+                return check(rc, "cublasLt fp8 w4 gemm");
             }
             check(
                 unsafe {

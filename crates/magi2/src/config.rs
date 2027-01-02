@@ -6,10 +6,12 @@ pub const NUM_STREAMS: usize = 4;
 pub const WIDE_HIDDEN: usize = HIDDEN_SIZE * NUM_STREAMS; // 24576
 // mHC mix/post put the local row count in CUDA grid Y.
 pub const MAX_SINGLE_RANK_ROWS: usize = 65_535;
-// Sol's CUDA score array and mean buffers hold 2048 tiles of 64 valid rows.
+// Both CUDA Sol attention tile dimensions are 64 rows.
+pub(crate) const SOL_TILE_ROWS: usize = 64;
+// Sol's CUDA score array and mean buffers hold 2048 tiles of valid rows.
 pub const SOL_MAX_BLOCKS: usize = 2048;
 // One tile below Sol's limit keeps 8 * MAX_RING_ROWS * 2048 below i32::MAX.
-pub const MAX_RING_ROWS: usize = (SOL_MAX_BLOCKS - 1) * 64;
+pub const MAX_RING_ROWS: usize = (SOL_MAX_BLOCKS - 1) * SOL_TILE_ROWS;
 pub const HEAD_DIM: usize = 128;
 pub const NUM_HEADS_Q: usize = 64;
 pub const NUM_HEADS_KV: usize = 8;

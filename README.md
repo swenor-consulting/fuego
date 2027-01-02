@@ -19,22 +19,22 @@ Power users can still override flags, swap thinking levels, or dig into raw late
 
 Live Quality Score (FIRE) and Speed Score comparisons against frontier cloud models are published at [enfuego.dev](https://enfuego.dev).
 
-Fuego recommends one model per measured Spark count. Thinking is a per-request choice within that model, not a separate recommendation.
+The [Spark tier file](spark-tiers.toml) defines one recommendation per measured Spark count. Thinking is a per-request choice within that model, not a separate recommendation.
 
-| Cluster | Recommended Setup | FIRE quality (correct out of 240) | One user (tok/s, Thinking Off) |
-| --- | --- | --- | ---: |
-| **1 Spark** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP1) | 158/240 off; 188/240 with medium thinking | 45.38 |
-| **2 Sparks** | `Muse-Glimmer-1.5-30B-NVFP4` + DFlash-2 (TP2, dual-rail 200GbE RoCEv2) | 157/240 off | 61.52 |
-| **4 Sparks** | `DeepSeek-V4.1-Flash-1214` + DSpark (TP4, on a switch) | 185/240 off; 198/240 on | 89.99 |
-| **8 Sparks** | Open until measured | — | — |
+| Sparks | Recommended setup | Crate | Profile | Status | FIRE quality (correct out of 240) | One user (tok/s, Thinking Off) |
+| --- | --- | --- | --- | --- | --- | ---: |
+| 1 | Muse Glimmer 1.5 30B NVFP4 + DFlash-2 | `crates/engine` | `muse1` | ready | 158/240 off; 188/240 with medium thinking | 45.38 |
+| 2 | Muse Glimmer 1.5 30B NVFP4 + DFlash-2 | `crates/engine` | `muse2` | ready | 157/240 off | 61.52 |
+| 4 | DeepSeek V4.1 Flash 1214 + DSpark (switch) | `crates/engine` | `deep4-switch` | ready | 185/240 off; 198/240 on | 89.99 |
+| 8 | — | — | — | open | — | — |
 
 The measured setups used context limits of 36,864 tokens with Thinking Off for Muse on one and two Sparks and 49,152 with medium thinking on one Spark. On four Sparks, DeepSeek used 40,960 with Thinking Off and 69,632 with Thinking On.
 
 For one user with DeepSeek Thinking On, the first visible text took about 30 s in new conversations: the medians of three trials each at 1K, 8K and 32K were 30.2, 28.5 and 34.5 s, versus 0.43, 2.09 and 8.96 s with Thinking Off. Individual waits varied widely, and follow-ups took longer with Thinking On; mean FIRE solve time was 6.71 s off and 44.38 s on.
 
-One-user speed is the mean across the five decode workloads in the [results registry](bench/results/v1.json). To replace a recommendation, measure the candidate's quality and speed on that Spark count using the [published protocols](bench/TESTING_PROTOCOL.md), publish its own proof, and change only that tier's entry.
+One-user speed is the mean across the five decode workloads in the [results registry](bench/results/v1.json). To replace a recommendation, measure the candidate's quality and speed on that Spark count using the [published protocols](bench/TESTING_PROTOCOL.md) and follow the [two-pull-request tier procedure](CONTRIBUTING.md#4-spark-hardware--sparkmodelbench-ci-gate).
 
-On four Sparks, we recommend DeepSeek 1214 for its higher quality than Muse (164/240 off on 2026-12-26) at similar one-user speed (88.01 tok/s for Muse). For many requests at once with Thinking Off, Muse was faster at four simultaneous requests (161.02 tok/s in aggregate versus 117.63 for DeepSeek 1214 on the switch) and reached 340.11 tok/s at 16; the 1214 runs stopped at four, and the older 1017 runs above four used different weights. Muse TP4 still works but is no longer recommended or retested; its dated results remain in the registry.
+In the historical four-Spark comparison, DeepSeek 1214 scored higher on FIRE than Muse (164/240 off on 2026-12-26) at similar one-user speed (88.01 tok/s for Muse). In the Thinking Off **128-token probe**, Muse reached 161.02 tok/s in aggregate at four concurrent requests versus 117.63 for DeepSeek 1214 on the switch, and reached 340.11 tok/s at 16. The 1214 probe stopped at four; the older 1017 runs above four used different weights. Muse TP4 results remain in the registry.
 
 ## Quick Start
 
