@@ -54,7 +54,18 @@ static constexpr int W4_BN = 128;
 static constexpr int W4_BK = 64;
 static constexpr int W4_SA_STRIDE = W4_BK + 8;       // 72 bf16 = 144 bytes (16B aligned)
 static constexpr int W4_SB_STRIDE = (W4_BK / 2) + 16; // 48 int8 = 48 bytes (16B aligned)
-static constexpr int W4_H_SHARED_BYTES = W4_BM * 256 * sizeof(bf16);
+static constexpr int W4_THREADS = 256;
+static constexpr int W4_MIN_ACTIVE_BLOCKS = 2;
+static constexpr int W4_A_BYTES = W4_BM * W4_SA_STRIDE * sizeof(bf16);
+static constexpr int W4_B_BYTES = W4_BN * W4_SB_STRIDE;
+static constexpr int W4_STAGE_BYTES = W4_A_BYTES + 2 * W4_B_BYTES;
+static constexpr int W4_H_HALF_BYTES = W4_BM * W4_BN * sizeof(bf16);
+static constexpr int W4_ROT_OFFSET = W4_STAGE_BYTES + W4_H_HALF_BYTES;
+static constexpr int W4_SHARED_BYTES = W4_ROT_OFFSET + 4 * (2 * W4_BN) * sizeof(float);
+static_assert(W4_A_BYTES % 16 == 0 && W4_B_BYTES % 16 == 0);
+static_assert(W4_SA_STRIDE * sizeof(bf16) % 16 == 0 && W4_SB_STRIDE % 16 == 0);
+static_assert(W4_H_HALF_BYTES <= W4_STAGE_BYTES); // Half 1 aliases only the retired stage.
+static_assert(W4_STAGE_BYTES % alignof(bf16) == 0 && W4_ROT_OFFSET % alignof(float) == 0);
 
 __device__ __forceinline__ void cp_async_16b_w4(void* smem_ptr, const void* gmem_ptr, bool pred) {
     uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
@@ -82,7 +93,7 @@ struct MoeTileDesc {
 //         ConvRot-256 in shared memory, and writes h_rot_sorted [total_routed, D]!
 //     Each MoeTileDesc has `n_base` in {0, 256, 512, ..., D-256} (D = 2048 -> 8 tiles/m-block).
 // ---------------------------------------------------------------------------
-__global__ void __launch_bounds__(256) moe_grouped_gate_up_swiglu_rot_w4a16_kernel(
+__global__ void __launch_bounds__(W4_THREADS) moe_grouped_gate_up_swiglu_rot_w4a16_kernel(
     const bf16* __restrict__ X_sorted,     // [total_routed, K=512]
     const int8_t* __restrict__ W_bank,     // [lE, 2*D, K/2] (gate=[0..D), up=[D..2*D))
     const float* __restrict__ Scales_bank, // [lE, 2*D]
@@ -111,12 +122,12 @@ __global__ void __launch_bounds__(256) moe_grouped_gate_up_swiglu_rot_w4a16_kern
     const int8_t* W_e = W_bank + size_t(td.expert_idx) * w_stride;
     const float* S_e = Scales_bank + size_t(td.expert_idx) * s_stride;
 
-    // Keep snap1's staging and epilogue layouts, but opt in to dynamic memory
-    // for the 32 KiB epilogue so static shared storage stays below 48 KiB.
-    __shared__ bf16 sA[2][W4_BM * W4_SA_STRIDE];
-    __shared__ int8_t sB[2][W4_BN * W4_SB_STRIDE];
-    extern __shared__ uint4 sH_storage[];
-    bf16* sH = reinterpret_cast<bf16*>(sH_storage);
+    extern __shared__ uint4 shared_storage[];
+    auto* workspace = reinterpret_cast<unsigned char*>(shared_storage);
+    auto* sA = reinterpret_cast<bf16*>(workspace);
+    auto* sB = reinterpret_cast<int8_t (*)[W4_B_BYTES]>(workspace + W4_A_BYTES);
+    bf16* h_first = reinterpret_cast<bf16*>(workspace + W4_STAGE_BYTES);
+    bf16* h_second = reinterpret_cast<bf16*>(workspace);
 
     int num_stages = K / W4_BK;
 
@@ -145,7 +156,7 @@ __global__ void __launch_bounds__(256) moe_grouped_gate_up_swiglu_rot_w4a16_kern
                 int rk = (idx & 7) << 3;
                 int gm = td.m_local + rm;
                 cp_async_16b_w4(
-                    &sA[0][rm * W4_SA_STRIDE + rk],
+                    &sA[rm * W4_SA_STRIDE + rk],
                     X_e + size_t(gm) * K + k0 + rk,
                     gm < td.row_count
                 );
@@ -178,7 +189,7 @@ __global__ void __launch_bounds__(256) moe_grouped_gate_up_swiglu_rot_w4a16_kern
                     int r_ld = wm + im * 16 + (lane & 15);
                     int c_ld = kk + ((lane >> 4) * 8);
                     uint32_t sa_addr = static_cast<uint32_t>(
-                        __cvta_generic_to_shared(&sA[0][r_ld * W4_SA_STRIDE + c_ld])
+                        __cvta_generic_to_shared(&sA[r_ld * W4_SA_STRIDE + c_ld])
                     );
                     asm volatile(
                         "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
@@ -218,15 +229,19 @@ __global__ void __launch_bounds__(256) moe_grouped_gate_up_swiglu_rot_w4a16_kern
             __syncthreads();
         }
 
-        // Apply gate/up per-channel scales + exact SwiGLU7 in registers -> store BF16 into sH[64 x 256]!
+        // All threads have finished reading the stage. Only the final half
+        // stores over it; the first half must survive the second half's MMA.
+        bf16* sH = half == 0 ? h_first : h_second;
+        // Apply gate/up scales and exact SwiGLU7, storing one BF16 half.
         #pragma unroll
         for (int in = 0; in < 4; ++in) {
-            int c0_loc = half * 128 + wn + in * 8 + 2 * tig;
-            int c1_loc = c0_loc + 1;
-            float sg0 = S_e[td.n_base + c0_loc];
-            float sg1 = S_e[td.n_base + c1_loc];
-            float su0 = S_e[D + td.n_base + c0_loc];
-            float su1 = S_e[D + td.n_base + c1_loc];
+            int c0 = wn + in * 8 + 2 * tig;
+            int c1 = c0 + 1;
+            int scale_base = td.n_base + half * W4_BN;
+            float sg0 = S_e[scale_base + c0];
+            float sg1 = S_e[scale_base + c1];
+            float su0 = S_e[D + scale_base + c0];
+            float su1 = S_e[D + scale_base + c1];
             #pragma unroll
             for (int im = 0; im < 2; ++im) {
                 int r0 = wm + im * 16 + gid;
@@ -236,23 +251,22 @@ __global__ void __launch_bounds__(256) moe_grouped_gate_up_swiglu_rot_w4a16_kern
                 float u00 = __bfloat162float(__float2bfloat16(acc_u[im][in][0] * su0));
                 float g01 = __bfloat162float(__float2bfloat16(acc_g[im][in][1] * sg1));
                 float u01 = __bfloat162float(__float2bfloat16(acc_u[im][in][1] * su1));
-                sH[r0 * 256 + c0_loc] = __float2bfloat16(swiglu7_scalar(g00, u00));
-                sH[r0 * 256 + c1_loc] = __float2bfloat16(swiglu7_scalar(g01, u01));
+                sH[r0 * W4_BN + c0] = __float2bfloat16(swiglu7_scalar(g00, u00));
+                sH[r0 * W4_BN + c1] = __float2bfloat16(swiglu7_scalar(g01, u01));
 
                 float g10 = __bfloat162float(__float2bfloat16(acc_g[im][in][2] * sg0));
                 float u10 = __bfloat162float(__float2bfloat16(acc_u[im][in][2] * su0));
                 float g11 = __bfloat162float(__float2bfloat16(acc_g[im][in][3] * sg1));
                 float u11 = __bfloat162float(__float2bfloat16(acc_u[im][in][3] * su1));
-                sH[r1 * 256 + c0_loc] = __float2bfloat16(swiglu7_scalar(g10, u10));
-                sH[r1 * 256 + c1_loc] = __float2bfloat16(swiglu7_scalar(g11, u11));
+                sH[r1 * W4_BN + c0] = __float2bfloat16(swiglu7_scalar(g10, u10));
+                sH[r1 * W4_BN + c1] = __float2bfloat16(swiglu7_scalar(g11, u11));
             }
         }
         __syncthreads();
     }
 
-    // Now run exact Radix-4 ConvRot-256 on all 64 rows in sH[64 x 256] using 4 rows at a time (256 threads = 4 x 64)!
-    // Reuse sA[0] (9.2 KB) + sA[1] (9.2 KB) = 18.4 KB as float sRot[4][256] (4 KB)!
-    float* sRot_base = reinterpret_cast<float*>(sA[0]); // 4 * 256 floats = 4 KB!
+    // Rotate four rows at a time in scratch disjoint from both live H halves.
+    auto* sRot_base = reinterpret_cast<float*>(workspace + W4_ROT_OFFSET);
     int sub = tid >> 6;     // 0..3 (which row of the 4-row batch)
     int stid = tid & 63;    // 0..63
     float* my_row = sRot_base + sub * 256;
@@ -261,7 +275,9 @@ __global__ void __launch_bounds__(256) moe_grouped_gate_up_swiglu_rot_w4a16_kern
         int r_loc = r_base + sub;
         int gm = td.m_local + r_loc;
         if (gm < td.row_count) {
-            const bf16* src = &sH[r_loc * 256 + stid * 4];
+            int col = stid * 4;
+            const bf16* h_half = col < W4_BN ? h_first : h_second;
+            const bf16* src = h_half + r_loc * W4_BN + col % W4_BN;
             my_row[stid * 4 + 0] = __bfloat162float(src[0]);
             my_row[stid * 4 + 1] = __bfloat162float(src[1]);
             my_row[stid * 4 + 2] = __bfloat162float(src[2]);
@@ -373,11 +389,16 @@ int magi2_snap1_convrot256_bf16(const void* src, void* dst, int rows, int cols, 
 }
 
 int magi2_snap1_init_experts() {
-    return cudaFuncSetAttribute(
-        magi2::snap1::moe_grouped_gate_up_swiglu_rot_w4a16_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        magi2::snap1::W4_H_SHARED_BYTES
-    );
+    using namespace magi2::snap1;
+    auto status = cudaFuncSetAttribute(
+        moe_grouped_gate_up_swiglu_rot_w4a16_kernel,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, W4_SHARED_BYTES);
+    if (status != cudaSuccess) return status;
+    int active_blocks;
+    status = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &active_blocks, moe_grouped_gate_up_swiglu_rot_w4a16_kernel, W4_THREADS, W4_SHARED_BYTES);
+    if (status != cudaSuccess) return status;
+    return active_blocks >= W4_MIN_ACTIVE_BLOCKS ? cudaSuccess : cudaErrorLaunchOutOfResources;
 }
 
 int magi2_snap1_moe_grouped_gate_up_swiglu_rot_w4a16(
@@ -387,7 +408,7 @@ int magi2_snap1_moe_grouped_gate_up_swiglu_rot_w4a16(
     if (num_tiles == 0) return 0;
     if ((D % 256) != 0 || (K % 64) != 0) return -1;
     magi2::snap1::moe_grouped_gate_up_swiglu_rot_w4a16_kernel<<<
-        num_tiles, 256, magi2::snap1::W4_H_SHARED_BYTES, stream
+        num_tiles, magi2::snap1::W4_THREADS, magi2::snap1::W4_SHARED_BYTES, stream
     >>>(
         static_cast<const magi2::bf16*>(X_sorted),
         static_cast<const int8_t*>(W_bank),
