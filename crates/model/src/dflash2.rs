@@ -257,6 +257,12 @@ impl DFlash2Runner {
         self.residency[seq_slot].truncate(end);
     }
 
+    /// Absolute positions of the contiguous context rows that are still projected.
+    pub fn context_rows(&self, seq_slot: usize) -> std::ops::Range<usize> {
+        let rows = &self.residency[seq_slot];
+        rows.start..rows.end
+    }
+
     pub fn ingest_context(
         &mut self,
         d_target_feats: *const c_void, // [5, total_t, H] bf16
