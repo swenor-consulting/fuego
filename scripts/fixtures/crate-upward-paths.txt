@@ -19,6 +19,7 @@ crates/engine/Cargo.toml:fuego-rdma = { path = "../rdma" }
 crates/engine/Cargo.toml:fuego-spec = { path = "../spec" }
 crates/engine/src/server.rs:            (chat, &include_bytes!("../../../scripts/fixtures/muse_chat.sse")[..]),
 crates/engine/src/server.rs:            (raw, &include_bytes!("../../../scripts/fixtures/muse_raw.sse")[..]),
+crates/engine/tests/muse_control.rs:#[path = "../src/muse_control.rs"]
 crates/h3/Cargo.toml:fuego-bundle = { path = "../bundle" }
 crates/h3/Cargo.toml:fuego-kernels = { path = "../kernels", features = ["bundle"], optional = true }
 crates/h3/README.md:- `BUNDLE` follows the [local bundle contract](../../DESIGN.md#local-bundle-format-and-admission):
