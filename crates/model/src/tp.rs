@@ -129,7 +129,7 @@ impl WireFormat {
 }
 
 #[inline]
-fn rank_sources(rank: usize, one_hop: bool, local: *const c_void, (a, b, c): Tp4Peers) -> Tp4Sources {
+pub(crate) fn rank_sources(rank: usize, one_hop: bool, local: *const c_void, (a, b, c): Tp4Peers) -> Tp4Sources {
     // Match RdmaGroup's receive order: next/opposite/previous or left/right/opposite.
     let mut sources = [local; 4];
     let (right, opposite, left) = if one_hop { (a, b, c) } else { (b, c, a) };

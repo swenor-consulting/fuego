@@ -19,7 +19,7 @@ pub use crate::deepseek_checkpoint::DeepSeekCheckpoint;
 use crate::engram::{EngramCheckpoint, EngramHashState, EngramNvmeTable, ENGRAM_REPAIR};
 use crate::safetensors::SafetensorsStore;
 use fuego_kernels::*;
-use fuego_rdma::RdmaGroup;
+use fuego_rdma::{RdmaGroup, Topology};
 use std::ffi::c_void;
 
 /// Slice a row-major 2D byte matrix `[rows, row_bytes]` along rows `[r0 .. r0 + nr]`.
@@ -71,6 +71,69 @@ fn f32_to_bf16(v: f32) -> u16 {
     let bits = v.to_bits();
     let round_bias = 0x7FFF + ((bits >> 16) & 1);
     ((bits.wrapping_add(round_bias)) >> 16) as u16
+}
+
+fn sum_tp4_host_index_scores(scores: &mut [f32], [r0, r1, r2, r3]: [&[u16]; 4]) {
+    for ((((score, &a), &b), &c), &d) in scores.iter_mut().zip(r0).zip(r1).zip(r2).zip(r3) {
+        let sum = ((bf16_to_f32(a) + bf16_to_f32(b)) + bf16_to_f32(c)) + bf16_to_f32(d);
+        *score = bf16_to_f32(f32_to_bf16(sum));
+    }
+}
+
+fn reduce_tp4_host_index_scores(rdma: &mut RdmaGroup, scores: &mut [f32]) {
+    // Match the legacy host path's 2-hop default, including on the switch.
+    let one_hop = rdma.topo != Topology::DirectRing
+        && std::env::var("FUEGO_RDMA_ALGO").ok().as_deref() == Some("1hop");
+    let chunk_elems = (rdma.slot_capacity() / 2).min(2 * 1024 * 1024);
+    let mut local = vec![0u16; chunk_elems.min(scores.len())];
+    for (i, out) in scores.chunks_mut(chunk_elems).enumerate() {
+        let slot = (i & 3) * 2;
+        if slot == 0 && i != 0 {
+            // The ring relay here copies RX into TX on the CPU. One neighbor
+            // credit round covers NIC reads of TX and CPU reads of RX.
+            rdma.exchange_reuse_credits();
+        }
+        let local = &mut local[..out.len()];
+        for (dst, &x) in local.iter_mut().zip(out.iter()) {
+            *dst = f32_to_bf16(x);
+        }
+        let bytes = std::mem::size_of_val(local);
+        let src = local.as_ptr().cast::<u8>();
+        let peers = if one_hop {
+            let (a, b, c) = rdma.uma_1hop_tx_slots(slot, bytes);
+            for dst in [a, b, c] {
+                // Slots have checked capacity and are fenced before reuse.
+                unsafe { std::ptr::copy_nonoverlapping(src, dst.cast(), bytes) };
+            }
+            rdma.exchange_uma_1hop(slot, bytes)
+        } else {
+            let (left, right) = rdma.uma_2hop_tx_slots(slot, bytes);
+            for dst in [left, right] {
+                unsafe { std::ptr::copy_nonoverlapping(src, dst.cast(), bytes) };
+            }
+            rdma.exchange_uma_2hop(slot, bytes)
+        };
+        let ranks = crate::tp::rank_sources(rdma.rank, one_hop, local.as_ptr().cast(), peers);
+        // Exchange waited for every receive; peers cannot overwrite these
+        // slots until the wrap fence or the caller's next collective fence.
+        let ranks = ranks.map(|p| unsafe { std::slice::from_raw_parts(p.cast::<u16>(), out.len()) });
+        sum_tp4_host_index_scores(out, ranks);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tp4_host_index_scores_sum_in_rank_order_and_round_once() {
+    let rank = |abc: [f32; 3]| abc.map(f32_to_bf16);
+    let partials = [
+        rank([256.0, 16_777_216.0, 1.0]),
+        rank([1.0, 1.0, 0.00390625]),
+        rank([-256.0, -16_777_216.0, 0.0]),
+        rank([0.5, 0.5, 0.0]),
+    ];
+    let mut scores = [0.0; 3];
+    sum_tp4_host_index_scores(&mut scores, partials.each_ref().map(|rank| rank.as_slice()));
+    assert_eq!(scores.map(f32::to_bits), [0x3fc00000, 0x3f000000, 0x3f800000]);
 }
 
 /// Precompute YaRN / base RoPE `cos` and `sin` tables `[max_seq, rope_dim / 2]` matching `model.py:precompute_freqs_cis`.
@@ -2452,7 +2515,7 @@ impl DeepSeekV41Runner {
                         let n_el = t * cmp_len;
                         // A BW index reduction can overlap earlier FFN/Engram
                         // slots, unlike the small slot-0 exchange.
-                        self.fence_uma_if(t > 16 || n_el >= 64 * 5120);
+                        self.fence_uma_if(!use_gpu_topk || t > 16 || n_el >= 64 * 5120);
                         indexer_reduced = self.layout.tp_size > 1;
                         if use_gpu_topk {
                             let cmp_topk_len = self.cfg.index_topk.min(cmp_len);
@@ -2581,7 +2644,10 @@ impl DeepSeekV41Runner {
                                 scores.len() * 4,
                             );
                         }
-                        if self.layout.tp_size > 1 {
+                        if self.layout.tp_size == 4 {
+                            let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
+                            reduce_tp4_host_index_scores(rdma, &mut scores);
+                        } else if self.layout.tp_size > 1 {
                             let rdma = self.rdma.as_mut().expect("TP > 1 requires RdmaGroup");
                             let mut bf: Vec<u16> = scores.iter().map(|&v| f32_to_bf16(v)).collect();
                             const MAX_CHUNK: usize = 2 * 1024 * 1024;
