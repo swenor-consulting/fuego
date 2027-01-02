@@ -187,9 +187,7 @@ fn upload(backend: &mut CudaUpload, data: &[u8]) -> Result<CudaWeight, String> {
 #[repr(i32)]
 enum AttentionKind {
     Bf16Values = 0,
-    #[cfg(test)]
     Fp32Values = 1,
-    #[cfg(test)]
     DenseWitness = 2,
 }
 

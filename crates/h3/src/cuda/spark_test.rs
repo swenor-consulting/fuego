@@ -366,7 +366,17 @@ fn run_attention(
         sample,
     );
     let output_bytes = rows * QKV * 2;
-    let out = backend.allocate(output_bytes).unwrap();
+    const GUARD_BYTES: usize = QKV * 2;
+    const GUARD_PATTERN: u8 = 0xa5;
+    let out = backend.allocate(output_bytes + GUARD_BYTES).unwrap();
+    let guard_ptr = unsafe { out.as_device_ptr().cast::<u8>().add(output_bytes).cast() };
+    check(
+        unsafe {
+            fuego_kernels::spark_cuda_memset(guard_ptr, i32::from(GUARD_PATTERN), GUARD_BYTES)
+        },
+        "H3 attention witness guard fill",
+    )
+    .unwrap();
     // Require every output row and head to be written even if the device
     // allocation contains values from a previous successful run.
     check(
@@ -417,6 +427,12 @@ fn run_attention(
             .unwrap();
         }
     }
+    let mut guard = [0; GUARD_BYTES];
+    copy_attention(&out, rows * QKV, &mut guard);
+    assert!(
+        guard.iter().all(|&byte| byte == GUARD_PATTERN),
+        "{rows} rows, {path:?}: attention wrote past its output"
+    );
     out
 }
 
@@ -444,7 +460,7 @@ fn read_attention(out: &CudaWeight, offset: usize, count: usize) -> Vec<f32> {
 #[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
 fn attention_matches_dense_at_boundaries() {
     for rows in [
-        1, 65, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096,
+        1, 63, 64, 65, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096,
     ] {
         let dense = run_attention(
             rows,
@@ -486,6 +502,14 @@ fn attention_products() -> impl Iterator<Item = (AttentionCheck, f64)> {
         .chain(bf16_products())
 }
 
+#[derive(Debug)]
+struct ProbeMismatch {
+    location: (usize, usize, usize),
+    actual: f32,
+    expected: f64,
+    relative_error: f64,
+}
+
 struct QueryProbe {
     rows: usize,
     oracles: [Option<[f64; HEAD_DIM]>; attention_probe::QUERY_MARKERS],
@@ -509,7 +533,11 @@ impl QueryProbe {
         }
     }
 
-    fn observe(&mut self, kind: AttentionCheck, limit: f64) -> Result<[[f64; 4]; 4], String> {
+    fn observe(
+        &mut self,
+        kind: AttentionCheck,
+        limit: f64,
+    ) -> Result<[[f64; 4]; 4], ProbeMismatch> {
         let rows = self.rows;
         let out = run_attention(rows, kind, attention_probe::operand);
         let mut groups = [[0.0_f64; 4]; 4];
@@ -528,10 +556,12 @@ impl QueryProbe {
                         let reference = attention_probe::for_head(reference, head, d);
                         let err = attention_probe::relative_error(actual, reference);
                         if !err.is_finite() || err > limit {
-                            return Err(format!(
-                                "{rows} rows, {kind:?}, query {query}, head {head}, component {d}: \
-                                 FP64 relative error {err} exceeds {limit} (got {actual}, want {reference})"
-                            ));
+                            return Err(ProbeMismatch {
+                                location: (query, head, d),
+                                actual,
+                                expected: reference,
+                                relative_error: err,
+                            });
                         }
                         *max = max.max(err);
                     }
@@ -545,7 +575,9 @@ impl QueryProbe {
 fn check_attention_queries(rows: usize) {
     let mut probe = QueryProbe::new(rows);
     for (kind, limit) in attention_products() {
-        let groups = probe.observe(kind, limit).unwrap();
+        let groups = probe.observe(kind, limit).unwrap_or_else(|err| {
+            panic!("{rows} rows, {kind:?} violates the FP64 limit {limit}: {err:?}")
+        });
         let max_error = groups.iter().flatten().copied().fold(0.0_f64, f64::max);
         if matches!(kind, AttentionCheck::Fused) {
             for (q, heads) in groups.into_iter().enumerate() {
@@ -570,8 +602,17 @@ fn attention_probe_rejects_missing_last_key_in_fused_kernel() {
     let error = probe
         .observe(AttentionCheck::OmitLastKey, BF16_PROBE_LIMIT)
         .expect_err("the FP64 probe accepted a fused kernel that dropped the last real key");
-    assert!(!error.contains("got NaN"), "{error}");
-    eprintln!("planted last-key fault rejected: {error}");
+    // Component 2 of the first row and head carries the last real key's marker.
+    assert_eq!(error.location, (0, 0, 2), "{error:?}");
+    assert!(
+        error.actual.is_finite()
+            && error.expected.is_finite()
+            && error.expected > 0.0
+            && error.relative_error.is_finite()
+            && error.relative_error > BF16_PROBE_LIMIT,
+        "{error:?}"
+    );
+    eprintln!("planted last-key fault rejected: {error:?}");
 }
 
 #[test]
@@ -581,11 +622,9 @@ fn attention_probe_rejects_unwritten_last_query_tile() {
     let error = probe
         .observe(AttentionCheck::OmitLastQueryTile, BF16_PROBE_LIMIT)
         .expect_err("the FP64 probe accepted a fused kernel that left a query tile unwritten");
-    assert!(
-        error.contains("query 4096, head 0, component 0:") && error.contains("got NaN"),
-        "{error}"
-    );
-    eprintln!("planted last-query-tile fault rejected: {error}");
+    assert_eq!(error.location, (4096, 0, 0), "{error:?}");
+    assert!(error.actual.is_nan(), "{error:?}");
+    eprintln!("planted last-query-tile fault rejected: {error:?}");
 }
 
 #[test]

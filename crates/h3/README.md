@@ -89,8 +89,10 @@ projection workspace. There is no score workspace. Projection slabs of up
 to 4,096 rows need more scratch, so total peak memory can be higher than
 with the former tiled block at long sequence lengths. Admission charges
 these buffers before uploading weights; the count excludes OS and CUDA
-context overhead. If timed, the seventh line is median, min and max device
-milliseconds, run count and warmup count.
+context overhead. The block checker fills judged attention and block outputs
+with NaNs first; neither timed forwards nor the 50-block stack do this.
+If timed, the seventh line is median, min and max device milliseconds, run count
+and warmup count.
 Exit 1 is a parity failure; exit 2 is an input or runtime error (stderr). Keep these
 results private; Fuego's testing protocol does not yet cover media benchmarks.
 
@@ -112,10 +114,10 @@ The attention-only CUDA tests compare fused attention and both tiled references
 with the dense witness on identical BF16-exact operands. At 4,097 and 55,730 rows
 they check every query, head and output component against an all-key FP64
 oracle, with component-relative limits of 0.004 for FP32 and 0.008 for BF16 value
-products. The CUDA tests prefill outputs with NaN, then verify that the FP64
-oracle rejects a fused kernel that drops the last real key or leaves the last
-query tile unwritten. They also check that BF16 value products normalize by the
-same rounded weights they multiply:
+products. The CUDA tests prefill outputs with NaN and check a guard row after
+the output for overwrites. The FP64 oracle rejects a fused kernel that drops
+the last real key or leaves the last query tile unwritten. The tests also check
+that BF16 value products normalize by the same rounded weights they multiply:
 
 ```sh
 cargo test --locked --release -p fuego-h3 --features cuda \
