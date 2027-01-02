@@ -288,7 +288,7 @@ extern "C" int h3_forward(const h3::AttentionPlan* plan, const h3::BlockWeights*
 #ifdef H3_ATTENTION_DIAGNOSTIC
 extern "C" int h3_diagnostic_prepare(const h3::AttentionPlan* plan, const h3::BlockWeights* w, int fl2va,
                                      const h3::bf16* input, const void* time, const unsigned char* tags,
-                                     const h3::bf16* coeff, void* work, h3::bf16** packed) {
+                                     const h3::bf16* coeff, void* work, void** packed) {
     const auto& a = plan->shape;
     const h3::Layout s(work, a);
     if (int status = h3::prepare_attention(a, w, fl2va, input, time, tags, coeff, s, h3::MergedProjection{*w}))
