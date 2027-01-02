@@ -29,6 +29,9 @@ use tokenizers::Tokenizer;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::StreamExt;
 
+mod solo_archive;
+use solo_archive::{ArchiveKey, ArchiveSwitch, PrefixArchive, RankArchive};
+
 const DS_BOS: u32 = 0; // <｜begin▁of▁sentence｜>
 const DS_EOS: u32 = 1; // <｜end▁of▁sentence｜>
 const DS_USER: u32 = 128803; // <｜User｜>
@@ -787,28 +790,35 @@ struct JobHeader {
     direct_batch: bool,
     restore_snap: bool,
     ignore_eos: bool,
+    archive: ArchiveSwitch,
 }
 
 impl JobHeader {
-    fn encode(&self) -> [u8; 32] {
+    fn encode(&self) -> [u8; 64] {
         let flags = u32::from(self.use_spec)
             | (u32::from(self.want_prompt_lp) << 1)
             | (u32::from(self.direct_batch) << 2)
             | (u32::from(self.restore_snap) << 3)
             | (u32::from(self.ignore_eos) << 4);
-        let mut bytes = [0; 32];
+        let mut bytes = [0; 64];
         bytes[..4].copy_from_slice(&(self.prompt_len as u32).to_le_bytes());
         bytes[4..8].copy_from_slice(&(self.max_tokens as u32).to_le_bytes());
         bytes[8..12].copy_from_slice(&flags.to_le_bytes());
         bytes[12..16].copy_from_slice(&(self.reuse_len as u32).to_le_bytes());
         bytes[16..20].copy_from_slice(&self.temperature.to_le_bytes());
         bytes[20..24].copy_from_slice(&self.top_p.to_le_bytes());
-        bytes[24..].copy_from_slice(&self.seed.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.seed.to_le_bytes());
+        bytes[32..36].copy_from_slice(&self.archive.save.slot.to_le_bytes());
+        bytes[36..40].copy_from_slice(&self.archive.load.slot.to_le_bytes());
+        bytes[40..48].copy_from_slice(&self.archive.save.generation.to_le_bytes());
+        bytes[48..56].copy_from_slice(&self.archive.load.generation.to_le_bytes());
+        bytes[56..60].copy_from_slice(&self.archive.tokens.to_le_bytes());
         bytes
     }
 
-    fn decode(bytes: [u8; 32]) -> Self {
+    fn decode(bytes: [u8; 64]) -> Self {
         let word = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let long = |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
         let flags = word(8);
         Self {
             prompt_len: word(0) as usize,
@@ -816,12 +826,17 @@ impl JobHeader {
             reuse_len: word(12) as usize,
             temperature: f32::from_bits(word(16)),
             top_p: f32::from_bits(word(20)),
-            seed: u64::from_le_bytes(bytes[24..].try_into().unwrap()),
+            seed: long(24),
             use_spec: flags & 1 != 0,
             want_prompt_lp: flags & 2 != 0,
             direct_batch: flags & 4 != 0,
             restore_snap: flags & 8 != 0,
             ignore_eos: flags & 16 != 0,
+            archive: ArchiveSwitch {
+                save: ArchiveKey { slot: word(32), generation: long(40) },
+                load: ArchiveKey { slot: word(36), generation: long(48) },
+                tokens: word(56),
+            },
         }
     }
 }
@@ -842,7 +857,7 @@ fn decode_batch_use_spec_mask(cmd: &[u8; 256]) -> impl Fn(usize) -> bool {
 
 /// Broadcast the job header and prompt IDs from rank 0 to ranks 1..3.
 fn sync_job_header(rdma: &mut RdmaGroup, rank: usize, prompt_ids: &mut Vec<u32>, header: &mut JobHeader) -> bool {
-    let mut bytes = if rank == 0 { header.encode() } else { [0; 32] };
+    let mut bytes = if rank == 0 { header.encode() } else { [0; 64] };
     rdma_bcast_bytes(rdma, &mut bytes, 4);
     let _ = rdma.allreduce_argmax_f32(0, 0.0, 6);
     if rank != 0 {
@@ -936,22 +951,29 @@ struct PrefixCache {
 }
 
 impl PrefixCache {
-    fn take_even_prefix_reuse(
-        &mut self,
+    fn match_even_prefix(
+        &self,
         prompt: &[u32],
         win: usize,
         allow_reuse: bool,
-        salt: Option<String>,
+        salt: Option<&str>,
     ) -> (usize, bool) {
-        let reuse = if allow_reuse && self.salt == salt {
+        if allow_reuse && self.salt.as_deref() == salt {
             compute_even_prefix_reuse(&self.live, &self.snapshot, prompt, win, true)
         } else {
             (0, false)
-        };
+        }
+    }
+
+    fn begin(&mut self, salt: Option<String>) {
         // Prefill can overwrite live KV even if decode never publishes a new prefix.
         self.live.clear();
         self.salt = salt;
-        reuse
+    }
+
+    fn invalidate(&mut self) {
+        self.live.clear();
+        self.snapshot.clear();
     }
 }
 
@@ -967,6 +989,7 @@ fn run_ds1214_worker_loop(
     rank: usize,
     topo_label: String,
     job_rx: Option<mpsc::Receiver<DsJob>>,
+    saved_conversations: usize,
 ) {
     let conf_thresh: f32 = std::env::var("FUEGO_DSPARK_CONF_THRESH")
         .ok()
@@ -998,6 +1021,8 @@ fn run_ds1214_worker_loop(
         .map(|ds| (0..ds.kv_windows.len()).map(|_| fuego_kernels::DeviceBuf::alloc_zeroed(win_layer_bytes)).collect())
         .unwrap_or_default();
     let mut prefix = PrefixCache::default();
+    let mut prefix_archive = PrefixArchive::new(saved_conversations);
+    let mut rank_archive = RankArchive::default();
 
     // Pre-warm cuBLASLt heuristics & T = 1..=8 CUDA graphs ONCE at server startup (eliminates +150-350 ms first-request stalls!)
     unsafe { fuego_kernels::fuego_cublaslt_prewarm_ds1214(runner.stream); }
@@ -1099,13 +1124,37 @@ fn run_ds1214_worker_loop(
 
         if rank == 0 {
             header.prompt_len = prompt_ids.len();
-            (header.reuse_len, header.restore_snap) =
-                prefix.take_even_prefix_reuse(&prompt_ids, win_size, header.use_spec, cache_salt);
+            ((header.reuse_len, header.restore_snap), header.archive) = prefix_archive.plan(
+                &prefix, &prompt_ids, win_size, header.use_spec, cache_salt.as_deref(),
+                header.direct_batch,
+            );
         }
         if let Some(grp) = &mut runner.rdma {
             if !sync_job_header(grp, rank, &mut prompt_ids, &mut header) {
                 break;
             }
+        }
+        if header.archive.active() {
+            let switch = header.archive;
+            let local = rank_archive.execute(
+                &mut runner, dspark.as_ref(), &snap_backbone_win, &snap_dspark_win, switch,
+            );
+            let (err, status) = match local {
+                Err(err) => (err as u32, 2.0),
+                Ok(false) if switch.save.generation != 0 => (0, 1.0),
+                Ok(_) => (0, 0.0),
+            };
+            let (err, status) = runner.rdma.as_mut()
+                .map_or((err, status), |grp| grp.allreduce_argmax_f32(err, status, 6));
+            assert_ne!(status, 2.0, "DeepSeek solo archive CUDA operation failed: {err}");
+            let saved = switch.save.generation != 0 && status == 0.0;
+            rank_archive.finish_save(switch.save, saved);
+            if rank == 0 {
+                prefix_archive.apply(&mut prefix, switch, saved);
+            }
+        }
+        if rank == 0 {
+            prefix.begin(cache_salt);
         }
         let JobHeader {
             max_tokens, reuse_len, temperature, top_p, seed, use_spec, want_prompt_lp,
@@ -2201,16 +2250,20 @@ fn run_ds1214_worker_loop(
                 finish_reason,
                 timings,
             };
-            if let Some(tx) = stream_tx {
-                let _ = tx.send(StreamItem::Done(crate::server::GenerateOut {
+            let delivered = if let Some(tx) = stream_tx {
+                tx.send(StreamItem::Done(crate::server::GenerateOut {
                     token_ids: gen_out.token_ids,
                     finish_reason: gen_out.finish_reason,
                     timings: gen_out.timings,
-                }));
-            } else if let Some(tx) = reply_tx {
-                let _ = tx.send(gen_out);
+                })).is_ok()
+            } else {
+                reply_tx.is_some_and(|tx| tx.send(gen_out).is_ok())
+            };
+            if !delivered {
+                prefix.invalidate();
             }
         } else if rank == 0 {
+            prefix.invalidate();
             eprintln!("[fuego] cancelled DeepSeek request");
         }
     }
@@ -2728,8 +2781,8 @@ fn ds_router(state: DsAppState) -> Router {
 struct DsWorkerSend(DeepSeekV41Runner, Option<DSparkDrafter>);
 unsafe impl Send for DsWorkerSend {}
 impl DsWorkerSend {
-    fn run(self, topo_label: String, rx: mpsc::Receiver<DsJob>) {
-        run_ds1214_worker_loop(self.0, self.1, 0, topo_label, Some(rx));
+    fn run(self, topo_label: String, rx: mpsc::Receiver<DsJob>, saved_conversations: usize) {
+        run_ds1214_worker_loop(self.0, self.1, 0, topo_label, Some(rx), saved_conversations);
     }
 }
 
@@ -2741,6 +2794,7 @@ pub fn run_serve_ds1214(
     http_bind: Option<&str>,
     use_dspark: bool,
     use_engram: bool,
+    saved_conversations: usize,
 ) {
     let topo = if topo_str == "ring" {
         Topology::DirectRing
@@ -2796,7 +2850,7 @@ pub fn run_serve_ds1214(
     .expect("DeepSeekV41Runner load failed");
 
     if rank != 0 {
-        run_ds1214_worker_loop(runner, dspark, rank, topo_label, None);
+        run_ds1214_worker_loop(runner, dspark, rank, topo_label, None, 0);
         return;
     }
 
@@ -2816,7 +2870,7 @@ pub fn run_serve_ds1214(
     });
     let worker_send = DsWorkerSend(runner, dspark);
     std::thread::spawn(move || {
-        worker_send.run(tl_worker, rx);
+        worker_send.run(tl_worker, rx, saved_conversations);
     });
 
     let state = DsAppState {
@@ -3008,12 +3062,17 @@ mod tests {
                 direct_batch: flags & 4 != 0,
                 restore_snap: flags & 8 != 0,
                 ignore_eos: flags & 16 != 0,
+                archive: ArchiveSwitch {
+                    save: ArchiveKey { slot: 2, generation: 1 << 34 },
+                    load: ArchiveKey { slot: 0, generation: 1 << 33 },
+                    tokens: 69_632,
+                },
             };
             let encoded = header.encode();
             assert_eq!(encoded[8..12], (flags as u32).to_le_bytes());
             assert_eq!(JobHeader::decode(encoded), header);
         }
-        assert_eq!(JobHeader::decode([0; 32]).prompt_len, 0);
+        assert_eq!(JobHeader::decode([0; 64]).prompt_len, 0);
     }
 
     #[test]
@@ -3046,7 +3105,7 @@ mod tests {
                 record.extend_from_slice(&prompt[..64]);
                 let expected = if hit { (64, snapshot) } else { (0, false) };
                 assert_eq!(
-                    prefix.take_even_prefix_reuse(&prompt, 256, true, requested.map(str::to_owned)),
+                    prefix.match_even_prefix(&prompt, 256, true, requested),
                     expected,
                 );
             }
@@ -3151,8 +3210,10 @@ mod tests {
     #[test]
     fn ds_solo_prefix_reuses_four_rotating_histories_at_their_isolated_offsets() {
         let histories = [11, 22, 33, 44].map(|agent| vec![agent; 20_000]);
-        let request = |prefix: &mut PrefixCache, prompt: &[u32]| {
-            let (offset, _) = prefix.take_even_prefix_reuse(prompt, 256, true, None);
+        let request = |archive: &mut PrefixArchive, prefix: &mut PrefixCache, prompt: &[u32]| {
+            let ((offset, _), switch) = archive.plan(prefix, prompt, 256, true, None, false);
+            archive.apply(prefix, switch, switch.save.generation != 0);
+            prefix.begin(None);
             prefix.snapshot = prompt.to_vec();
             // The live ring has wrapped past the prompt; this turn needs the prompt-end image.
             prefix.live = prompt.to_vec();
@@ -3165,16 +3226,18 @@ mod tests {
         });
         let isolated = std::array::from_fn::<_, 4, _>(|i| {
             let mut prefix = PrefixCache::default();
-            assert_eq!(request(&mut prefix, &histories[i]), 0);
-            request(&mut prefix, &followups[i])
+            let mut archive = PrefixArchive::new(0);
+            assert_eq!(request(&mut archive, &mut prefix, &histories[i]), 0);
+            request(&mut archive, &mut prefix, &followups[i])
         });
         assert_eq!(isolated, [20_000; 4]);
 
         let mut prefix = PrefixCache::default();
+        let mut archive = PrefixArchive::new(3);
         for history in &histories {
-            assert_eq!(request(&mut prefix, history), 0);
+            assert_eq!(request(&mut archive, &mut prefix, history), 0);
         }
-        let rotated = followups.each_ref().map(|prompt| request(&mut prefix, prompt));
+        let rotated = followups.each_ref().map(|prompt| request(&mut archive, &mut prefix, prompt));
         assert_eq!(rotated, isolated);
     }
 
@@ -3183,10 +3246,11 @@ mod tests {
         let prompt = [42; 65];
         for (allow_reuse, expected) in [(true, (64, false)), (false, (0, false))] {
             let mut prefix = PrefixCache { live: prompt[..64].to_vec(), ..Default::default() };
-            assert_eq!(prefix.take_even_prefix_reuse(&prompt, 256, allow_reuse, None), expected);
+            assert_eq!(prefix.match_even_prefix(&prompt, 256, allow_reuse, None), expected);
+            prefix.begin(None);
 
             // If decode exits without publishing a prefix, the old one must not be offered again.
-            assert_eq!(prefix.take_even_prefix_reuse(&prompt, 256, true, None), (0, false));
+            assert_eq!(prefix.match_even_prefix(&prompt, 256, true, None), (0, false));
         }
     }
 

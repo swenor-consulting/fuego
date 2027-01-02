@@ -125,6 +125,7 @@ pub(crate) struct Config<'a> {
     pub topo: &'a str,
     pub use_dspark: bool,
     pub use_engram: bool,
+    pub saved_conversations: usize,
     pub n_gen: usize,
     pub tp_size: usize,
     pub rank: usize,
@@ -160,6 +161,7 @@ impl Config<'_> {
             topo: "switch",
             use_dspark: true,
             use_engram: true,
+            saved_conversations: 0,
             n_gen: 128,
             tp_size: 1,
             rank: 0,
@@ -259,6 +261,9 @@ options! {
         |c, _| { c.use_dspark = false; Ok(()) }, "{}", |c| if c.use_dspark { "enabled" } else { "disabled" };
     &["--no-engram"], None, DEEP, None, "Disable Engram",
         |c, _| { c.use_engram = false; Ok(()) }, "{}", |c| if c.use_engram { "enabled" } else { "disabled" };
+    &["--saved-conversations"], Some("N"), ServeDs.bit(), None, "Maximum parked solo conversations (0–16; set on rank 0)",
+        |c, v| { c.saved_conversations = bounded(v, 0..=16, "expected a count from 0 to 16")?; Ok(()) },
+        "{}", |c| c.saved_conversations;
     &["--tokens", "--n-gen"], Some("N"), TOKENS, None, "Positive generation token count",
         |c, v| { c.n_gen = bounded(v, 1.., "expected a positive token count")?; Ok(()) }, "{}", |c| c.n_gen;
     &["--tp"], Some("N"), Serve.bit(), None, "Muse tensor-parallel size (1–4)",

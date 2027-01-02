@@ -439,6 +439,25 @@ fn readme_server_and_worker_commands_keep_their_values() {
 }
 
 #[test]
+fn saved_conversations_is_bounded_and_only_for_deepseek_serve() {
+    for (count, expected) in [("0", 0), ("4", 4), ("16", 16)] {
+        starts(&["serve-ds1214", "--saved-conversations", count], |cfg| {
+            assert_eq!(cfg.saved_conversations, expected);
+        });
+    }
+    rejected_with(
+        &["serve-ds1214", "--saved-conversations", "17"],
+        |_| None,
+        "expected a count from 0 to 16",
+    );
+    rejected_with(
+        &["serve", "--saved-conversations", "4"],
+        |_| None,
+        "--saved-conversations",
+    );
+}
+
+#[test]
 fn default_bind_and_exposure_depend_on_the_listener_address() {
     for mode in ["serve", "serve-ds1214"] {
         starts(&[mode], |c| assert_eq!(c.http_bind, Some("127.0.0.1:8080")));

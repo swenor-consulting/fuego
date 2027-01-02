@@ -1908,7 +1908,7 @@ fn start(cfg: cli::Config<'_>) {
     // Enable zero-futex GPU spin-sync before any CUDA context initialization (-1.0 to -1.5 ms/step!)
     unsafe { let _ = fuego_kernels::spark_cuda_init_spin(); }
     let cli::Config {
-        mode, model_dir, draft_dir, prompt, layers, out_bin, topo, use_dspark, use_engram,
+        mode, model_dir, draft_dir, prompt, layers, out_bin, topo, use_dspark, use_engram, saved_conversations,
         n_gen, tp_size, rank, max_seq, http_bind, addr, port, dev0, gid0, dev1, gid1,
         sag_addr, sag_port, sag_dev0, sag_gid0, sag_dev1, sag_gid1,
     } = cfg;
@@ -1927,6 +1927,6 @@ fn start(cfg: cli::Config<'_>) {
         RdmaBench4 => run_rdma_bench4(rank, topo),
         DsParity => run_ds1214_parity(&model_dir, &layers, &prompt, out_bin),
         DsTp4 => run_ds1214_tp4(&model_dir, rank, topo, &prompt, n_gen, max_seq, use_dspark, use_engram),
-        ServeDs => ds_server::run_serve_ds1214(&model_dir, rank, topo, max_seq, http_bind, use_dspark, use_engram),
+        ServeDs => ds_server::run_serve_ds1214(&model_dir, rank, topo, max_seq, http_bind, use_dspark, use_engram, saved_conversations),
     }
 }
