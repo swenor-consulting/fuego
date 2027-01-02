@@ -4359,6 +4359,32 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
 
 
 class TestProtocolTableClaims(unittest.TestCase):
+    def test_stage3a_greedy_muse_concurrency_isolates_each_request(self):
+        model = "muse-glimmer-1.5-30b-nvfp4"
+        salts = []
+        prompts = []
+
+        def reply(req, timeout=None):
+            body = json.loads(req.data)
+            prompt = body["messages"][-1]["content"]
+            if prompt.startswith("[CONC_"):
+                prompts.append(prompt)
+                salts.append(body.get("cache_salt"))
+            return _FakeSSEResp(_sse_lines(model=model, completion_tokens=body["max_tokens"]))
+
+        with tempfile.TemporaryDirectory() as work, \
+             mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080",
+                                            "--model", model, "--label", "t", "--engine-revision", NEW_REV,
+                                            "--concurrency", "4,4", "--out", str(Path(work) / "speed.json")]), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=(model, 36864, ["none"])), \
+             mock.patch.object(ds1214_head_to_head.time, "time", return_value=1798895700), \
+             mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=reply):
+            ds1214_head_to_head.main()
+        self.assertEqual(len(prompts), 8)
+        self.assertEqual(len(set(prompts)), 4)
+        self.assertNotIn(None, salts)
+        self.assertEqual(len(set(salts)), 8)
+
     def test_stage4_fresh_requests_do_not_reuse_retained_slots(self):
         # A previous unsalted batch left a retained prefix; the reset only touches slot 0.
         retained_salts = {None}
