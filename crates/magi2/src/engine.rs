@@ -413,8 +413,13 @@ impl Magi2Engine {
         modes: ExecutionModes,
     ) -> Result<Self, String> {
         validate_row_count(max_total_rows, weights.plan.world_size, "max_rows")?;
-        if modes.experts == ExpertTier::Exact && weights.layers.iter().any(|l| is_moe_layer(l.layer_idx)) {
-            check(unsafe { magi2_snap1_init_experts() }, "opt in to W4A16 shared memory")?;
+        if modes.experts == ExpertTier::Exact
+            && weights.layers.iter().any(|l| is_moe_layer(l.layer_idx))
+        {
+            check(
+                unsafe { magi2_snap1_init_experts() },
+                "initialize W4A16 shared memory and require two resident blocks per SM",
+            )?;
         }
         let ws = EngineWorkspace::alloc(max_total_rows, weights.plan, modes.experts)?;
         Ok(Self {
