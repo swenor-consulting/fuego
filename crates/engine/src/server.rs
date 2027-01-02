@@ -3191,7 +3191,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
             continue;
         }
 
-        // Single active sequence on slot 0 -> exact graphed T=16 verify_block_greedy (0 overhead vs v0.2!)
+        // One active sequence in slot 0 uses single-slot graphed T=16 verification.
         if active.len() == 1 && active[0].slot_id == 0 && active[0].use_spec {
             let seq = &mut active[0];
             let td0 = Instant::now();

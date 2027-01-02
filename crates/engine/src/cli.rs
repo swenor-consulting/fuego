@@ -265,7 +265,7 @@ options! {
         |c, v| { c.n_gen = bounded(v, 1.., "expected a positive token count")?; Ok(()) }, "{}", |c| c.n_gen;
     &["--tp"], Some("N"), Serve.bit(), None, "Muse tensor-parallel size (1–4)",
         |c, v| { c.tp_size = bounded(v, 1..=4, "expected a size from 1 to 4")?; Ok(()) }, "{}", |c| c.tp_size;
-    &["--exact-reuse"], None, Serve.bit(), None, "Exact reuse: match a fresh read for one greedy Muse request at a time by reusing only whole 1024-token chunks written on their own. Short conversations without a full matching chunk (roughly 1000–2000 tokens) are read again. Follow-up first token on one Spark: about 0.7–1.2 s, vs 0.1–0.2 s with fast reuse. Other prefill chunk sizes disable reuse; concurrent answers can differ",
+    &["--exact-reuse"], None, Serve.bit(), None, "Exact reuse: match a fresh read for one greedy Muse request at a time by reusing only whole 1024-token chunks written on their own. Conversations without a full matching chunk are read again. Other prefill chunk sizes disable reuse; concurrent answers can differ",
         |c, _| { c.exact_reuse = true; Ok(()) }, "{}", |c| if c.exact_reuse { "exact reuse" } else { "fast reuse" };
     &["--rank"], Some("N"), RANK, None, "Zero-based rank",
         |c, v| { c.rank = bounded(v, 0..c.mode.ranked(), "rank is outside this mode's rank count")?; Ok(()) }, "{}", |c| c.rank;
