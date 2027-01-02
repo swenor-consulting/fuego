@@ -331,7 +331,7 @@ void spark_launch_topk16_f32(const float* logits, float* out_vals, uint32_t* out
 }
 }
 
-// ---- v0.2 Fast DFlash2 kernels: graph-safe warp-tile attention (d_ctx_len) + 1-pass top-2 BF16 ----
+// ---- v0.2 Fast DFlash2 kernels: graph-safe warp-tile attention + 1-pass top-2 BF16 ----
 __global__ void __launch_bounds__(128) dflash2_flash_attn_dlen_kernel(
     const __nv_bfloat16* __restrict__ Q_blk,    // [B, n_q * 128]
     const __nv_bfloat16* __restrict__ K_ctx,    // [n_slots * 4096, n_kv * 128]
@@ -339,17 +339,17 @@ __global__ void __launch_bounds__(128) dflash2_flash_attn_dlen_kernel(
     const __nv_bfloat16* __restrict__ K_blk,    // [B, n_kv * 128]
     const __nv_bfloat16* __restrict__ V_blk,    // [B, n_kv * 128]
     __nv_bfloat16* __restrict__ Out,            // [B, n_q * 128]
-    const int* __restrict__ d_ctx_len,
+    const int* __restrict__ d_ctx_bounds,
     const int* __restrict__ d_slot_id,
-    int B, int n_q, int n_kv, int window, float attn_scale_log2
+    int B, int n_q, int n_kv, float attn_scale_log2
 ) {
     // DFlash2 has n_q=32, n_kv=8 -> 4 Q heads share 1 KV head -> 4 warps (128 threads) per block!
     constexpr int KV_TILE = 16;
     __shared__ __nv_bfloat16 sK[KV_TILE][128];
     __shared__ __nv_bfloat16 sV[KV_TILE][128];
 
-    int ctx_len = *d_ctx_len;
-    int slot_id = d_slot_id ? (*d_slot_id) : 0;
+    int ctx_len = d_ctx_bounds[1];
+    int slot_id = *d_slot_id;
     size_t slot_base = (size_t)slot_id * 4096;
     int t = blockIdx.x;
     int kvh = blockIdx.y; // 0..n_kv-1
@@ -367,7 +367,7 @@ __global__ void __launch_bounds__(128) dflash2_flash_attn_dlen_kernel(
         q2 = f1.x * attn_scale_log2; q3 = f1.y * attn_scale_log2;
     }
 
-    int win_start = (window > 0) ? max(0, ctx_len - window) : 0;
+    int win_start = d_ctx_bounds[0];
     float m_max = -1e30f, l_sum = 0.0f;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     const size_t kv_stride = (size_t)n_kv * 128;
@@ -516,8 +516,8 @@ __global__ void __launch_bounds__(512) top2_bf16_softcap_kernel(
 extern "C" void spark_launch_dflash2_attn_dlen_slot(
     const void* q_blk, const void* k_ctx, const void* v_ctx,
     const void* k_blk, const void* v_blk, void* out,
-    const int* d_ctx_len, const int* d_slot_id,
-    int b, int n_q, int n_kv, int d, int window, float attn_scale, cudaStream_t stream
+    const int* d_ctx_bounds, const int* d_slot_id,
+    int b, int n_q, int n_kv, int d, float attn_scale, cudaStream_t stream
 ) {
     (void)d;
     float scale_log2 = attn_scale * 1.4426950408889634f;
@@ -528,16 +528,8 @@ extern "C" void spark_launch_dflash2_attn_dlen_slot(
         reinterpret_cast<const __nv_bfloat16*>(k_blk),
         reinterpret_cast<const __nv_bfloat16*>(v_blk),
         reinterpret_cast<__nv_bfloat16*>(out),
-        d_ctx_len, d_slot_id, b, n_q, n_kv, window, scale_log2
+        d_ctx_bounds, d_slot_id, b, n_q, n_kv, scale_log2
     );
-}
-
-extern "C" void spark_launch_dflash2_attn_dlen(
-    const void* q_blk, const void* k_ctx, const void* v_ctx,
-    const void* k_blk, const void* v_blk, void* out,
-    const int* d_ctx_len, int b, int n_q, int n_kv, int d, int window, float attn_scale, cudaStream_t stream
-) {
-    spark_launch_dflash2_attn_dlen_slot(q_blk, k_ctx, v_ctx, k_blk, v_blk, out, d_ctx_len, nullptr, b, n_q, n_kv, d, window, attn_scale, stream);
 }
 
 extern "C" void spark_launch_top2_bf16_softcap(

@@ -102,6 +102,19 @@ fn invalid_input_never_starts() {
 }
 
 #[test]
+fn exact_reuse_is_opt_in_for_muse_serve_only() {
+    starts(&["serve"], |cfg| assert!(!cfg.exact_reuse));
+    starts(&["serve", "--exact-reuse"], |cfg| assert!(cfg.exact_reuse));
+    starts(&["serve", "--tp", "2", "--exact-reuse"], |cfg| assert!(cfg.exact_reuse));
+    rejected_with(&["serve-ds1214", "--exact-reuse"], |_| None, "\"--exact-reuse\"");
+    rejected_with(&["serve", "--exact-reuse=false"], |_| None, "\"--exact-reuse\"");
+    let (status, out, err) = invoke(&["serve", "--help"], |_| None, no_start);
+    assert_eq!(status, 0);
+    assert!(err.is_empty());
+    assert!(out.contains("concurrent answers can differ (default: fast reuse)"));
+}
+
+#[test]
 fn diagnostics_do_not_echo_rejected_values() {
     for value in [
         "192.0.2.19:not-a-port",

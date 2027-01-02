@@ -18,6 +18,36 @@ fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
+const DRAFT_RING_ROWS: usize = 4096;
+
+// Absolute positions of the contiguous suffix actually projected for one sequence.
+#[derive(Clone, Default)]
+struct DraftResidency {
+    start: usize,
+    end: usize,
+}
+
+impl DraftResidency {
+    fn truncate(&mut self, end: usize) {
+        self.end = self.end.min(end);
+        self.start = self.start.min(self.end);
+    }
+
+    fn record(&mut self, start: usize, end: usize) {
+        if start < self.start || start > self.end {
+            self.start = start;
+        }
+        self.end = end;
+        // A later rewind must not resurrect rows overwritten in the ring.
+        self.start = self.start.max(end.saturating_sub(DRAFT_RING_ROWS));
+    }
+
+    fn attention_bounds(&self, window: i32) -> [i32; 2] {
+        let window_start = if window > 0 { self.end.saturating_sub(window as usize) } else { 0 };
+        [self.start.max(window_start) as i32, self.end as i32]
+    }
+}
+
 pub struct DFlash2Layer {
     pub input_ln: DeviceBuf,
     pub post_attn_ln: DeviceBuf,
@@ -55,8 +85,7 @@ pub struct DFlash2Runner {
     pub k_cache: Vec<DeviceBuf>,
     pub v_cache: Vec<DeviceBuf>,
     pub n_slots: usize,
-    pub slot_ctx_lens: Vec<usize>,
-    pub ctx_len: usize,
+    residency: Vec<DraftResidency>,
 
     pub d_concat: DeviceBuf,
     pub d_ctx_proj: DeviceBuf,
@@ -68,7 +97,7 @@ pub struct DFlash2Runner {
 
     pub d_blk_toks: DeviceBuf,
     pub d_blk_pos: DeviceBuf,
-    pub d_ctx_len: DeviceBuf,
+    d_ctx_bounds: DeviceBuf,
     pub d_slot_id: DeviceBuf,
     pub d_h: DeviceBuf,
     pub d_norm: DeviceBuf,
@@ -180,8 +209,7 @@ impl DFlash2Runner {
             k_cache,
             v_cache,
             n_slots,
-            slot_ctx_lens: vec![0; n_slots],
-            ctx_len: 0,
+            residency: vec![DraftResidency::default(); n_slots],
             d_concat: DeviceBuf::alloc(max_ctx_chunk * 5 * h * 2),
             d_ctx_proj: DeviceBuf::alloc(max_ctx_chunk * h * 2),
             d_ctx_norm: DeviceBuf::alloc(max_ctx_chunk * h * 2),
@@ -191,7 +219,7 @@ impl DFlash2Runner {
             d_ctx_slot: DeviceBuf::alloc(max_ctx_chunk * 4),
             d_blk_toks: DeviceBuf::alloc(b_cap * 4),
             d_blk_pos: DeviceBuf::alloc(b_cap * 4),
-            d_ctx_len: DeviceBuf::alloc(n_slots.max(1) * 4),
+            d_ctx_bounds: DeviceBuf::alloc(n_slots.max(1) * size_of::<[i32; 2]>()),
             d_slot_id: DeviceBuf::alloc_zeroed(n_slots.max(1) * 4),
             d_h: DeviceBuf::alloc(b_cap * h * 2),
             d_norm: DeviceBuf::alloc(b_cap * h * 2),
@@ -222,15 +250,17 @@ impl DFlash2Runner {
     }
 
     pub fn reset(&mut self) {
-        self.ctx_len = 0;
-        self.slot_ctx_lens[0] = 0;
+        self.truncate_context(0, 0);
     }
 
-    pub fn reset_slot(&mut self, seq_slot: usize) {
-        self.slot_ctx_lens[seq_slot] = 0;
-        if seq_slot == 0 {
-            self.ctx_len = 0;
-        }
+    pub fn truncate_context(&mut self, seq_slot: usize, end: usize) {
+        self.residency[seq_slot].truncate(end);
+    }
+
+    /// Absolute positions of the contiguous context rows that are still projected.
+    pub fn context_rows(&self, seq_slot: usize) -> std::ops::Range<usize> {
+        let rows = &self.residency[seq_slot];
+        rows.start..rows.end
     }
 
     pub fn ingest_context(
@@ -271,8 +301,8 @@ impl DFlash2Runner {
         assert!(seq_slot < self.n_slots);
         let h = self.cfg.hidden_size as i32;
         let pos: Vec<i32> = (0..n_new as i32).map(|i| start_pos as i32 + i).collect();
-        let slot_base = (seq_slot * 4096) as i32;
-        let slots: Vec<i32> = pos.iter().map(|&p| slot_base + (p & 4095)).collect();
+        let slot_base = (seq_slot * DRAFT_RING_ROWS) as i32;
+        let slots: Vec<i32> = pos.iter().map(|&p| slot_base + (p & (DRAFT_RING_ROWS - 1) as i32)).collect();
         unsafe {
             spark_cuda_memcpy_h2d_async(self.d_ctx_pos.ptr, pos.as_ptr() as *const c_void, n_new * 4, stream);
             spark_cuda_memcpy_h2d_async(self.d_ctx_slot.ptr, slots.as_ptr() as *const c_void, n_new * 4, stream);
@@ -315,10 +345,7 @@ impl DFlash2Runner {
                 );
             }
         }
-        self.slot_ctx_lens[seq_slot] = start_pos + n_new;
-        if seq_slot == 0 {
-            self.ctx_len = start_pos + n_new;
-        }
+        self.residency[seq_slot].record(start_pos, start_pos + n_new);
     }
 
     /// Batched multi-slot context ingest: ingests tokens belonging to MULTIPLE concurrent sequences
@@ -342,18 +369,11 @@ impl DFlash2Runner {
 
         let mut pos = Vec::with_capacity(n_new);
         let mut slots = Vec::with_capacity(n_new);
-        for &(tok_idx, seq_slot, kv_pos) in items {
-            assert!(seq_slot < self.n_slots);
+        // The scheduler supplies each slot's committed positions in ascending order.
+        for &(_, seq_slot, kv_pos) in items {
             pos.push(kv_pos as i32);
-            slots.push(((seq_slot * 4096) + (kv_pos & 4095)) as i32);
-            let next_len = kv_pos + 1;
-            if next_len > self.slot_ctx_lens[seq_slot] {
-                self.slot_ctx_lens[seq_slot] = next_len;
-                if seq_slot == 0 {
-                    self.ctx_len = next_len;
-                }
-            }
-            let _ = tok_idx;
+            slots.push((seq_slot * DRAFT_RING_ROWS + (kv_pos & (DRAFT_RING_ROWS - 1))) as i32);
+            self.residency[seq_slot].record(kv_pos, kv_pos + 1);
         }
 
         unsafe {
@@ -440,9 +460,8 @@ impl DFlash2Runner {
                 spark_launch_dflash2_attn_dlen_slot(
                     self.d_q.ptr, self.k_cache[l_idx].ptr, self.v_cache[l_idx].ptr,
                     self.d_k.ptr, self.d_v.ptr, self.d_attn_out.ptr,
-                    self.d_ctx_len.ptr as *const i32, self.d_slot_id.ptr as *const i32,
-                    b, self.n_q, self.n_kv, self.head_dim,
-                    self.sliding_window, attn_scale, stream,
+                    self.d_ctx_bounds.ptr as *const i32, self.d_slot_id.ptr as *const i32,
+                    b, self.n_q, self.n_kv, self.head_dim, attn_scale, stream,
                 );
 
                 layer.o_proj.matmul(self.d_attn_out.ptr, self.d_o_out.ptr, b, stream);
@@ -492,11 +511,11 @@ impl DFlash2Runner {
         let b = self.cfg.block_size;
         let blk_toks = vec![self.cfg.mask_token_id; b];
         let blk_pos: Vec<i32> = (1..=(b as i32)).collect();
-        let ctx_len = 1i32;
+        let bounds = [0i32; 2];
         unsafe {
             spark_cuda_memcpy_h2d_async(self.d_blk_toks.ptr, blk_toks.as_ptr() as *const c_void, b * 4, stream);
             spark_cuda_memcpy_h2d_async(self.d_blk_pos.ptr, blk_pos.as_ptr() as *const c_void, b * 4, stream);
-            spark_cuda_memcpy_h2d_async(self.d_ctx_len.ptr, &ctx_len as *const i32 as *const c_void, 4, stream);
+            spark_cuda_memcpy_h2d_async(self.d_ctx_bounds.ptr, bounds.as_ptr().cast(), size_of_val(&bounds), stream);
         }
         // Warmup outside capture (also allocates GEMM workspaces)
         self.enqueue_draft_fast_body(embed, lm_head, output_multiplier, softcap, stream);
@@ -554,7 +573,7 @@ impl DFlash2Runner {
 
         let mut blk_toks = vec![self.cfg.mask_token_id; tot];
         let mut blk_pos = vec![0i32; tot];
-        let mut ctx_lens = vec![0i32; c];
+        let mut bounds = vec![[0i32; 2]; c];
         let mut slot_ids = vec![0i32; c];
         let mut total_preds = 0usize;
         for u in 0..c {
@@ -563,7 +582,7 @@ impl DFlash2Runner {
             for j in 0..b {
                 blk_pos[u * b + j] = sp + j as i32;
             }
-            ctx_lens[u] = self.slot_ctx_lens[seq_slots[u]] as i32;
+            bounds[u] = self.residency[seq_slots[u]].attention_bounds(self.sliding_window);
             slot_ids[u] = seq_slots[u] as i32;
             total_preds += k_widths[u].clamp(1, b) - 1;
         }
@@ -577,7 +596,7 @@ impl DFlash2Runner {
         unsafe {
             spark_cuda_memcpy_h2d_async(self.d_blk_toks.ptr, blk_toks.as_ptr() as *const c_void, tot * 4, stream);
             spark_cuda_memcpy_h2d_async(self.d_blk_pos.ptr, blk_pos.as_ptr() as *const c_void, tot * 4, stream);
-            spark_cuda_memcpy_h2d_async(self.d_ctx_len.ptr, ctx_lens.as_ptr() as *const c_void, c * 4, stream);
+            spark_cuda_memcpy_h2d_async(self.d_ctx_bounds.ptr, bounds.as_ptr().cast(), size_of_val(bounds.as_slice()), stream);
             spark_cuda_memcpy_h2d_async(self.d_slot_id.ptr, slot_ids.as_ptr() as *const c_void, c * 4, stream);
 
             spark_launch_nvfp4_embed(
@@ -619,10 +638,9 @@ impl DFlash2Runner {
                         (self.d_k.ptr as *const u8).add(off_kv) as *const c_void,
                         (self.d_v.ptr as *const u8).add(off_kv) as *const c_void,
                         (self.d_attn_out.ptr as *mut u8).add(off_q) as *mut c_void,
-                        (self.d_ctx_len.ptr as *const i32).add(u),
+                        (self.d_ctx_bounds.ptr as *const [i32; 2]).add(u).cast(),
                         (self.d_slot_id.ptr as *const i32).add(u),
-                        b as i32, self.n_q, self.n_kv, self.head_dim,
-                        self.sliding_window, attn_scale, stream,
+                        b as i32, self.n_q, self.n_kv, self.head_dim, attn_scale, stream,
                     );
                 }
 
@@ -735,13 +753,14 @@ impl DFlash2Runner {
         let mut blk_toks = vec![self.cfg.mask_token_id; b];
         blk_toks[0] = anchor_tok;
         let blk_pos: Vec<i32> = (0..b as i32).map(|i| start_pos as i32 + i).collect();
-        let ctx_len_i32 = self.slot_ctx_lens[seq_slot] as i32;
+        let bounds = self.residency[seq_slot].attention_bounds(self.sliding_window);
         let slot_i32 = seq_slot as i32;
 
         unsafe {
             spark_cuda_memcpy_h2d_async(self.d_blk_toks.ptr, blk_toks.as_ptr() as *const c_void, b * 4, stream);
             spark_cuda_memcpy_h2d_async(self.d_blk_pos.ptr, blk_pos.as_ptr() as *const c_void, b * 4, stream);
-            spark_cuda_memcpy_h2d_async(self.d_ctx_len.ptr, &ctx_len_i32 as *const i32 as *const c_void, 4, stream);
+            // Upload before graph launch: capture only holds the device address.
+            spark_cuda_memcpy_h2d_async(self.d_ctx_bounds.ptr, bounds.as_ptr().cast(), size_of_val(&bounds), stream);
             spark_cuda_memcpy_h2d_async(self.d_slot_id.ptr, &slot_i32 as *const i32 as *const c_void, 4, stream);
         }
 
@@ -797,11 +816,11 @@ impl DFlash2Runner {
                     self.d_blk_pos.ptr as *const i32, std::ptr::null(),
                     b as i32, self.n_q, self.n_kv, self.head_dim, 1e-5, 500_000.0, stream,
                 );
-                spark_launch_dflash2_attn_dlen(
+                spark_launch_dflash2_attn_dlen_slot(
                     self.d_q.ptr, self.k_cache[l_idx].ptr, self.v_cache[l_idx].ptr,
                     self.d_k.ptr, self.d_v.ptr, self.d_attn_out.ptr,
-                    self.d_ctx_len.ptr as *const i32, b as i32, self.n_q, self.n_kv, self.head_dim,
-                    self.sliding_window, attn_scale, stream,
+                    self.d_ctx_bounds.ptr as *const i32, self.d_slot_id.ptr as *const i32,
+                    b as i32, self.n_q, self.n_kv, self.head_dim, attn_scale, stream,
                 );
                 layer.o_proj.matmul(self.d_attn_out.ptr, self.d_o_out.ptr, b as i32, stream);
                 spark_launch_dflash2_conv(self.d_o_out.ptr, self.d_delta.ptr, layer.attn_conv_base.ptr, self.d_h.ptr, self.d_h.ptr, b as i32, h, 1, stream);
@@ -895,6 +914,72 @@ impl DFlash2Runner {
             start_pos,
             use_selector,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DraftResidency;
+
+    #[test]
+    fn shorter_prefix_does_not_read_unprojected_rows() {
+        let mut slot = DraftResidency::default();
+        slot.record(1024, 3072);
+        slot.record(3072, 3088);
+        slot.truncate(2047);
+        slot.record(2047, 2048);
+        assert_eq!(slot.attention_bounds(2048), [1024, 2048]);
+    }
+
+    #[test]
+    fn intact_prefix_preserves_attention_window() {
+        let mut slot = DraftResidency::default();
+        slot.record(1024, 3072);
+        slot.record(3072, 3088);
+        slot.truncate(3071);
+        slot.record(3071, 3072);
+        assert_eq!(slot.attention_bounds(2048), [1024, 3072]);
+        slot.record(3072, 3073);
+        assert_eq!(slot.attention_bounds(2048), [1025, 3073]);
+    }
+
+    #[test]
+    fn rewind_does_not_restore_overwritten_ring_rows() {
+        let mut slot = DraftResidency::default();
+        slot.record(0, 2048);
+        slot.record(2048, 4200);
+        slot.truncate(2143);
+        slot.record(2143, 2144);
+        assert_eq!(slot.attention_bounds(2048), [104, 2144]);
+        slot.truncate(97);
+        slot.record(97, 98);
+        assert_eq!(slot.attention_bounds(2048), [97, 98]);
+    }
+
+    #[test]
+    fn tentative_rows_can_be_used_then_rejected_without_resurrection() {
+        let mut slot = DraftResidency::default();
+        slot.record(1024, 2048);
+        slot.record(2048, 2064);
+        assert_eq!(slot.attention_bounds(2048), [1024, 2064]);
+        slot.truncate(2051);
+        assert_eq!(slot.attention_bounds(2048), [1024, 2051]);
+        slot.truncate(2064);
+        assert_eq!(slot.attention_bounds(2048), [1024, 2051]);
+        slot.record(2051, 2067);
+        assert_eq!(slot.attention_bounds(2048), [1024, 2067]);
+    }
+
+    #[test]
+    fn next_request_never_inherits_residency_of_previous_request() {
+        let mut slot = DraftResidency::default();
+        slot.record(0, 1264);
+        slot.truncate(0);
+        assert_eq!(slot.attention_bounds(2048), [0, 0]);
+        slot.record(1200, 1264);
+        assert_eq!(slot.attention_bounds(2048), [1200, 1264]);
+        slot.record(1280, 1281);
+        assert_eq!(slot.attention_bounds(2048), [1280, 1281]);
     }
 }
 

@@ -5,7 +5,7 @@
 //! - OpenAI function `tools` prompt injection + `tool_calls` response parsing
 
 use crate::saguaro::SaguaroClient;
-use crate::{muse_prefill_chunk, send_batch_ctrl, send_ctrl_target, tp_prefill_batch_chunks, tp_prefill_slot_with_dflash, TpCtrl};
+use crate::{muse_prefill_chunk, send_batch_ctrl, send_ctrl_target, tp_prefill_batch_chunks, tp_prefill_slot_with_dflash, TpCtrl, CANONICAL_MUSE_CHUNK};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -545,18 +545,24 @@ impl MuseSampleRng {
 }
 
 const DRAFT_HISTORY_TOKENS: usize = 2048;
+const MUSE_SWA_WINDOW: usize = 2048;
+const MUSE_VERIFY_WIDTH: usize = 16;
 
 /// Number of leading `prompt` tokens whose KV in slot 0 can be reused. `cached` are the tokens that KV holds
 /// and `high_water` is the longest sequence written there since the last prefill from position 0.
-fn prefix_reuse_len(cached: &[u32], high_water: usize, prompt: &[u32]) -> usize {
-    const SWA_WINDOW: usize = 2048;
-    const DRAFT_BLOCK: usize = 16;
+fn prefix_reuse_len(cached: &[u32], high_water: usize, prompt: &[u32], canonical_end: Option<usize>) -> usize {
     // Always prefill at least the last prompt token.
     let lim = prompt.len().saturating_sub(1).min(cached.len());
-    let n = cached[..lim].iter().zip(prompt).take_while(|(a, b)| a == b).count();
+    let lim = canonical_end.map_or(lim, |end| lim.min(end));
+    let common = cached[..lim].iter().zip(prompt).take_while(|(a, b)| a == b).count();
+    let n = if canonical_end.is_some() {
+        common / CANONICAL_MUSE_CHUNK * CANONICAL_MUSE_CHUNK
+    } else {
+        common
+    };
     // Sliding-window layers keep only the last SWA_RING_CAP positions. The window before `n` is intact only
     // if nothing was written a full ring later, including rejected draft tokens after a sequence.
-    let window_intact = high_water + DRAFT_BLOCK <= n.saturating_sub(SWA_WINDOW) + SWA_RING_CAP;
+    let window_intact = high_water + MUSE_VERIFY_WIDTH <= n.saturating_sub(MUSE_SWA_WINDOW) + SWA_RING_CAP;
     if n >= 32 && window_intact { n } else { 0 }
 }
 
@@ -612,18 +618,23 @@ pub struct GenerateOut {
     pub timings: Timings,
 }
 
+pub(crate) struct MuseCacheKey {
+    tokens: Vec<u32>,
+    salt: Option<String>,
+}
+
 pub struct EngineWorker {
     pub target: MuseGlimmerRunner,
     pub drafter: Option<DFlash2Runner>,
     pub full_lm_head: Option<Nvfp4Linear>,
     pub saguaro: Option<SaguaroClient>,
     pub rng_state: u64,
-    /// Prefix KV cache tracking: exact token IDs currently materialized in target & drafter KV caches!
-    pub cached_tokens: Vec<u32>,
+    /// Solo slot-0 token IDs and salt, shared with the batch record without copying.
+    pub(crate) cached_tokens: Option<std::sync::Arc<MuseCacheKey>>,
+    /// None for fast reuse. Exact reuse tracks the contiguous canonical prefill rows in slot 0.
+    pub canonical_prefill_end: Option<usize>,
     /// Longest sequence written to slot 0 since its last prefill from position 0.
     pub kv_high_water: usize,
-    /// `cache_salt` of the request that produced `cached_tokens`.
-    pub cached_salt: Option<String>,
 }
 
 unsafe impl Send for EngineWorker {}
@@ -638,18 +649,26 @@ impl EngineWorker {
     }
 
     fn compute_prefix_reuse(&self, prompt: &[u32], cache_salt: &Option<String>) -> usize {
-        if *cache_salt != self.cached_salt {
+        let Some(key) = &self.cached_tokens else { return 0 };
+        if *cache_salt != key.salt
+            || (self.canonical_prefill_end.is_some() && muse_prefill_chunk(self.target.max_t) != CANONICAL_MUSE_CHUNK)
+        {
             return 0;
         }
-        prefix_reuse_len(&self.cached_tokens, self.kv_high_water, prompt)
+        prefix_reuse_len(&key.tokens, self.kv_high_water, prompt, self.canonical_prefill_end)
+    }
+
+    fn start_slot0_prefill(&mut self, reuse_len: usize) {
+        if let Some(end) = self.canonical_prefill_end.as_mut() {
+            *end = reuse_len;
+        }
     }
 
     /// Records the sequence now in slot 0. A request that reused a prefix may be shorter than an earlier
     /// one whose later tokens still occupy the ring, so the high-water mark only drops on a full prefill.
     fn set_cached_sequence(&mut self, seq: Vec<u32>, reused: usize, cache_salt: Option<String>) {
         self.kv_high_water = if reused == 0 { seq.len() } else { self.kv_high_water.max(seq.len()) };
-        self.cached_tokens = seq;
-        self.cached_salt = cache_salt;
+        self.cached_tokens = Some(std::sync::Arc::new(MuseCacheKey { tokens: seq, salt: cache_salt }));
     }
 
     fn emit_tok(stream_tx: &Option<tokio::sync::mpsc::UnboundedSender<StreamItem>>, tok: u32) {
@@ -687,6 +706,7 @@ impl EngineWorker {
     }
 
     pub fn compute_prompt_logprobs(&mut self, prompt_ids: &[u32]) -> (Vec<Option<f64>>, u32, f64) {
+        self.cached_tokens = None;
         let n = prompt_ids.len();
         let tp0 = Instant::now();
         let mut lps: Vec<Option<f64>> = Vec::with_capacity(n);
@@ -702,7 +722,7 @@ impl EngineWorker {
             let end = (off + chunk_sz).min(n);
             let slice = &prompt_ids[off..end];
             first_tok = tp_prefill_slot_with_dflash::<fn(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
-                &mut self.target, 0, slice, off, 0, None,
+                &mut self.target, &mut None, 0, slice, off, 0, None,
             );
             let m = if end < n { slice.len() } else { slice.len().saturating_sub(1) };
             if m > 0 {
@@ -719,7 +739,6 @@ impl EngineWorker {
             }
             off = end;
         }
-        self.cached_tokens.clear();
         let prefill_ms = tp0.elapsed().as_secs_f64() * 1000.0;
         (lps, first_tok, prefill_ms)
     }
@@ -761,13 +780,15 @@ impl EngineWorker {
         } else {
             0
         };
+        self.cached_tokens = None;
+        self.start_slot0_prefill(reuse_len);
         let suffix = &prompt[reuse_len..];
 
         // 1. Plain AR path (supports greedy AND exact full-vocab top_p sampling across TP1/TP2/TP4)
         if !use_spec || max_tokens <= 1 || self.drafter.is_none() {
             let tp0 = Instant::now();
             let mut cur = tp_prefill_slot_with_dflash::<fn(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
-                &mut self.target, 0, suffix, reuse_len, 0, None,
+                &mut self.target, &mut None, 0, suffix, reuse_len, 0, None,
             );
             if is_sampled {
                 let probs = self.sample_nucleus_tp(1, temperature, eff_top_p);
@@ -806,10 +827,7 @@ impl EngineWorker {
                         request_abandoned(stream_tx, reply_tx),
                         round_end,
                     ) {
-                        RoundAction::Cancel => {
-                            self.cached_tokens.clear();
-                            return None;
-                        }
+                        RoundAction::Cancel => return None,
                         RoundAction::Finish => {
                             finish_reason = round_end.unwrap().to_string();
                             break;
@@ -821,11 +839,8 @@ impl EngineWorker {
             if stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
                 || reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
             {
-                self.cached_tokens.clear();
                 return None;
             }
-            // Invalidate cache after AR (drafter KV wasn't updated) so next spec turn refreshes cleanly
-            self.cached_tokens.clear();
             let decode_ms = td0.elapsed().as_secs_f64() * 1000.0;
             let tps = if decode_ms > 0.0 { out.len() as f64 / (decode_ms / 1000.0) } else { 0.0 };
             return Some(GenerateOut {
@@ -853,13 +868,9 @@ impl EngineWorker {
         if is_sampled && self.drafter.is_some() {
             let tp0 = Instant::now();
             let drafter = self.drafter.as_mut().unwrap();
-            if reuse_len == 0 {
-                drafter.reset();
-            } else {
-                drafter.ctx_len = reuse_len;
-            }
+            drafter.truncate_context(0, reuse_len);
             let _greedy_first = tp_prefill_slot_with_dflash(
-                &mut self.target, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
+                &mut self.target, &mut self.canonical_prefill_end, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
                 Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
                     drafter.ingest_context(d_feats, t, t, kv_off, st);
                 }),
@@ -990,13 +1001,9 @@ impl EngineWorker {
         if self.saguaro.is_some() {
             let tp0 = Instant::now();
             let drafter = self.drafter.as_mut().unwrap();
-            if reuse_len == 0 {
-                drafter.reset();
-            } else {
-                drafter.ctx_len = reuse_len;
-            }
+            drafter.truncate_context(0, reuse_len);
             let first_tok = tp_prefill_slot_with_dflash(
-                &mut self.target, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
+                &mut self.target, &mut self.canonical_prefill_end, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
                 Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
                     drafter.ingest_context(d_feats, t, t, kv_off, st);
                 }),
@@ -1165,13 +1172,9 @@ impl EngineWorker {
         // 4. Local DFlash2 greedy speculative decoding (TP1, TP2, TP3, or TP4, with full multi-turn prefix KV cache reuse!)
         let tp0 = Instant::now();
         let drafter = self.drafter.as_mut().unwrap();
-        if reuse_len == 0 {
-            drafter.reset();
-        } else {
-            drafter.ctx_len = reuse_len;
-        }
+        drafter.truncate_context(0, reuse_len);
         let first_tok = tp_prefill_slot_with_dflash(
-            &mut self.target, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
+            &mut self.target, &mut self.canonical_prefill_end, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
             Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
                 drafter.ingest_context(d_feats, t, t, kv_off, st);
             }),
@@ -1298,6 +1301,7 @@ struct AppState {
     max_seq: usize,
     vocab_size: usize,
     prefill_chunk_tokens: usize,
+    exact_reuse: bool,
 }
 
 /// An explicit `reasoning_effort` wins over the `thinking`/`enable_thinking` template switches.
@@ -2088,6 +2092,7 @@ async fn handle_health(State(st): State<AppState>) -> Json<serde_json::Value> {
         "supported_reasoning_efforts": MUSE_SUPPORTED_REASONING_EFFORTS,
         "saguaro": st.has_saguaro,
         "prefill_chunk_tokens": st.prefill_chunk_tokens,
+        "exact_reuse": st.exact_reuse,
         "draft_history_tokens": DRAFT_HISTORY_TOKENS,
         "features": ["sse_stream", "prefix_kv_cache", "tool_calls", "nvfp4_global_kv", "swa_ring_64k", "specsched_batching", "reasoning_telemetry"]
     }))
@@ -2551,6 +2556,8 @@ async fn handle_completions(State(st): State<AppState>, Json(req): Json<Completi
 
 struct ActiveSeq {
     slot_id: usize,
+    solo: bool,
+    high_water: usize,
     priority: AgentPriority,
     use_spec: bool,
     ignore_eos: bool,
@@ -2583,19 +2590,51 @@ impl ActiveSeq {
             || self.reply_tx.as_ref().is_some_and(|tx| tx.is_closed())
     }
 
-    fn apply_speculative_round(&mut self, matched: &[u32], next: u32, max_seq: usize) {
+    fn apply_first_token(&mut self) {
+        if EngineWorker::is_stop(self.cur_tok, self.ignore_eos) {
+            self.finish_reason = "stop".to_string();
+            self.done = true;
+        } else {
+            self.out_ids.push(self.cur_tok);
+            EngineWorker::emit_tok(&self.stream_tx, self.cur_tok);
+            self.done = self.out_ids.len() >= self.max_tokens;
+        }
+    }
+
+    fn apply_speculative_round(&mut self, written: &[u32], n_commit: usize, next: u32, max_seq: usize) {
         let end = EngineWorker::emit_speculative_round(
-            matched, next, self.ignore_eos, self.max_tokens, &mut self.out_ids, &self.stream_tx,
+            &written[1..n_commit], next, self.ignore_eos, self.max_tokens, &mut self.out_ids, &self.stream_tx,
         );
-        let n_commit = matched.len() + 1;
+        self.record_target_write(written, n_commit);
         self.cur_tok = next;
-        self.kv_len += n_commit;
         self.rounds += 1;
         self.total_acc += n_commit;
         if let Some(reason) = end {
             self.finish_reason = reason.to_string();
         }
         self.done = end.is_some() || self.kv_len + 16 >= max_seq;
+    }
+
+    fn apply_plain_round(&mut self, next: u32, max_seq: usize) {
+        self.record_target_write(&[self.cur_tok], 1);
+        let stopped = EngineWorker::is_stop(next, self.ignore_eos);
+        if stopped {
+            self.finish_reason = "stop".to_string();
+        } else if self.out_ids.len() < self.max_tokens {
+            self.out_ids.push(next);
+            EngineWorker::emit_tok(&self.stream_tx, next);
+        }
+        self.cur_tok = next;
+        self.rounds += 1;
+        self.total_acc += 1;
+        self.done = stopped || self.out_ids.len() >= self.max_tokens || self.kv_len + MUSE_VERIFY_WIDTH >= max_seq;
+    }
+
+    fn record_target_write(&mut self, written: &[u32], n_commit: usize) {
+        // Rejected rows still overwrite the target SWA ring. Only committed rows belong to the sequence.
+        self.high_water = self.high_water.max(self.kv_len + written.len());
+        self.committed_seq.extend_from_slice(&written[..n_commit]);
+        self.kv_len += n_commit;
     }
 
     fn finish(mut self, tp_size: usize, path: &str) {
@@ -2652,21 +2691,21 @@ struct MuseCleanup {
     slot0_reuse: Option<MuseReuse>,
 }
 
-fn cleanup_abandoned_muse(active: &mut Vec<ActiveSeq>, slot_busy: &mut [bool]) -> MuseCleanup {
+fn cleanup_abandoned_muse(active: &mut Vec<ActiveSeq>, slots: &mut [MuseSlot]) -> MuseCleanup {
     let mut cleanup = MuseCleanup { removed: 0, slot0_reuse: None };
     let mut i = 0;
     while i < active.len() {
         if active[i].is_abandoned() {
             let seq = active.remove(i);
             let slot_id = seq.slot_id;
-            if slot_id == 0 && seq.committed_seq.len() == seq.kv_len {
+            if seq.solo && slot_id == 0 && seq.committed_seq.len() == seq.kv_len {
                 cleanup.slot0_reuse = Some(MuseReuse {
                     sequence: seq.committed_seq,
                     cached_prefix: seq.cached_prefix,
                     cache_salt: seq.cache_salt,
                 });
             }
-            slot_busy[slot_id] = false;
+            slots[slot_id] = MuseSlot::Empty;
             cleanup.removed += 1;
         } else {
             i += 1;
@@ -2677,7 +2716,7 @@ fn cleanup_abandoned_muse(active: &mut Vec<ActiveSeq>, slot_busy: &mut [bool]) -
 
 fn remove_abandoned_prefilling_muse(
     prefilling: &mut Vec<PrefillingSeq>,
-    slot_busy: &mut [bool],
+    slots: &mut [MuseSlot],
 ) -> usize {
     let mut removed = 0;
     let mut i = 0;
@@ -2685,7 +2724,7 @@ fn remove_abandoned_prefilling_muse(
         if request_abandoned(&prefilling[i].stream_tx, &prefilling[i].reply_tx)
         {
             let p = prefilling.remove(i);
-            slot_busy[p.slot_id] = false;
+            slots[p.slot_id] = MuseSlot::Empty;
             removed += 1;
         } else {
             i += 1;
@@ -2696,6 +2735,8 @@ fn remove_abandoned_prefilling_muse(
 
 struct PrefillingSeq {
     slot_id: usize,
+    solo: bool,
+    high_water: usize,
     priority: AgentPriority,
     use_spec: bool,
     ignore_eos: bool,
@@ -2709,6 +2750,128 @@ struct PrefillingSeq {
     reply_tx: Option<tokio::sync::oneshot::Sender<GenerateOut>>,
 }
 
+enum MuseSlot {
+    Empty,
+    Busy,
+    Retained(MuseSlotPrefix),
+}
+
+impl MuseSlot {
+    fn reserve(&mut self, reuse_len: usize) -> usize {
+        let previous = std::mem::replace(self, Self::Busy);
+        if reuse_len == 0 {
+            0
+        } else {
+            let Self::Retained(prefix) = previous else { unreachable!() };
+            prefix.high_water
+        }
+    }
+}
+
+struct MuseSlotPrefix {
+    key: std::sync::Arc<MuseCacheKey>,
+    /// Exclusive highest target write. The target's valid SWA rows start at high_water - ring capacity.
+    high_water: usize,
+    draft_rows: std::ops::Range<usize>,
+    idle_since: Instant,
+}
+
+impl MuseSlotPrefix {
+    fn reuse_len(&self, prompt: &[u32], salt: Option<&str>) -> usize {
+        if self.key.salt.as_deref() != salt {
+            return 0;
+        }
+        let limit = prompt.len().saturating_sub(1).min(self.key.tokens.len());
+        let common = self.key.tokens[..limit].iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        let swa_start = self.high_water.saturating_sub(SWA_RING_CAP);
+        let draft_start = muse_draft_start(prompt.len());
+        if common < 32 || common.saturating_sub(MUSE_SWA_WINDOW) < swa_start
+            || (draft_start < common && (self.draft_rows.start > draft_start || self.draft_rows.end < common))
+        {
+            0
+        } else {
+            common
+        }
+    }
+}
+
+fn muse_draft_start(prompt_len: usize) -> usize {
+    prompt_len.saturating_sub(DRAFT_HISTORY_TOKENS)
+}
+
+fn select_muse_batch_slot(slots: &[MuseSlot], prompt: &[u32], salt: Option<&str>) -> Option<(usize, usize)> {
+    let (mut best, mut empty, mut oldest) = (None, None, None);
+    for (slot, state) in slots.iter().enumerate() {
+        match state {
+            MuseSlot::Busy => {}
+            MuseSlot::Empty => { empty.get_or_insert(slot); }
+            MuseSlot::Retained(prefix) => {
+                let reuse = prefix.reuse_len(prompt, salt);
+                if reuse != 0 && best.is_none_or(|(_, len)| reuse > len) {
+                    best = Some((slot, reuse));
+                }
+                if oldest.is_none_or(|(_, since)| prefix.idle_since < since) {
+                    oldest = Some((slot, prefix.idle_since));
+                }
+            }
+        }
+    }
+    best.or_else(|| empty.or_else(|| oldest.map(|(slot, _)| slot)).map(|slot| (slot, 0)))
+}
+
+fn select_muse_scheduled_slot(
+    slots: &[MuseSlot], prompt: &[u32], salt: Option<&str>, solo_reuse: Option<usize>, exact: bool,
+) -> Option<(usize, usize, bool)> {
+    if let Some(solo) = solo_reuse {
+        if !exact {
+            if let Some((slot, reuse)) = select_muse_batch_slot(slots, prompt, salt) {
+                if reuse > solo {
+                    return Some((slot, reuse, false));
+                }
+            }
+        }
+        Some((0, solo, true))
+    } else {
+        select_muse_batch_slot(slots, prompt, salt).map(|(slot, reuse)| (slot, reuse, false))
+    }
+}
+
+fn publish_muse_solo_prefix(
+    slot: &mut MuseSlot, key: Option<&std::sync::Arc<MuseCacheKey>>, high_water: usize,
+    draft_rows: std::ops::Range<usize>, exact: bool,
+) {
+    if let Some(key) = key.filter(|_| !exact) {
+        *slot = MuseSlot::Retained(MuseSlotPrefix {
+            key: key.clone(),
+            high_water,
+            draft_rows,
+            idle_since: Instant::now(),
+        });
+    }
+}
+
+fn release_muse_batch_slot(
+    slots: &mut [MuseSlot],
+    seq: &mut ActiveSeq,
+    draft_rows: std::ops::Range<usize>,
+    exact: bool,
+) {
+    // All target and draft writes are ordered on the inference stream before this slot can be reused.
+    slots[seq.slot_id] = if !exact && !seq.solo && !seq.is_abandoned() && seq.committed_seq.len() == seq.kv_len {
+        MuseSlot::Retained(MuseSlotPrefix {
+            key: std::sync::Arc::new(MuseCacheKey {
+                tokens: std::mem::take(&mut seq.committed_seq),
+                salt: seq.cache_salt.take(),
+            }),
+            high_water: seq.high_water,
+            draft_rows,
+            idle_since: Instant::now(),
+        })
+    } else {
+        MuseSlot::Empty
+    };
+}
+
 fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<GenerateJob>) {
     let max_slots = worker.target.n_slots.min(16);
     let chunk_budget = muse_prefill_chunk(worker.target.max_t);
@@ -2718,7 +2881,8 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
     let mut pending: VecDeque<GenerateJob> = VecDeque::new();
     let mut prefilling: Vec<PrefillingSeq> = Vec::new();
     let mut active: Vec<ActiveSeq> = Vec::new();
-    let mut slot_busy = vec![false; max_slots];
+    let mut slots: Vec<_> = (0..max_slots).map(|_| MuseSlot::Empty).collect();
+    let exact = worker.canonical_prefill_end.is_some();
 
     loop {
         if active.is_empty() && prefilling.is_empty() && pending.is_empty() {
@@ -2738,11 +2902,11 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
 
         // Free abandoned slots before admitting this pass's drained jobs. Slot 0's completed
         // prefix is saved before removal so a same-pass replacement can reuse it.
-        let cleanup = cleanup_abandoned_muse(&mut active, &mut slot_busy);
+        let cleanup = cleanup_abandoned_muse(&mut active, &mut slots);
         if let Some(reuse) = cleanup.slot0_reuse {
             worker.set_cached_sequence(reuse.sequence, reuse.cached_prefix, reuse.cache_salt);
         }
-        let removed_prefilling = remove_abandoned_prefilling_muse(&mut prefilling, &mut slot_busy);
+        let removed_prefilling = remove_abandoned_prefilling_muse(&mut prefilling, &mut slots);
         if cleanup.removed + removed_prefilling > 0 {
             eprintln!(
                 "[fuego] cancelled {} Muse request(s) before admission",
@@ -2761,6 +2925,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
             };
             if pending.front().is_some_and(wants_single) {
                 let job = pending.pop_front().unwrap();
+                slots[0] = MuseSlot::Empty;
                 if let Some(lptx) = job.prompt_logprobs_tx {
                     let res = worker.compute_prompt_logprobs(&job.prompt_ids);
                     let _ = lptx.send(res);
@@ -2778,6 +2943,13 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     &job.stream_tx,
                     &job.reply_tx,
                 ) {
+                    if let Some(drafter) = worker.drafter.as_ref() {
+                        // Exclusive generation's legacy high-water ledger tracks committed rows.
+                        publish_muse_solo_prefix(
+                            &mut slots[0], worker.cached_tokens.as_ref(), worker.kv_high_water + MUSE_VERIFY_WIDTH,
+                            drafter.context_rows(0), exact,
+                        );
+                    }
                     if let Some(stx) = job.stream_tx {
                         let _ = stx.send(StreamItem::Done(out));
                     } else if let Some(rtx) = job.reply_tx {
@@ -2792,6 +2964,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
 
         // Admit pending jobs into free KV slots, prioritizing Critical/High requests first!
         if !pending.is_empty() && (active.len() + prefilling.len()) < max_slots {
+            let solo = active.is_empty() && prefilling.is_empty() && pending.len() == 1;
             let v: Vec<GenerateJob> = pending.drain(..).collect();
             // Jobs behind an exclusive one wait too. Otherwise a steady stream of batchable requests of the
             // same priority would keep the batch busy and the exclusive job would never run.
@@ -2800,35 +2973,48 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 exclusive_waiting |= job.needs_exclusive();
                 if exclusive_waiting {
                     pending.push_back(job);
-                } else if let Some(slot_id) = slot_busy.iter().position(|&b| !b) {
-                    slot_busy[slot_id] = true;
+                } else {
                     let prompt_len = job
                         .prompt_ids
                         .len()
                         .min(worker.target.max_seq.saturating_sub(job.max_tokens + 32));
-                    let prompt = job.prompt_ids[..prompt_len].to_vec();
-                    let reuse_len = if slot_id == 0 && active.is_empty() && prefilling.is_empty() {
-                        worker.compute_prefix_reuse(&prompt, &job.cache_salt)
-                    } else {
-                        0
+                    let prompt = &job.prompt_ids[..prompt_len];
+                    let solo_reuse = solo.then(|| worker.compute_prefix_reuse(prompt, &job.cache_salt));
+                    let Some((slot_id, reuse_len, solo)) = select_muse_scheduled_slot(
+                        &slots, prompt, job.cache_salt.as_deref(), solo_reuse, exact,
+                    ) else {
+                        pending.push_back(job);
+                        continue;
                     };
+                    let mut prompt = job.prompt_ids;
+                    prompt.truncate(prompt_len);
+                    let mut high_water = slots[slot_id].reserve(if solo { 0 } else { reuse_len });
+                    if solo && reuse_len != 0 {
+                        // The legacy solo cache tracks committed length, not rejected writes.
+                        high_water = worker.kv_high_water + MUSE_VERIFY_WIDTH;
+                    }
+                    if !solo {
+                        for seq in &mut active {
+                            seq.solo = false;
+                        }
+                        for seq in &mut prefilling {
+                            seq.solo = false;
+                        }
+                    }
                     // `cached_tokens` describes slot 0's KV, which this prefill overwrites. A request that
                     // finishes during prefill never writes a new value, so a stale one would let a later
                     // prompt reuse another request's KV.
                     if slot_id == 0 {
-                        worker.cached_tokens.clear();
+                        worker.cached_tokens = None;
+                        worker.start_slot0_prefill(reuse_len);
                     }
                     let drafter = worker.drafter.as_mut().unwrap();
-                    if reuse_len == 0 {
-                        drafter.reset_slot(slot_id);
-                    } else {
-                        drafter.slot_ctx_lens[slot_id] = reuse_len;
-                        if slot_id == 0 {
-                            drafter.ctx_len = reuse_len;
-                        }
-                    }
+                    let draft_end = if !solo && muse_draft_start(prompt_len) >= reuse_len { 0 } else { reuse_len };
+                    drafter.truncate_context(slot_id, draft_end);
                     prefilling.push(PrefillingSeq {
                         slot_id,
+                        solo,
+                        high_water,
                         priority: job.priority,
                         use_spec: job.use_spec,
                         ignore_eos: job.ignore_eos,
@@ -2841,8 +3027,6 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                         stream_tx: job.stream_tx,
                         reply_tx: job.reply_tx,
                     });
-                } else {
-                    pending.push_back(job);
                 }
             }
         }
@@ -2852,7 +3036,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
         // By default drains admitted prefills before batched decode to minimize burst TTFT (set FUEGO_MUSE_INTERLEAVE_PREFILL=1
         // to interleave 1 decode step per prefill chunk).
         while !prefilling.is_empty() {
-            let removed = remove_abandoned_prefilling_muse(&mut prefilling, &mut slot_busy);
+            let removed = remove_abandoned_prefilling_muse(&mut prefilling, &mut slots);
             if removed > 0 {
                 eprintln!("[fuego] cancelled {removed} Muse request(s) during prefill");
             }
@@ -2905,7 +3089,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     let p = &prefilling[pi];
                     batch_tokens.extend_from_slice(&p.prompt[start_pos..start_pos + len]);
                     segs.push((slot_id, start_pos, len, want_tok));
-                    let df_start = p.prompt.len().saturating_sub(DRAFT_HISTORY_TOKENS);
+                    let df_start = muse_draft_start(p.prompt.len());
                     let ov_start = start_pos.max(df_start);
                     let ov_end = start_pos + len;
                     if ov_end > ov_start {
@@ -2915,8 +3099,14 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 }
                 let any_dflash = !df_items.is_empty();
                 let drafter = worker.drafter.as_mut().unwrap();
+                let canonical_end = if prefilling.len() == 1 && prefilling[0].solo {
+                    &mut worker.canonical_prefill_end
+                } else {
+                    &mut None
+                };
                 let first_toks = tp_prefill_batch_chunks(
                     &mut worker.target,
+                    canonical_end,
                     &batch_tokens,
                     &segs,
                     any_dflash,
@@ -2933,7 +3123,9 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 let mut tok_cursor = 0usize;
                 let mut finished_pis: Vec<(usize, u32)> = Vec::new();
                 for &(pi, _slot_id, _start_pos, len, want_tok) in &aligned_plan {
-                    prefilling[pi].offset += len;
+                    let p = &mut prefilling[pi];
+                    p.offset += len;
+                    p.high_water = p.high_water.max(p.offset);
                     if want_tok {
                         finished_pis.push((pi, first_toks[tok_cursor]));
                         tok_cursor += 1;
@@ -2945,7 +3137,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     let abandoned = p.stream_tx.as_ref().is_some_and(|tx| tx.is_closed())
                         || p.reply_tx.as_ref().is_some_and(|tx| tx.is_closed());
                     if abandoned {
-                        slot_busy[p.slot_id] = false;
+                        slots[p.slot_id] = MuseSlot::Empty;
                         eprintln!("[fuego] cancelled Muse request after prefill");
                         continue;
                     }
@@ -2953,6 +3145,8 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     let prompt_len = p.prompt.len();
                     let mut seq = ActiveSeq {
                         slot_id: p.slot_id,
+                        solo: p.solo,
+                        high_water: p.high_water,
                         priority: p.priority,
                         use_spec: p.use_spec,
                         ignore_eos: p.ignore_eos,
@@ -2978,18 +3172,10 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                         stream_tx: p.stream_tx,
                         reply_tx: p.reply_tx,
                     };
-                    if EngineWorker::is_stop(first_tok, seq.ignore_eos) {
-                        seq.finish_reason = "stop".to_string();
-                        seq.done = true;
-                    } else {
-                        seq.out_ids.push(first_tok);
-                        EngineWorker::emit_tok(&seq.stream_tx, first_tok);
-                        if seq.out_ids.len() >= seq.max_tokens {
-                            seq.done = true;
-                        }
-                    }
+                    seq.apply_first_token();
                     if seq.done {
-                        slot_busy[seq.slot_id] = false;
+                        let draft_rows = drafter.context_rows(seq.slot_id);
+                        release_muse_batch_slot(&mut slots, &mut seq, draft_rows, exact);
                         seq.finish(worker.target.tp_size, "specsched");
                     } else {
                         active.push(seq);
@@ -3005,7 +3191,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
             continue;
         }
 
-        // Single active sequence on slot 0 -> exact graphed T=16 verify_block_greedy (0 overhead vs v0.2!)
+        // One active sequence in slot 0 uses single-slot graphed T=16 verification.
         if active.len() == 1 && active[0].slot_id == 0 && active[0].use_spec {
             let seq = &mut active[0];
             let td0 = Instant::now();
@@ -3050,28 +3236,32 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 seq.kv_len,
                 worker.target.stream,
             );
-            for i in 0..n_commit {
-                seq.committed_seq.push(blk[i]);
-            }
             let next_tok = preds[n_match];
-            seq.apply_speculative_round(&blk[1..n_commit], next_tok, worker.target.max_seq);
+            seq.apply_speculative_round(&blk, n_commit, next_tok, worker.target.max_seq);
             if seq.done {
-                let done_seq = active.remove(0);
-                // Batched rounds advance kv_len without recording their tokens. After one, committed_seq no
-                // longer describes the KV and must not be offered for reuse.
-                if done_seq.committed_seq.len() == done_seq.kv_len {
-                    worker.set_cached_sequence(done_seq.committed_seq.clone(), done_seq.cached_prefix, done_seq.cache_salt.clone());
-                } else {
-                    worker.cached_tokens.clear();
+                let mut done_seq = active.remove(0);
+                if done_seq.solo && done_seq.committed_seq.len() == done_seq.kv_len {
+                    worker.set_cached_sequence(
+                        std::mem::take(&mut done_seq.committed_seq),
+                        done_seq.cached_prefix,
+                        done_seq.cache_salt.take(),
+                    );
                 }
-                slot_busy[0] = false;
+                let draft_rows = worker.drafter.as_ref().unwrap().context_rows(0);
+                if done_seq.solo && !done_seq.is_abandoned() {
+                    slots[0] = MuseSlot::Empty;
+                    publish_muse_solo_prefix(
+                        &mut slots[0], worker.cached_tokens.as_ref(), done_seq.high_water, draft_rows, exact,
+                    );
+                } else {
+                    release_muse_batch_slot(&mut slots, &mut done_seq, draft_rows, exact);
+                }
                 done_seq.finish(worker.target.tp_size, "dflash2");
             }
             continue;
         }
 
         // Multi-User Batched DFlash2 Speculation (C = 2..16 active requests, ALL spec users draft in parallel!)
-        worker.cached_tokens.clear();
         let use_batch_spec = std::env::var("FUEGO_MUSE_BATCH_SPEC").map(|v| v != "0").unwrap_or(true)
             && worker.drafter.is_some();
         if use_batch_spec {
@@ -3195,7 +3385,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 for j in 0..n_commit {
                     ingest_items.push((base + j, seq.slot_id, seq.kv_len + j));
                 }
-                seq.apply_speculative_round(&blk[1..n_commit], preds[base + n_match], worker.target.max_seq);
+                seq.apply_speculative_round(&blk, n_commit, preds[base + n_match], worker.target.max_seq);
             }
 
             // Ingest all committed tokens into DFlash2 in <=120-item chunks (fits d_logits_bf16 scratch safely)
@@ -3211,8 +3401,9 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
             let mut i = 0;
             while i < active.len() {
                 if active[i].done {
-                    let done_seq = active.remove(i);
-                    slot_busy[done_seq.slot_id] = false;
+                    let mut done_seq = active.remove(i);
+                    let draft_rows = worker.drafter.as_ref().unwrap().context_rows(done_seq.slot_id);
+                    release_muse_batch_slot(&mut slots, &mut done_seq, draft_rows, exact);
                     done_seq.finish(worker.target.tp_size, "dflash2-batch");
                 } else {
                     i += 1;
@@ -3315,7 +3506,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
             for i in 0..n_commit {
                 ingest_items.push((i, sp_slot, seq.kv_len + i));
             }
-            seq.apply_speculative_round(&spec_blk[1..n_commit], preds[n_match], worker.target.max_seq);
+            seq.apply_speculative_round(&spec_blk, n_commit, preds[n_match], worker.target.max_seq);
         }
 
         // 2. Apply piggybacked background sequences (+ queue their 1-token DFlash2 ingest!)
@@ -3326,22 +3517,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
             seq.waited_steps += 1;
             ingest_items.push((piggy_start_idx + j, pg_slot, seq.kv_len));
 
-            let next_tok = preds[piggy_start_idx + j];
-            let mut stopped = false;
-            if EngineWorker::is_stop(next_tok, seq.ignore_eos) {
-                seq.finish_reason = "stop".to_string();
-                stopped = true;
-            } else if seq.out_ids.len() < seq.max_tokens {
-                seq.out_ids.push(next_tok);
-                EngineWorker::emit_tok(&seq.stream_tx, next_tok);
-            }
-            seq.cur_tok = next_tok;
-            seq.kv_len += 1;
-            seq.rounds += 1;
-            seq.total_acc += 1;
-            if stopped || seq.out_ids.len() >= seq.max_tokens || seq.kv_len + 16 >= worker.target.max_seq {
-                seq.done = true;
-            }
+            seq.apply_plain_round(preds[piggy_start_idx + j], worker.target.max_seq);
         }
 
         // Single fused 1.8 GB weight pass for ALL active slots' DFlash2 context updates!
@@ -3356,8 +3532,9 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
         let mut i = 0;
         while i < active.len() {
             if active[i].done {
-                let done_seq = active.remove(i);
-                slot_busy[done_seq.slot_id] = false;
+                let mut done_seq = active.remove(i);
+                let draft_rows = worker.drafter.as_ref().unwrap().context_rows(done_seq.slot_id);
+                release_muse_batch_slot(&mut slots, &mut done_seq, draft_rows, exact);
                 done_seq.finish(worker.target.tp_size, "specsched-batch");
             } else {
                 i += 1;
@@ -3377,6 +3554,7 @@ pub fn run_http_server(
     let max_seq = worker.target.max_seq;
     let vocab_size = worker.target.cfg.vocab_size;
     let prefill_chunk_tokens = muse_prefill_chunk(worker.target.max_t);
+    let exact_reuse = worker.canonical_prefill_end.is_some();
 
     let (tx, rx) = mpsc::channel::<GenerateJob>();
     std::thread::spawn(move || {
@@ -3391,6 +3569,7 @@ pub fn run_http_server(
         max_seq,
         vocab_size,
         prefill_chunk_tokens,
+        exact_reuse,
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -3455,6 +3634,8 @@ mod tests {
         };
         ActiveSeq {
             slot_id,
+            solo: slot_id == 0,
+            high_water: 1,
             priority: AgentPriority::Normal,
             use_spec: true,
             ignore_eos: false,
@@ -3480,6 +3661,209 @@ mod tests {
             stream_tx,
             reply_tx,
         }
+    }
+
+    #[test]
+    fn muse_recurring_batch_rematches_four_completed_histories() {
+        let mut slots = [MuseSlot::Empty, MuseSlot::Empty, MuseSlot::Empty, MuseSlot::Empty];
+        let first = [11, 12, 13, 14].map(|token| vec![token; 8_000]);
+        let mut active = Vec::new();
+        for prompt in &first {
+            let (slot, offset) = select_muse_batch_slot(&slots, prompt, None).unwrap();
+            assert_eq!(offset, 0);
+            slots[slot].reserve(offset);
+            let mut seq = abandoned_muse_seq(slot, false);
+            seq.solo = false;
+            seq.reply_tx = None;
+            seq.committed_seq.clone_from(prompt);
+            seq.kv_len = prompt.len();
+            seq.high_water = prompt.len();
+            seq.cur_tok = 20;
+            seq.max_tokens = 2;
+            active.push(seq);
+        }
+        for mut seq in active {
+            if seq.slot_id % 2 == 0 {
+                seq.apply_speculative_round(&[20, 99], 1, 21, 32_768);
+            } else {
+                seq.apply_plain_round(21, 32_768);
+            }
+            assert!(seq.done);
+            release_muse_batch_slot(&mut slots, &mut seq, 5952..8001, false);
+        }
+
+        let mut alone = first[2].clone();
+        alone.push(20);
+        alone.extend([22; 500]);
+        assert_eq!(select_muse_scheduled_slot(&slots, &alone, None, Some(0), false), Some((2, 8001, false)));
+        assert_eq!(select_muse_scheduled_slot(&slots, &alone, None, Some(8001), false), Some((0, 8001, true)));
+        assert_eq!(select_muse_scheduled_slot(&slots, &alone, None, Some(0), true), Some((0, 0, true)));
+        assert_eq!(select_muse_scheduled_slot(&slots, &alone, Some("other"), Some(0), false), Some((0, 0, true)));
+
+        let mut assignments = Vec::new();
+        for agent in [2, 0, 3, 1] {
+            let mut prompt = first[agent].clone();
+            prompt.push(20);
+            prompt.extend([22; 500]);
+            let (slot, offset) = select_muse_batch_slot(&slots, &prompt, None).unwrap();
+            slots[slot].reserve(offset);
+            assignments.push((slot, offset));
+        }
+        assert_eq!(assignments, [(2, 8001), (0, 8001), (3, 8001), (1, 8001)]);
+    }
+
+    fn retained_muse_prefix(tokens: Vec<u32>, salt: Option<&str>, draft_rows: std::ops::Range<usize>) -> MuseSlot {
+        MuseSlot::Retained(MuseSlotPrefix {
+            high_water: tokens.len(),
+            key: std::sync::Arc::new(MuseCacheKey { tokens, salt: salt.map(str::to_owned) }),
+            draft_rows,
+            idle_since: Instant::now(),
+        })
+    }
+
+    #[test]
+    fn muse_solo_prefix_survives_newcomers_to_rematch_its_owner_in_a_batch() {
+        let key = std::sync::Arc::new(MuseCacheKey { tokens: vec![11; 8001], salt: Some("solo".into()) });
+        let mut returning = key.tokens.clone();
+        returning.extend([22; 500]);
+        for exact in [false, true] {
+            let mut slots = [MuseSlot::Empty, MuseSlot::Empty, MuseSlot::Empty, MuseSlot::Empty];
+            publish_muse_solo_prefix(&mut slots[0], Some(&key), 8008, 5952..8001, exact);
+            if exact {
+                assert_eq!(select_muse_scheduled_slot(&slots, &returning, Some("solo"), None, exact), Some((0, 0, false)));
+                continue;
+            }
+            for expected in [1, 2, 3] {
+                let (slot, offset, solo) = select_muse_scheduled_slot(
+                    &slots, &returning, Some("other"), None, exact,
+                ).unwrap();
+                assert_eq!((slot, offset, solo), (expected, 0, false));
+                slots[slot].reserve(offset);
+            }
+            assert_eq!(select_muse_scheduled_slot(&slots, &returning, Some("solo"), None, exact), Some((0, 8001, false)));
+            assert_eq!(slots[0].reserve(8001), 8008);
+            assert_eq!(select_muse_scheduled_slot(&slots, &returning, Some("solo"), None, exact), None);
+        }
+    }
+
+    #[test]
+    fn muse_batch_first_token_finish_retains_only_the_prompt() {
+        let mut slots = [MuseSlot::Busy];
+        let mut seq = abandoned_muse_seq(0, false);
+        seq.solo = false;
+        seq.reply_tx = None;
+        seq.max_tokens = 1;
+        seq.kv_len = 64;
+        seq.high_water = 64;
+        seq.committed_seq = vec![11; 64];
+        seq.cur_tok = 22;
+        seq.out_ids.clear();
+        seq.apply_first_token();
+        assert!(seq.done);
+        let mut next = seq.committed_seq.clone();
+        next.extend([22, 23]);
+        release_muse_batch_slot(&mut slots, &mut seq, 0..64, false);
+        assert_eq!(select_muse_batch_slot(&slots, &next, None), Some((0, 64)));
+    }
+
+    #[test]
+    fn muse_batch_rejected_rows_can_invalidate_a_rewind() {
+        let mut prompt = vec![11; 2050];
+        prompt.extend([22; 500]);
+        for (width, expected) in [(1, 2050), (16, 0)] {
+            let mut slots = [MuseSlot::Busy];
+            let mut seq = abandoned_muse_seq(0, false);
+            seq.solo = false;
+            seq.reply_tx = None;
+            seq.kv_len = 4090;
+            seq.high_water = 4090;
+            seq.committed_seq = vec![11; 4090];
+            seq.apply_speculative_round(&[20; 16][..width], 1, 21, 32_768);
+            release_muse_batch_slot(&mut slots, &mut seq, 0..4091, false);
+            assert_eq!(select_muse_batch_slot(&slots, &prompt, None), Some((0, expected)));
+
+            // A legal, shorter rewind writes no higher position. A later lookup must still
+            // reject the old window when the original verification wrote past the ring.
+            let (_, reuse) = select_muse_batch_slot(&slots, &[11; 2101], None).unwrap();
+            assert_eq!(reuse, 2100);
+            seq.high_water = slots[0].reserve(reuse);
+            seq.committed_seq = vec![11; 2101];
+            seq.kv_len = 2101;
+            release_muse_batch_slot(&mut slots, &mut seq, 0..2101, false);
+            assert_eq!(select_muse_batch_slot(&slots, &prompt, None), Some((0, expected)));
+        }
+    }
+
+    #[test]
+    fn muse_batch_selects_valid_draft_rows_before_longest_match() {
+        let mut prompt = vec![11; 3000];
+        prompt.extend([22; 500]);
+        let mut slots = [
+            retained_muse_prefix(vec![11; 3000], None, 1453..3000),
+            retained_muse_prefix(vec![11; 3000], None, 1000..2999),
+            retained_muse_prefix(vec![11; 2990], None, 1000..2990),
+        ];
+        assert_eq!(select_muse_batch_slot(&slots, &prompt, None), Some((2, 2990)));
+        assert_eq!(slots[2].reserve(2990), 2990);
+        assert_eq!(select_muse_batch_slot(&slots, &prompt, None), Some((0, 0)));
+    }
+
+    #[test]
+    fn muse_batch_prefers_matching_salt_then_empty_then_oldest() {
+        let prompt = [11; 65];
+        let now = Instant::now();
+        let mut old = retained_muse_prefix(vec![11; 64], Some("old"), 0..64);
+        if let MuseSlot::Retained(prefix) = &mut old {
+            prefix.idle_since = now - std::time::Duration::from_secs(1);
+        }
+        let mut slots = [
+            retained_muse_prefix(vec![11; 64], None, 0..64),
+            retained_muse_prefix(vec![11; 64], None, 0..64),
+            MuseSlot::Empty,
+            old,
+        ];
+        assert_eq!(select_muse_batch_slot(&slots, &prompt, None), Some((0, 64)));
+        assert_eq!(select_muse_batch_slot(&slots, &prompt, Some("old")), Some((3, 64)));
+        assert_eq!(select_muse_batch_slot(&slots, &prompt, Some("other")), Some((2, 0)));
+        slots[2].reserve(0);
+        assert_eq!(select_muse_batch_slot(&slots, &prompt, Some("other")), Some((3, 0)));
+    }
+
+    #[test]
+    fn muse_batch_partial_cancel_and_exact_do_not_publish() {
+        let prompt = [11; 65];
+        let mut slots = [
+            retained_muse_prefix(vec![11; 64], None, 0..64),
+            retained_muse_prefix(vec![11; 64], None, 0..64),
+        ];
+        slots[0].reserve(64);
+        slots[1].reserve(64);
+        assert_eq!(select_muse_batch_slot(&slots, &prompt, None), None);
+        let mut partial = vec![PrefillingSeq {
+            slot_id: 0, solo: false, high_water: 64, priority: AgentPriority::Normal,
+            use_spec: true, ignore_eos: false, cache_salt: None, prompt: prompt.to_vec(),
+            cached_prefix: 64, offset: 64, max_tokens: 8, prefill_start: Instant::now(),
+            stream_tx: None, reply_tx: abandoned_muse_seq(0, false).reply_tx,
+        }];
+        assert_eq!(remove_abandoned_prefilling_muse(&mut partial, &mut slots), 1);
+        assert_eq!(select_muse_batch_slot(&slots, &prompt, None), Some((0, 0)));
+
+        let mut complete = abandoned_muse_seq(1, false);
+        complete.committed_seq = vec![11; 64];
+        complete.kv_len = 64;
+        complete.high_water = 64;
+        release_muse_batch_slot(&mut slots, &mut complete, 0..64, false);
+        assert_eq!(select_muse_batch_slot(&slots, &prompt, None), Some((0, 0)));
+
+        slots[1].reserve(0);
+        complete.reply_tx = None;
+        release_muse_batch_slot(&mut slots, &mut complete, 0..64, true);
+        assert_eq!(select_muse_batch_slot(&slots, &prompt, None), Some((0, 0)));
+
+        slots[1].reserve(0);
+        complete.kv_len += 1;
+        release_muse_batch_slot(&mut slots, &mut complete, 0..64, false);
+        assert_eq!(select_muse_batch_slot(&slots, &prompt, None), Some((0, 0)));
     }
 
     #[test]
@@ -3517,19 +3901,19 @@ mod tests {
     fn muse_abandoned_active_requests_release_their_slots() {
         for stream in [false, true] {
             let mut active = vec![abandoned_muse_seq(0, stream)];
-            let mut slot_busy = vec![true];
-            let cleanup = cleanup_abandoned_muse(&mut active, &mut slot_busy);
+            let mut slots = [MuseSlot::Busy];
+            let cleanup = cleanup_abandoned_muse(&mut active, &mut slots);
             assert_eq!(cleanup.removed, 1);
             assert!(active.is_empty());
-            assert!(!slot_busy[0]);
+            assert!(matches!(slots, [MuseSlot::Empty]));
         }
 
         let mut active = vec![abandoned_muse_seq(0, true), abandoned_muse_seq(1, false)];
-        let mut slot_busy = vec![true, true];
-        let cleanup = cleanup_abandoned_muse(&mut active, &mut slot_busy);
+        let mut slots = [MuseSlot::Busy, MuseSlot::Busy];
+        let cleanup = cleanup_abandoned_muse(&mut active, &mut slots);
         assert_eq!(cleanup.removed, 2);
         assert!(active.is_empty());
-        assert_eq!(slot_busy, [false, false]);
+        assert!(matches!(slots, [MuseSlot::Empty, MuseSlot::Empty]));
     }
 
     #[test]
@@ -3537,22 +3921,22 @@ mod tests {
         let mut active = vec![abandoned_muse_seq(0, false)];
         active[0].cached_prefix = 17;
         active[0].cache_salt = Some("salt".into());
-        let mut slot_busy = vec![true];
-        let cleanup = cleanup_abandoned_muse(&mut active, &mut slot_busy);
+        let mut slots = [MuseSlot::Busy];
+        let cleanup = cleanup_abandoned_muse(&mut active, &mut slots);
         let reuse = cleanup.slot0_reuse.expect("completed slot-zero prefix");
         assert_eq!(reuse.sequence, vec![1]);
         assert_eq!(reuse.cached_prefix, 17);
         assert_eq!(reuse.cache_salt.as_deref(), Some("salt"));
         assert!(active.is_empty());
-        assert!(!slot_busy[0]);
+        assert!(matches!(slots, [MuseSlot::Empty]));
 
         let mut incomplete = vec![abandoned_muse_seq(0, false)];
         incomplete[0].committed_seq.pop();
-        let mut slots = vec![true];
+        let mut slots = [MuseSlot::Busy];
         assert!(cleanup_abandoned_muse(&mut incomplete, &mut slots).slot0_reuse.is_none());
 
         let mut other_slot = vec![abandoned_muse_seq(1, false)];
-        let mut slots = vec![false, true];
+        let mut slots = [MuseSlot::Empty, MuseSlot::Busy];
         assert!(cleanup_abandoned_muse(&mut other_slot, &mut slots).slot0_reuse.is_none());
     }
 
@@ -3613,12 +3997,13 @@ mod tests {
         let (job_tx, job_rx) = mpsc::channel::<GenerateJob>();
         let state = AppState {
             job_tx, tokenizer: Tokenizer::new(model).into(),
-            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512,
+            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512, exact_reuse: false,
         };
         let worker = std::thread::spawn(move || {
             for job in job_rx {
                 let mut seq = ActiveSeq {
-                    slot_id: 0, priority: job.priority, use_spec: job.use_spec,
+                    slot_id: 0, solo: false, high_water: job.prompt_ids.len(),
+                    priority: job.priority, use_spec: job.use_spec,
                     ignore_eos: job.ignore_eos, cache_salt: job.cache_salt, prompt_len: job.prompt_ids.len(),
                     cached_prefix: 0, max_tokens: job.max_tokens, kv_len: job.prompt_ids.len(),
                     cur_tok: 30, out_ids: vec![30], committed_seq: job.prompt_ids,
@@ -3629,7 +4014,7 @@ mod tests {
                     stream_tx: job.stream_tx, reply_tx: job.reply_tx,
                 };
                 EngineWorker::emit_tok(&seq.stream_tx, 30);
-                seq.apply_speculative_round(&[30, 30], EOS_EOT, 256);
+                seq.apply_speculative_round(&[30, 30, 30], 3, EOS_EOT, 256);
                 assert!(seq.done);
                 seq.finish(1, "test");
             }
@@ -3663,7 +4048,7 @@ mod tests {
         let (job_tx, job_rx) = mpsc::channel::<GenerateJob>();
         let state = AppState {
             job_tx, tokenizer: Tokenizer::new(model).into(),
-            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512,
+            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512, exact_reuse: false,
         };
         let worker = std::thread::spawn(move || {
             for job in job_rx {
@@ -3938,7 +4323,7 @@ mod tests {
         let cached: Vec<u32> = (0..5000).collect();
         let diverging_at = |n: usize| -> Vec<u32> { cached[..n].iter().copied().chain([u32::MAX; 8]).collect() };
         // Reuse for a prompt that shares `n` tokens with a cached sequence of `len` tokens.
-        let reuse = |len: usize, n: usize| prefix_reuse_len(&cached[..len], len, &diverging_at(n));
+        let reuse = |len: usize, n: usize| prefix_reuse_len(&cached[..len], len, &diverging_at(n), None);
 
         assert_eq!(reuse(5000, 5000), 5000);
         // Position 0 is overwritten by position 4096, so a short shared prefix is gone.
@@ -3950,13 +4335,49 @@ mod tests {
         assert_eq!(reuse(5000, 2967), 0);
 
         // The cached sequence shrank to 3250 tokens, but the ring still holds the end of a 5000-token one.
-        assert_eq!(prefix_reuse_len(&cached[..3250], 5000, &diverging_at(68)), 0);
-        assert_eq!(prefix_reuse_len(&cached[..3250], 5000, &diverging_at(3200)), 3200);
+        assert_eq!(prefix_reuse_len(&cached[..3250], 5000, &diverging_at(68), None), 0);
+        assert_eq!(prefix_reuse_len(&cached[..3250], 5000, &diverging_at(3200), None), 3200);
 
-        assert_eq!(prefix_reuse_len(&cached[..100], 100, &cached[..100]), 99);
+        assert_eq!(prefix_reuse_len(&cached[..100], 100, &cached[..100], None), 99);
         assert_eq!(reuse(100, 31), 0);
-        assert_eq!(prefix_reuse_len(&[], 0, &cached), 0);
-        assert_eq!(prefix_reuse_len(&cached, 5000, &[]), 0);
+        assert_eq!(prefix_reuse_len(&[], 0, &cached, None), 0);
+        assert_eq!(prefix_reuse_len(&cached, 5000, &[], None), 0);
+
+        let exact = |high, shared| prefix_reuse_len(&cached[..3250], high, &diverging_at(shared), Some(3072));
+        assert_eq!(exact(4080, 1024), 1024);
+        assert_eq!(exact(4081, 1024), 0);
+        assert_eq!(exact(5104, 3200), 3072);
+        assert_eq!(exact(5105, 3200), 0);
+        // The raw match at 3000 has sufficient history; the rounded boundary at 2048 does not.
+        assert_eq!(exact(5000, 3000), 0);
+    }
+
+    #[test]
+    fn exact_reuse_replays_cold_prefill_geometry_for_the_same_conversation() {
+        let mut canonical_end = 0;
+        crate::record_canonical_muse_prefill(&mut canonical_end, &[(1, 0, 1024, true)]);
+        crate::record_canonical_muse_prefill(&mut canonical_end, &[(0, 0, 1016, false), (1, 0, 8, true)]);
+        assert_eq!(canonical_end, 0);
+        crate::record_canonical_muse_prefill(&mut canonical_end, &[(0, 1024, 1024, false)]);
+        assert_eq!(canonical_end, 0);
+
+        // First turn prefills 3250 IDs and generates 170 more. Decode is not a producer.
+        let first: Vec<u32> = (0..3420).collect();
+        let second: Vec<u32> = (0..3640).collect();
+        let plan = |start, end| crate::muse_prefill_ranges(start, end, 1024);
+        for rows in plan(0, 3250) {
+            crate::record_canonical_muse_prefill(&mut canonical_end, &[(0, rows.start, rows.len(), rows.end == 3250)]);
+        }
+        let reuse = |end, prompt: &[u32]| prefix_reuse_len(&first, 3420, prompt, end);
+        let exact = reuse(Some(canonical_end), &second);
+        let fast = reuse(None, &second);
+        assert_eq!((exact, fast), (3072, 3420));
+        assert_eq!(reuse(Some(canonical_end), &second[..3072]), 2048);
+        let cold: Vec<_> = plan(0, second.len()).map(|r| (r.start, &second[r])).collect();
+        let restored: Vec<_> = plan(0, exact).map(|r| (r.start, &first[r])).collect();
+        let warm: Vec<_> = restored.into_iter().chain(plan(exact, second.len()).map(|r| (r.start, &second[r]))).collect();
+        assert_eq!(warm, cold);
+        assert_ne!(plan(fast, second.len()).next(), Some(3072..3640));
     }
 
     #[test]
