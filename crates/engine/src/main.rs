@@ -116,12 +116,14 @@ pub fn send_ctrl_target(target: &mut MuseGlimmerRunner, ctrl: &TpCtrl) {
     }
 }
 
+const CANONICAL_MUSE_CHUNK: usize = 1024;
+
 fn resolve_muse_prefill_chunk(configured: Option<&str>, max_t: usize) -> usize {
     // At 1024 tokens the 6656-wide BF16 activations fit in GB10's 24 MB L2.
     // Align full chunks for the scheduler's eight-token prefill tiles.
     configured
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(1024)
+        .unwrap_or(CANONICAL_MUSE_CHUNK)
         .clamp(64, max_t.min(2048))
         & !7
 }
@@ -145,6 +147,7 @@ fn muse_prefill_chunk_respects_l2_default_and_aligned_capacity() {
 
 pub fn tp_prefill_slot_with_dflash<F: FnMut(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
     target: &mut MuseGlimmerRunner,
+    canonical_end: &mut usize,
     seq_slot: usize,
     tokens: &[u32],
     start_pos: usize,
@@ -168,6 +171,7 @@ pub fn tp_prefill_slot_with_dflash<F: FnMut(*const std::ffi::c_void, usize, usiz
         let segs = [(seq_slot, start_pos + off, slice.len(), is_last)];
         let toks = tp_prefill_batch_chunks(
             target,
+            canonical_end,
             slice,
             &segs,
             need_dflash,
@@ -189,6 +193,7 @@ pub fn tp_prefill_slot_with_dflash<F: FnMut(*const std::ffi::c_void, usize, usiz
 
 pub fn tp_prefill_batch_chunks<F: FnMut(*const std::ffi::c_void, usize, fuego_kernels::CudaStream)>(
     target: &mut MuseGlimmerRunner,
+    canonical_end: &mut usize,
     tokens: &[u32],
     segs: &[(usize, usize, usize, bool)],
     capture_dflash: bool,
@@ -208,7 +213,36 @@ pub fn tp_prefill_batch_chunks<F: FnMut(*const std::ffi::c_void, usize, fuego_ke
         }
         send_ctrl_target(target, &c);
     }
-    target.prefill_batch_chunks(tokens, segs, capture_dflash, on_dflash)
+    let next = target.prefill_batch_chunks(tokens, segs, capture_dflash, on_dflash);
+    record_canonical_muse_prefill(canonical_end, segs);
+    next
+}
+
+fn record_canonical_muse_prefill(end: &mut usize, segs: &[(usize, usize, usize, bool)]) {
+    // Solo slot 0, full cold-size chunk, and no gap in the canonical prefix.
+    if let [(0, start, CANONICAL_MUSE_CHUNK, _)] = segs {
+        if *start == *end {
+            *end += CANONICAL_MUSE_CHUNK;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn muse_prefix_reuse_certifies_only_contiguous_solo_prefill() {
+    let mut end = 0;
+    record_canonical_muse_prefill(&mut end, &[(0, 0, 961, true)]);
+    record_canonical_muse_prefill(&mut end, &[(0, 0, 1016, false), (1, 0, 8, true)]);
+    record_canonical_muse_prefill(&mut end, &[(1, 0, 1024, true)]);
+    assert_eq!(end, 0);
+    record_canonical_muse_prefill(&mut end, &[(0, 0, 1024, false)]);
+    assert_eq!(end, 1024);
+    record_canonical_muse_prefill(&mut end, &[(0, 1024, 192, true)]);
+    record_canonical_muse_prefill(&mut end, &[(0, 1216, 1024, false)]);
+    record_canonical_muse_prefill(&mut end, &[(0, 2048, 1024, false)]);
+    assert_eq!(end, 1024);
+    record_canonical_muse_prefill(&mut end, &[(0, 1024, 1024, true)]);
+    assert_eq!(end, 2048);
 }
 
 pub fn send_prefill_slot_ctrl(
@@ -1344,6 +1378,7 @@ fn run_serve(
         saguaro,
         rng_state: 0x1234_5678_9ABC_DEF0,
         cached_tokens: Vec::new(),
+        canonical_prefill_end: 0,
         kv_high_water: 0,
         cached_salt: None,
     };

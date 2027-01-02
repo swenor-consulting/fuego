@@ -5,7 +5,7 @@
 //! - OpenAI function `tools` prompt injection + `tool_calls` response parsing
 
 use crate::saguaro::SaguaroClient;
-use crate::{muse_prefill_chunk, send_batch_ctrl, send_ctrl_target, tp_prefill_batch_chunks, tp_prefill_slot_with_dflash, TpCtrl};
+use crate::{muse_prefill_chunk, send_batch_ctrl, send_ctrl_target, tp_prefill_batch_chunks, tp_prefill_slot_with_dflash, TpCtrl, CANONICAL_MUSE_CHUNK};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -546,18 +546,17 @@ impl MuseSampleRng {
 
 const DRAFT_HISTORY_TOKENS: usize = 2048;
 
-/// Number of leading `prompt` tokens whose KV in slot 0 can be reused. `cached` are the tokens that KV holds
-/// and `high_water` is the longest sequence written there since the last prefill from position 0.
-fn prefix_reuse_len(cached: &[u32], high_water: usize, prompt: &[u32]) -> usize {
+/// Reuse only complete, certified cold-size prefill chunks in slot 0, never decode rows.
+fn prefix_reuse_len(cached: &[u32], high_water: usize, prompt: &[u32], canonical_end: usize) -> usize {
     const SWA_WINDOW: usize = 2048;
     const DRAFT_BLOCK: usize = 16;
     // Always prefill at least the last prompt token.
-    let lim = prompt.len().saturating_sub(1).min(cached.len());
-    let n = cached[..lim].iter().zip(prompt).take_while(|(a, b)| a == b).count();
-    // Sliding-window layers keep only the last SWA_RING_CAP positions. The window before `n` is intact only
-    // if nothing was written a full ring later, including rejected draft tokens after a sequence.
+    let lim = prompt.len().saturating_sub(1).min(cached.len()).min(canonical_end);
+    let common = cached[..lim].iter().zip(prompt).take_while(|(a, b)| a == b).count();
+    let n = common / CANONICAL_MUSE_CHUNK * CANONICAL_MUSE_CHUNK;
+    // Check TASK-69's ring guard at the selected boundary, including the rejected draft tail.
     let window_intact = high_water + DRAFT_BLOCK <= n.saturating_sub(SWA_WINDOW) + SWA_RING_CAP;
-    if n >= 32 && window_intact { n } else { 0 }
+    if window_intact { n } else { 0 }
 }
 
 fn muse_sample_from_probs(probs: &[(u32, f64)], rng: &mut MuseSampleRng) -> u32 {
@@ -620,6 +619,8 @@ pub struct EngineWorker {
     pub rng_state: u64,
     /// Prefix KV cache tracking: exact token IDs currently materialized in target & drafter KV caches!
     pub cached_tokens: Vec<u32>,
+    /// End of the contiguous solo 1024-row prefill chunks in slot 0. Decode never extends it.
+    pub canonical_prefill_end: usize,
     /// Longest sequence written to slot 0 since its last prefill from position 0.
     pub kv_high_water: usize,
     /// `cache_salt` of the request that produced `cached_tokens`.
@@ -638,10 +639,10 @@ impl EngineWorker {
     }
 
     fn compute_prefix_reuse(&self, prompt: &[u32], cache_salt: &Option<String>) -> usize {
-        if *cache_salt != self.cached_salt {
+        if *cache_salt != self.cached_salt || muse_prefill_chunk(self.target.max_t) != CANONICAL_MUSE_CHUNK {
             return 0;
         }
-        prefix_reuse_len(&self.cached_tokens, self.kv_high_water, prompt)
+        prefix_reuse_len(&self.cached_tokens, self.kv_high_water, prompt, self.canonical_prefill_end)
     }
 
     /// Records the sequence now in slot 0. A request that reused a prefix may be shorter than an earlier
@@ -694,6 +695,7 @@ impl EngineWorker {
             return (lps, EOS_EOT, 0.0);
         }
         lps.push(None);
+        self.canonical_prefill_end = 0;
         let chunk_sz = muse_prefill_chunk(self.target.max_t);
         let is_tp = self.target.tp_size >= 2;
         let mut off = 0usize;
@@ -702,7 +704,7 @@ impl EngineWorker {
             let end = (off + chunk_sz).min(n);
             let slice = &prompt_ids[off..end];
             first_tok = tp_prefill_slot_with_dflash::<fn(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
-                &mut self.target, 0, slice, off, 0, None,
+                &mut self.target, &mut self.canonical_prefill_end, 0, slice, off, 0, None,
             );
             let m = if end < n { slice.len() } else { slice.len().saturating_sub(1) };
             if m > 0 {
@@ -761,13 +763,14 @@ impl EngineWorker {
         } else {
             0
         };
+        self.canonical_prefill_end = reuse_len;
         let suffix = &prompt[reuse_len..];
 
         // 1. Plain AR path (supports greedy AND exact full-vocab top_p sampling across TP1/TP2/TP4)
         if !use_spec || max_tokens <= 1 || self.drafter.is_none() {
             let tp0 = Instant::now();
             let mut cur = tp_prefill_slot_with_dflash::<fn(*const std::ffi::c_void, usize, usize, fuego_kernels::CudaStream)>(
-                &mut self.target, 0, suffix, reuse_len, 0, None,
+                &mut self.target, &mut self.canonical_prefill_end, 0, suffix, reuse_len, 0, None,
             );
             if is_sampled {
                 let probs = self.sample_nucleus_tp(1, temperature, eff_top_p);
@@ -859,7 +862,7 @@ impl EngineWorker {
                 drafter.ctx_len = reuse_len;
             }
             let _greedy_first = tp_prefill_slot_with_dflash(
-                &mut self.target, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
+                &mut self.target, &mut self.canonical_prefill_end, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
                 Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
                     drafter.ingest_context(d_feats, t, t, kv_off, st);
                 }),
@@ -996,7 +999,7 @@ impl EngineWorker {
                 drafter.ctx_len = reuse_len;
             }
             let first_tok = tp_prefill_slot_with_dflash(
-                &mut self.target, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
+                &mut self.target, &mut self.canonical_prefill_end, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
                 Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
                     drafter.ingest_context(d_feats, t, t, kv_off, st);
                 }),
@@ -1171,7 +1174,7 @@ impl EngineWorker {
             drafter.ctx_len = reuse_len;
         }
         let first_tok = tp_prefill_slot_with_dflash(
-            &mut self.target, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
+            &mut self.target, &mut self.canonical_prefill_end, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
             Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
                 drafter.ingest_context(d_feats, t, t, kv_off, st);
             }),
@@ -2817,6 +2820,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                     // prompt reuse another request's KV.
                     if slot_id == 0 {
                         worker.cached_tokens.clear();
+                        worker.canonical_prefill_end = reuse_len;
                     }
                     let drafter = worker.drafter.as_mut().unwrap();
                     if reuse_len == 0 {
@@ -2917,6 +2921,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                 let drafter = worker.drafter.as_mut().unwrap();
                 let first_toks = tp_prefill_batch_chunks(
                     &mut worker.target,
+                    &mut worker.canonical_prefill_end,
                     &batch_tokens,
                     &segs,
                     any_dflash,
@@ -3935,28 +3940,29 @@ mod tests {
 
     #[test]
     fn prefix_reuse_requires_an_intact_sliding_window() {
-        let cached: Vec<u32> = (0..5000).collect();
+        let cached: Vec<u32> = (0..5200).collect();
         let diverging_at = |n: usize| -> Vec<u32> { cached[..n].iter().copied().chain([u32::MAX; 8]).collect() };
-        // Reuse for a prompt that shares `n` tokens with a cached sequence of `len` tokens.
-        let reuse = |len: usize, n: usize| prefix_reuse_len(&cached[..len], len, &diverging_at(n));
+        let reuse = |high, shared| prefix_reuse_len(&cached[..3250], high, &diverging_at(shared), 3072);
 
-        assert_eq!(reuse(5000, 5000), 5000);
-        // Position 0 is overwritten by position 4096, so a short shared prefix is gone.
-        assert_eq!(reuse(5000, 68), 0);
-        assert_eq!(reuse(4080, 68), 68);
-        assert_eq!(reuse(4081, 68), 0);
-        // 5000 + 16 positions written: the 2048 before n are intact from n = 2968 on.
-        assert_eq!(reuse(5000, 2968), 2968);
-        assert_eq!(reuse(5000, 2967), 0);
+        // The cached sequence may have shrunk, but the reject tail from older writes still counts.
+        assert_eq!(reuse(4080, 1024), 1024);
+        assert_eq!(reuse(4081, 1024), 0);
+        assert_eq!(reuse(5104, 3200), 3072);
+        assert_eq!(reuse(5105, 3200), 0);
+        // Checking the raw 3000-token match instead of the selected 2048 would wrongly allow a hit.
+        assert_eq!(reuse(5000, 3000), 0);
+    }
 
-        // The cached sequence shrank to 3250 tokens, but the ring still holds the end of a 5000-token one.
-        assert_eq!(prefix_reuse_len(&cached[..3250], 5000, &diverging_at(68)), 0);
-        assert_eq!(prefix_reuse_len(&cached[..3250], 5000, &diverging_at(3200)), 3200);
-
-        assert_eq!(prefix_reuse_len(&cached[..100], 100, &cached[..100]), 99);
-        assert_eq!(reuse(100, 31), 0);
-        assert_eq!(prefix_reuse_len(&[], 0, &cached), 0);
-        assert_eq!(prefix_reuse_len(&cached, 5000, &[]), 0);
+    #[test]
+    fn muse_prefix_reuse_excludes_partial_decode_and_uncertified_rows() {
+        let cached: Vec<u32> = (0..4096).collect();
+        assert_eq!(prefix_reuse_len(&cached[..961], 961, &cached, 0), 0);
+        assert_eq!(prefix_reuse_len(&cached[..1800], 1800, &cached, 1024), 1024);
+        assert_eq!(prefix_reuse_len(&cached[..1600], 1600, &cached, 0), 0);
+        assert_eq!(prefix_reuse_len(&cached, 4096, &cached[..2048], 4096), 0);
+        assert_eq!(prefix_reuse_len(&cached[..2048], 2048, &cached[..2048], 2048), 1024);
+        assert_eq!(prefix_reuse_len(&[], 0, &cached, 0), 0);
+        assert_eq!(prefix_reuse_len(&cached, 4096, &[], 4096), 0);
     }
 
     #[test]
