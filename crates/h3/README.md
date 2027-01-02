@@ -57,8 +57,10 @@ cargo run --locked --release -p fuego-h3 --features cuda --bin h3-block-check --
   to 55,730 rows. It normalizes and rotates Q and K in FP32, rounds them once to
   BF16, and computes FP32 scores. One fused kernel runs online softmax and the
   value product without storing scores or probabilities in global memory.
-  The value product uses BF16 exponentials and BF16 values with FP32 sums;
-  the FP32 normalizer uses the same rounded exponentials. Both tiled value
+  The value product uses BF16 exponentials and BF16 values. It accumulates
+  each key tile separately, then adds the partials to the running FP32 sum
+  so small terms are not repeatedly rounded against that sum. The FP32
+  normalizer uses the same rounded exponentials. Both tiled value
   products and the materialized FP32-score witness remain as test references;
   the dense witness stops at 4,096 rows.
 - `FP32` and `BF16` are separate local safetensors files, each containing `bBLOCK.out`
@@ -117,7 +119,9 @@ oracle, with component-relative limits of 0.004 for FP32 and 0.008 for BF16 valu
 products. The CUDA tests prefill outputs with NaN and check a guard row after
 the output for overwrites. The FP64 oracle rejects a fused kernel that drops
 the last real key or leaves the last query tile unwritten. The tests also check
-that BF16 value products normalize by the same rounded weights they multiply:
+that BF16 value products normalize by the same rounded weights they multiply.
+A separate 42,837-row witness checks retention of small value products before
+the BF16 store, with a relative gain tolerance of 2e-6:
 
 ```sh
 cargo test --locked --release -p fuego-h3 --features cuda \

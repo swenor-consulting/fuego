@@ -2,6 +2,7 @@
 #pragma once
 
 #include <math_constants.h>
+#include <type_traits>
 #include "attention_shape.cuh"
 
 namespace h3::fused {
@@ -76,9 +77,9 @@ __device__ __forceinline__ float sum_pair(unsigned bits) {
     return __uint_as_float(bits << 16) + __uint_as_float(bits & 0xffff0000u);
 }
 
-template<bool omit_last_key, bool omit_last_query_tile>
+template<bool omit_last_key, bool omit_last_query_tile, typename Output>
 __global__ void __launch_bounds__(threads, 2) fused_attention(
-    const bf16* q, const bf16* k, const bf16* v, bf16* out, int rows, int padded) {
+    const bf16* q, const bf16* k, const bf16* v, Output* out, int rows, int padded) {
     const int head = blockIdx.y;
     const int q0 = blockIdx.x * tile;
     if constexpr (omit_last_query_tile) {
@@ -164,14 +165,22 @@ __global__ void __launch_bounds__(threads, 2) fused_attention(
         arrive();
         if (j + tile < rows) stage(k, sK, j + tile, rows);
 
+        // Keep the running sum out of MMA, which can discard small products
+        // against a large accumulator. Combine each 64-key partial in FP32.
         #pragma unroll
-        for (int n = 0; n < 4; ++n) {
+        for (int d = 0; d < 16; d += 2) {
+            float partial[2][4] = {};
             #pragma unroll
-            for (int d = 0; d < 16; d += 2) {
+            for (int n = 0; n < 4; ++n) {
                 unsigned b[4];
                 load4<true>(b, sV, n * 16 + (lane & 15), d + (lane >> 4));
-                mma(o[d], p[n], b[0], b[1]);
-                mma(o[d + 1], p[n], b[2], b[3]);
+                mma(partial[0], p[n], b[0], b[1]);
+                mma(partial[1], p[n], b[2], b[3]);
+            }
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                o[d][e] = __fadd_rn(o[d][e], partial[0][e]);
+                o[d + 1][e] = __fadd_rn(o[d + 1][e], partial[1][e]);
             }
         }
     }
@@ -180,19 +189,25 @@ __global__ void __launch_bounds__(threads, 2) fused_attention(
     for (int r = 0; r < 2; ++r) {
         const int row = row0 + r * 8;
         if (row < rows) {
-            bf16* dst = out + (size_t(row) * heads + head) * head_dim + pair;
+            Output* dst = out + (size_t(row) * heads + head) * head_dim + pair;
             const float inv = 1.f / l[r];
             #pragma unroll
             for (int d = 0; d < 16; ++d) {
-                dst[d * 8] = __float2bfloat16(o[d][r * 2] * inv);
-                dst[d * 8 + 1] = __float2bfloat16(o[d][r * 2 + 1] * inv);
+                const float lo = o[d][r * 2] * inv, hi = o[d][r * 2 + 1] * inv;
+                if constexpr (std::is_same_v<Output, float>) {
+                    dst[d * 8] = lo;
+                    dst[d * 8 + 1] = hi;
+                } else {
+                    dst[d * 8] = __float2bfloat16(lo);
+                    dst[d * 8 + 1] = __float2bfloat16(hi);
+                }
             }
         }
     }
 }
 
-template<bool omit_last_key = false, bool omit_last_query_tile = false>
-inline int launch(int rows, const bf16* q, const bf16* k, const bf16* v, bf16* out) {
+template<bool omit_last_key = false, bool omit_last_query_tile = false, typename Output>
+inline int launch(int rows, const bf16* q, const bf16* k, const bf16* v, Output* out) {
     const dim3 grid((rows + tile - 1) / tile, heads);
     fused_attention<omit_last_key, omit_last_query_tile><<<grid, threads>>>(q, k, v, out, rows, padded_rows(rows));
     return cudaGetLastError();

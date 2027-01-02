@@ -338,6 +338,12 @@ extern "C" {
         v: *const c_void,
         out: *mut c_void,
     ) -> i32;
+    fn h3_attention_before_bf16_store(
+        rows: i32,
+        zero: *const c_void,
+        v: *const c_void,
+        out: *mut c_void,
+    ) -> i32;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -428,7 +434,7 @@ fn run_attention(
         }
     }
     let mut guard = [0; GUARD_BYTES];
-    copy_attention(&out, rows * QKV, &mut guard);
+    copy_attention(&out, output_bytes, &mut guard);
     assert!(
         guard.iter().all(|&byte| byte == GUARD_PATTERN),
         "{rows} rows, {path:?}: attention wrote past its output"
@@ -436,12 +442,12 @@ fn run_attention(
     out
 }
 
-fn copy_attention(out: &CudaWeight, offset: usize, raw: &mut [u8]) {
+fn copy_attention(out: &CudaWeight, byte_offset: usize, raw: &mut [u8]) {
     check(
         unsafe {
             spark_cuda_memcpy_d2h(
                 raw.as_mut_ptr().cast(),
-                out.as_device_ptr().cast::<u8>().add(offset * 2).cast(),
+                out.as_device_ptr().cast::<u8>().add(byte_offset).cast(),
                 raw.len(),
             )
         },
@@ -452,7 +458,7 @@ fn copy_attention(out: &CudaWeight, offset: usize, raw: &mut [u8]) {
 
 fn read_attention(out: &CudaWeight, offset: usize, count: usize) -> Vec<f32> {
     let mut raw = vec![0; count * 2];
-    copy_attention(out, offset, &mut raw);
+    copy_attention(out, offset * 2, &mut raw);
     bf16_values(&raw).collect()
 }
 
@@ -544,7 +550,7 @@ impl QueryProbe {
         for start in (0..rows).step_by(Self::READ_ROWS) {
             let count = Self::READ_ROWS.min(rows - start);
             let raw = &mut self.slab[..count * QKV * 2];
-            copy_attention(&out, start * QKV, raw);
+            copy_attention(&out, start * QKV * 2, raw);
             for (local, row) in raw.chunks_exact(QKV * 2).enumerate() {
                 let query = start + local;
                 let oracle = self.oracles[attention_probe::query_marker(rows, query)]
@@ -631,6 +637,71 @@ fn attention_probe_rejects_unwritten_last_query_tile() {
 #[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
 fn attention_matches_all_key_queries_at_full_length() {
     check_attention_queries(MAX_ROWS);
+}
+
+#[test]
+#[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
+fn attention_preserves_small_value_products() {
+    const ROWS: usize = 42_837;
+    const ROW_BYTES: usize = QKV * size_of::<f32>();
+    const READ_ROWS: usize = 32;
+    // Q=K=0: the FP64 uniform average of 1 and 2,677 terms of 0.75 * 2^-23.
+    const EXPECTED: f64 = 2.334_989_243_997_235e-5;
+    let mut backend = CudaUpload;
+    let padded = ROWS.next_multiple_of(64);
+    let input_bytes = padded * QKV * size_of::<u16>();
+    let zero = backend.allocate(input_bytes).unwrap();
+    let v = attention_operand(&mut backend, ROWS, 2, false, |_, rows, row, _, _| {
+        if row == 0 {
+            1.0
+        } else if row < rows && row % 16 == 0 {
+            f32::from_bits(0x33c0_0000)
+        } else {
+            0.0
+        }
+    });
+    let out = backend.allocate(ROWS * ROW_BYTES).unwrap();
+    check(
+        unsafe { fuego_kernels::spark_cuda_memset(zero.as_device_ptr(), 0, input_bytes) },
+        "H3 small-value witness zero Q/K",
+    )
+    .unwrap();
+    check(
+        unsafe { fuego_kernels::spark_cuda_memset(out.as_device_ptr(), 0xff, ROWS * ROW_BYTES) },
+        "H3 small-value witness NaN fill",
+    )
+    .unwrap();
+    check(
+        unsafe {
+            h3_attention_before_bf16_store(
+                ROWS as i32,
+                zero.as_device_ptr(),
+                v.as_device_ptr(),
+                out.as_device_ptr(),
+            )
+        },
+        "H3 small-value witness forward",
+    )
+    .unwrap();
+    check(unsafe { spark_cuda_sync() }, "H3 small-value witness sync").unwrap();
+
+    let mut slab = vec![0; READ_ROWS * ROW_BYTES];
+    let mut max_gain_error = 0.0_f64;
+    for start in (0..ROWS).step_by(READ_ROWS) {
+        let bytes = &mut slab[..(ROWS - start).min(READ_ROWS) * ROW_BYTES];
+        copy_attention(&out, start * ROW_BYTES, bytes);
+        for (i, bits) in bytes.chunks_exact(4).enumerate() {
+            let actual = f32::from_le_bytes(bits.try_into().unwrap());
+            let gain_error = (f64::from(actual) / EXPECTED - 1.0).abs();
+            assert!(
+                gain_error <= 2e-6,
+                "row {}, head {}, component {}: {actual:e}, expected {EXPECTED:e}, gain error {gain_error:e}",
+                start + i / QKV, i % QKV / HEAD_DIM, i % HEAD_DIM,
+            );
+            max_gain_error = max_gain_error.max(gain_error);
+        }
+    }
+    eprintln!("{ROWS} rows: max pre-BF16 attention gain error {max_gain_error:e}");
 }
 
 #[test]
