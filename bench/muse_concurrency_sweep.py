@@ -72,6 +72,7 @@ def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c
         prompt = f"[CONC_{setup}_{sz}_C{c}_P{pass_idx}_R{rep}_S{slot}_{ts_base + slot}]\n{cal_body}"
         cache_salt = f"{namespace}:{pid}"
         try:
+            assert len(cache_salt) >= 32
             barrier.wait(timeout=30)
             res = sse_chat(url, model, [{"role": "user", "content": prompt}], max_tokens=max_tokens, reasoning_effort=reasoning_effort, cache_salt=cache_salt)
             res.pop("_text", None)

@@ -4382,11 +4382,11 @@ class TestProtocolTableClaims(unittest.TestCase):
             ds1214_head_to_head.main()
         self.assertEqual(len(prompts), 8)
         self.assertEqual(len(set(prompts)), 4)
-        self.assertNotIn(None, salts)
+        self.assertTrue(all(isinstance(salt, str) and len(salt) >= 32 for salt in salts))
         self.assertEqual(len(set(salts)), 8)
 
     def test_stage4_fresh_requests_do_not_reuse_retained_slots(self):
-        # A previous unsalted batch left a retained prefix; the reset only touches slot 0.
+        # The reset touches slot 0 only; simulate retained prefixes and check attempts stay distinct.
         retained_salts = {None}
         lock = threading.Lock()
 
@@ -4395,6 +4395,8 @@ class TestProtocolTableClaims(unittest.TestCase):
             if body["max_tokens"] == 2:
                 return _FakeSSEResp(_sse_lines(prompt_tokens=10, completion_tokens=2))
             salt = body.get("cache_salt")
+            self.assertIsInstance(salt, str)
+            self.assertGreaterEqual(len(salt), 32)
             with lock:
                 cached = 800 if salt in retained_salts else 0
                 retained_salts.add(salt)

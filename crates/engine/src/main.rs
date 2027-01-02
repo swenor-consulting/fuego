@@ -1286,7 +1286,6 @@ fn run_serve(
     tp_size: usize,
     max_seq: usize,
     exact_reuse: bool,
-    share_prefix_cache: bool,
     http_bind: &str,
     addr: &str,
     port: u16,
@@ -1370,7 +1369,7 @@ fn run_serve(
         kv_high_water: 0,
     };
     let tok_path = format!("{}/tokenizer.json", model_dir);
-    run_http_server(worker, &tok_path, http_bind, share_prefix_cache);
+    run_http_server(worker, &tok_path, http_bind);
 }
 
 fn run_rdma_test3(rank: usize) {
@@ -1930,7 +1929,7 @@ fn start(cfg: cli::Config<'_>) {
     // Enable zero-futex GPU spin-sync before any CUDA context initialization (-1.0 to -1.5 ms/step!)
     unsafe { let _ = fuego_kernels::spark_cuda_init_spin(); }
     let cli::Config {
-        mode, model_dir, draft_dir, prompt, layers, out_bin, topo, use_dspark, use_engram, exact_reuse, share_prefix_cache,
+        mode, model_dir, draft_dir, prompt, layers, out_bin, topo, use_dspark, use_engram, exact_reuse,
         n_gen, tp_size, rank, max_seq, http_bind, addr, port, dev0, gid0, dev1, gid1,
         sag_addr, sag_port, sag_dev0, sag_gid0, sag_dev1, sag_gid1,
     } = cfg;
@@ -1944,7 +1943,7 @@ fn start(cfg: cli::Config<'_>) {
         Tp3 => run_tp3(&model_dir, &draft_dir, rank, &prompt, n_gen, max_seq),
         Tp4 => run_tp4(&model_dir, &draft_dir, rank, &prompt, n_gen, max_seq),
         SaguaroWorker => run_saguaro_worker(&model_dir, &draft_dir, &addr, port, dev0, gid0, Some((dev1, gid1))),
-        Serve => run_serve(&model_dir, &draft_dir, tp_size, max_seq, exact_reuse, share_prefix_cache, http_bind.expect("Muse serves HTTP"), &addr, port, dev0, gid0, dev1, gid1, saguaro),
+        Serve => run_serve(&model_dir, &draft_dir, tp_size, max_seq, exact_reuse, http_bind.expect("Muse serves HTTP"), &addr, port, dev0, gid0, dev1, gid1, saguaro),
         RdmaTest3 => run_rdma_test3(rank),
         RdmaBench4 => run_rdma_bench4(rank, topo),
         DsParity => run_ds1214_parity(&model_dir, &layers, &prompt, out_bin),

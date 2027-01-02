@@ -309,6 +309,7 @@ def run(args, clock, results):
                 tag += f"_{int(time.time())}"
             prompt = f"[{tag}] " + conc_prompts[i % len(conc_prompts)]
             cache_salt = f"{cache_namespace}:c{c}:s{i}" if cache_namespace is not None else None
+            assert cache_salt is None or len(cache_salt) >= 32
             return trial([{"role": "user", "content": prompt}], args.conc_tokens, concurrency_seed(c, i),
                          pair_seed=f"concurrency:{c}:{i}", cache_salt=cache_salt)
         if clock is not None:
