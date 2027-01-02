@@ -222,7 +222,7 @@ The DeepSeek contract harness expects Engram by default; pass `--no-engram` to t
 - In chat, set `chat_template_kwargs.thinking` or `chat_template_kwargs.enable_thinking` to `false` to disable thinking. An explicit `reasoning_effort` wins. DeepSeek defaults to thinking off.
 - Muse accepts `reasoning_effort` strings `none` (`0`), `low` (`8`), `medium` (`32`, default when omitted), `high` (`256`), and `xhigh` (`512`), or a non-negative integer written as a string, such as `"64"`. Unknown names return HTTP 400. These follow the official Muse chat template and use less thinking than earlier builds (`low` 256 → 8, `medium` 512 → 32, `high` 1024 → 256, and the omitted effort defaults to 32 instead of 256).
 
-Muse `fuego serve --exact-reuse` reuses only whole 1,024-token chunks that were processed on their own, so a greedy request running alone can match a fresh read. A conversation is read again if it has no full matching chunk. Concurrent answers can still differ, and other prefill chunk sizes disable reuse in exact mode. Muse `/health` reports the flag as `exact_reuse`.
+Muse `fuego serve --exact-reuse` reuses only whole 1,024-token chunks that were processed on their own, so a greedy request running alone can match a fresh read. A conversation is read again if it has no full matching chunk. Concurrent answers can still differ, and other prefill chunk sizes disable reuse in exact mode. `--exact-reuse` cannot be used with `--saguaro-addr`. Muse `/health` reports the flag as `exact_reuse`.
 
 ## Proof and Automated Tests
 

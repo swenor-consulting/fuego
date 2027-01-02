@@ -111,7 +111,20 @@ fn exact_reuse_is_opt_in_for_muse_serve_only() {
     let (status, out, err) = invoke(&["serve", "--help"], |_| None, no_start);
     assert_eq!(status, 0);
     assert!(err.is_empty());
-    assert!(out.contains("concurrent answers can differ (default: fast reuse)"));
+    assert!(out.contains("concurrent answers can differ. Cannot be used with --saguaro-addr (default: fast reuse)"));
+}
+
+#[test]
+fn exact_reuse_rejects_saguaro_before_startup() {
+    for args in [
+        &["serve", "--exact-reuse", "--saguaro-addr", "127.0.0.1"][..],
+        &["serve", "--tp", "2", "--saguaro-addr", "127.0.0.1", "--exact-reuse"],
+    ] {
+        rejected_with(args, |_| None, "cannot be used with --saguaro-addr");
+    }
+    starts(&["serve", "--saguaro-addr", "127.0.0.1"], |cfg| {
+        assert_eq!(cfg.sag_addr, Some("127.0.0.1"));
+    });
 }
 
 #[test]
