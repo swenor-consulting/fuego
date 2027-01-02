@@ -60,7 +60,7 @@ impl PrefixArchive {
                 }
             }
         }
-        let tokens = live.live.len().max(live.snapshot.len());
+        let tokens = live.parkable_tokens();
         if (live_cut == 0 || switch.load.generation != 0) && tokens >= 64 {
             let slot = if self.parked.len() == self.capacity && switch.load.generation == 0 {
                 self.parked[0].0.slot
@@ -89,7 +89,11 @@ impl PrefixArchive {
             None
         };
         if saved {
-            self.parked.push((switch.save, std::mem::take(live)));
+            let mut parked = std::mem::take(live);
+            if parked.stopped {
+                parked.live.clear();
+            }
+            self.parked.push((switch.save, parked));
         }
         if let Some(loaded) = loaded {
             *live = loaded;

@@ -948,6 +948,7 @@ struct PrefixCache {
     snapshot: Vec<u32>,
     // Both records describe the same solo prefill; never sent to other ranks.
     salt: Option<String>,
+    stopped: bool,
 }
 
 impl PrefixCache {
@@ -969,12 +970,11 @@ impl PrefixCache {
         // Prefill can overwrite live KV even if decode never publishes a new prefix.
         self.live.clear();
         self.salt = salt;
+        self.stopped = false;
     }
 
-    fn discard_decode(&mut self) {
-        // The prompt-end image was completed before decode. A stopped
-        // answer must not publish the later live ring as a reusable prefix.
-        self.live.clear();
+    fn parkable_tokens(&self) -> usize {
+        if self.stopped { self.snapshot.len() } else { self.live.len().max(self.snapshot.len()) }
     }
 }
 
@@ -2179,7 +2179,7 @@ fn run_ds1214_worker_loop(
                 }
                 // Keep exact materialized prefix cached for instant multi-turn TTFT!
                 // Note: kv_len tokens are materialized in both backbone & DSpark KV caches.
-                if rank == 0 && !cancelled {
+                if rank == 0 {
                     prefix.live.extend_from_slice(&full_seq[..full_seq.len().min(kv_len)]);
                 }
             } else {
@@ -2251,20 +2251,19 @@ fn run_ds1214_worker_loop(
                 finish_reason,
                 timings,
             };
-            let delivered = if let Some(tx) = stream_tx {
-                tx.send(StreamItem::Done(crate::server::GenerateOut {
+            if let Some(tx) = stream_tx {
+                let _ = tx.send(StreamItem::Done(crate::server::GenerateOut {
                     token_ids: gen_out.token_ids,
                     finish_reason: gen_out.finish_reason,
                     timings: gen_out.timings,
-                })).is_ok()
-            } else {
-                reply_tx.is_some_and(|tx| tx.send(gen_out).is_ok())
-            };
-            if !delivered {
-                prefix.discard_decode();
+                }));
+            } else if let Some(tx) = reply_tx {
+                let _ = tx.send(gen_out);
             }
         } else if rank == 0 {
-            prefix.discard_decode();
+            // Keep the historically reusable live cut until it is overwritten.
+            // If parked, a stopped request contributes only its prompt image.
+            prefix.stopped = true;
             eprintln!("[fuego] cancelled DeepSeek request");
         }
     }
@@ -3249,18 +3248,16 @@ mod tests {
             let mut prefix = PrefixCache {
                 live: prompt.clone(),
                 snapshot: prompt.clone(),
-                salt: None,
+                stopped: true,
+                ..Default::default()
             };
             prefix.live.extend([43; 500]);
             let mut continue_prompt = prompt;
             continue_prompt.extend([44; 64]);
             let mut archive = PrefixArchive::new(capacity);
-            prefix.discard_decode();
-
             let (reuse, plan) = archive.plan(&prefix, &continue_prompt, 256, true, None, false);
             assert_eq!(reuse, (20_000, true), "archive capacity {capacity}");
             assert!(!plan.active());
-            assert!(prefix.live.is_empty(), "cancelled decode was published as live KV");
 
             if capacity != 0 {
                 let (_, switch) = archive.plan(&prefix, &[55; 65], 256, true, None, false);
@@ -3269,6 +3266,21 @@ mod tests {
                 let (reuse, _) = archive.plan(&prefix, &continue_prompt, 256, true, None, false);
                 assert_eq!(reuse, (20_000, true), "parked stopped prompt lost its certified cut");
             }
+        }
+    }
+
+    #[test]
+    fn ds_stopped_live_cut_remains_usable_but_is_not_parked_without_a_snapshot() {
+        let prompt = [42; 129];
+        let prefix = PrefixCache { live: prompt[..128].to_vec(), stopped: true, ..Default::default() };
+        for capacity in [0, 3] {
+            let mut archive = PrefixArchive::new(capacity);
+            let (reuse, plan) = archive.plan(&prefix, &prompt, 256, true, None, false);
+            assert_eq!(reuse, (128, false), "archive capacity {capacity}");
+            assert!(!plan.active());
+            let (reuse, plan) = archive.plan(&prefix, &[43; 129], 256, true, None, false);
+            assert_eq!(reuse, (0, false));
+            assert!(!plan.active(), "stopped decode alone must not be parked");
         }
     }
 
