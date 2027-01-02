@@ -8,6 +8,8 @@
 
 use std::ffi::c_void;
 
+use crate::deepseek_graph_cache::WireFormat;
+
 use fuego_kernels::{
     fuego_launch_ds_bf16_add4_inplace, fuego_launch_ds_bf16_add_inplace,
     fuego_launch_ds_bf16_to_wire_fp4,
@@ -89,14 +91,73 @@ pub unsafe fn uma_stage_2hop_async(
     }
 }
 
-/// Static RX slot pointers matching `uma_exchange_4` (for Zero-Sync C2C Super-Graph capture!).
-#[inline]
-pub fn uma_rx_slots_4(grp: &RdmaGroup, slot: usize) -> (*const c_void, *const c_void, *const c_void) {
-    if use_switch_1hop_uma(grp) {
-        grp.uma_1hop_rx_slots(slot)
-    } else {
-        grp.uma_2hop_rx_slots(slot)
+type Tp4Sources = [*const c_void; 4];
+type Tp4Peers = (*const c_void, *const c_void, *const c_void);
+
+impl WireFormat {
+    pub(crate) unsafe fn stage(
+        self, grp: &RdmaGroup, src: *const c_void, slot: usize, n_elems: i32, stream: CudaStream,
+    ) {
+        unsafe {
+            match self {
+                Self::Bf16 => uma_stage_2hop_async(grp, src, slot, n_elems, stream),
+                Self::Fp8 => uma_stage_2hop_fp8_async(grp, src, slot, n_elems, stream),
+            }
+        }
     }
+
+    pub(crate) fn exchange(
+        self, grp: &mut RdmaGroup, src: *const c_void, slot: usize, n_elems: usize,
+    ) -> Tp4Sources {
+        match self {
+            Self::Bf16 => uma_exchange_4_bf16(grp, slot, n_elems, src),
+            Self::Fp8 => uma_exchange_4_fp8(grp, slot, n_elems),
+        }
+    }
+
+    pub(crate) fn exchange_prefetched(
+        self, grp: &mut RdmaGroup, src: *const c_void, slot: usize, n_elems: usize,
+        stream: CudaStream, pf_stream: CudaStream, weights: &[(*const c_void, usize)],
+    ) -> Tp4Sources {
+        unsafe {
+            self.stage(grp, src, slot, i32::try_from(n_elems).expect("exchange element count"), stream);
+            spark_cuda_stream_sync(stream);
+            launch_l2_prefetch_4(weights, pf_stream);
+        }
+        self.exchange(grp, src, slot, n_elems)
+    }
+}
+
+#[inline]
+fn rank_sources(rank: usize, one_hop: bool, local: *const c_void, (a, b, c): Tp4Peers) -> Tp4Sources {
+    // Match RdmaGroup's receive order: next/opposite/previous or left/right/opposite.
+    let mut sources = [local; 4];
+    let (right, opposite, left) = if one_hop { (a, b, c) } else { (b, c, a) };
+    sources[(rank + 1) & 3] = right;
+    sources[(rank + 2) & 3] = opposite;
+    sources[(rank + 3) & 3] = left;
+    sources
+}
+
+#[inline]
+fn fp8_local_source(grp: &RdmaGroup, one_hop: bool, slot: usize, bytes: usize) -> *const c_void {
+    if one_hop {
+        grp.uma_1hop_tx_slots(slot, bytes).0
+    } else {
+        grp.uma_2hop_tx_slots(slot, bytes).0
+    }
+}
+
+/// Static rank-ordered inputs for graph capture. The local wire payload lives
+/// in the same slot already filled by `uma_stage_2hop_fp8_async`.
+#[inline]
+pub fn uma_rank_sources(
+    grp: &RdmaGroup, slot: usize, local: *const c_void, n_elems: usize, fp8: bool,
+) -> Tp4Sources {
+    let one_hop = use_switch_1hop_uma(grp);
+    let peers = if one_hop { grp.uma_1hop_rx_slots(slot) } else { grp.uma_2hop_rx_slots(slot) };
+    let local = if fp8 { fp8_local_source(grp, one_hop, slot, n_elems + (n_elems >> 5)) } else { local };
+    rank_sources(grp.rank, one_hop, local, peers)
 }
 
 /// Execute the UMA RDMA exchange matching `uma_stage_2hop_async` (1-Hop Direct on Switch, 2-Hop on Ring).
@@ -136,32 +197,21 @@ pub unsafe fn uma_stage_2hop_fp8_async(
 
 /// Execute the UMA FP8-wire RDMA exchange matching `uma_stage_2hop_fp8_async`.
 #[inline]
-pub fn uma_exchange_4_fp8(
-    grp: &mut RdmaGroup,
-    slot: usize,
-    n_elems: usize,
-) -> (*const c_void, *const c_void, *const c_void) {
-    let wire_bytes = n_elems.saturating_add(n_elems >> 5);
-    uma_exchange_4(grp, slot, wire_bytes)
+pub fn uma_exchange_4_fp8(grp: &mut RdmaGroup, slot: usize, n_elems: usize) -> Tp4Sources {
+    let wire_bytes = n_elems + (n_elems >> 5);
+    let one_hop = use_switch_1hop_uma(grp);
+    let local = fp8_local_source(grp, one_hop, slot, wire_bytes);
+    let peers = uma_exchange_4(grp, slot, wire_bytes);
+    rank_sources(grp.rank, one_hop, local, peers)
 }
 
-/// Stage FP8-wire `src_gpu`, sync `stream`, fire L2 prefetch on `pf_stream`, and execute FP8 exchange.
 #[inline]
-pub fn uma_allreduce_4_exchange_fp8_pf(
-    grp: &mut RdmaGroup,
-    src_gpu: *const c_void,
-    slot: usize,
-    n_elems: usize,
-    stream: CudaStream,
-    pf_stream: CudaStream,
-    pf_weights: &[(*const c_void, usize)],
-) -> (*const c_void, *const c_void, *const c_void) {
-    unsafe {
-        uma_stage_2hop_fp8_async(grp, src_gpu, slot, i32::try_from(n_elems).expect("FP8 exchange element count"), stream);
-        spark_cuda_stream_sync(stream);
-        launch_l2_prefetch_4(pf_weights, pf_stream);
-    }
-    uma_exchange_4_fp8(grp, slot, n_elems)
+pub fn uma_exchange_4_bf16(
+    grp: &mut RdmaGroup, slot: usize, n_elems: usize, local: *const c_void,
+) -> Tp4Sources {
+    let one_hop = use_switch_1hop_uma(grp);
+    let peers = uma_exchange_4(grp, slot, n_elems * 2);
+    rank_sources(grp.rank, one_hop, local, peers)
 }
 
 /// Fire non-blocking throttled Blackwell `prefetch.global.L2` for up to 4 weight tensors on `pf_stream`
@@ -184,7 +234,7 @@ pub unsafe fn launch_l2_prefetch_4(pf: &[(*const c_void, usize)], pf_stream: Cud
 
 /// Stage `src_gpu` (`n_elems` BF16) to peer UMA TX slots, synchronize `stream`, optionally
 /// kick off overlapped Blackwell L2 weight prefetch on `pf_stream`, and execute the Switch 1-Hop
-/// or Ring 2-Hop RDMA exchange. Returns `(rx1, rx2, rx3)` GPU-readable pointers.
+/// or Ring 2-Hop RDMA exchange. Returns GPU-readable pointers in rank order.
 #[inline]
 pub fn uma_allreduce_4_exchange_pf(
     grp: &mut RdmaGroup,
@@ -194,17 +244,11 @@ pub fn uma_allreduce_4_exchange_pf(
     stream: CudaStream,
     pf_stream: CudaStream,
     pf_weights: &[(*const c_void, usize)],
-) -> (*const c_void, *const c_void, *const c_void) {
-    unsafe {
-        uma_stage_2hop_async(grp, src_gpu, slot, i32::try_from(n_elems).expect("BF16 exchange element count"), stream);
-        spark_cuda_stream_sync(stream);
-        launch_l2_prefetch_4(pf_weights, pf_stream);
-    }
-    uma_exchange_4(grp, slot, n_elems * 2)
+) -> Tp4Sources {
+    WireFormat::Bf16.exchange_prefetched(grp, src_gpu, slot, n_elems, stream, pf_stream, pf_weights)
 }
 
-/// Stage `src_gpu` (`n_elems` BF16) to neighbor UMA TX slots, synchronize `stream`, and execute
-/// the 2-hop bidirectional RDMA exchange. Returns `(rx_left, rx_right, rx_opp)` GPU-readable pointers.
+/// Stage and exchange `src_gpu`, returning GPU-readable pointers in rank order.
 #[inline]
 pub fn uma_allreduce_4_exchange(
     grp: &mut RdmaGroup,
@@ -212,7 +256,7 @@ pub fn uma_allreduce_4_exchange(
     slot: usize,
     n_elems: usize,
     stream: CudaStream,
-) -> (*const c_void, *const c_void, *const c_void) {
+) -> Tp4Sources {
     uma_allreduce_4_exchange_pf(grp, src_gpu, slot, n_elems, stream, std::ptr::null_mut(), &[])
 }
 
@@ -226,7 +270,7 @@ pub fn uma_allreduce_4_exchange_fp8(
     slot: usize,
     n_elems: usize,
     stream: CudaStream,
-) -> (*const c_void, *const c_void, *const c_void) {
+) -> Tp4Sources {
     debug_assert_eq!(n_elems % 32, 0);
     let wire_bytes = n_elems.saturating_add(n_elems >> 5);
     // Use 2-Hop Bidirectional Ring for medium/large concurrency tensors (>= 24*5120) on Switch to prevent 3-to-1 incast!
@@ -248,11 +292,13 @@ pub fn uma_allreduce_4_exchange_fp8(
         }
         spark_cuda_stream_sync(stream);
     }
-    if do_1hop {
+    let local = fp8_local_source(grp, do_1hop, slot, wire_bytes);
+    let peers = if do_1hop {
         grp.exchange_uma_1hop(slot, wire_bytes)
     } else {
         grp.exchange_uma_2hop(slot, wire_bytes)
-    }
+    };
+    rank_sources(grp.rank, do_1hop, local, peers)
 }
 
 /// Bandwidth-optimal Full-Duplex Bidirectional 4-node GPU-UMA Ring Reduce-Scatter + AllGather for large prefill tensors (`T >= 64`).
@@ -469,19 +515,25 @@ fn uma_allreduce_4_ring_bw_inplace_ex(
                 let p_right = grp.peers[right].as_ref().unwrap();
                 let p_left = grp.peers[left].as_ref().unwrap();
                 if s == 0 {
+                    let own_a = buf_gpu.wrapping_byte_add(qa_off[send_qa] * 2);
+                    let own_b = buf_gpu.wrapping_byte_add(qb_off[send_qb] * 2);
+                    let wa = wire_sz(na);
+                    let wb = wire_sz(nb);
+                    let tx_a = (na > 0).then(|| p_right.tx_slot(slot, wa));
+                    let tx_b = (nb > 0).then(|| p_left.tx_slot(slot, wb));
                     unsafe {
-                        if na > 0 {
-                            let src_a = (buf_gpu as *const u8).add(qa_off[send_qa] * 2) as *const c_void;
-                            fuego_launch_ds_bf16_to_wire_fp8(src_a, p_right.tx_slot(slot, wire_sz(na)), na as i32, stream);
-                        }
-                        if nb > 0 {
-                            let src_b = (buf_gpu as *const u8).add(qb_off[send_qb] * 2) as *const c_void;
-                            fuego_launch_ds_bf16_to_wire_fp8(src_b, p_left.tx_slot(slot, wire_sz(nb)), nb as i32, stream);
-                        }
+                        if let Some(tx) = tx_a { fuego_launch_ds_bf16_to_wire_fp8(own_a, tx, na as i32, stream); }
+                        if let Some(tx) = tx_b { fuego_launch_ds_bf16_to_wire_fp8(own_b, tx, nb as i32, stream); }
                         spark_cuda_stream_sync(stream);
                     }
-                    if na > 0 { p_right.write_slot(slot, wire_sz(na), seq); }
-                    if nb > 0 { p_left.write_slot(slot, wire_sz(nb), seq); }
+                    if tx_a.is_some() { p_right.write_slot(slot, wa, seq); }
+                    if tx_b.is_some() { p_left.write_slot(slot, wb, seq); }
+                    // Read our transmitted bytes concurrently with the NIC; peers
+                    // use the same overwrite decoder on their received payloads.
+                    unsafe {
+                        if let Some(tx) = tx_a { fuego_launch_ds_wire_fp8_reduce_bf16(own_a, tx, na as i32, 1, stream); }
+                        if let Some(tx) = tx_b { fuego_launch_ds_wire_fp8_reduce_bf16(own_b, tx, nb as i32, 1, stream); }
+                    }
                 } else {
                     // Zero-copy NIC-to-NIC RDMA forward directly from prev RX buffer (ZERO CPU memcpy, ZERO GPU sync!)
                     let prev = AG_SLOTS[s - 1];
@@ -573,14 +625,8 @@ fn uma_allreduce_4_ring_bw_inplace_ex(
                 let peer2 = grp.peers[p2].as_ref().unwrap();
                 let peer3 = grp.peers[p3].as_ref().unwrap();
                 unsafe {
-                    fuego_launch_ds_bf16_add4_inplace(
-                        my_dst,
-                        peer1.rx_slot(0),
-                        peer2.rx_slot(0),
-                        peer3.rx_slot(0),
-                        my_n as i32,
-                        stream,
-                    );
+                    let sources = rank_sources(rank, true, my_dst, (peer1.rx_slot(0), peer2.rx_slot(0), peer3.rx_slot(0)));
+                    fuego_launch_ds_bf16_add4_inplace(my_dst, sources.as_ptr(), my_n as i32, stream);
                     spark_cuda_memcpy_d2d_async(peer1.tx_slot(1, my_n * 2), my_dst, my_n * 2, stream);
                     spark_cuda_memcpy_d2d_async(peer2.tx_slot(1, my_n * 2), my_dst, my_n * 2, stream);
                     spark_cuda_memcpy_d2d_async(peer3.tx_slot(1, my_n * 2), my_dst, my_n * 2, stream);

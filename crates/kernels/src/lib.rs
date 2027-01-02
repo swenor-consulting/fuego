@@ -425,7 +425,7 @@ extern "C" {
         t: i32, n_heads: i32, cmp_len: i32, start_pos: i32, compress_ratio: i32, stream: CudaStream,
     ) -> i32;
     pub fn fuego_launch_ds_bf16_add4_inplace(
-        dst: *mut c_void, r1: *const c_void, r2: *const c_void, r3: *const c_void, n_elems: i32, stream: CudaStream,
+        dst: *mut c_void, rank_sources: *const *const c_void, n_elems: i32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_scatter_window_kv_linear(
         kv_cur: *const c_void, window_kv: *mut c_void, start_pos: i32, t: i32, win: i32, head_dim: i32, stream: CudaStream,
@@ -668,7 +668,7 @@ extern "C" {
         n_elems: i32, stream: CudaStream,
     );
     pub fn fuego_launch_ds_mhc_post_combine_tp4_fp8(
-        sub_out: *const c_void, rx1: *const c_void, rx2: *const c_void, rx3: *const c_void,
+        rank0: *const c_void, rank1: *const c_void, rank2: *const c_void, rank3: *const c_void,
         res_in: *const c_void, post: *const f32, comb: *const f32, res_out: *mut c_void,
         t: i32, dim: i32, stream: CudaStream,
     );
