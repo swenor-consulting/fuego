@@ -1,11 +1,10 @@
 // Copyright Fuego contributors. SPDX-License-Identifier: Apache-2.0
 use super::*;
-use crate::bundle::QKV;
-use std::fmt;
+use crate::bundle::{HEADS, HEAD_DIM, QKV};
 
 extern "C" {
     fn h3_diagnostic_prepare(
-        plan: *const c_void,
+        rows: i32,
         weights: *const *mut c_void,
         fl2va: i32,
         input: *mut c_void,
@@ -16,26 +15,25 @@ extern "C" {
         packed: *mut *mut c_void,
     ) -> i32;
     fn h3_diagnostic_launch(
-        variant: Variant,
+        variant: Fault,
         rows: i32,
         q: *const c_void,
         k: *const c_void,
         v: *const c_void,
         out: *mut c_void,
     ) -> i32;
-    fn h3_diagnostic_resources(variant: Variant, info: *mut i32) -> i32;
+    fn h3_diagnostic_resources(info: *mut i32) -> i32;
 }
 
 #[derive(Clone, Copy, Debug)]
 #[repr(i32)]
-pub(super) enum Variant {
-    HeadMajor,
-    Cohorts,
+pub(super) enum Fault {
+    #[cfg(test)]
+    OmitLastKey = 1,
+    OmitLastQueryTile = 2,
 }
 
-impl Variant {
-    pub(super) const ALL: [Self; 2] = [Self::HeadMajor, Self::Cohorts];
-
+impl Fault {
     pub(super) fn launch(
         self,
         rows: usize,
@@ -48,27 +46,21 @@ impl Variant {
             "H3 fused diagnostic attention",
         )
     }
-
-    fn accepts_resources(self) -> Result<bool, String> {
-        let mut info = [0; 4];
-        check(
-            unsafe { h3_diagnostic_resources(self, info.as_mut_ptr()) },
-            "H3 fused diagnostic occupancy",
-        )?;
-        let [registers, shared, local, ctas] = info;
-        let eligible = local == 0 && ctas >= 2;
-        println!("resources {self} registers={registers} shared_bytes={shared} local_bytes={local} ctas_per_sm={ctas} eligible={eligible}");
-        Ok(eligible)
-    }
 }
 
-impl fmt::Display for Variant {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::HeadMajor => "head-major",
-            Self::Cohorts => "cohorts",
-        })
+fn check_resources() -> Result<(), String> {
+    let mut info = [0; 4];
+    check(
+        unsafe { h3_diagnostic_resources(info.as_mut_ptr()) },
+        "H3 fused diagnostic occupancy",
+    )?;
+    let [registers, shared, local, ctas] = info;
+    let eligible = local == 0 && ctas >= 2;
+    println!("resources head-major registers={registers} shared_bytes={shared} local_bytes={local} ctas_per_sm={ctas} eligible={eligible}");
+    if !eligible {
+        return Err("H3 fused attention misses the local-memory or occupancy gate".into());
     }
+    Ok(())
 }
 
 fn download(src: *mut c_void, offset: usize, dst: &mut [u8]) -> Result<(), String> {
@@ -84,31 +76,85 @@ fn download(src: *mut c_void, offset: usize, dst: &mut [u8]) -> Result<(), Strin
     )
 }
 
-fn compare(src: *mut c_void, reference: &[u8], chunk: &mut [u8]) -> Result<(f64, f64), String> {
-    let (mut square, mut norm, mut max) = (0.0, 0.0, 0.0_f64);
+#[derive(Clone, Copy, Default)]
+struct Distance {
+    square: f64,
+    norm: f64,
+    max: f64,
+}
+
+impl Distance {
+    fn add(&mut self, actual: f32, reference: f32) {
+        let reference = f64::from(reference);
+        let d = f64::from(actual) - reference;
+        self.square += d * d;
+        self.norm += reference * reference;
+        self.max = self.max.max(d.abs());
+    }
+
+    fn print(self, group: &str) {
+        let l2 = if self.square == 0.0 {
+            0.0
+        } else {
+            (self.square / self.norm).sqrt()
+        };
+        println!(
+            "legacy_distance head-major {group} relative_l2={l2:.9} max_abs={:.9}",
+            self.max
+        );
+    }
+}
+
+fn compare(
+    rows: usize,
+    src: *mut c_void,
+    reference: &[u8],
+    chunk: &mut [u8],
+) -> Result<(), String> {
+    let mut whole = Distance::default();
+    let mut groups = [[Distance::default(); 4]; 4];
     let chunk_size = chunk.len();
     for (i, expected) in reference.chunks(chunk_size).enumerate() {
         let actual = &mut chunk[..expected.len()];
         download(src, i * chunk_size, actual)?;
-        for (a, b) in bf16_values(actual).zip(bf16_values(expected)) {
-            if !a.is_finite() || !b.is_finite() {
-                return Err("nonfinite H3 diagnostic attention output".into());
+        let row_bytes = QKV * 2;
+        let head_bytes = HEAD_DIM * 2;
+        for (local_row, (a, b)) in actual
+            .chunks_exact(row_bytes)
+            .zip(expected.chunks_exact(row_bytes))
+            .enumerate()
+        {
+            let row = i * (chunk_size / row_bytes) + local_row;
+            for (head, (a, b)) in a
+                .chunks_exact(head_bytes)
+                .zip(b.chunks_exact(head_bytes))
+                .enumerate()
+            {
+                let group = &mut groups[row * 4 / rows][head * 4 / HEADS];
+                for (d, (a, b)) in bf16_values(a).zip(bf16_values(b)).enumerate() {
+                    if !b.is_finite() {
+                        return Err(format!(
+                            "nonfinite stock at query {row}, head {head}, component {d}"
+                        ));
+                    }
+                    if !a.is_finite() {
+                        return Err(format!(
+                            "nonfinite fused at query {row}, head {head}, component {d}: {a}"
+                        ));
+                    }
+                    whole.add(a, b);
+                    group.add(a, b);
+                }
             }
-            let b = f64::from(b);
-            let d = f64::from(a) - b;
-            square += d * d;
-            norm += b * b;
-            max = max.max(d.abs());
         }
     }
-    Ok((
-        if square == 0.0 {
-            0.0
-        } else {
-            (square / norm).sqrt()
-        },
-        max,
-    ))
+    whole.print("all");
+    for (q, groups) in groups.into_iter().enumerate() {
+        for (h, distance) in groups.into_iter().enumerate() {
+            distance.print(&format!("row_quarter={q} head_group={h}"));
+        }
+    }
+    Ok(())
 }
 
 /// Offline A/B replay only: all arms read the same packed operands of this case.
@@ -123,18 +169,18 @@ pub fn attention_diagnostic(
     if rows != 42_837 || !(5..=1000).contains(&runs) {
         return Err("H3 attention replay requires 42,837 rows and 5..=1000 sample pairs".into());
     }
-    let mut eligible = [false; 2];
-    for (i, variant) in Variant::ALL.into_iter().enumerate() {
-        eligible[i] = variant.accepts_resources()?;
-    }
-    if !eligible.into_iter().any(|ok| ok) {
-        return Err("no H3 diagnostic kernel meets the local-memory and occupancy gates".into());
-    }
+    check_resources()?;
 
     let input_bytes = input.hidden.len();
     let live_host = input_bytes + input.modulation.len() + input.tags.len() + input.rope.len();
+    let plan = AttentionPlan::new(rows, AttentionKind::Bf16Values)?;
+    let score_bytes = unsafe { h3_attention_workspace_bytes(plan.0) };
     let work_bytes = unsafe { h3_workspace_bytes(rows as i32) };
-    let device = input_bytes + live_host + work_bytes + unsafe { fuego_cublaslt_workspace_bytes() };
+    let device = input_bytes
+        + live_host
+        + work_bytes
+        + score_bytes
+        + unsafe { fuego_cublaslt_workspace_bytes() };
     let out_bytes = rows * QKV * 2;
     let chunk_bytes = 32 * QKV * 2;
     let budget = MemoryBudget {
@@ -153,12 +199,13 @@ pub fn attention_diagnostic(
         (device + out_bytes + chunk_bytes) as u64,
     )?;
     let seq = DeviceSequence::new(&mut backend, weights.recipe, input, rows, work_bytes)?;
+    let scores = backend.allocate(score_bytes)?;
     let weights = weights.weights.each_ref().map(CudaWeight::as_device_ptr);
-    let mut packed = [ptr::null_mut(); 5];
+    let mut packed = [ptr::null_mut(); 4];
     check(
         unsafe {
             h3_diagnostic_prepare(
-                seq.attention.0,
+                seq.rows,
                 weights.as_ptr(),
                 i32::from(seq.recipe == Recipe::Fl2va),
                 seq.slots[0].as_device_ptr(),
@@ -175,14 +222,31 @@ pub fn attention_diagnostic(
         unsafe { spark_cuda_sync() },
         "H3 diagnostic pack synchronization",
     )?;
-    let [q, k, v, out, work] = packed;
+    let [q, k, v, out] = packed;
     let old = || {
         check(
-            unsafe { h3_attention(seq.attention.0, q, k, v, out, work) },
+            unsafe { h3_attention(plan.0, q, k, v, out, scores.as_device_ptr()) },
             "H3 stock tiled attention",
         )
     };
-    let fused = |variant: Variant| variant.launch(rows, [q, k, v], out);
+    let fused = || {
+        check(
+            unsafe { h3_fused_attention(rows as i32, q, k, v, out) },
+            "H3 fused attention",
+        )
+    };
+    let poison = || {
+        check(
+            unsafe { fuego_kernels::spark_cuda_memset(out, 0xff, out_bytes) },
+            "H3 diagnostic attention NaN fill",
+        )
+    };
+    let synchronize = || {
+        check(
+            unsafe { spark_cuda_sync() },
+            "H3 attention compare synchronization",
+        )
+    };
 
     old()?;
     check(
@@ -192,37 +256,37 @@ pub fn attention_diagnostic(
     let mut reference = vec![0; out_bytes];
     let mut chunk = vec![0; chunk_bytes];
     download(out, 0, &mut reference)?;
-    for (variant, ok) in Variant::ALL.into_iter().zip(eligible) {
-        if !ok {
-            continue;
+    poison()?;
+    Fault::OmitLastQueryTile.launch(rows, [q, k, v], out)?;
+    synchronize()?;
+    let expected = "nonfinite fused at query 42816, head 0, component 0: NaN";
+    match compare(rows, out, &reference, &mut chunk) {
+        Err(err) if err == expected => println!("planted last-query-tile fault rejected: {err}"),
+        Err(err) => {
+            return Err(format!(
+                "last-query-tile fault failed for the wrong reason: {err}"
+            ))
         }
-        fused(variant)?;
-        check(
-            unsafe { spark_cuda_sync() },
-            "H3 fused output synchronization",
-        )?;
-        let (relative_l2, max_abs) = compare(out, &reference, &mut chunk)?;
-        println!("legacy_distance {variant} relative_l2={relative_l2:.9} max_abs={max_abs:.9}");
+        Ok(()) => {
+            return Err("the replay accepted a fused kernel with an unwritten query tile".into())
+        }
     }
+    poison()?;
+    fused()?;
+    synchronize()?;
+    compare(rows, out, &reference, &mut chunk)?;
     drop((reference, chunk));
 
     for _ in 0..2 {
         old()?;
-        for (variant, ok) in Variant::ALL.into_iter().zip(eligible) {
-            if ok {
-                fused(variant)?;
-            }
-        }
+        fused()?;
     }
     check(unsafe { spark_cuda_sync() }, "H3 diagnostic warmups")?;
     let start = Event::new()?;
     let end = Event::new()?;
-    let time = |variant| -> Result<f32, String> {
+    let time = |launch: &dyn Fn() -> Result<(), String>| -> Result<f32, String> {
         start.record()?;
-        match variant {
-            Some(variant) => fused(variant)?,
-            None => old()?,
-        }
+        launch()?;
         end.record()?;
         check(
             unsafe { cudaEventSynchronize(end.0) },
@@ -236,23 +300,16 @@ pub fn attention_diagnostic(
         Ok(ms)
     };
     for run in 0..runs {
-        for step in 0..2 {
-            let i = (step + run) % 2;
-            if !eligible[i] {
-                continue;
-            }
-            let variant = Variant::ALL[i];
-            let (stock, candidate, lead) = if run % 2 == 0 {
-                (time(None)?, time(Some(variant))?, "stock")
-            } else {
-                let candidate = time(Some(variant))?;
-                (time(None)?, candidate, "fused")
-            };
-            println!(
-                "sample {} {variant} lead={lead} stock_ms={stock:.6} fused_ms={candidate:.6}",
-                run + 1
-            );
-        }
+        let (stock, candidate, lead) = if run % 2 == 0 {
+            (time(&old)?, time(&fused)?, "stock")
+        } else {
+            let candidate = time(&fused)?;
+            (time(&old)?, candidate, "fused")
+        };
+        println!(
+            "sample {} head-major lead={lead} stock_ms={stock:.6} fused_ms={candidate:.6}",
+            run + 1
+        );
     }
     Ok(())
 }

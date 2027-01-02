@@ -1,11 +1,10 @@
 // Copyright Fuego contributors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-namespace h3::diagnostic {
+namespace h3::fused {
 // Fragment layout and async staging follow magi2/cuda/magi2_attention.cu.
 constexpr int tile = 64;
 constexpr int threads = 128;
-constexpr int cohort = 64;
 static_assert(head_dim == 128);
 
 __device__ __forceinline__ int swizzle(int row, int chunk) {
@@ -74,25 +73,14 @@ __device__ __forceinline__ float sum_pair(unsigned bits) {
     return __uint_as_float(bits << 16) + __uint_as_float(bits & 0xffff0000u);
 }
 
-template<bool wave_cohorts>
+template<bool omit_last_key, bool omit_last_query_tile>
 __global__ void __launch_bounds__(threads, 2) fused_attention(
     const bf16* q, const bf16* k, const bf16* v, bf16* out, int rows, int padded) {
-    int query_tile, head;
-    if constexpr (wave_cohorts) {
-        // 64 neighboring query CTAs share one head, with the cohort index
-        // outermost rather than draining every query of a head at once.
-        const int strip = blockIdx.x / (cohort * heads);
-        const int base = strip * cohort;
-        const int count = min(cohort, (rows + tile - 1) / tile - base);
-        const int offset = blockIdx.x % (cohort * heads);
-        query_tile = base + offset % count;
-        head = offset / count;
-    } else {
-        query_tile = blockIdx.x;
-        head = blockIdx.y;
+    const int head = blockIdx.y;
+    const int q0 = blockIdx.x * tile;
+    if constexpr (omit_last_query_tile) {
+        if (q0 + tile >= rows) return;
     }
-    const int q0 = query_tile * tile;
-    if (q0 >= rows) return;
     const size_t head_offset = size_t(head) * padded * head_dim;
     q += head_offset;
     k += head_offset;
@@ -135,7 +123,7 @@ __global__ void __launch_bounds__(threads, 2) fused_attention(
             for (int e = 0; e < 4; ++e) {
                 const int key = j + n * 8 + pair + (e & 1);
                 float& s = scores[n][e];
-                s = key < rows ? s * score_scale : -CUDART_INF_F;
+                s = key < rows - int(omit_last_key) ? s * score_scale : -CUDART_INF_F;
                 high[e >> 1] = fmaxf(high[e >> 1], s);
             }
         }
@@ -200,24 +188,23 @@ __global__ void __launch_bounds__(threads, 2) fused_attention(
     }
 }
 
-inline int launch(int variant, int rows, int padded,
-                  const bf16* q, const bf16* k, const bf16* v, bf16* out) {
-    const int tiles = (rows + tile - 1) / tile;
-    if (variant == 0)
-        fused_attention<false><<<dim3(tiles, heads), threads>>>(q, k, v, out, rows, padded);
-    else
-        fused_attention<true><<<tiles * heads, threads>>>(q, k, v, out, rows, padded);
+template<bool omit_last_key = false, bool omit_last_query_tile = false>
+inline int launch(int rows, const bf16* q, const bf16* k, const bf16* v, bf16* out) {
+    const dim3 grid((rows + tile - 1) / tile, heads);
+    fused_attention<omit_last_key, omit_last_query_tile><<<grid, threads>>>(q, k, v, out, rows, padded_rows(rows));
     return cudaGetLastError();
 }
 
-template<bool wave_cohorts>
+#ifdef H3_ATTENTION_DIAGNOSTIC
 int resources(int* info) {
     cudaFuncAttributes attr{};
-    auto result = cudaFuncGetAttributes(&attr, fused_attention<wave_cohorts>);
+    auto result = cudaFuncGetAttributes(&attr, fused_attention<false, false>);
     if (result != cudaSuccess) return result;
     info[0] = attr.numRegs;
     info[1] = int(attr.sharedSizeBytes);
     info[2] = int(attr.localSizeBytes);
-    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&info[3], fused_attention<wave_cohorts>, threads, 0);
+    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &info[3], fused_attention<false, false>, threads, 0);
 }
-} // namespace h3::diagnostic
+#endif
+} // namespace h3::fused

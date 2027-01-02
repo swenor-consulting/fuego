@@ -251,7 +251,7 @@ fn synthetic(recipe: Recipe) {
         h3_workspace_bytes(rows as i32)
     })
     .unwrap();
-    device.forward(&weights, 0).unwrap();
+    device.forward::<true>(&weights, 0).unwrap();
     let actual = device.readback(rows).unwrap();
     for (name, start) in [("whole block", 0), ("second slab", FIRST_SLAB * WIDTH)] {
         let delta = difference(&actual[start..], &expected[start..], None).unwrap();
@@ -323,8 +323,9 @@ fn attention_operand(
 #[derive(Clone, Copy, Debug)]
 enum AttentionCheck {
     Reference(AttentionKind),
+    Fused,
     #[cfg(feature = "attention-diagnostic")]
-    Fused(diagnostic::Variant),
+    Diagnostic(diagnostic::Fault),
 }
 
 fn run_attention(
@@ -349,8 +350,8 @@ fn run_attention(
     // Require every output row and head to be written even if the device
     // allocation contains values from a previous successful run.
     check(
-        unsafe { fuego_kernels::spark_cuda_memset(out.as_device_ptr(), 0, output_bytes) },
-        "H3 attention witness clear",
+        unsafe { fuego_kernels::spark_cuda_memset(out.as_device_ptr(), 0xff, output_bytes) },
+        "H3 attention witness NaN fill",
     )
     .unwrap();
     let inputs = [q.as_device_ptr(), k.as_device_ptr(), v.as_device_ptr()];
@@ -376,12 +377,32 @@ fn run_attention(
             .unwrap();
             check(unsafe { spark_cuda_sync() }, "H3 attention witness sync").unwrap();
         }
-        #[cfg(feature = "attention-diagnostic")]
-        AttentionCheck::Fused(variant) => {
-            variant.launch(rows, inputs, out.as_device_ptr()).unwrap();
+        AttentionCheck::Fused => {
+            check(
+                unsafe {
+                    h3_fused_attention(
+                        rows as i32,
+                        inputs[0],
+                        inputs[1],
+                        inputs[2],
+                        out.as_device_ptr(),
+                    )
+                },
+                "H3 fused attention witness forward",
+            )
+            .unwrap();
             check(
                 unsafe { spark_cuda_sync() },
                 "H3 fused attention witness sync",
+            )
+            .unwrap();
+        }
+        #[cfg(feature = "attention-diagnostic")]
+        AttentionCheck::Diagnostic(variant) => {
+            variant.launch(rows, inputs, out.as_device_ptr()).unwrap();
+            check(
+                unsafe { spark_cuda_sync() },
+                "H3 diagnostic attention witness sync",
             )
             .unwrap();
         }
@@ -428,7 +449,7 @@ fn attention_matches_dense_at_boundaries() {
             let delta = difference(&actual, &expected, None).unwrap();
             assert!(
                 delta.passes_output(relative_limit, 0.99998),
-                "{rows} rows, {kind:?}: tiled attention disagrees with dense FP32 scores: {delta:?}"
+                "{rows} rows, {kind:?}: attention disagrees with dense FP32 scores: {delta:?}"
             );
         }
         eprintln!("{rows} rows: all attention products vs dense attention PASS");
@@ -437,11 +458,17 @@ fn attention_matches_dense_at_boundaries() {
     check_attention_queries(4097);
 }
 
+const BF16_PROBE_LIMIT: f64 = 0.008;
+
 fn bf16_products() -> impl Iterator<Item = (AttentionCheck, f64)> {
-    let stock = std::iter::once((AttentionCheck::Reference(AttentionKind::Bf16Values), 0.008));
-    #[cfg(feature = "attention-diagnostic")]
-    let stock = stock.chain(diagnostic::Variant::ALL.map(|v| (AttentionCheck::Fused(v), 0.008)));
-    stock
+    [
+        (
+            AttentionCheck::Reference(AttentionKind::Bf16Values),
+            BF16_PROBE_LIMIT,
+        ),
+        (AttentionCheck::Fused, BF16_PROBE_LIMIT),
+    ]
+    .into_iter()
 }
 
 fn attention_products() -> impl Iterator<Item = (AttentionCheck, f64)> {
@@ -449,39 +476,73 @@ fn attention_products() -> impl Iterator<Item = (AttentionCheck, f64)> {
         .chain(bf16_products())
 }
 
-fn check_attention_queries(rows: usize) {
-    let mut oracles = [None; attention_probe::QUERY_MARKERS];
-    for query in 0..rows {
-        oracles[attention_probe::query_marker(rows, query)].get_or_insert_with(|| {
-            attention_probe::oracle(rows, query, 0, (0..rows).map(|key| (key, key)))
-        });
+struct QueryProbe {
+    rows: usize,
+    oracles: [Option<[f64; HEAD_DIM]>; attention_probe::QUERY_MARKERS],
+    slab: Vec<u8>,
+}
+
+impl QueryProbe {
+    const READ_ROWS: usize = 32;
+
+    fn new(rows: usize) -> Self {
+        let mut oracles = [None; attention_probe::QUERY_MARKERS];
+        for query in 0..rows {
+            oracles[attention_probe::query_marker(rows, query)].get_or_insert_with(|| {
+                attention_probe::oracle(rows, query, 0, (0..rows).map(|key| (key, key)))
+            });
+        }
+        Self {
+            rows,
+            oracles,
+            slab: vec![0; Self::READ_ROWS.min(rows) * QKV * 2],
+        }
     }
 
-    const READ_ROWS: usize = 32;
-    let mut raw = vec![0; READ_ROWS.min(rows) * QKV * 2];
-    for (kind, limit) in attention_products() {
+    fn observe(&mut self, kind: AttentionCheck, limit: f64) -> Result<[[f64; 4]; 4], String> {
+        let rows = self.rows;
         let out = run_attention(rows, kind, attention_probe::operand);
-        let mut max_error: f64 = 0.0;
-        for start in (0..rows).step_by(READ_ROWS) {
-            let count = READ_ROWS.min(rows - start);
-            let raw = &mut raw[..count * QKV * 2];
+        let mut groups = [[0.0_f64; 4]; 4];
+        for start in (0..rows).step_by(Self::READ_ROWS) {
+            let count = Self::READ_ROWS.min(rows - start);
+            let raw = &mut self.slab[..count * QKV * 2];
             copy_attention(&out, start * QKV, raw);
             for (local, row) in raw.chunks_exact(QKV * 2).enumerate() {
                 let query = start + local;
-                let oracle = oracles[attention_probe::query_marker(rows, query)]
+                let oracle = self.oracles[attention_probe::query_marker(rows, query)]
                     .as_ref()
                     .unwrap();
                 for (head, values) in row.chunks_exact(HEAD_DIM * 2).enumerate() {
+                    let max = &mut groups[query * 4 / rows][head * 4 / HEADS];
                     for (d, (actual, &reference)) in bf16_values(values).zip(oracle).enumerate() {
                         let reference = attention_probe::for_head(reference, head, d);
                         let err = attention_probe::relative_error(actual, reference);
-                        assert!(
-                            err <= limit,
-                            "{rows} rows, {kind:?}, query {query}, head {head}, component {d}: \
-                             FP64 relative error {err} exceeds {limit} (got {actual}, want {reference})"
-                        );
-                        max_error = max_error.max(err);
+                        if !err.is_finite() || err > limit {
+                            return Err(format!(
+                                "{rows} rows, {kind:?}, query {query}, head {head}, component {d}: \
+                                 FP64 relative error {err} exceeds {limit} (got {actual}, want {reference})"
+                            ));
+                        }
+                        *max = max.max(err);
                     }
+                }
+            }
+        }
+        Ok(groups)
+    }
+}
+
+fn check_attention_queries(rows: usize) {
+    let mut probe = QueryProbe::new(rows);
+    for (kind, limit) in attention_products() {
+        let groups = probe.observe(kind, limit).unwrap();
+        let max_error = groups.iter().flatten().copied().fold(0.0_f64, f64::max);
+        if matches!(kind, AttentionCheck::Fused) {
+            for (q, heads) in groups.into_iter().enumerate() {
+                for (h, error) in heads.into_iter().enumerate() {
+                    eprintln!(
+                        "{rows} rows, {kind:?} vs FP64: row_quarter={q} head_group={h} max component relative error {error:.6}"
+                    );
                 }
             }
         }
@@ -490,6 +551,19 @@ fn check_attention_queries(rows: usize) {
              max component relative error {max_error:.6}"
         );
     }
+}
+
+#[cfg(feature = "attention-diagnostic")]
+#[test]
+#[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
+fn attention_probe_rejects_missing_last_key_in_fused_kernel() {
+    let mut probe = QueryProbe::new(4097);
+    let fault = AttentionCheck::Diagnostic(diagnostic::Fault::OmitLastKey);
+    let error = probe
+        .observe(fault, BF16_PROBE_LIMIT)
+        .expect_err("the FP64 probe accepted a fused kernel that dropped the last real key");
+    assert!(!error.contains("got NaN"), "{error}");
+    eprintln!("planted last-key fault rejected: {error}");
 }
 
 #[test]

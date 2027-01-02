@@ -70,7 +70,7 @@ impl StackRun<'_> {
         for (i, block) in weights.iter().enumerate() {
             let source = i & 1;
             device
-                .forward(block, source)
+                .forward::<false>(block, source)
                 .map_err(|e| format!("H3 stack b{i:02}: {e}"))?;
             if i != LAST && self.checkpoints != Checkpoints::None && WITNESSES.contains(&i) {
                 let write_file = self.checkpoints == Checkpoints::Files;

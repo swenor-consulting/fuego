@@ -12,7 +12,7 @@ fn main() {
     let archive = out.join("libfuego_h3_cu.a");
     println!("cargo:rerun-if-changed=cuda/block.cu");
     println!("cargo:rerun-if-changed=cuda/attention.cuh");
-    println!("cargo:rerun-if-changed=cuda/attention_diagnostic.cuh");
+    println!("cargo:rerun-if-changed=cuda/attention_fused.cuh");
     let mut nvcc = Command::new("/usr/local/cuda/bin/nvcc");
     if env::var_os("CARGO_FEATURE_ATTENTION_DIAGNOSTIC").is_some() {
         nvcc.args(["-DH3_ATTENTION_DIAGNOSTIC", "-Xptxas=-v"]);

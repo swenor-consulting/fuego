@@ -55,10 +55,12 @@ cargo run --locked --release -p fuego-h3 --features cuda --bin h3-block-check --
   afterwards. Embedding generation and that rounding choice are not part of this check.
   Attention processes every pair of rows in one unmasked, noncausal document, up
   to 55,730 rows. It normalizes and rotates Q and K in FP32, rounds them once to
-  BF16, and computes FP32 scores. The value product uses BF16 exponentials and
-  BF16 values with FP32 sums; online softmax tracks an FP32 normalizer over
-  the same rounded exponentials. The FP32 value-product comparison and the
-  materialized FP32-score witness are test-only; the latter stops at 4,096 rows.
+  BF16, and computes FP32 scores. One fused kernel runs online softmax and the
+  value product without storing scores or probabilities in global memory.
+  The value product uses BF16 exponentials and BF16 values with FP32 sums;
+  the FP32 normalizer uses the same rounded exponentials. Both tiled value
+  products and the materialized FP32-score witness remain as test references;
+  the dense witness stops at 4,096 rows.
 - `FP32` and `BF16` are separate local safetensors files, each containing `bBLOCK.out`
   with the matching shape, from the same input and effective weights. Use an
   independent no-TF32 FP32 reference and the original's BF16 SDPA path, not an INT8 output.
@@ -82,11 +84,10 @@ Update relative L2 must always be at most 1.25× the original. The reference
 bundle is rejected for nonfinite values, original BF16 output relative L2 or
 peak-relative largest error above 5%, or original BF16 update relative L2
 above 10%. The sixth line is the parity verdict (`1` pass or `0` fail) and
-accounted peak buffer bytes, including fixture buffers, the 12 MiB FP32 score
-GEMM workspace and the separate BF16 projection workspace. Admission charges
-both workspaces before uploading weights; the count excludes OS and CUDA
-context overhead. If timed, the seventh line is median, min and max device
-milliseconds, run count and warmup count.
+accounted peak buffer bytes, including the fixture and the separate BF16
+projection workspace. Admission charges these buffers before uploading
+weights; the count excludes OS and CUDA context overhead. If timed, the
+seventh line is median, min and max device milliseconds, run count and warmup count.
 Exit 1 is a parity failure; exit 2 is an input or runtime error (stderr). Keep these
 results private; Fuego's testing protocol does not yet cover media benchmarks.
 
@@ -103,13 +104,13 @@ The test allocates one model-sized synthetic block at a time, compares both
 recipes to the scalar FP64 implementation at 529 rows, and prints elapsed time
 for each recipe including synthetic weight creation and upload.
 
-The attention-only CUDA tests compare both tiled value products with the dense
-witness on identical BF16-exact operands. At 4,097 and 55,730 rows they check
-every query, head and output component against an all-key FP64 oracle, with
-component-relative limits of 0.004 for FP32 and 0.008 for BF16 value products.
-The CPU witness test verifies that omitting any one key tile exceeds the
-limits. The CUDA tests also check that the BF16 value product normalizes by
-the same rounded weights it multiplies:
+The attention-only CUDA tests compare fused attention and both tiled references
+with the dense witness on identical BF16-exact operands. At 4,097 and 55,730 rows
+they check every query, head and output component against an all-key FP64
+oracle, with component-relative limits of 0.004 for FP32 and 0.008 for BF16 value
+products. The CPU witness test verifies that omitting any one key tile exceeds
+the limits. The CUDA tests also check that BF16 value products normalize by
+the same rounded weights they multiply:
 
 ```sh
 cargo test --locked --release -p fuego-h3 --features cuda \
