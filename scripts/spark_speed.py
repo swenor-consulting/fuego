@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -27,7 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "bench"), str(ROOT / "scripts")]
 from ci_gate import (DEFAULT_MAX_DROP_PCT, GateError, check_generation, check_reply, check_server,  # noqa: E402
-                     git, load_profiles, model_family)
+                     git, model_family, OPTIONAL_SERVER_FIELDS, server_observation, SHIPPED_PACKAGE)
 from ds1214_head_to_head import WORKLOADS, sse_chat  # noqa: E402
 from sse_reader import detect_model_info, http_open, loads_strict_json, read_sse_stream, strict_json_error_kind  # noqa: E402
 
@@ -179,6 +180,8 @@ def measure(url, build, commit):
     pid = server_pid()
     health = get_health(url)
     model = detect_model_info(url)[0]
+    if health.get("model") != model:
+        raise GateError(f"/health model {health.get('model')!r} differs from /v1/models {model!r}")
     muse = model_family(model) == "muse"
     request = sse_muse_raw if muse else speed_chat
     workloads = []
@@ -192,8 +195,7 @@ def measure(url, build, commit):
         "machine": hashlib.sha256(Path("/etc/machine-id").read_bytes()).hexdigest()[:12],
         "server_pid": pid,
         "binary_sha256": hashlib.sha256(Path(f"/proc/{pid}/exe").read_bytes()).hexdigest(),
-        "model": health.get("model"),
-        "tp_size": health.get("tp_size"),
+        **server_observation(health),
         "samples": [],
     }
     thermal = build == "warmup"
@@ -226,6 +228,7 @@ def measure(url, build, commit):
                 "generated_tokens": t["completion_tokens"],
                 "finish_reason": r["finish_reason"],
                 "cached_prefix_tokens": t["cached_prefix_tokens"],
+                "decode_mode": t["mode"],
                 "rounds": rounds,
                 "decode_tps": r["decode_tps"],
                 "rounds_per_s": round(1e3 * rounds / max(r["total_ms"] - r["ttft_ms"], 1e-3), 4),
@@ -264,7 +267,7 @@ def load(path):
         raise GateError(f"cannot read measurement file {path}: {type(e).__name__}") from None
 
 
-def problem(sessions, max_drop_pct, expected=None, same_binary_ok=True):
+def problem(sessions, max_drop_pct, expected=None, same_binary_ok=True, *, identical_programs_verified=False):
     """Why these sessions prove nothing, or None."""
     builds = tuple(s["build"] for s in sessions)
     if builds != ORDER:
@@ -286,8 +289,14 @@ def problem(sessions, max_drop_pct, expected=None, same_binary_ok=True):
         binaries[build] = mine[0]["binary_sha256"]
         if expected and mine[0]["commit"] != expected[build]:
             return f"{build} was measured at {mine[0]['commit'][:12]}, this run needs {expected[build][:12]}"
-    if not same_binary_ok and binaries["base"] == binaries["head"]:
-        return "both builds are the same binary although engine code changed"
+    if identical_programs_verified:
+        if binaries["base"] != binaries["head"]:
+            return "--identical-programs-verified requires identical executable digests"
+        if not isinstance(binaries["base"], str) or not re.fullmatch(r"[0-9a-f]{64}", binaries["base"]):
+            return "--identical-programs-verified needs the executable's SHA-256 digest"
+    elif not same_binary_ok and binaries["base"] == binaries["head"]:
+        return ("base and head programs are byte-identical; verify that both revisions were built, "
+                "then rerun with --identical-programs-verified")
 
     names = [w[0] for w in WORKLOADS]
     warmup, first_base = sessions[0], sessions[1]
@@ -349,9 +358,9 @@ def changes(sessions):
     return out
 
 
-def compare(sessions, max_drop_pct, expected=None, same_binary_ok=True):
+def compare(sessions, max_drop_pct, expected=None, same_binary_ok=True, *, identical_programs_verified=False):
     """Return (status, detail); status is 'passed', 'failed' or 'inconclusive'."""
-    why = problem(sessions, max_drop_pct, expected, same_binary_ok)
+    why = problem(sessions, max_drop_pct, expected, same_binary_ok, identical_programs_verified=identical_programs_verified)
     if why:
         return "inconclusive", why
     delta = changes(sessions)
@@ -380,8 +389,8 @@ def build_at(commit, directory):
         git("-C", str(directory), "checkout", "-q", "--detach", commit)
     else:
         git("worktree", "add", "-q", "--detach", str(directory), commit)
-    subprocess.run(["cargo", "build", "--locked", "--release", "-p", "fuego"], cwd=directory, check=True)
-    return directory / "target/release/fuego"
+    subprocess.run(["cargo", "build", "--locked", "--release", "-p", SHIPPED_PACKAGE], cwd=directory, check=True)
+    return directory / "target/release" / SHIPPED_PACKAGE
 
 
 def run(base, port, out, serve_args):
@@ -442,6 +451,8 @@ def main():
     p.add_argument("--scope", help="gate mode: the JSON of 'ci_gate.py scope'; prints one line for the gate list")
     p.add_argument("--commit", help="gate mode: the PR head")
     p.add_argument("--profile", help="gate mode: the profile of the running server")
+    p.add_argument("--server-file", help="gate mode: observed live server identity from preflight")
+    p.add_argument("--identical-programs-verified", action="store_true", help="gate mode: operator verified both builds")
     p = sub.add_parser("muse-parity", help="compare old chat and raw speed requests on the same Muse base build")
     p.add_argument("--url", required=True)
     a = ap.parse_args()
@@ -459,14 +470,49 @@ def main():
             sessions.append(measure(a.url, a.build, commit)[1])
             save(a.out, sessions)
             return 0
+        if a.cmd == "compare" and a.identical_programs_verified and not a.scope:
+            raise GateError("--identical-programs-verified requires gate scope")
         if a.cmd == "compare" and a.scope:
             scope = loads_strict_json(a.scope)
             sessions = load(a.file)
-            for s in sessions:
-                check_server(a.profile, load_profiles(), s)
+            if a.profile:
+                if not a.server_file:
+                    raise GateError("gate speed comparison needs --server-file with the live profile")
+                live = loads_strict_json(Path(a.server_file).read_text(encoding="utf-8"))
+                profiles = scope["profile_definitions"]
+                for s in sessions:
+                    source = f"{s['build']} speed session"
+                    is_head = s["build"] == "head"
+                    check_server(a.profile, profiles, s, source=source, require_default=is_head)
+                    if "topology" not in s:
+                        raise GateError(f"{source} did not record topology; make a new speed receipt")
+                    keys = ("max_model_len",)
+                    if is_head:
+                        keys += ("default_reasoning_effort", "supported_reasoning_efforts", *OPTIONAL_SERVER_FIELDS)
+                    for key in keys:
+                        if (key in s) != (key in live) or type(s.get(key)) is not type(live.get(key)) or s.get(key) != live.get(key):
+                            raise GateError(f"{source} {key} {s.get(key)!r} differs from live /health {live.get(key)!r}")
+                mode = profiles[a.profile].get("decode_mode")
+                if mode is not None:
+                    suffix = mode.startswith("-")
+                    for s in sessions:
+                        if s["build"] == "warmup":
+                            continue
+                        for kind in ("samples", "warmup_samples"):
+                            for sample in s.get(kind, []):
+                                observed = sample.get("decode_mode")
+                                if not isinstance(observed, str) or not (observed.endswith(mode) if suffix else observed == mode):
+                                    raise GateError(f"{s['build']} speed session {kind} {sample['workload']}: "
+                                                    f"needs decode_mode {mode!r}; observed {observed!r}")
             expected = {"base": scope["merge_base"], "head": a.commit}
-            status, detail = compare(sessions, a.max_drop_pct, expected, scope["scope"] in ("gate-scripts", "non-engine"))
+            status, detail = compare(sessions, a.max_drop_pct, expected, scope["same_binary_ok"],
+                                     identical_programs_verified=a.identical_programs_verified)
             print("speed", status, detail, sep="\t")
+            if a.identical_programs_verified and status != "inconclusive":
+                attested = dict(statement="base and head programs are byte-identical; both builds verified by the operator",
+                                binary_sha256=sessions[1]["binary_sha256"], base_commit=expected["base"],
+                                head_commit=expected["head"])
+                print("identical_programs", "passed", json.dumps(attested), sep="\t")
             return 0
         sessions = run(a.base, a.port, a.out, a.serve_args) if a.cmd == "run" else load(a.file)
         status, detail = compare(sessions, a.max_drop_pct)

@@ -607,7 +607,8 @@ impl Drama3Batch {
         })?.map_err(BatchError::Capacity)
     }
 
-    fn slot_of(&self, id: LineId) -> Option<usize> {
+    /// None once it has left.
+    pub fn slot_of(&self, id: LineId) -> Option<usize> {
         self.lines.iter().position(|l| l.as_ref().is_some_and(|l| l.id == id))
     }
 

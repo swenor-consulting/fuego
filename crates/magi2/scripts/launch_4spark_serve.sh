@@ -49,6 +49,10 @@ if ! {
 fi
 rm -- "$diagnostics_tmp" 2>/dev/null
 
+if [[ ( ${ATTN_MODE:-exact} == fp8 || ${ATTN_MODE:-exact} == sol ) && -z ${PROJECTION_MODE:-} ]]; then
+  printf 'ATTN_MODE=%s uses exact projections by default; set PROJECTION_MODE=fp8 to restore FP8 projections.\n' "$ATTN_MODE" >&2
+fi
+
 pids=()
 for rank in 1 2 3 0; do
   stem="${PACK_DIR}/magi2_rank${rank}_of_4"

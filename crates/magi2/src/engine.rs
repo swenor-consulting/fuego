@@ -483,25 +483,29 @@ impl Magi2Engine {
                 );
             }
             if kernel == ProjectionKernel::Fp8 {
-                return check(
-                    unsafe {
-                        magi2_fp8_w4_gemm_nt(
-                            x_ptr,
-                            w_ptr,
-                            s_ptr,
-                            self.ws.w_unpack_bf16.ptr,
-                            self.ws.moe_head_f32.ptr.cast(),
-                            self.ws.x_wide_slab_f32.ptr,
-                            y_ptr,
-                            r_cnt as i32,
-                            out_per_mod as i32,
-                            k as i32,
-                            if accum { 1 } else { 0 },
-                            ptr::null_mut(),
-                        )
-                    },
-                    "cublasLt fp8 w4 gemm",
-                );
+                let rc = unsafe {
+                    magi2_fp8_w4_gemm_nt(
+                        x_ptr,
+                        w_ptr,
+                        s_ptr,
+                        self.ws.w_unpack_bf16.ptr,
+                        self.ws.moe_head_f32.ptr.cast(),
+                        self.ws.x_wide_slab_f32.ptr,
+                        y_ptr,
+                        r_cnt as i32,
+                        out_per_mod as i32,
+                        k as i32,
+                        if accum { 1 } else { 0 },
+                        ptr::null_mut(),
+                    )
+                };
+                if rc > 0 {
+                    return Err(cuda_alloc_error(
+                        format_args!("cudaMalloc(cuBLASLt FP8 workspace)"),
+                        rc,
+                    ));
+                }
+                return check(rc, "cublasLt fp8 w4 gemm");
             }
             check(
                 unsafe {

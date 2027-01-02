@@ -63,15 +63,13 @@ jobs:
           echo "Pure logic only: tests must not call CUDA; this does not build or run GPU code or replace Spark proof."
           cargo test --locked -p fuego -p fuego-model -p fuego-drama3
 
-      - name: Validate benchmark registries and artifact checksums
+      - name: Validate registries and test the Spark gate
         run: |
           python3 bench/results/validate.py
-          python3 -m unittest bench/results/test_validate.py bench/results/test_protocol_table.py bench/results/test_eval_broad.py -v
-
-      - name: Test the Spark gate's scope and verdict rules
-        run: |
+          python3 -m unittest bench/results/test_validate.py -v
           python3 -m unittest scripts/test_ci_gate.py
           python3 crates/kernels/tests/ds_rank_reduce_cpu.py
+          python3 -m unittest bench/results/test_protocol_table.py bench/results/test_eval_broad.py -v
 
       - name: Test the DeepSeek HTTP contract harness
         run: python3 -m unittest bench.test_engine_contract_harness

@@ -409,18 +409,20 @@ struct LtAlgoCacheEntry {
 static LtAlgoCacheEntry g_lt_cache[32];
 static int g_lt_cache_count = 0;
 
-static cublasStatus_t prepare_cublas_lt() {
+// Match the FP8 wrapper: negative cuBLAS codes, positive CUDA workspace errors.
+static int prepare_cublas_lt() {
     if (!g_lt) {
         cublasLtHandle_t handle;
         cublasStatus_t st = cublasLtCreate(&handle);
-        if (st != CUBLAS_STATUS_SUCCESS) return st;
-        if (cudaMalloc(&g_lt_ws, G_LT_WS_BYTES) != cudaSuccess) {
+        if (st != CUBLAS_STATUS_SUCCESS) return -int(st);
+        cudaError_t err = cudaMalloc(&g_lt_ws, G_LT_WS_BYTES);
+        if (err != cudaSuccess) {
             cublasLtDestroy(handle);
-            return CUBLAS_STATUS_ALLOC_FAILED;
+            return int(err);
         }
         g_lt = handle;
     }
-    return CUBLAS_STATUS_SUCCESS;
+    return 0;
 }
 
 static cublasStatus_t get_cached_fp8_algo(
@@ -633,11 +635,11 @@ int magi2_fp8_w4_gemm_nt(
     );
 
     void* gemm_out = (accum == 0 && M == M_pad) ? y_bf16 : tmp_out_bf16;
-    cublasStatus_t st = magi2::prepare_cublas_lt();
-    if (st != CUBLAS_STATUS_SUCCESS) return -int(st);
+    const int setup = magi2::prepare_cublas_lt();
+    if (setup != 0) return setup;
     cublasLtHandle_t lt = magi2::g_lt;
     cublasLtMatmulDesc_t desc;
-    st = cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    cublasStatus_t st = cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
     if (st != CUBLAS_STATUS_SUCCESS) return -int(st);
 
     cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
