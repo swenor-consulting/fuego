@@ -178,6 +178,23 @@ impl RdmaPeer {
         self.wait_slot(slot, payload_bytes, s);
     }
 
+    /// Release slots in a two-rank exchange after the local payload reads finish.
+    pub fn exchange_reuse_credits(&mut self) {
+        let seq = self.seq;
+        self.seq += 1;
+        self.signal_reuse(seq);
+        self.wait_reuse(seq);
+    }
+
+    fn signal_reuse(&self, seq: u64) {
+        let rc = unsafe { fuego_rdma_peer_signal_reuse(self.raw, seq) };
+        assert_eq!(rc, 0, "RDMA slot reuse signal failed rc={rc}");
+    }
+
+    fn wait_reuse(&self, seq: u64) {
+        unsafe { fuego_rdma_peer_wait_reuse(self.raw, seq) };
+    }
+
     #[inline]
     pub fn write_slot(&self, slot: usize, payload_bytes: usize, seq: u64) {
         self.check_slot_payload(slot, 0, payload_bytes);
@@ -795,11 +812,10 @@ impl RdmaGroup {
         let seq = self.seq;
         self.seq += 1;
         for peer in self.peers.iter().flatten() {
-            let rc = unsafe { fuego_rdma_peer_signal_reuse(peer.raw, seq) };
-            assert_eq!(rc, 0, "RDMA slot reuse signal failed rc={rc}");
+            peer.signal_reuse(seq);
         }
         for peer in self.peers.iter().flatten() {
-            unsafe { fuego_rdma_peer_wait_reuse(peer.raw, seq) };
+            peer.wait_reuse(seq);
         }
     }
 

@@ -1171,7 +1171,7 @@ fn run_ds1214_worker_loop(
                 if m > 0 {
                     let targets = &suffix[off + 1..off + 1 + m];
                     let chunk_lps = runner
-                        .prompt_logprobs_for_slice(targets)
+                        .prompt_logprobs_for_slice(targets, is_sampled && end == suffix.len())
                         .expect("ds1214 prompt_logprobs failed");
                     for lp in chunk_lps {
                         prompt_lps_out.push(Some(lp));
