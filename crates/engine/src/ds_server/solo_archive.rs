@@ -157,9 +157,15 @@ pub(super) struct SoloArchive {
     engram: Vec<i64>,
 }
 
+fn reserve_tokens(tokens: usize, max_seq: usize) -> usize {
+    const CHUNK: usize = 4096;
+    (tokens.div_ceil(CHUNK) * CHUNK).min(max_seq)
+}
+
 struct CopyLayout<'a> {
     regions: Vec<(&'a DeviceBuf, usize)>,
     bytes: usize,
+    capacity: usize,
 }
 
 impl<'a> CopyLayout<'a> {
@@ -169,44 +175,51 @@ impl<'a> CopyLayout<'a> {
         prompt_backbone: &'a [DeviceBuf],
         prompt_dspark: &'a [DeviceBuf],
         tokens: usize,
+        reserved_tokens: usize,
     ) -> Self {
         let mut layout = Self {
             regions: Vec::with_capacity(runner.kv_states.len() * 2 + prompt_dspark.len() * 2 + 16),
             bytes: 0,
+            capacity: 0,
         };
         for (kv, layer) in runner.kv_states.iter().zip(&runner.layers) {
             // Live ring including its duplicated half. Archive each owning
             // compressed/index extent once; shared consumer layers have no buffer.
-            layout.push(&kv.window_kv, kv.window_kv.bytes);
-            let rows = tokens / layer.compress_ratio.max(1);
+            layout.push(&kv.window_kv, kv.window_kv.bytes, kv.window_kv.bytes);
+            let ratio = layer.compress_ratio.max(1);
+            let rows = tokens / ratio;
+            let reserved_rows = reserved_tokens / ratio;
             if let Some(buf) = &kv.compress_kv {
-                layout.push(buf, rows * runner.cfg.head_dim * 2);
+                let row = runner.cfg.head_dim * 2;
+                layout.push(buf, rows * row, reserved_rows * row);
             }
             if let Some(buf) = &kv.index_k {
-                layout.push(buf, rows * runner.cfg.index_head_dim * 2);
+                let row = runner.cfg.index_head_dim * 2;
+                layout.push(buf, rows * row, reserved_rows * row);
             }
             // Partial values/scores carry compressor state across a forward.
             // last_comp_* is per-verify rollback scratch, rebuilt by verification.
             for buf in [&kv.comp_kv_state, &kv.comp_sc_state].into_iter().flatten() {
-                layout.push(buf, buf.bytes);
+                layout.push(buf, buf.bytes, buf.bytes);
             }
         }
         if let Some(ds) = dspark {
             // The caller has flushed deferred accepted rows. Projection and graph
             // scratch are regenerated; only the drafter's rings carry history.
             for buf in &ds.kv_windows {
-                layout.push(buf, buf.bytes);
+                layout.push(buf, buf.bytes, buf.bytes);
             }
         }
         // Prompt-end images are distinct from the possibly wrapped live rings.
         for buf in prompt_backbone.iter().chain(prompt_dspark) {
-            layout.push(buf, buf.bytes);
+            layout.push(buf, buf.bytes, buf.bytes);
         }
         layout
     }
 
-    fn push(&mut self, buf: &'a DeviceBuf, bytes: usize) {
-        assert!(bytes <= buf.bytes);
+    fn push(&mut self, buf: &'a DeviceBuf, bytes: usize, capacity: usize) {
+        assert!(bytes <= capacity && capacity <= buf.bytes);
+        self.capacity += capacity;
         if bytes != 0 {
             self.regions.push((buf, bytes));
             self.bytes += bytes;
@@ -244,14 +257,16 @@ impl SoloArchive {
         prompt_dspark: &[DeviceBuf],
         tokens: usize,
     ) -> Result<bool, i32> {
-        let layout = CopyLayout::new(runner, dspark, prompt_backbone, prompt_dspark, tokens);
+        let layout = CopyLayout::new(
+            runner, dspark, prompt_backbone, prompt_dspark, tokens, reserve_tokens(tokens, runner.max_seq),
+        );
         if !self.data.as_ref().is_some_and(|buf| buf.bytes >= layout.bytes) {
             // The slot has already been released. Free an undersized backing before
             // growing it rather than briefly charging both allocations to the rank.
             self.data = None;
             let mut ptr = std::ptr::null_mut();
-            match unsafe { spark_cuda_malloc(&mut ptr, layout.bytes) } {
-                0 => self.data = Some(DeviceBuf { ptr, bytes: layout.bytes }),
+            match unsafe { spark_cuda_malloc(&mut ptr, layout.capacity) } {
+                0 => self.data = Some(DeviceBuf { ptr, bytes: layout.capacity }),
                 // cudaErrorMemoryAllocation: skip this save, not the request.
                 2 => return Ok(false),
                 err => return Err(err),
@@ -275,7 +290,7 @@ impl SoloArchive {
         prompt_backbone: &[DeviceBuf],
         prompt_dspark: &[DeviceBuf],
     ) -> Result<(), i32> {
-        let layout = CopyLayout::new(runner, dspark, prompt_backbone, prompt_dspark, self.tokens);
+        let layout = CopyLayout::new(runner, dspark, prompt_backbone, prompt_dspark, self.tokens, self.tokens);
         layout.copy(self.data.as_ref().unwrap(), runner.stream, true)?;
         if let Some(hash) = &mut runner.engram_hash {
             hash.compressed_history.clone_from(&self.engram);
@@ -300,6 +315,20 @@ mod tests {
         let ((offset, _), switch) = archive.plan(&prefix, &[0; 257], 256, true, Some("a"), false);
         assert_eq!(offset, 0);
         archive.apply(&mut prefix, switch, saved);
+    }
+
+    #[test]
+    fn archive_reservation_grows_in_chunks_without_exceeding_context() {
+        for (tokens, limit, expected) in [
+            (20_000, 40_960, 20_480),
+            (20_480, 40_960, 20_480),
+            (20_481, 40_960, 24_576),
+            (40_959, 40_960, 40_960),
+            (69_631, 69_632, 69_632),
+            (40_961, 41_000, 41_000),
+        ] {
+            assert_eq!(reserve_tokens(tokens, limit), expected, "{tokens} of {limit}");
+        }
     }
 
     #[test]

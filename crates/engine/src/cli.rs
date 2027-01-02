@@ -261,7 +261,7 @@ options! {
         |c, _| { c.use_dspark = false; Ok(()) }, "{}", |c| if c.use_dspark { "enabled" } else { "disabled" };
     &["--no-engram"], None, DEEP, None, "Disable Engram",
         |c, _| { c.use_engram = false; Ok(()) }, "{}", |c| if c.use_engram { "enabled" } else { "disabled" };
-    &["--saved-conversations"], Some("N"), ServeDs.bit(), None, "Maximum parked solo conversations (0–16; set on rank 0)",
+    &["--saved-conversations"], Some("N"), ServeDs.bit(), None, "Maximum parked solo conversations (0–16; set on rank 0; N+1 GPU backings per rank when enabled)",
         |c, v| { c.saved_conversations = bounded(v, 0..=16, "expected a count from 0 to 16")?; Ok(()) },
         "{}", |c| c.saved_conversations;
     &["--tokens", "--n-gen"], Some("N"), TOKENS, None, "Positive generation token count",

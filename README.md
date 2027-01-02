@@ -178,6 +178,14 @@ release attestation is not a verified 1214 run.
 Direct ring is also possible, but the verified 1214 results and the
 recommendation are for the switch, not direct ring.
 
+`--saved-conversations N` on rank 0 lets a solo request reuse a completed
+conversation after another conversation has used the server. The default is
+`0` (off). When enabled, budget for up to `N + 1` GPU backings on **each** rank:
+the extra backing lets a switch save the live state before it loads a saved one.
+If any rank cannot allocate a backing, the server skips that save without
+lowering the context limit. A batch does not save its live conversation; the
+existing live cache is cleared on batch exit.
+
 ### 4 Sparks (Muse TP4, legacy setup)
 
 This still works, but is not recommended and is no longer retested.
