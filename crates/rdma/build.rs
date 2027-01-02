@@ -22,4 +22,18 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", out_dir);
     println!("cargo:rustc-link-lib=static=fuego_rdma_c");
     println!("cargo:rustc-link-lib=ibverbs");
+
+    // Interpose only in the integration test executable's simulated transport.
+    for entry in [
+        "connect",
+        "destroy",
+        "tx_slot",
+        "rx_slot",
+        "write",
+        "wait",
+        "signal_reuse",
+        "wait_reuse",
+    ] {
+        println!("cargo:rustc-link-arg-tests=-Wl,--wrap=fuego_rdma_peer_{entry}");
+    }
 }

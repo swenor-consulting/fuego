@@ -884,7 +884,8 @@ impl RdmaGroup {
         (rx_left, rx_right, rx_opp)
     }
 
-    /// Broadcast `buf` from `root_rank` to all other ranks (works on Switch & DirectRing via 2-hop relay!).
+    /// Broadcast `buf` from `root_rank` to all other ranks.
+    /// For a four-rank relay, wait for the receivers to copy each payload before its slot can be reused.
     pub fn broadcast_bytes(&mut self, root_rank: usize, buf: &mut [u8], slot: usize) {
         let bytes = buf.len();
         if bytes == 0 || self.world_size <= 1 {
@@ -933,6 +934,11 @@ impl RdmaGroup {
                     std::ptr::copy_nonoverlapping(p_right.rx_slot(slot2) as *const u8, buf.as_mut_ptr(), bytes);
                 }
             }
+            // Posting a write does not release its TX buffer, and even an
+            // inline write cannot release the receiver's RX slot. A sideband
+            // credit follows the receiver's copy. One exchange covers every
+            // payload edge, including the relay's direct edge to the opposite rank.
+            self.exchange_reuse_credits();
             return;
         }
         let s = self.seq;
