@@ -389,7 +389,8 @@ pub fn run_saguaro_worker(
         }
 
         let cur_kv = ctrl.cur_kv_len as usize;
-        drafter.ctx_len = cur_kv;
+        // Discard the previous round's rejected tentative rows before drafting again.
+        drafter.truncate_context(0, cur_kv);
 
         // ---- PHASE A (t = 0 .. 14.2 ms while TP2 runs Layers 0..49): Predict t16 from active_blk[15]! ----
         let (cont_blk, cont_unary, _) = drafter.draft_block(
@@ -465,7 +466,7 @@ pub fn run_saguaro_worker(
         t2_resp.expected_kv_len = (cur_kv + 16) as u32;
         t2_resp.expected_anchor = t16;
         if !do_tier1 {
-            drafter.ctx_len = cur_kv + 16;
+            drafter.truncate_context(0, cur_kv + 16);
             let (fresh_blk, _, _) = drafter.draft_block(
                 &embed, &lm_head, cfg.output_multiplier, cfg.final_logit_softcap,
                 stream, t16, cur_kv + 16, false,

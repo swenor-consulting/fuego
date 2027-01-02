@@ -853,11 +853,7 @@ impl EngineWorker {
         if is_sampled && self.drafter.is_some() {
             let tp0 = Instant::now();
             let drafter = self.drafter.as_mut().unwrap();
-            if reuse_len == 0 {
-                drafter.reset();
-            } else {
-                drafter.ctx_len = reuse_len;
-            }
+            drafter.truncate_context(0, reuse_len);
             let _greedy_first = tp_prefill_slot_with_dflash(
                 &mut self.target, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
                 Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
@@ -990,11 +986,7 @@ impl EngineWorker {
         if self.saguaro.is_some() {
             let tp0 = Instant::now();
             let drafter = self.drafter.as_mut().unwrap();
-            if reuse_len == 0 {
-                drafter.reset();
-            } else {
-                drafter.ctx_len = reuse_len;
-            }
+            drafter.truncate_context(0, reuse_len);
             let first_tok = tp_prefill_slot_with_dflash(
                 &mut self.target, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
                 Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
@@ -1165,11 +1157,7 @@ impl EngineWorker {
         // 4. Local DFlash2 greedy speculative decoding (TP1, TP2, TP3, or TP4, with full multi-turn prefix KV cache reuse!)
         let tp0 = Instant::now();
         let drafter = self.drafter.as_mut().unwrap();
-        if reuse_len == 0 {
-            drafter.reset();
-        } else {
-            drafter.ctx_len = reuse_len;
-        }
+        drafter.truncate_context(0, reuse_len);
         let first_tok = tp_prefill_slot_with_dflash(
             &mut self.target, 0, suffix, reuse_len, DRAFT_HISTORY_TOKENS,
             Some(|d_feats: *const std::ffi::c_void, t: usize, kv_off: usize, st: fuego_kernels::CudaStream| {
@@ -2819,14 +2807,7 @@ fn run_specsched_worker_loop(mut worker: EngineWorker, rx: mpsc::Receiver<Genera
                         worker.cached_tokens.clear();
                     }
                     let drafter = worker.drafter.as_mut().unwrap();
-                    if reuse_len == 0 {
-                        drafter.reset_slot(slot_id);
-                    } else {
-                        drafter.slot_ctx_lens[slot_id] = reuse_len;
-                        if slot_id == 0 {
-                            drafter.ctx_len = reuse_len;
-                        }
-                    }
+                    drafter.truncate_context(slot_id, reuse_len);
                     prefilling.push(PrefillingSeq {
                         slot_id,
                         priority: job.priority,
