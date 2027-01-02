@@ -6,7 +6,7 @@
 
 use crate::saguaro::SaguaroClient;
 use crate::{muse_prefill_chunk, send_batch_ctrl, send_ctrl_target, tp_prefill_batch_chunks, tp_prefill_slot_with_dflash, TpCtrl, CANONICAL_MUSE_CHUNK};
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -18,6 +18,7 @@ use fuego_model::muse::{MuseGlimmerRunner, Nvfp4Linear, SWA_RING_CAP};
 use fuego_spec::scheduler::{plan_spec_step, ActiveSeqMeta, AgentPriority};
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::mpsc;
 use std::time::Instant;
 use tokenizers::Tokenizer;
@@ -2161,7 +2162,20 @@ fn invalid_tool_choice_response(message: &str) -> Response {
     (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
-async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionReq<OrderedJson>>) -> Response {
+fn muse_cache_scope(peer: SocketAddr, salt: Option<&str>) -> String {
+    let ip = peer.ip().to_canonical();
+    // The address cannot contain '|'; the tag distinguishes an explicit empty salt from omission.
+    match salt {
+        Some(salt) => format!("{ip}|s{salt}"),
+        None => format!("{ip}|"),
+    }
+}
+
+async fn handle_chat(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<ChatCompletionReq<OrderedJson>>,
+) -> Response {
     if req.max_tokens == 0 {
         return zero_max_tokens_response();
     }
@@ -2193,6 +2207,7 @@ async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionR
         _ => req.max_tokens,
     };
 
+    let cache_salt = Some(muse_cache_scope(peer, req.cache_salt.as_deref()));
     let priority = req.priority.as_deref().map(AgentPriority::parse_str).unwrap_or(AgentPriority::Normal);
     let fifo_only = req.scheduler.as_deref().map(|s| s.eq_ignore_ascii_case("fifo")).unwrap_or(false);
 
@@ -2209,7 +2224,7 @@ async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionR
                 priority,
                 fifo_only,
                 ignore_eos: req.ignore_eos,
-                cache_salt: req.cache_salt,
+                cache_salt,
                 stream_tx: Some(stx),
                 reply_tx: None,
                 prompt_logprobs_tx: None,
@@ -2280,7 +2295,7 @@ async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionR
             priority,
             fifo_only,
             ignore_eos: req.ignore_eos,
-            cache_salt: req.cache_salt,
+            cache_salt,
             stream_tx: None,
             reply_tx: Some(rtx),
             prompt_logprobs_tx: None,
@@ -2326,7 +2341,11 @@ async fn handle_chat(State(st): State<AppState>, Json(req): Json<ChatCompletionR
     .into_response()
 }
 
-async fn handle_completions(State(st): State<AppState>, Json(req): Json<CompletionReq>) -> Response {
+async fn handle_completions(
+    State(st): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(req): Json<CompletionReq>,
+) -> Response {
     let model_name = req.model.unwrap_or_else(|| "muse-glimmer-1.5-30b-nvfp4".into());
     let prompt_ids: Vec<u32> = match &req.prompt {
         CompletionPrompt::Text(text) if text.is_empty() => Vec::new(),
@@ -2432,6 +2451,7 @@ async fn handle_completions(State(st): State<AppState>, Json(req): Json<Completi
         .into_response();
     }
 
+    let cache_salt = Some(muse_cache_scope(peer, req.cache_salt.as_deref()));
     let fifo_only = req.scheduler.as_deref().map(|s| s.eq_ignore_ascii_case("fifo")).unwrap_or(false);
 
     if req.stream {
@@ -2447,7 +2467,7 @@ async fn handle_completions(State(st): State<AppState>, Json(req): Json<Completi
                 priority,
                 fifo_only,
                 ignore_eos: req.ignore_eos,
-                cache_salt: req.cache_salt,
+                cache_salt,
                 stream_tx: Some(stx),
                 reply_tx: None,
                 prompt_logprobs_tx: None,
@@ -2520,7 +2540,7 @@ async fn handle_completions(State(st): State<AppState>, Json(req): Json<Completi
             priority,
             fifo_only,
             ignore_eos: req.ignore_eos,
-            cache_salt: req.cache_salt,
+            cache_salt,
             stream_tx: None,
             reply_tx: Some(rtx),
             prompt_logprobs_tx: None,
@@ -3597,7 +3617,8 @@ pub fn run_http_server(
         if let Some(warning) = warning {
             eprintln!("{warning}");
         }
-        axum::serve(listener, app).await.expect("axum serve");
+        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+            .await.expect("axum serve");
     });
 }
 
@@ -4027,13 +4048,105 @@ mod tests {
             let completion = serde_json::from_value(serde_json::json!({
                 "prompt": [30], "stream": stream, "max_tokens": 2
             })).unwrap();
+            let peer = ConnectInfo("127.0.0.1:9000".parse().unwrap());
             for response in [
-                handle_chat(State(state.clone()), Json(chat)).await,
-                handle_completions(State(state.clone()), Json(completion)).await,
+                handle_chat(State(state.clone()), peer, Json(chat)).await,
+                handle_completions(State(state.clone()), peer, Json(completion)).await,
             ] {
                 let terminal = terminal_completion(response, stream).await;
                 assert_eq!(terminal["choices"][0]["finish_reason"], "length");
                 assert_eq!(terminal["timings"]["completion_tokens"], 2);
+            }
+        }
+        drop(state);
+        worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn muse_http_cache_reuse_is_scoped_to_peer_ip_and_salt() {
+        let model = tokenizers::models::wordlevel::WordLevel::builder()
+            .vocab([("[UNK]".into(), 0), ("answer".into(), 30)].into_iter().collect())
+            .unk_token("[UNK]".into()).build().unwrap();
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
+        let (job_tx, job_rx) = mpsc::channel::<GenerateJob>();
+        let state = AppState {
+            job_tx, tokenizer: tokenizer.into(),
+            tp_size: 1, has_saguaro: false, max_seq: 256, vocab_size: 100, prefill_chunk_tokens: 512, exact_reuse: false,
+        };
+        let worker = std::thread::spawn(move || {
+            // Exercise the real slot lookup and HTTP reporting without GPU inference.
+            let mut slots = [MuseSlot::Empty, MuseSlot::Empty];
+            for job in job_rx {
+                let (_, cached) = select_muse_batch_slot(&slots, &job.prompt_ids, job.cache_salt.as_deref()).unwrap();
+                let len = job.prompt_ids.len();
+                slots[1] = MuseSlot::Retained(MuseSlotPrefix {
+                    key: std::sync::Arc::new(MuseCacheKey { tokens: job.prompt_ids, salt: job.cache_salt }),
+                    high_water: len, draft_rows: 0..len, idle_since: Instant::now(),
+                });
+                let out = GenerateOut {
+                    token_ids: vec![30],
+                    finish_reason: "length".into(),
+                    timings: Timings {
+                        prompt_tokens: len, cached_prefix_tokens: cached, completion_tokens: 1,
+                        prefill_ms: 4.0, decode_ms: 10.0, tok_per_sec: 100.0, rounds: 1,
+                        avg_tok_per_round: 1.0, draft_ms_avg: 0.0, verify_ms_avg: 1.0,
+                        saguaro_hits: 0, saguaro_misses: 0, mode: "tp1-dflash2".into(),
+                    },
+                };
+                if let Some(tx) = job.stream_tx {
+                    tx.send(StreamItem::Done(out)).unwrap();
+                } else {
+                    job.reply_tx.unwrap().send(out).map_err(|_| ()).unwrap();
+                }
+            }
+        });
+
+        let send = |chat: bool, stream: bool, peer: &str, salt: Option<&str>| {
+            let state = state.clone();
+            let peer = ConnectInfo(peer.parse().unwrap());
+            let mut body = if chat {
+                serde_json::json!({
+                    "messages": [{"role": "user", "content": "synthetic history ".repeat(48)}],
+                    "reasoning_effort": "none",
+                })
+            } else {
+                serde_json::json!({ "prompt": vec![30; 64] })
+            };
+            body["stream"] = stream.into();
+            body["max_tokens"] = 1.into();
+            if let Some(salt) = salt {
+                body["cache_salt"] = salt.into();
+            }
+            async move {
+                let resp = if chat {
+                    handle_chat(State(state), peer, Json(serde_json::from_value(body).unwrap())).await
+                } else {
+                    handle_completions(State(state), peer, Json(serde_json::from_value(body).unwrap())).await
+                };
+                terminal_completion(resp, stream).await
+            }
+        };
+
+        for chat in [false, true] {
+            for stream in [false, true] {
+                for (probe_ip, prime_salt, probe_salt, hit) in [
+                    ("127.0.0.2:9001", None, None, false),
+                    ("127.0.0.1:9001", None, None, true),
+                    ("[::ffff:127.0.0.1]:9001", None, None, true),
+                    ("127.0.0.2:9001", Some("shared"), Some("shared"), false),
+                    ("127.0.0.2:9001", None, Some("127.0.0.1"), false),
+                    ("127.0.0.1:9001", Some("127.0.0.1"), Some("127.0.0.1"), true),
+                    ("127.0.0.1:9001", None, Some(""), false),
+                    ("127.0.0.1:9001", Some(""), Some(""), true),
+                ] {
+                    send(chat, stream, "127.0.0.1:9000", prime_salt).await;
+                    let reply = send(chat, stream, probe_ip, probe_salt).await;
+                    let expected = if hit { reply["usage"]["prompt_tokens"].as_u64().unwrap() - 1 } else { 0 };
+                    let case = (chat, stream, probe_ip, prime_salt, probe_salt);
+                    assert_eq!(reply["usage"]["prompt_tokens_details"]["cached_tokens"], expected, "{case:?}");
+                    assert_eq!(reply["timings"]["cached_prefix_tokens"], expected, "{case:?}");
+                }
             }
         }
         drop(state);
@@ -4076,8 +4189,9 @@ mod tests {
         let completion = serde_json::from_value(serde_json::json!({
             "prompt": [30], "stream": true, "max_tokens": 2
         })).unwrap();
-        let chat = handle_chat(State(state.clone()), Json(chat)).await;
-        let raw = handle_completions(State(state.clone()), Json(completion)).await;
+        let peer = ConnectInfo("127.0.0.1:9000".parse().unwrap());
+        let chat = handle_chat(State(state.clone()), peer, Json(chat)).await;
+        let raw = handle_completions(State(state.clone()), peer, Json(completion)).await;
         for (response, fixture) in [
             (chat, &include_bytes!("../../../scripts/fixtures/muse_chat.sse")[..]),
             (raw, &include_bytes!("../../../scripts/fixtures/muse_raw.sse")[..]),
