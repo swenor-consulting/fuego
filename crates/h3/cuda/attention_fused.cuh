@@ -1,6 +1,9 @@
 // Copyright Fuego contributors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <math_constants.h>
+#include "attention_shape.cuh"
+
 namespace h3::fused {
 // Fragment layout and async staging follow magi2/cuda/magi2_attention.cu.
 constexpr int tile = 64;
@@ -195,16 +198,4 @@ inline int launch(int rows, const bf16* q, const bf16* k, const bf16* v, bf16* o
     return cudaGetLastError();
 }
 
-#ifdef H3_ATTENTION_DIAGNOSTIC
-int resources(int* info) {
-    cudaFuncAttributes attr{};
-    auto result = cudaFuncGetAttributes(&attr, fused_attention<false, false>);
-    if (result != cudaSuccess) return result;
-    info[0] = attr.numRegs;
-    info[1] = int(attr.sharedSizeBytes);
-    info[2] = int(attr.localSizeBytes);
-    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &info[3], fused_attention<false, false>, threads, 0);
-}
-#endif
 } // namespace h3::fused

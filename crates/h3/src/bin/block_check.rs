@@ -20,20 +20,11 @@ fn f32_values(raw: &[u8]) -> impl Iterator<Item = f32> + '_ {
 }
 
 fn run(args: &[String]) -> Result<bool, String> {
-    #[cfg(feature = "attention-diagnostic")]
-    let (diagnostic, args) = match args.split_first() {
-        Some((flag, rest)) if flag == "--attention-diagnostic" => (true, rest),
-        _ => (false, args),
-    };
     let [case, case_sha256, bundle, fixture, fp32, bf16, mib, runs] = args else {
-        let diagnostic_flag = if cfg!(feature = "attention-diagnostic") {
-            "[--attention-diagnostic] "
-        } else {
-            ""
-        };
-        return Err(format!(
-            "usage: h3-block-check {diagnostic_flag}CASE CASE-SHA256 BUNDLE FIXTURE FP32 BF16 BUDGET-MiB RUNS"
-        ));
+        return Err(
+            "usage: h3-block-check CASE CASE-SHA256 BUNDLE FIXTURE FP32 BF16 BUDGET-MiB RUNS"
+                .into(),
+        );
     };
     let bytes = mib
         .parse::<u64>()
@@ -84,31 +75,6 @@ fn run(args: &[String]) -> Result<bool, String> {
     };
     let rope = rope_pairs(fixture.read("positions", "BF16", &[1, rows, 1, 48, 2, 2])?)?;
     drop(fixture);
-    let input = Input {
-        hidden: &hidden,
-        modulation: &modulation,
-        tags: &tags,
-        rope: &rope,
-        time,
-        levels,
-    };
-    let runs = runs.parse().map_err(|_| "invalid run count")?;
-    #[cfg(feature = "attention-diagnostic")]
-    if diagnostic {
-        // Check the reference pins without decoding two block-sized tensors:
-        // the replay measures attention only, not the full-block parity gate.
-        Fixture::open(Path::new(fp32), &case.fp32_sha256, "H3 FP32 reference")?;
-        Fixture::open(Path::new(bf16), &case.bf16_sha256, "H3 BF16 reference")?;
-        println!("{case_sha256}");
-        fuego_h3::cuda::attention_diagnostic(
-            Path::new(bundle),
-            &case,
-            &input,
-            MemoryBudget::system(bytes)?,
-            runs,
-        )?;
-        return Ok(true);
-    }
     let truth: Vec<_> = f32_values(
         &Fixture::open(Path::new(fp32), &case.fp32_sha256, "H3 FP32 reference")?
             .read(&out_name, "F32", &shape)?,
@@ -119,16 +85,23 @@ fn run(args: &[String]) -> Result<bool, String> {
             .read(&out_name, "BF16", &shape)?,
     )
     .collect();
-    let job = Job {
+    let report = Job {
         root: Path::new(bundle),
         case: &case,
-        input,
+        input: Input {
+            hidden: &hidden,
+            modulation: &modulation,
+            tags: &tags,
+            rope: &rope,
+            time,
+            levels,
+        },
         fp32: &truth,
         original_bf16: &baseline,
         budget: MemoryBudget::system(bytes)?,
-        runs,
-    };
-    let report = job.run()?;
+        runs: runs.parse().map_err(|_| "invalid run count")?,
+    }
+    .run()?;
     let passed = report.parity.passes();
     println!("{case_sha256}");
     print_difference(report.parity.candidate);

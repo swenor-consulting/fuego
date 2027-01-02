@@ -1,22 +1,17 @@
 // Copyright Fuego contributors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <cuda_bf16.h>
+#include "attention_shape.cuh"
 #include <cublasLt.h>
 #include <math_constants.h>
 #include <algorithm>
 #include <type_traits>
 
 namespace h3 {
-using bf16 = __nv_bfloat16;
-constexpr int head_dim = 128;
-constexpr int heads = 56;
 constexpr int query_tile = 1024, key_tile = 2048, tile_heads = 2;
 constexpr int witness_rows = 4096;
 constexpr int max_rows = 55730;
 static_assert(heads % tile_heads == 0);
-
-inline int padded_rows(int rows) { return (rows + 63) / 64 * 64; }
 
 enum class AttentionKind : int { bf16_values = 0, fp32_values = 1, dense_witness = 2 };
 
@@ -221,7 +216,6 @@ __global__ void weighted_values(bf16* out, const float* p, const bf16* values,
     out[(size_t(r) * heads + head) * head_dim + d] = __float2bfloat16(sum);
 }
 
-constexpr float score_scale = 0.08838834764831845f; // 1/sqrt(128)
 
 inline int dense_witness(const AttentionPlan& plan, const float* q, const float* k, const bf16* v,
                          bf16* out, const AttentionScratch& work) {
@@ -234,12 +228,6 @@ inline int dense_witness(const AttentionPlan& plan, const float* q, const float*
         weighted_values<<<s.rows, head_dim>>>(out, work.scores, v + start, s.rows, s.score_stride, h);
     }
     return cudaGetLastError();
-}
-
-template<bool largest>
-__device__ float combine(float a, float b) {
-    if constexpr (largest) return fmaxf(a, b);
-    else return a + b;
 }
 
 template<bool largest>

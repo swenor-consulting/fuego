@@ -108,9 +108,10 @@ The attention-only CUDA tests compare fused attention and both tiled references
 with the dense witness on identical BF16-exact operands. At 4,097 and 55,730 rows
 they check every query, head and output component against an all-key FP64
 oracle, with component-relative limits of 0.004 for FP32 and 0.008 for BF16 value
-products. The CPU witness test verifies that omitting any one key tile exceeds
-the limits. The CUDA tests also check that BF16 value products normalize by
-the same rounded weights they multiply:
+products. The CUDA tests prefill outputs with NaN, then verify that the FP64
+oracle rejects a fused kernel that drops the last real key or leaves the last
+query tile unwritten. They also check that BF16 value products normalize by the
+same rounded weights they multiply:
 
 ```sh
 cargo test --locked --release -p fuego-h3 --features cuda \

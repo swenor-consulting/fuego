@@ -16,13 +16,13 @@ const ROPE_PAIRS: usize = 48;
 extern "C" {
     fn h3_workspace_bytes(rows: i32) -> usize;
     fn fuego_cublaslt_workspace_bytes() -> usize;
-    #[cfg(any(test, feature = "attention-diagnostic"))]
+    #[cfg(test)]
     fn h3_attention_create(plan: *mut *mut c_void, rows: i32, kind: AttentionKind) -> i32;
-    #[cfg(any(test, feature = "attention-diagnostic"))]
+    #[cfg(test)]
     fn h3_attention_destroy(plan: *mut c_void);
-    #[cfg(any(test, feature = "attention-diagnostic"))]
+    #[cfg(test)]
     fn h3_attention_workspace_bytes(plan: *const c_void) -> usize;
-    #[cfg(any(test, feature = "attention-diagnostic"))]
+    #[cfg(test)]
     fn h3_attention(
         plan: *const c_void,
         q: *const c_void,
@@ -31,7 +31,7 @@ extern "C" {
         out: *mut c_void,
         work: *mut c_void,
     ) -> i32;
-    #[cfg(any(test, feature = "attention-diagnostic"))]
+    #[cfg(test)]
     fn h3_fused_attention(
         rows: i32,
         q: *const c_void,
@@ -182,7 +182,7 @@ fn upload(backend: &mut CudaUpload, data: &[u8]) -> Result<CudaWeight, String> {
 }
 
 // Same discriminants as AttentionKind in cuda/attention.cuh.
-#[cfg(any(test, feature = "attention-diagnostic"))]
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i32)]
 enum AttentionKind {
@@ -193,10 +193,10 @@ enum AttentionKind {
     DenseWitness = 2,
 }
 
-#[cfg(any(test, feature = "attention-diagnostic"))]
+#[cfg(test)]
 struct AttentionPlan(*mut c_void);
 
-#[cfg(any(test, feature = "attention-diagnostic"))]
+#[cfg(test)]
 impl AttentionPlan {
     fn new(rows: usize, kind: AttentionKind) -> Result<Self, String> {
         let mut plan = ptr::null_mut();
@@ -207,7 +207,7 @@ impl AttentionPlan {
         Ok(Self(plan))
     }
 }
-#[cfg(any(test, feature = "attention-diagnostic"))]
+#[cfg(test)]
 impl Drop for AttentionPlan {
     fn drop(&mut self) {
         unsafe { h3_attention_destroy(self.0) };
@@ -299,11 +299,6 @@ impl DeviceSequence {
         Ok(bf16_values(&raw).collect())
     }
 }
-
-#[cfg(feature = "attention-diagnostic")]
-mod diagnostic;
-#[cfg(feature = "attention-diagnostic")]
-pub use diagnostic::attention_diagnostic;
 
 mod stack_run;
 pub use stack_run::{Checkpoints, StackReport, StackRun};

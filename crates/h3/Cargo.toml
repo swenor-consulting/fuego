@@ -6,7 +6,6 @@ license = "Apache-2.0"
 
 [features]
 cuda = ["dep:fuego-kernels"]
-attention-diagnostic = ["cuda"]
 
 [dependencies]
 fuego-bundle = { path = "../bundle" }

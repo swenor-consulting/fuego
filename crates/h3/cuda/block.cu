@@ -228,10 +228,11 @@ extern "C" int h3_fused_attention(int rows, const h3::bf16* q, const h3::bf16* k
 }
 
 namespace h3 {
-template<typename Project>
-int prepare_attention(int rows, const BlockWeights* w, int fl2va,
-                      const bf16* input, const void* time, const unsigned char* tags,
-                      const bf16* coeff, const Layout& s, const Project& project) {
+template<bool poison, typename Project>
+int forward(int rows, const BlockWeights* w, int fl2va,
+            const bf16* input, const void* time, const unsigned char* tags,
+            const bf16* coeff, bf16* output, void* work, const Project& project) {
+    Layout s(work, rows);
     const int padded = padded_rows(rows);
     if (fl2va) {
         fl2va_mod<<<(2 * affine + 255) / 256, 256>>>(s.mod, static_cast<const float*>(time),
@@ -250,16 +251,6 @@ int prepare_attention(int rows, const BlockWeights* w, int fl2va,
         pack_qkv<<<dim3(count, heads), head_dim>>>(s.q, s.k, s.v, s.projected,
                                                   w->norm_q, w->norm_k, coeff, start, padded);
     }
-    return 0;
-}
-
-template<bool poison, typename Project>
-int forward(int rows, const BlockWeights* w, int fl2va,
-            const bf16* input, const void* time, const unsigned char* tags,
-            const bf16* coeff, bf16* output, void* work, const Project& project) {
-    Layout s(work, rows);
-    if (int status = prepare_attention(rows, w, fl2va, input, time, tags, coeff, s, project))
-        return status;
     if constexpr (poison) {
         // 0xffff is a BF16 NaN, including when a previous run used these buffers.
         if (auto status = cudaMemsetAsync(s.attention_out, 0xff, size_t(rows) * qkv * sizeof(bf16)))
@@ -296,27 +287,3 @@ extern "C" int h3_forward_checked(int rows, const h3::BlockWeights* w, int fl2va
     return h3::forward<true>(rows, w, fl2va, input, time, tags, coeff, output, work, h3::MergedProjection{*w});
 }
 
-#ifdef H3_ATTENTION_DIAGNOSTIC
-extern "C" int h3_diagnostic_prepare(int rows, const h3::BlockWeights* w, int fl2va,
-                                     const h3::bf16* input, const void* time, const unsigned char* tags,
-                                     const h3::bf16* coeff, void* work, void** packed) {
-    const h3::Layout s(work, rows);
-    if (int status = h3::prepare_attention(rows, w, fl2va, input, time, tags, coeff, s, h3::MergedProjection{*w}))
-        return status;
-    packed[0] = s.q;
-    packed[1] = s.k;
-    packed[2] = s.v;
-    packed[3] = s.attention_out;
-    return cudaGetLastError();
-}
-
-extern "C" int h3_diagnostic_launch(int variant, int rows, const h3::bf16* q, const h3::bf16* k,
-                                     const h3::bf16* v, h3::bf16* out) {
-    if (variant == 1) return h3::fused::launch<true, false>(rows, q, k, v, out);
-    return h3::fused::launch<false, true>(rows, q, k, v, out);
-}
-
-extern "C" int h3_diagnostic_resources(int* info) {
-    return h3::fused::resources(info);
-}
-#endif

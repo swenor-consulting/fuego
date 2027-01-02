@@ -320,12 +320,32 @@ fn attention_operand(
     upload(backend, &bytes).unwrap()
 }
 
+type FusedLaunch =
+    unsafe extern "C" fn(i32, *const c_void, *const c_void, *const c_void, *mut c_void) -> i32;
+
+extern "C" {
+    fn h3_attention_omit_last_key(
+        rows: i32,
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut c_void,
+    ) -> i32;
+    fn h3_attention_omit_last_query_tile(
+        rows: i32,
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut c_void,
+    ) -> i32;
+}
+
 #[derive(Clone, Copy, Debug)]
 enum AttentionCheck {
     Reference(AttentionKind),
     Fused,
-    #[cfg(feature = "attention-diagnostic")]
-    Diagnostic(diagnostic::Fault),
+    OmitLastKey,
+    OmitLastQueryTile,
 }
 
 fn run_attention(
@@ -377,32 +397,22 @@ fn run_attention(
             .unwrap();
             check(unsafe { spark_cuda_sync() }, "H3 attention witness sync").unwrap();
         }
-        AttentionCheck::Fused => {
+        path => {
+            let launch: FusedLaunch = match path {
+                AttentionCheck::Fused => h3_fused_attention,
+                AttentionCheck::OmitLastKey => h3_attention_omit_last_key,
+                AttentionCheck::OmitLastQueryTile => h3_attention_omit_last_query_tile,
+                AttentionCheck::Reference(_) => unreachable!(),
+            };
+            let [q, k, v] = inputs;
             check(
-                unsafe {
-                    h3_fused_attention(
-                        rows as i32,
-                        inputs[0],
-                        inputs[1],
-                        inputs[2],
-                        out.as_device_ptr(),
-                    )
-                },
+                unsafe { launch(rows as i32, q, k, v, out.as_device_ptr()) },
                 "H3 fused attention witness forward",
             )
             .unwrap();
             check(
                 unsafe { spark_cuda_sync() },
                 "H3 fused attention witness sync",
-            )
-            .unwrap();
-        }
-        #[cfg(feature = "attention-diagnostic")]
-        AttentionCheck::Diagnostic(variant) => {
-            variant.launch(rows, inputs, out.as_device_ptr()).unwrap();
-            check(
-                unsafe { spark_cuda_sync() },
-                "H3 diagnostic attention witness sync",
             )
             .unwrap();
         }
@@ -553,17 +563,29 @@ fn check_attention_queries(rows: usize) {
     }
 }
 
-#[cfg(feature = "attention-diagnostic")]
 #[test]
 #[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
 fn attention_probe_rejects_missing_last_key_in_fused_kernel() {
     let mut probe = QueryProbe::new(4097);
-    let fault = AttentionCheck::Diagnostic(diagnostic::Fault::OmitLastKey);
     let error = probe
-        .observe(fault, BF16_PROBE_LIMIT)
+        .observe(AttentionCheck::OmitLastKey, BF16_PROBE_LIMIT)
         .expect_err("the FP64 probe accepted a fused kernel that dropped the last real key");
     assert!(!error.contains("got NaN"), "{error}");
     eprintln!("planted last-key fault rejected: {error}");
+}
+
+#[test]
+#[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
+fn attention_probe_rejects_unwritten_last_query_tile() {
+    let mut probe = QueryProbe::new(4097);
+    let error = probe
+        .observe(AttentionCheck::OmitLastQueryTile, BF16_PROBE_LIMIT)
+        .expect_err("the FP64 probe accepted a fused kernel that left a query tile unwritten");
+    assert!(
+        error.contains("query 4096, head 0, component 0:") && error.contains("got NaN"),
+        "{error}"
+    );
+    eprintln!("planted last-query-tile fault rejected: {error}");
 }
 
 #[test]
