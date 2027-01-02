@@ -8,34 +8,44 @@ fn main() {
         return;
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let object = out.join("block.o");
     let archive = out.join("libfuego_h3_cu.a");
-    println!("cargo:rerun-if-changed=cuda/block.cu");
-    println!("cargo:rerun-if-changed=cuda/attention.cuh");
-    assert!(
-        Command::new("/usr/local/cuda/bin/nvcc")
-            .args([
-                "-O3",
-                "-std=c++17",
-                "-gencode",
-                "arch=compute_121a,code=sm_121a",
-                "-Xcompiler",
-                "-fPIC",
-                "-c",
-                "cuda/block.cu",
-                "-o"
-            ])
-            .arg(&object)
-            .status()
-            .expect("invoke nvcc")
-            .success(),
-        "nvcc failed for H3"
-    );
+    for header in [
+        "attention.cuh",
+        "attention_fused.cuh",
+        "attention_shape.cuh",
+    ] {
+        println!("cargo:rerun-if-changed=cuda/{header}");
+    }
+    let objects = ["block", "attention_faults"].map(|name| {
+        let source = format!("cuda/{name}.cu");
+        let object = out.join(format!("{name}.o"));
+        println!("cargo:rerun-if-changed={source}");
+        assert!(
+            Command::new("/usr/local/cuda/bin/nvcc")
+                .args([
+                    "-O3",
+                    "-std=c++17",
+                    "-gencode",
+                    "arch=compute_121a,code=sm_121a",
+                    "-Xcompiler",
+                    "-fPIC",
+                    "-c",
+                    &source,
+                    "-o"
+                ])
+                .arg(&object)
+                .status()
+                .expect("invoke nvcc")
+                .success(),
+            "nvcc failed for {source}"
+        );
+        object
+    });
     assert!(
         Command::new("ar")
             .arg("rcs")
             .arg(archive)
-            .arg(object)
+            .args(objects)
             .status()
             .expect("invoke ar")
             .success(),

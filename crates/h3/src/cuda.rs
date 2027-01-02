@@ -16,7 +16,9 @@ const ROPE_PAIRS: usize = 48;
 extern "C" {
     fn h3_workspace_bytes(rows: i32) -> usize;
     fn fuego_cublaslt_workspace_bytes() -> usize;
+    #[cfg(test)]
     fn h3_attention_create(plan: *mut *mut c_void, rows: i32, kind: AttentionKind) -> i32;
+    #[cfg(test)]
     fn h3_attention_destroy(plan: *mut c_void);
     #[cfg(test)]
     fn h3_attention_workspace_bytes(plan: *const c_void) -> usize;
@@ -29,8 +31,27 @@ extern "C" {
         out: *mut c_void,
         work: *mut c_void,
     ) -> i32;
+    #[cfg(test)]
+    fn h3_fused_attention(
+        rows: i32,
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut c_void,
+    ) -> i32;
     fn h3_forward(
-        plan: *const c_void,
+        rows: i32,
+        weights: *const *mut c_void,
+        fl2va: i32,
+        input: *mut c_void,
+        time: *mut c_void,
+        tags: *mut c_void,
+        rope: *mut c_void,
+        output: *mut c_void,
+        work: *mut c_void,
+    ) -> i32;
+    fn h3_forward_checked(
+        rows: i32,
         weights: *const *mut c_void,
         fl2va: i32,
         input: *mut c_void,
@@ -161,18 +182,19 @@ fn upload(backend: &mut CudaUpload, data: &[u8]) -> Result<CudaWeight, String> {
 }
 
 // Same discriminants as AttentionKind in cuda/attention.cuh.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i32)]
 enum AttentionKind {
     Bf16Values = 0,
-    #[cfg(test)]
     Fp32Values = 1,
-    #[cfg(test)]
     DenseWitness = 2,
 }
 
+#[cfg(test)]
 struct AttentionPlan(*mut c_void);
 
+#[cfg(test)]
 impl AttentionPlan {
     fn new(rows: usize, kind: AttentionKind) -> Result<Self, String> {
         let mut plan = ptr::null_mut();
@@ -183,6 +205,7 @@ impl AttentionPlan {
         Ok(Self(plan))
     }
 }
+#[cfg(test)]
 impl Drop for AttentionPlan {
     fn drop(&mut self) {
         unsafe { h3_attention_destroy(self.0) };
@@ -190,7 +213,7 @@ impl Drop for AttentionPlan {
 }
 
 struct DeviceSequence {
-    attention: AttentionPlan,
+    rows: i32,
     recipe: Recipe,
     slots: [CudaWeight; 2],
     modulation: CudaWeight,
@@ -208,7 +231,7 @@ impl DeviceSequence {
         work_bytes: usize,
     ) -> Result<Self, String> {
         Ok(Self {
-            attention: AttentionPlan::new(rows, AttentionKind::Bf16Values)?,
+            rows: rows as i32,
             recipe,
             slots: [
                 upload(backend, input.hidden)?,
@@ -221,12 +244,21 @@ impl DeviceSequence {
         })
     }
 
-    fn forward(&self, weights: &[CudaWeight; TENSOR_COUNT], source: usize) -> Result<(), String> {
+    fn forward<const CHECKED: bool>(
+        &self,
+        weights: &[CudaWeight; TENSOR_COUNT],
+        source: usize,
+    ) -> Result<(), String> {
         let weights = weights.each_ref().map(CudaWeight::as_device_ptr);
+        let forward = if CHECKED {
+            h3_forward_checked
+        } else {
+            h3_forward
+        };
         check(
             unsafe {
-                h3_forward(
-                    self.attention.0,
+                forward(
+                    self.rows,
                     weights.as_ptr(),
                     i32::from(self.recipe == Recipe::Fl2va),
                     self.slots[source].as_device_ptr(),
@@ -302,8 +334,8 @@ impl Job<'_> {
         let in_bytes = self.input.hidden.len();
         let fixture_bytes =
             in_bytes + self.input.modulation.len() + self.input.tags.len() + self.input.rope.len();
-        // The layout includes the score GEMM workspace; the shared projection
-        // workspace is separate and remains live alongside it.
+        // Fused attention needs no score workspace. The projection workspace
+        // is separate and remains live alongside the block layout.
         let work_bytes = unsafe { h3_workspace_bytes(rows as i32) };
         let shared_bytes = unsafe { fuego_cublaslt_workspace_bytes() };
         let device_run_bytes = fixture_bytes + in_bytes + work_bytes + shared_bytes;
@@ -335,7 +367,7 @@ impl Job<'_> {
             weights.resident_bytes + (device_run_bytes.max(STAGING_BYTES) + host_bytes) as u64;
         let device =
             DeviceSequence::new(&mut backend, weights.recipe, &self.input, rows, work_bytes)?;
-        device.forward(&weights.weights, 0)?;
+        device.forward::<true>(&weights.weights, 0)?;
         let actual = device.readback(rows)?;
         let parity = Parity {
             candidate: difference(&actual, self.fp32, None)?,
@@ -353,7 +385,7 @@ impl Job<'_> {
         drop((input, actual));
         const WARMUPS: usize = 3;
         for _ in 0..WARMUPS {
-            device.forward(&weights.weights, 0)?;
+            device.forward::<false>(&weights.weights, 0)?;
         }
         check(unsafe { spark_cuda_sync() }, "H3 warmups")?;
         let start = Event::new()?;
@@ -361,7 +393,7 @@ impl Job<'_> {
         let mut times = Vec::with_capacity(self.runs);
         for _ in 0..self.runs {
             start.record()?;
-            device.forward(&weights.weights, 0)?;
+            device.forward::<false>(&weights.weights, 0)?;
             end.record()?;
             check(unsafe { cudaEventSynchronize(end.0) }, "H3 timed forward")?;
             let mut ms = 0.0;

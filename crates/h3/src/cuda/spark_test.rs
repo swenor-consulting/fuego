@@ -4,8 +4,8 @@ use crate::block::{reference, silu, Geometry, Matrix, Weights};
 use crate::bundle::{AFFINE, FF, HEADS, HEAD_DIM, QKV};
 use std::time::Instant;
 
-const FIRST_SLAB: usize = 512;
-const ROWS: usize = FIRST_SLAB + 17;
+const FIRST_SLAB: usize = 4096;
+const ROWS: usize = FIRST_SLAB + 65;
 const PATTERNS: usize = 18;
 type Entry = (usize, usize, f64);
 
@@ -251,7 +251,7 @@ fn synthetic(recipe: Recipe) {
         h3_workspace_bytes(rows as i32)
     })
     .unwrap();
-    device.forward(&weights, 0).unwrap();
+    device.forward::<true>(&weights, 0).unwrap();
     let actual = device.readback(rows).unwrap();
     for (name, start) in [("whole block", 0), ("second slab", FIRST_SLAB * WIDTH)] {
         let delta = difference(&actual[start..], &expected[start..], None).unwrap();
@@ -320,60 +320,134 @@ fn attention_operand(
     upload(backend, &bytes).unwrap()
 }
 
+type FusedLaunch =
+    unsafe extern "C" fn(i32, *const c_void, *const c_void, *const c_void, *mut c_void) -> i32;
+
+extern "C" {
+    fn h3_attention_omit_last_key(
+        rows: i32,
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut c_void,
+    ) -> i32;
+    fn h3_attention_omit_last_query_tile(
+        rows: i32,
+        q: *const c_void,
+        k: *const c_void,
+        v: *const c_void,
+        out: *mut c_void,
+    ) -> i32;
+    fn h3_attention_before_bf16_store(
+        rows: i32,
+        zero: *const c_void,
+        v: *const c_void,
+        out: *mut c_void,
+    ) -> i32;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AttentionCheck {
+    Reference(AttentionKind),
+    Fused,
+    OmitLastKey,
+    OmitLastQueryTile,
+}
+
 fn run_attention(
     rows: usize,
-    kind: AttentionKind,
+    path: AttentionCheck,
     sample: impl Fn(usize, usize, usize, usize, usize) -> f32 + Copy,
 ) -> CudaWeight {
-    let plan = AttentionPlan::new(rows, kind).unwrap();
     let mut backend = CudaUpload;
     // The test operands are BF16-exact before they reach either GEMM.
-    let witness = kind == AttentionKind::DenseWitness;
+    let witness = matches!(path, AttentionCheck::Reference(AttentionKind::DenseWitness));
     let q = attention_operand(&mut backend, rows, 0, witness, sample);
     let k = attention_operand(&mut backend, rows, 1, witness, sample);
     let v = attention_operand(
         &mut backend,
         rows,
         2,
-        kind == AttentionKind::Fp32Values,
+        matches!(path, AttentionCheck::Reference(AttentionKind::Fp32Values)),
         sample,
     );
     let output_bytes = rows * QKV * 2;
-    let out = backend.allocate(output_bytes).unwrap();
+    const GUARD_BYTES: usize = QKV * 2;
+    const GUARD_PATTERN: u8 = 0xa5;
+    let out = backend.allocate(output_bytes + GUARD_BYTES).unwrap();
+    let guard_ptr = unsafe { out.as_device_ptr().cast::<u8>().add(output_bytes).cast() };
+    check(
+        unsafe {
+            fuego_kernels::spark_cuda_memset(guard_ptr, i32::from(GUARD_PATTERN), GUARD_BYTES)
+        },
+        "H3 attention witness guard fill",
+    )
+    .unwrap();
     // Require every output row and head to be written even if the device
     // allocation contains values from a previous successful run.
     check(
-        unsafe { fuego_kernels::spark_cuda_memset(out.as_device_ptr(), 0, output_bytes) },
-        "H3 attention witness clear",
+        unsafe { fuego_kernels::spark_cuda_memset(out.as_device_ptr(), 0xff, output_bytes) },
+        "H3 attention witness NaN fill",
     )
     .unwrap();
-    let work = backend
-        .allocate(unsafe { h3_attention_workspace_bytes(plan.0) })
-        .unwrap();
-    check(
-        unsafe {
-            h3_attention(
-                plan.0,
-                q.as_device_ptr(),
-                k.as_device_ptr(),
-                v.as_device_ptr(),
-                out.as_device_ptr(),
-                work.as_device_ptr(),
+    let inputs = [q.as_device_ptr(), k.as_device_ptr(), v.as_device_ptr()];
+    match path {
+        AttentionCheck::Reference(kind) => {
+            let plan = AttentionPlan::new(rows, kind).unwrap();
+            let work = backend
+                .allocate(unsafe { h3_attention_workspace_bytes(plan.0) })
+                .unwrap();
+            check(
+                unsafe {
+                    h3_attention(
+                        plan.0,
+                        inputs[0],
+                        inputs[1],
+                        inputs[2],
+                        out.as_device_ptr(),
+                        work.as_device_ptr(),
+                    )
+                },
+                "H3 attention witness forward",
             )
-        },
-        "H3 attention witness forward",
-    )
-    .unwrap();
-    check(unsafe { spark_cuda_sync() }, "H3 attention witness sync").unwrap();
+            .unwrap();
+            check(unsafe { spark_cuda_sync() }, "H3 attention witness sync").unwrap();
+        }
+        path => {
+            let launch: FusedLaunch = match path {
+                AttentionCheck::Fused => h3_fused_attention,
+                AttentionCheck::OmitLastKey => h3_attention_omit_last_key,
+                AttentionCheck::OmitLastQueryTile => h3_attention_omit_last_query_tile,
+                AttentionCheck::Reference(_) => unreachable!(),
+            };
+            let [q, k, v] = inputs;
+            check(
+                unsafe { launch(rows as i32, q, k, v, out.as_device_ptr()) },
+                "H3 fused attention witness forward",
+            )
+            .unwrap();
+            check(
+                unsafe { spark_cuda_sync() },
+                "H3 fused attention witness sync",
+            )
+            .unwrap();
+        }
+    }
+    let mut guard = [0; GUARD_BYTES];
+    copy_attention(&out, output_bytes, &mut guard);
+    assert!(
+        guard.iter().all(|&byte| byte == GUARD_PATTERN),
+        "{rows} rows, {path:?}: attention wrote past its output"
+    );
     out
 }
 
-fn copy_attention(out: &CudaWeight, offset: usize, raw: &mut [u8]) {
+fn copy_attention(out: &CudaWeight, byte_offset: usize, raw: &mut [u8]) {
     check(
         unsafe {
             spark_cuda_memcpy_d2h(
                 raw.as_mut_ptr().cast(),
-                out.as_device_ptr().cast::<u8>().add(offset * 2).cast(),
+                out.as_device_ptr().cast::<u8>().add(byte_offset).cast(),
                 raw.len(),
             )
         },
@@ -384,7 +458,7 @@ fn copy_attention(out: &CudaWeight, offset: usize, raw: &mut [u8]) {
 
 fn read_attention(out: &CudaWeight, offset: usize, count: usize) -> Vec<f32> {
     let mut raw = vec![0; count * 2];
-    copy_attention(out, offset, &mut raw);
+    copy_attention(out, offset * 2, &mut raw);
     bf16_values(&raw).collect()
 }
 
@@ -392,9 +466,13 @@ fn read_attention(out: &CudaWeight, offset: usize, count: usize) -> Vec<f32> {
 #[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
 fn attention_matches_dense_at_boundaries() {
     for rows in [
-        1, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096,
+        1, 63, 64, 65, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096,
     ] {
-        let dense = run_attention(rows, AttentionKind::DenseWitness, attention_sample);
+        let dense = run_attention(
+            rows,
+            AttentionCheck::Reference(AttentionKind::DenseWitness),
+            attention_sample,
+        );
         let expected = read_attention(&dense, 0, rows * QKV);
         drop(dense);
         for (kind, relative_limit) in attention_products() {
@@ -403,55 +481,116 @@ fn attention_matches_dense_at_boundaries() {
             let delta = difference(&actual, &expected, None).unwrap();
             assert!(
                 delta.passes_output(relative_limit, 0.99998),
-                "{rows} rows, {kind:?}: tiled attention disagrees with dense FP32 scores: {delta:?}"
+                "{rows} rows, {kind:?}: attention disagrees with dense FP32 scores: {delta:?}"
             );
         }
-        eprintln!("{rows} rows: both tiled paths vs dense attention PASS");
+        eprintln!("{rows} rows: all attention products vs dense attention PASS");
     }
     assert!(AttentionPlan::new(4097, AttentionKind::DenseWitness).is_err());
     check_attention_queries(4097);
 }
 
-fn attention_products() -> [(AttentionKind, f64); 2] {
+const BF16_PROBE_LIMIT: f64 = 0.008;
+
+fn bf16_products() -> impl Iterator<Item = (AttentionCheck, f64)> {
     [
-        (AttentionKind::Fp32Values, 0.004),
-        (AttentionKind::Bf16Values, 0.008),
+        (
+            AttentionCheck::Reference(AttentionKind::Bf16Values),
+            BF16_PROBE_LIMIT,
+        ),
+        (AttentionCheck::Fused, BF16_PROBE_LIMIT),
     ]
+    .into_iter()
 }
 
-fn check_attention_queries(rows: usize) {
-    let mut oracles = [None; attention_probe::QUERY_MARKERS];
-    for query in 0..rows {
-        oracles[attention_probe::query_marker(rows, query)].get_or_insert_with(|| {
-            attention_probe::oracle(rows, query, 0, (0..rows).map(|key| (key, key)))
-        });
+fn attention_products() -> impl Iterator<Item = (AttentionCheck, f64)> {
+    std::iter::once((AttentionCheck::Reference(AttentionKind::Fp32Values), 0.004))
+        .chain(bf16_products())
+}
+
+#[derive(Debug)]
+struct ProbeMismatch {
+    location: (usize, usize, usize),
+    actual: f32,
+    expected: f64,
+    relative_error: f64,
+}
+
+struct QueryProbe {
+    rows: usize,
+    oracles: [Option<[f64; HEAD_DIM]>; attention_probe::QUERY_MARKERS],
+    slab: Vec<u8>,
+}
+
+impl QueryProbe {
+    const READ_ROWS: usize = 32;
+
+    fn new(rows: usize) -> Self {
+        let mut oracles = [None; attention_probe::QUERY_MARKERS];
+        for query in 0..rows {
+            oracles[attention_probe::query_marker(rows, query)].get_or_insert_with(|| {
+                attention_probe::oracle(rows, query, 0, (0..rows).map(|key| (key, key)))
+            });
+        }
+        Self {
+            rows,
+            oracles,
+            slab: vec![0; Self::READ_ROWS.min(rows) * QKV * 2],
+        }
     }
 
-    const READ_ROWS: usize = 32;
-    let mut raw = vec![0; READ_ROWS.min(rows) * QKV * 2];
-    for (kind, limit) in attention_products() {
+    fn observe(
+        &mut self,
+        kind: AttentionCheck,
+        limit: f64,
+    ) -> Result<[[f64; 4]; 4], ProbeMismatch> {
+        let rows = self.rows;
         let out = run_attention(rows, kind, attention_probe::operand);
-        let mut max_error: f64 = 0.0;
-        for start in (0..rows).step_by(READ_ROWS) {
-            let count = READ_ROWS.min(rows - start);
-            let raw = &mut raw[..count * QKV * 2];
-            copy_attention(&out, start * QKV, raw);
+        let mut groups = [[0.0_f64; 4]; 4];
+        for start in (0..rows).step_by(Self::READ_ROWS) {
+            let count = Self::READ_ROWS.min(rows - start);
+            let raw = &mut self.slab[..count * QKV * 2];
+            copy_attention(&out, start * QKV * 2, raw);
             for (local, row) in raw.chunks_exact(QKV * 2).enumerate() {
                 let query = start + local;
-                let oracle = oracles[attention_probe::query_marker(rows, query)]
+                let oracle = self.oracles[attention_probe::query_marker(rows, query)]
                     .as_ref()
                     .unwrap();
                 for (head, values) in row.chunks_exact(HEAD_DIM * 2).enumerate() {
+                    let max = &mut groups[query * 4 / rows][head * 4 / HEADS];
                     for (d, (actual, &reference)) in bf16_values(values).zip(oracle).enumerate() {
                         let reference = attention_probe::for_head(reference, head, d);
                         let err = attention_probe::relative_error(actual, reference);
-                        assert!(
-                            err <= limit,
-                            "{rows} rows, {kind:?}, query {query}, head {head}, component {d}: \
-                             FP64 relative error {err} exceeds {limit} (got {actual}, want {reference})"
-                        );
-                        max_error = max_error.max(err);
+                        if !err.is_finite() || err > limit {
+                            return Err(ProbeMismatch {
+                                location: (query, head, d),
+                                actual,
+                                expected: reference,
+                                relative_error: err,
+                            });
+                        }
+                        *max = max.max(err);
                     }
+                }
+            }
+        }
+        Ok(groups)
+    }
+}
+
+fn check_attention_queries(rows: usize) {
+    let mut probe = QueryProbe::new(rows);
+    for (kind, limit) in attention_products() {
+        let groups = probe.observe(kind, limit).unwrap_or_else(|err| {
+            panic!("{rows} rows, {kind:?} violates the FP64 limit {limit}: {err:?}")
+        });
+        let max_error = groups.iter().flatten().copied().fold(0.0_f64, f64::max);
+        if matches!(kind, AttentionCheck::Fused) {
+            for (q, heads) in groups.into_iter().enumerate() {
+                for (h, error) in heads.into_iter().enumerate() {
+                    eprintln!(
+                        "{rows} rows, {kind:?} vs FP64: row_quarter={q} head_group={h} max component relative error {error:.6}"
+                    );
                 }
             }
         }
@@ -464,28 +603,127 @@ fn check_attention_queries(rows: usize) {
 
 #[test]
 #[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
+fn attention_probe_rejects_missing_last_key_in_fused_kernel() {
+    let mut probe = QueryProbe::new(4097);
+    let error = probe
+        .observe(AttentionCheck::OmitLastKey, BF16_PROBE_LIMIT)
+        .expect_err("the FP64 probe accepted a fused kernel that dropped the last real key");
+    // Component 2 of the first row and head carries the last real key's marker.
+    assert_eq!(error.location, (0, 0, 2), "{error:?}");
+    assert!(
+        error.actual.is_finite()
+            && error.expected.is_finite()
+            && error.expected > 0.0
+            && error.relative_error.is_finite()
+            && error.relative_error > BF16_PROBE_LIMIT,
+        "{error:?}"
+    );
+    eprintln!("planted last-key fault rejected: {error:?}");
+}
+
+#[test]
+#[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
+fn attention_probe_rejects_unwritten_last_query_tile() {
+    let mut probe = QueryProbe::new(4097);
+    let error = probe
+        .observe(AttentionCheck::OmitLastQueryTile, BF16_PROBE_LIMIT)
+        .expect_err("the FP64 probe accepted a fused kernel that left a query tile unwritten");
+    assert_eq!(error.location, (4096, 0, 0), "{error:?}");
+    assert!(error.actual.is_nan(), "{error:?}");
+    eprintln!("planted last-query-tile fault rejected: {error:?}");
+}
+
+#[test]
+#[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
 fn attention_matches_all_key_queries_at_full_length() {
     check_attention_queries(MAX_ROWS);
 }
 
 #[test]
 #[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
-fn attention_bf16_value_product_normalizes_its_rounded_probabilities() {
-    let rows = 2049;
-    let out = run_attention(rows, AttentionKind::Bf16Values, |part, _, row, _, d| {
-        match (part, d, row) {
-            (2, _, _) | (0, 0, _) => 1.0,
-            // exp(-12.375/sqrt(128)) rounds downward enough that a
-            // denominator using unrounded numerators rounds below one.
-            (1, 0, 1..=2047) => -12.375,
-            _ => 0.0,
+fn attention_preserves_small_value_products() {
+    const ROWS: usize = 42_837;
+    const ROW_BYTES: usize = QKV * size_of::<f32>();
+    const READ_ROWS: usize = 32;
+    // Q=K=0: the FP64 uniform average of 1 and 2,677 terms of 0.75 * 2^-23.
+    const EXPECTED: f64 = 2.334_989_243_997_235e-5;
+    let mut backend = CudaUpload;
+    let padded = ROWS.next_multiple_of(64);
+    let input_bytes = padded * QKV * size_of::<u16>();
+    let zero = backend.allocate(input_bytes).unwrap();
+    let v = attention_operand(&mut backend, ROWS, 2, false, |_, rows, row, _, _| {
+        if row == 0 {
+            1.0
+        } else if row < rows && row % 16 == 0 {
+            f32::from_bits(0x33c0_0000)
+        } else {
+            0.0
         }
     });
-    for (query, head) in [(0, 0), (1024, 42), (rows - 1, HEADS - 1)] {
-        let value = read_attention(&out, query * QKV + head * HEAD_DIM, HEAD_DIM);
-        assert!(
-            value.iter().all(|&x| x == 1.0),
-            "constant V changed at query {query}, head {head}"
-        );
+    let out = backend.allocate(ROWS * ROW_BYTES).unwrap();
+    check(
+        unsafe { fuego_kernels::spark_cuda_memset(zero.as_device_ptr(), 0, input_bytes) },
+        "H3 small-value witness zero Q/K",
+    )
+    .unwrap();
+    check(
+        unsafe { fuego_kernels::spark_cuda_memset(out.as_device_ptr(), 0xff, ROWS * ROW_BYTES) },
+        "H3 small-value witness NaN fill",
+    )
+    .unwrap();
+    check(
+        unsafe {
+            h3_attention_before_bf16_store(
+                ROWS as i32,
+                zero.as_device_ptr(),
+                v.as_device_ptr(),
+                out.as_device_ptr(),
+            )
+        },
+        "H3 small-value witness forward",
+    )
+    .unwrap();
+    check(unsafe { spark_cuda_sync() }, "H3 small-value witness sync").unwrap();
+
+    let mut slab = vec![0; READ_ROWS * ROW_BYTES];
+    let mut max_gain_error = 0.0_f64;
+    for start in (0..ROWS).step_by(READ_ROWS) {
+        let bytes = &mut slab[..(ROWS - start).min(READ_ROWS) * ROW_BYTES];
+        copy_attention(&out, start * ROW_BYTES, bytes);
+        for (i, bits) in bytes.chunks_exact(4).enumerate() {
+            let actual = f32::from_le_bytes(bits.try_into().unwrap());
+            let gain_error = (f64::from(actual) / EXPECTED - 1.0).abs();
+            assert!(
+                gain_error <= 2e-6,
+                "row {}, head {}, component {}: {actual:e}, expected {EXPECTED:e}, gain error {gain_error:e}",
+                start + i / QKV, i % QKV / HEAD_DIM, i % HEAD_DIM,
+            );
+            max_gain_error = max_gain_error.max(gain_error);
+        }
+    }
+    eprintln!("{ROWS} rows: max pre-BF16 attention gain error {max_gain_error:e}");
+}
+
+#[test]
+#[ignore = "requires CUDA 13.0 and an exclusive DGX Spark"]
+fn attention_bf16_value_product_normalizes_its_rounded_probabilities() {
+    let rows = 2049;
+    for (path, _) in bf16_products() {
+        let out = run_attention(rows, path, |part, _, row, _, d| {
+            match (part, d, row) {
+                (2, _, _) | (0, 0, _) => 1.0,
+                // exp(-12.375/sqrt(128)) rounds downward enough that a
+                // denominator using unrounded numerators rounds below one.
+                (1, 0, 1..=2047) => -12.375,
+                _ => 0.0,
+            }
+        });
+        for (query, head) in [(0, 0), (1024, 42), (rows - 1, HEADS - 1)] {
+            let value = read_attention(&out, query * QKV + head * HEAD_DIM, HEAD_DIM);
+            assert!(
+                value.iter().all(|&x| x == 1.0),
+                "{path:?}: constant V changed at query {query}, head {head}"
+            );
+        }
     }
 }

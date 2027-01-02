@@ -9,11 +9,12 @@ extern "C" int fuego_cublaslt_bf16_gemm(const void*, const void*, float*, void*,
 #include <cmath>
 #include <new>
 #include "attention.cuh"
+#include "attention_fused.cuh"
 
 namespace h3 {
 constexpr int width = 5376, qkv = heads * head_dim, ff = 14336;
 constexpr int affine = 3 * 6 * width, dense_time = 2688, rope = 48;
-constexpr int slab = 512;
+constexpr int slab = 4096;
 constexpr float epsilon = 1.0e-5f;
 
 struct BlockWeights {
@@ -25,22 +26,20 @@ struct Layout {
     int chunk;
     bf16 *q, *k, *v, *attention_out, *x, *projected, *activated, *mod, *temb;
     float* mod_acc;
-    void* attention_work;
     size_t bytes;
-    Layout(void* base, const AttentionShape& a) : chunk(min(a.rows, slab)) {
+    Layout(void* base, int rows) : chunk(min(rows, slab)) {
         Scratch s{0, static_cast<char*>(base)};
-        const size_t channels = size_t(a.padded) * qkv;
+        const size_t channels = size_t(padded_rows(rows)) * qkv;
         q = s.take<bf16>(channels);
         k = s.take<bf16>(channels);
         v = s.take<bf16>(channels);
-        attention_out = s.take<bf16>(size_t(a.rows) * qkv);
+        attention_out = s.take<bf16>(size_t(rows) * qkv);
         x = s.take<bf16>(size_t(chunk) * width);
         projected = s.take<bf16>(size_t(chunk) * (2 * ff)); // packed QKV or MLP
         activated = s.take<bf16>(size_t(chunk) * ff);
         mod = s.take<bf16>(2 * affine);
         temb = s.take<bf16>(2 * dense_time);
         mod_acc = s.take<float>(2 * affine);
-        attention_work = s.take<char>(AttentionScratch(nullptr, a).bytes);
         bytes = s.bytes;
     }
 };
@@ -182,7 +181,7 @@ private:
 } // namespace h3
 
 extern "C" size_t h3_workspace_bytes(int rows) {
-    return h3::Layout(nullptr, h3::AttentionShape(rows, h3::AttentionKind::bf16_values)).bytes;
+    return h3::Layout(nullptr, rows).bytes;
 }
 
 extern "C" size_t h3_attention_workspace_bytes(const h3::AttentionPlan* plan) {
@@ -223,14 +222,18 @@ extern "C" int h3_attention(const h3::AttentionPlan* plan, const void* q, const 
     return CUBLAS_STATUS_INVALID_VALUE;
 }
 
+extern "C" int h3_fused_attention(int rows, const h3::bf16* q, const h3::bf16* k,
+                                  const h3::bf16* v, h3::bf16* out) {
+    return h3::fused::launch(rows, q, k, v, out);
+}
+
 namespace h3 {
-template<typename Project>
-int forward(const AttentionPlan* plan, const BlockWeights* w, int fl2va,
+template<bool poison, typename Project>
+int forward(int rows, const BlockWeights* w, int fl2va,
             const bf16* input, const void* time, const unsigned char* tags,
             const bf16* coeff, bf16* output, void* work, const Project& project) {
-    const auto& a = plan->shape;
-    const int rows = a.rows;
-    Layout s(work, a);
+    Layout s(work, rows);
+    const int padded = padded_rows(rows);
     if (fl2va) {
         fl2va_mod<<<(2 * affine + 255) / 256, 256>>>(s.mod, static_cast<const float*>(time),
                                                      static_cast<const __half*>(w->mod_weight),
@@ -246,10 +249,16 @@ int forward(const AttentionPlan* plan, const BlockWeights* w, int fl2va,
         norm_affine<<<count, 256>>>(s.x, input + size_t(start) * width, w->norm1, s.mod, tags + start);
         if (!project(Projection::qkv, count, s.x, s.projected)) return -2;
         pack_qkv<<<dim3(count, heads), head_dim>>>(s.q, s.k, s.v, s.projected,
-                                                  w->norm_q, w->norm_k, coeff, start, a.padded);
+                                                  w->norm_q, w->norm_k, coeff, start, padded);
     }
-    if (int status = tiled_attention(*plan, s.q, s.k, s.v, s.attention_out,
-                                     AttentionScratch(s.attention_work, a))) return status;
+    if constexpr (poison) {
+        // 0xffff is a BF16 NaN, including when a previous run used these buffers.
+        if (auto status = cudaMemsetAsync(s.attention_out, 0xff, size_t(rows) * qkv * sizeof(bf16)))
+            return status;
+        if (auto status = cudaMemsetAsync(output, 0xff, size_t(rows) * width * sizeof(bf16)))
+            return status;
+    }
+    if (int status = h3_fused_attention(rows, s.q, s.k, s.v, s.attention_out)) return status;
     for (int start = 0; start < rows; start += s.chunk) {
         int count = min(rows - start, s.chunk);
         auto x = input + size_t(start) * width;
@@ -266,8 +275,15 @@ int forward(const AttentionPlan* plan, const BlockWeights* w, int fl2va,
 }
 } // namespace h3
 
-extern "C" int h3_forward(const h3::AttentionPlan* plan, const h3::BlockWeights* w, int fl2va,
+extern "C" int h3_forward(int rows, const h3::BlockWeights* w, int fl2va,
                           const h3::bf16* input, const void* time, const unsigned char* tags,
                           const h3::bf16* coeff, h3::bf16* output, void* work) {
-    return h3::forward(plan, w, fl2va, input, time, tags, coeff, output, work, h3::MergedProjection{*w});
+    return h3::forward<false>(rows, w, fl2va, input, time, tags, coeff, output, work, h3::MergedProjection{*w});
 }
+
+extern "C" int h3_forward_checked(int rows, const h3::BlockWeights* w, int fl2va,
+                                  const h3::bf16* input, const void* time, const unsigned char* tags,
+                                  const h3::bf16* coeff, h3::bf16* output, void* work) {
+    return h3::forward<true>(rows, w, fl2va, input, time, tags, coeff, output, work, h3::MergedProjection{*w});
+}
+
