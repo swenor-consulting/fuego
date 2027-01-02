@@ -119,13 +119,14 @@ def run(args, clock, results):
 
     sampling = sampled_metadata(args.reasoning_effort)
 
-    def trial(messages, budget, seed, *, pair_seed=None, allow_short_answer=False):
+    def trial(messages, budget, seed, *, pair_seed=None, allow_short_answer=False, cache_salt=None):
         if sampling:
             extra = {**workload_extra, "cache_salt": f"{namespace}:{seed if pair_seed is None else pair_seed}"}
             return sampled_chat(args.url, model, messages, budget, extra=extra,
                                 decoding=sampling["decoding"], seed=seed, clock=clock, api_key=api_key,
                                 allow_short_answer=allow_short_answer)
-        return sse_chat(args.url, model, messages, budget, extra=workload_extra, api_key=api_key)
+        extra = workload_extra if cache_salt is None else {**workload_extra, "cache_salt": cache_salt}
+        return sse_chat(args.url, model, messages, budget, extra=extra, api_key=api_key)
 
     if sampling:
         namespace, results["cache_salt_check"] = check_cache_salt(args.url, model, api_key=api_key)
@@ -300,12 +301,17 @@ def run(args, clock, results):
         "Write a Go worker pool that processes jobs concurrently with context cancellation.",
     ]
     for c in levels:
+        cache_namespace = uuid4().hex if not sampling and model.startswith("muse") else None
+
         def run_one(i):
             tag = f"CONC_C{c}_U{i}"
             if not sampling:
                 tag += f"_{int(time.time())}"
             prompt = f"[{tag}] " + conc_prompts[i % len(conc_prompts)]
-            return trial([{"role": "user", "content": prompt}], args.conc_tokens, concurrency_seed(c, i), pair_seed=f"concurrency:{c}:{i}")
+            cache_salt = f"{cache_namespace}:c{c}:s{i}" if cache_namespace is not None else None
+            assert cache_salt is None or len(cache_salt) >= 32
+            return trial([{"role": "user", "content": prompt}], args.conc_tokens, concurrency_seed(c, i),
+                         pair_seed=f"concurrency:{c}:{i}", cache_salt=cache_salt)
         if clock is not None:
             clock.before(f"concurrency-{c}")
         t_c0 = time.perf_counter()

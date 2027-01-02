@@ -25,6 +25,7 @@ import threading
 import time
 import urllib.error
 from pathlib import Path
+from uuid import uuid4
 
 from muse_context_sweep import build_prompt_for_target, detect_model, sse_chat
 from sse_reader import HttpStatusError, expected_mode_setup, loads_strict_json, mode_setup
@@ -64,13 +65,16 @@ def run_level_repeat(url: str, model: str, setup: str, sz: int, cal_body: str, c
     capacity_hits = []
     fatal_errors = []
     ts_base = int(time.time())
+    namespace = uuid4().hex
 
     def worker(slot: int):
         pid = f"ctx{sz}_c{c}_p{pass_idx}_r{rep}_s{slot}"
         prompt = f"[CONC_{setup}_{sz}_C{c}_P{pass_idx}_R{rep}_S{slot}_{ts_base + slot}]\n{cal_body}"
+        cache_salt = f"{namespace}:{pid}"
         try:
+            assert len(cache_salt) >= 32
             barrier.wait(timeout=30)
-            res = sse_chat(url, model, [{"role": "user", "content": prompt}], max_tokens=max_tokens, reasoning_effort=reasoning_effort)
+            res = sse_chat(url, model, [{"role": "user", "content": prompt}], max_tokens=max_tokens, reasoning_effort=reasoning_effort, cache_salt=cache_salt)
             res.pop("_text", None)
             if mode_setup(res.get("mode")) != expected_setup:
                 fatal_errors.append(f"slot {slot}: timings.mode setup mismatch")

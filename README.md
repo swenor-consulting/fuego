@@ -217,10 +217,14 @@ The DeepSeek contract harness expects Engram by default; pass `--no-engram` to t
 
 - `POST /tokenize` takes `prompt` text and optional `add_special_tokens` (default `true`). On DeepSeek this prepends BOS. The response includes `tokens`, `count`, and `max_model_len`.
 - `POST /v1/completions` accepts text or a nonempty array of vocabulary token IDs as `prompt`. IDs are used exactly as supplied, with no automatic BOS. Empty text, empty arrays, and invalid numeric IDs (negative, fractional, or outside the vocabulary) return HTTP 400. Arrays with nonnumeric elements are rejected during JSON deserialization with HTTP 422.
-- On both generation endpoints, `cache_salt` must match for prefix reuse (omitted matches omitted). Set `ignore_eos: true` to generate `max_tokens` tokens, count them all in usage, and finish with `length`. Prompt logprob scoring still returns at most one generated token.
+- Muse can reuse prefixes across slots on both generation endpoints with a matching `cache_salt` of at least 32 characters; use a distinct random value per program or person (for example, a UUID) and keep it secret. The server cannot check randomness, and anyone who knows the salt can learn whether a matching prefix was sent under it.
+- A shorter, empty, or omitted `cache_salt` does not expand reuse beyond the solo slot-0 cache, which still requires equal salts and clears on batch admission.
+- Set `ignore_eos: true` to generate `max_tokens` tokens, count them all in usage, and finish with `length`. Prompt logprob scoring still returns at most one generated token.
 - Muse uses the same prefill chunk budget for plain generation, speculative generation, and prompt scoring. `FUEGO_MUSE_PREFILL_CHUNK` defaults to 1024 tokens; the server caps it at 2048 and rounds it down to a multiple of eight after applying the 64-token minimum.
 - In chat, set `chat_template_kwargs.thinking` or `chat_template_kwargs.enable_thinking` to `false` to disable thinking. An explicit `reasoning_effort` wins. DeepSeek defaults to thinking off.
 - Muse accepts `reasoning_effort` strings `none` (`0`), `low` (`8`), `medium` (`32`, default when omitted), `high` (`256`), and `xhigh` (`512`), or a non-negative integer written as a string, such as `"64"`. Unknown names return HTTP 400. These follow the official Muse chat template and use less thinking than earlier builds (`low` 256 → 8, `medium` 512 → 32, `high` 1024 → 256, and the omitted effort defaults to 32 instead of 256).
+
+Muse `fuego serve --exact-reuse` reuses only whole 1,024-token chunks that were processed on their own, so a greedy request running alone can match a fresh read. A conversation is read again if it has no full matching chunk. Concurrent answers can still differ, and other prefill chunk sizes disable reuse in exact mode. `--exact-reuse` cannot be used with `--saguaro-addr`. Muse `/health` reports the flag as `exact_reuse`.
 
 ## Proof and Automated Tests
 

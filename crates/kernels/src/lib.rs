@@ -133,13 +133,9 @@ extern "C" {
         q_blk: *const c_void, k_ctx: *const c_void, v_ctx: *const c_void, k_blk: *const c_void, v_blk: *const c_void, out: *mut c_void,
         ctx_len: i32, b: i32, n_q: i32, n_kv: i32, d: i32, window: i32, attn_scale: f32, stream: CudaStream,
     );
-    pub fn spark_launch_dflash2_attn_dlen(
-        q_blk: *const c_void, k_ctx: *const c_void, v_ctx: *const c_void, k_blk: *const c_void, v_blk: *const c_void, out: *mut c_void,
-        d_ctx_len: *const i32, b: i32, n_q: i32, n_kv: i32, d: i32, window: i32, attn_scale: f32, stream: CudaStream,
-    );
     pub fn spark_launch_dflash2_attn_dlen_slot(
         q_blk: *const c_void, k_ctx: *const c_void, v_ctx: *const c_void, k_blk: *const c_void, v_blk: *const c_void, out: *mut c_void,
-        d_ctx_len: *const i32, d_slot_id: *const i32, b: i32, n_q: i32, n_kv: i32, d: i32, window: i32, attn_scale: f32, stream: CudaStream,
+        d_ctx_bounds: *const i32, d_slot_id: *const i32, b: i32, n_q: i32, n_kv: i32, d: i32, attn_scale: f32, stream: CudaStream,
     );
     pub fn spark_launch_topk16_f32(logits: *const f32, out_vals: *mut f32, out_ids: *mut u32, b: i32, v: i32, stream: CudaStream);
     pub fn spark_launch_top2_bf16_softcap(

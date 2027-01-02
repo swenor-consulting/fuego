@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import traceback
 import unittest
 import urllib.error
@@ -4358,6 +4359,59 @@ PROGRAM_CLAIM_CASES: list[tuple[str, object]] = [
 
 
 class TestProtocolTableClaims(unittest.TestCase):
+    def test_stage3a_greedy_muse_concurrency_isolates_each_request(self):
+        model = "muse-glimmer-1.5-30b-nvfp4"
+        salts = []
+        prompts = []
+
+        def reply(req, timeout=None):
+            body = json.loads(req.data)
+            prompt = body["messages"][-1]["content"]
+            if prompt.startswith("[CONC_"):
+                prompts.append(prompt)
+                salts.append(body.get("cache_salt"))
+            return _FakeSSEResp(_sse_lines(model=model, completion_tokens=body["max_tokens"]))
+
+        with tempfile.TemporaryDirectory() as work, \
+             mock.patch.object(sys, "argv", ["ds1214_head_to_head.py", "--url", "http://127.0.0.1:18080",
+                                            "--model", model, "--label", "t", "--engine-revision", NEW_REV,
+                                            "--concurrency", "4,4", "--out", str(Path(work) / "speed.json")]), \
+             mock.patch.object(ds1214_head_to_head, "detect_model_info", return_value=(model, 36864, ["none"])), \
+             mock.patch.object(ds1214_head_to_head.time, "time", return_value=1798895700), \
+             mock.patch.object(ds1214_head_to_head.urllib.request, "urlopen", side_effect=reply):
+            ds1214_head_to_head.main()
+        self.assertEqual(len(prompts), 8)
+        self.assertEqual(len(set(prompts)), 4)
+        self.assertTrue(all(isinstance(salt, str) and len(salt) >= 32 for salt in salts))
+        self.assertEqual(len(set(salts)), 8)
+
+    def test_stage4_fresh_requests_do_not_reuse_retained_slots(self):
+        # The reset touches slot 0 only; simulate retained prefixes and check attempts stay distinct.
+        retained_salts = {None}
+        lock = threading.Lock()
+
+        def reply(req, timeout=None):
+            body = json.loads(req.data)
+            if body["max_tokens"] == 2:
+                return _FakeSSEResp(_sse_lines(prompt_tokens=10, completion_tokens=2))
+            salt = body.get("cache_salt")
+            self.assertIsInstance(salt, str)
+            self.assertGreaterEqual(len(salt), 32)
+            with lock:
+                cached = 800 if salt in retained_salts else 0
+                retained_salts.add(salt)
+            return _FakeSSEResp(_sse_lines(prompt_tokens=1024, completion_tokens=256,
+                                          cached_prefix_tokens=cached))
+
+        with mock.patch.object(sse_reader.urllib.request, "urlopen", side_effect=reply):
+            # Two repeats plus a retry of the first measurement's bookkeeping coordinates.
+            for repeat in (1, 2, 1):
+                rec, _ = muse_concurrency_sweep.run_level_repeat(
+                    "http://127.0.0.1:18080", "m", "muse1", 1024, "body",
+                    2, 1, repeat, 256, topology="local"
+                )
+                self.assertEqual([r["cached_prefix_tokens"] for r in rec["requests"]], [0, 0])
+
     def test_table_and_test_lists_match_one_to_one(self):
         val_claims, prog_claims = parse_protocol_table()
         val_listed = [c for c, _ in VALIDATE_CLAIM_CASES]
